@@ -227,11 +227,9 @@ const ISOLATION_SINCE: (u64, u64, u64) = (0, 147, 0);
 /// The version a Codex built from source reports.
 const DEVELOPMENT_BUILD: (u64, u64, u64) = (0, 0, 0);
 
-/// A `<major>.<minor>.<patch>` version, ignoring any pre-release suffix.
-fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
-    let mut numbers = text.split(['.', '-', '+']);
-    let mut next = || numbers.next()?.parse::<u64>().ok();
-    Some((next()?, next()?, next()?))
+/// A full SemVer version, including prerelease precedence and build metadata.
+fn parse_version(text: &str) -> Option<semver::Version> {
+    semver::Version::parse(text).ok()
 }
 
 fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
@@ -298,11 +296,17 @@ pub(crate) fn isolating_codex_cli(version_output: &str) -> Result<IsolatingCodex
     checked_version(version)
 }
 
-fn checked_version(version: Option<(u64, u64, u64)>) -> Result<IsolatingCodex, String> {
+fn checked_version(version: Option<semver::Version>) -> Result<IsolatingCodex, String> {
+    let minimum = semver::Version::new(ISOLATION_SINCE.0, ISOLATION_SINCE.1, ISOLATION_SINCE.2);
     let found = match version {
-        Some(version) if version >= ISOLATION_SINCE => return Ok(IsolatingCodex(())),
-        Some(DEVELOPMENT_BUILD) => "found a development build".to_string(),
-        Some(version) => format!("found {}", version_text(version)),
+        Some(version) if version >= minimum => return Ok(IsolatingCodex(())),
+        Some(version)
+            if (version.major, version.minor, version.patch) == DEVELOPMENT_BUILD
+                && version.pre.is_empty() =>
+        {
+            "found a development build".to_string()
+        }
+        Some(version) => format!("found {version}"),
         None => "could not read its version".to_string(),
     };
     Err(format!(
@@ -346,13 +350,13 @@ pub(crate) fn thread_request(
     })
 }
 
-/// Codex config that offers the model only CLAI's tools, as every other
-/// provider does, and as direct tools. Both transports apply it: the app
-/// server in [`thread_config`], `exec` through [`config_flags`].
+/// Codex config that isolates user integrations and disables configurable
+/// native tools. Both transports apply it: the app server in [`thread_config`],
+/// `exec` through [`config_flags`].
 ///
-/// Codex's model catalog still adds tools no config switches off:
-/// `apply_patch`, and on code-mode models the `exec`/`wait` wrapper (plus a
-/// few newer models' clock and message tools). Its MCP resource tools read
+/// The model catalog still adds tools that config cannot disable, including
+/// `apply_patch`, whose file writes bypass CLAI's approval path, and on
+/// code-mode models the `exec`/`wait` wrapper. Its MCP resource tools read
 /// only the MCP servers the thread has, which is CLAI's alone. On the app
 /// server, `multi_env_copy_file` stays too when the user turned on that
 /// under-development feature: Codex installs it per process, not per thread.
@@ -459,7 +463,7 @@ pub(crate) fn toml_string(text: &str) -> String {
 
 /// The per-thread `config` override. It mirrors the `-c` flags the `exec`
 /// path passes, so the app-server turn reaches the same local MCP server with
-/// [`clai_tools_only`], and gives Codex only what CLAI offers, like `exec`'s
+/// [`clai_tools_only`], and isolates user integrations like `exec`'s
 /// `--ignore-user-config`. Codex merges it over its own config for this thread
 /// only and does not save it.
 /// Fails closed when the user's MCP servers can't all be switched off.
@@ -888,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_offers_only_clai_tools() {
+    fn codex_disables_configurable_native_tools() {
         assert_eq!(
             clai_tools_only(),
             json!({
@@ -956,12 +960,16 @@ mod tests {
     fn codex_that_cannot_isolate_is_refused() {
         for (version, isolates) in [
             ("0.147.0", true),
+            ("0.147.0+build.1", true),
+            ("0.147.0-alpha.1", false),
             ("0.170.0", true),
             ("0.200.1-alpha.2", true),
             ("1.0.0", true),
             ("0.146.9", false),
             ("0.134.0", false),
             ("0.129.0", false),
+            ("0.147.0.1", false),
+            ("0.147.0-garbage!", false),
         ] {
             let result = isolating_codex(&initialized(version));
             assert_eq!(result.is_ok(), isolates, "{version}");
@@ -992,10 +1000,15 @@ mod tests {
     fn codex_cli_that_cannot_isolate_is_refused() {
         for (output, isolates) in [
             ("codex-cli 0.147.0\n", true),
+            ("codex-cli 0.147.0+build.1\n", true),
+            ("codex-cli 0.147.0-alpha.1\n", false),
+            ("codex-cli 0.200.1-alpha.2\n", true),
             ("codex-cli 0.170.0\n", true),
             ("codex-cli 0.146.9\n", false),
             ("codex-cli 0.134.0\n", false),
             ("codex-cli 0.0.0\n", false),
+            ("codex-cli 0.147.0.1\n", false),
+            ("codex-cli 0.147.0-garbage!\n", false),
             ("codex-cli\n", false),
             ("", false),
         ] {
