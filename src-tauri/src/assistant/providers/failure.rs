@@ -297,6 +297,10 @@ fn classify(
         Some(413) => return FailureKind::ContextTooLong,
         _ => {}
     }
+    // MiniMax appends 2056 to a plan limit message that also mentions credits.
+    if brand == "minimax" && status == Some(429) && message.trim_end().ends_with(" (2056)") {
+        return FailureKind::UsageLimit;
+    }
     // 4. Brands also report spend and plan limits as 400, 403 or 429, so the
     //    text decides. Neither list holds "rate limit": that is throttling.
     if status.is_none_or(|status| (400..500).contains(&status)) {
@@ -515,6 +519,31 @@ mod tests {
             assert_eq!(failure.retry_after, retry_after, "{row}");
             assert_eq!(failure.status, Some(status), "{row}");
         }
+    }
+
+    #[test]
+    fn minimax_2056_is_a_usage_limit_despite_credits_in_the_message() {
+        // Recorded MiniMax HTTP 429 envelope; only request_id is redacted.
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)"},"request_id":"redacted"}"#;
+        let message = "Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)";
+        let failure = classify_http("minimax", 429, None, body);
+        assert_eq!(failure.kind, UsageLimit);
+        assert_eq!(failure.message, message);
+        assert_eq!(failure.provider_code, None);
+        assert_eq!(
+            failure.to_string(),
+            format!("HTTP 429: Usage limit reached. {message}")
+        );
+
+        let wait = Some(Duration::from_secs(7));
+        assert_eq!(classify_http("minimax", 429, wait, body).kind, Transient);
+        assert_eq!(classify_http("anthropic", 429, None, body).kind, Billing);
+        assert_eq!(classify_http("minimax", 400, None, body).kind, Billing);
+        let other_code = body.replace("(2056)", "(2057)");
+        assert_eq!(
+            classify_http("minimax", 429, None, &other_code).kind,
+            Billing
+        );
     }
 
     #[test]
