@@ -17,6 +17,7 @@ import type {
   AssistantRun,
   AssistantSession,
   CreateProviderConnectionRequest,
+  DeleteProviderConnectionResult,
   ModelInfo,
   ProviderConnection,
   ProbeModelsRequest,
@@ -153,6 +154,10 @@ export async function listProviderConnections(): Promise<ProviderConnection[]> {
   return invoke('provider_connection_list');
 }
 
+export async function getProviderPendingCleanupCount(): Promise<number> {
+  return invoke('provider_connection_pending_cleanup_count');
+}
+
 /** Last-4 hint for ONE connection's stored API key. Looked up lazily when
  * the user opens a connection for editing — a keyring read per call, so
  * never fanned out across the whole list. */
@@ -172,7 +177,7 @@ export async function updateProviderConnection(
   return invoke('provider_connection_update', { request });
 }
 
-export async function deleteProviderConnection(id: string): Promise<void> {
+export async function deleteProviderConnection(id: string): Promise<DeleteProviderConnectionResult> {
   return invoke('provider_connection_delete', { id });
 }
 

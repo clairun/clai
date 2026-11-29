@@ -111,6 +111,7 @@ impl EnvSecrets {
                 value: None,
                 secret_ref: Some(secret_ref),
                 secret: true,
+                session_secret_missing: false,
             });
         }
         Ok(out)
@@ -154,6 +155,7 @@ mod tests {
             value: Some(value.to_string()),
             secret_ref: None,
             secret: false,
+            session_secret_missing: false,
         }
     }
 
@@ -163,6 +165,7 @@ mod tests {
             value: value.map(str::to_string),
             secret_ref: secret_ref.map(str::to_string),
             secret: true,
+            session_secret_missing: false,
         }
     }
 

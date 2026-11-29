@@ -11,12 +11,14 @@ export interface EnvRow {
   storedKey: string | null;
   /** Last-4 identification hint for a stored secret, if the backend sent one. */
   hint: string | null;
+  /** A session-only value was lost when the app restarted. */
+  sessionSecretMissing?: boolean;
 }
 
 /** Build editor rows from stored entries. Secret values are never returned. */
 export function rowsFromEntries(
   entries:
-    | ReadonlyArray<{ key: string; value?: string | null; secret: boolean; hint?: string | null }>
+    | ReadonlyArray<{ key: string; value?: string | null; secret: boolean; hint?: string | null; sessionSecretMissing?: boolean }>
     | undefined
     | null
 ): EnvRow[] {
@@ -26,6 +28,7 @@ export function rowsFromEntries(
     secret: e.secret,
     storedKey: e.secret ? e.key : null,
     hint: e.hint ?? null,
+    sessionSecretMissing: e.sessionSecretMissing ?? false,
   }));
 }
 
@@ -81,6 +84,7 @@ export const EnvVarEditor = ({
   rows,
   onChange,
   disabled,
+  sessionOption = false,
 }: {
   label: string;
   description?: string;
@@ -88,6 +92,7 @@ export const EnvVarEditor = ({
   rows: EnvRow[];
   onChange: (rows: EnvRow[]) => void;
   disabled: boolean;
+  sessionOption?: boolean;
 }) => {
   const update = (i: number, patch: Partial<EnvRow>) =>
     onChange(rows.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
@@ -102,11 +107,13 @@ export const EnvVarEditor = ({
       {rows.length > 0 && (
         <div className={styles.envRows}>
           {rows.map((row, i) => {
-            const storedPlaceholder = keepsStoredSecret(row)
-              ? row.hint
-                ? `••••${row.hint} — enter to replace`
-                : 'stored — enter to replace'
-              : 'value';
+            const storedPlaceholder = row.sessionSecretMissing
+              ? 'Session secret expired — re-enter'
+              : keepsStoredSecret(row)
+                ? row.hint
+                  ? `••••${row.hint} — enter to replace`
+                  : 'stored — enter to replace'
+                : 'value';
             return (
               <div className={styles.envRow} key={i}>
                 <input
@@ -126,12 +133,13 @@ export const EnvVarEditor = ({
                   value={row.value}
                   onChange={(e) => update(i, { value: e.target.value })}
                   placeholder={storedPlaceholder}
+                  aria-label={`Value for ${row.key || 'environment variable'}`}
                   disabled={disabled}
                   spellCheck={false}
                   autoCapitalize="off"
                   autoCorrect="off"
                 />
-                <label className={styles.envSecretToggle} title="Store this value in the OS keyring">
+                <label className={styles.envSecretToggle} title="Keep this value secret">
                   <input
                     type="checkbox"
                     checked={row.secret}
@@ -159,7 +167,9 @@ export const EnvVarEditor = ({
         + {addLabel}
       </button>
       <span className={styles.hint}>
-        Secret values are stored in your OS keyring, never in config.json.
+        {sessionOption
+          ? 'Secret values normally use your OS keyring. A session-only choice lasts until this app closes and needs re-entry after restart.'
+          : 'Secret values are stored in your OS keyring, never in config.json.'}
       </span>
     </div>
   );

@@ -988,6 +988,7 @@ mod tests {
             value: Some("debug".into()),
             secret_ref: None,
             secret: false,
+            session_secret_missing: false,
         };
         assert_eq!(resolve_mcp_env_value(&var), Some("debug".to_string()));
     }
@@ -1003,6 +1004,7 @@ mod tests {
             value: None,
             secret_ref: Some(secret_ref.into()),
             secret: true,
+            session_secret_missing: false,
         };
         assert_eq!(resolve_mcp_env_value(&var), Some("mcp-value".to_string()));
 
@@ -1018,6 +1020,7 @@ mod tests {
                 value: Some("acme".into()),
                 secret_ref: None,
                 secret: false,
+                session_secret_missing: false,
             },
             // Invalid header name (space) — must be skipped, not panic.
             McpEnvVar {
@@ -1025,6 +1028,7 @@ mod tests {
                 value: Some("x".into()),
                 secret_ref: None,
                 secret: false,
+                session_secret_missing: false,
             },
         ];
         let map = build_mcp_custom_headers(&headers);

@@ -51,7 +51,18 @@ impl ProviderAdapter for OpenAiAdapter {
         &self,
         connection: &ProviderConnection,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
-        let api_key = get_api_key_opt(connection);
+        self.list_models_with_key(connection, None).await
+    }
+
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        let api_key = match typed_key {
+            Some(key) => Some(key.to_string()),
+            None => get_api_key_opt(connection)?,
+        };
         let models_url = match super::models_source(connection, endpoint_url) {
             ModelsSource::Curated(models) => return Ok(models),
             ModelsSource::OpenAiCompatible { url, capabilities } => {
@@ -173,12 +184,20 @@ fn catalog_extra_headers(connection: &ProviderConnection) -> Vec<(String, String
 }
 
 /// Model discovery may use public endpoints before a key is entered.
-fn get_api_key_opt(connection: &ProviderConnection) -> Option<String> {
-    ProviderSecretStorage::get_secret(&connection.secret_ref)
+fn get_api_key_opt(connection: &ProviderConnection) -> Result<Option<String>, ProviderError> {
+    let key = ProviderSecretStorage::get_secret(&connection.secret_ref);
+    if crate::assistant::auth::secrets::is_provider_session_ref(&connection.secret_ref) {
+        return key
+            .map_err(|error| ProviderError::RequestFailed(error.to_string()))?
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| Some(value.trim().to_string()))
+            .ok_or(ProviderError::NotConfigured);
+    }
+    Ok(key
         .ok()
         .flatten()
         .map(|key| key.trim().to_string())
-        .filter(|key| !key.is_empty())
+        .filter(|key| !key.is_empty()))
 }
 
 pub(super) fn get_api_key(
@@ -193,6 +212,11 @@ pub(super) fn get_api_key(
             )))
         }
     };
+    if crate::assistant::auth::secrets::is_provider_session_ref(&connection.secret_ref)
+        && key.as_deref().is_none_or(|value| value.trim().is_empty())
+    {
+        return Err(ProviderError::NotConfigured);
+    }
     validate_api_key(connection, key)
 }
 
@@ -934,6 +958,9 @@ mod tests {
             auth_mode: AuthMode::DeveloperApiKey,
             base_url: None,
             secret_ref: "provider-connection::t".into(),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: String::new(),
             account_label: None,
             enabled: true,

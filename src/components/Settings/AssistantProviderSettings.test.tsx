@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ProviderCatalogEntry } from '../../generated/bindings';
 
 const client = vi.hoisted(() => ({
   listProviderConnections: vi.fn().mockResolvedValue([]),
+  getProviderPendingCleanupCount: vi.fn().mockResolvedValue(0),
   listAvailableProviderAdapters: vi.fn().mockResolvedValue([]),
   listProviderCatalog: vi.fn().mockResolvedValue([
     {
@@ -47,9 +48,13 @@ import SettingsModal, { TABS } from './SettingsModal';
 
 const openSettings = () => {
   const onClose = vi.fn();
-  render(<SettingsModal isOpen onClose={onClose} initialTab={TABS.PROVIDER} />);
-  return { onClose };
+  const { unmount } = render(<SettingsModal isOpen onClose={onClose} initialTab={TABS.PROVIDER} />);
+  return { onClose, unmount };
 };
+
+beforeEach(() => {
+  client.getProviderPendingCleanupCount.mockReset().mockResolvedValue(0);
+});
 
 describe('provider overlays over the Settings modal', () => {
   it('gives Escape to the provider picker, not to the modal under it', async () => {
@@ -96,6 +101,38 @@ describe('provider overlays over the Settings modal', () => {
   });
 });
 
+describe('pending provider credential cleanup', () => {
+  it('keeps guidance visible with no connections until a later open completes cleanup', async () => {
+    const calls: string[] = [];
+    let pending = 1;
+    client.listProviderConnections.mockReset().mockImplementation(async () => {
+      calls.push('list');
+      return [];
+    });
+    client.getProviderPendingCleanupCount.mockImplementation(async () => {
+      calls.push('count');
+      return pending;
+    });
+
+    const first = openSettings();
+    expect(await screen.findByText(/CLAI still needs to check the OS keyring and remove any old credentials/)).toHaveTextContent(
+      'Start or unlock your keyring, then reopen Provider Settings.'
+    );
+    expect(screen.getByText(/No provider connections yet/)).toBeInTheDocument();
+    first.unmount();
+
+    const second = openSettings();
+    expect(await screen.findByText(/CLAI still needs to check the OS keyring and remove any old credentials/)).toBeInTheDocument();
+    second.unmount();
+
+    pending = 0;
+    openSettings();
+    expect(await screen.findByText(/No provider connections yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/CLAI still needs to check the OS keyring and remove any old credentials/)).toBeNull();
+    expect(calls).toEqual(['list', 'count', 'list', 'count', 'list', 'count']);
+  });
+});
+
 // Deleting a connection also wipes its API key from the keychain, so the
 // click must wait for the user's answer.
 describe('deleting a provider connection', () => {
@@ -116,7 +153,9 @@ describe('deleting a provider connection', () => {
     let connections = [WORK];
     client.listProviderConnections.mockImplementation(async () => connections);
     client.deleteProviderConnection.mockReset().mockImplementation(async (id: string) => {
+      const removed = connections.some((connection) => connection.id === id);
       connections = connections.filter((connection) => connection.id !== id);
+      return { removed, pendingCredentialCleanup: false };
     });
     mockAsk.mockReset();
   });
@@ -136,6 +175,38 @@ describe('deleting a provider connection', () => {
     expect(client.deleteProviderConnection).not.toHaveBeenCalled();
     expect(screen.getByText('Work OpenAI')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+  });
+
+  it('explains that keyring verification remains after the connection disappears', async () => {
+    const user = userEvent.setup();
+    mockAsk.mockResolvedValue(true);
+    client.deleteProviderConnection.mockImplementationOnce(async () => ({
+      removed: true, pendingCredentialCleanup: true,
+    }));
+    client.listProviderConnections.mockResolvedValueOnce([WORK]).mockResolvedValue([]);
+    client.getProviderPendingCleanupCount.mockResolvedValue(1);
+    openSettings();
+
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText(/Connection deleted\. CLAI still needs to check the OS keyring and remove any old credentials/)).toHaveTextContent(
+      'Start or unlock your keyring, then reopen Provider Settings.'
+    );
+    expect(screen.queryByText('Work OpenAI')).toBeNull();
+  });
+
+  it('does not claim deletion when the backend reports no row removed', async () => {
+    const user = userEvent.setup();
+    mockAsk.mockResolvedValue(true);
+    client.deleteProviderConnection.mockImplementationOnce(async () => ({
+      removed: false, pendingCredentialCleanup: false,
+    }));
+    openSettings();
+
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText('Connection was not found. Provider Settings has been refreshed.')).toBeInTheDocument();
+    expect(screen.queryByText('Connection deleted.')).toBeNull();
   });
 
   it('deletes the connection once when the user confirms', async () => {
@@ -699,5 +770,168 @@ describe('provider connection form', () => {
     const row = (await screen.findByText('Old Ollama')).closest<HTMLElement>('[role="button"]')!;
 
     expect(within(row).getByText('http://localhost:11434/v1')).toBeInTheDocument();
+  });
+});
+
+describe('Linux session-only provider credentials', () => {
+  const API = {
+    id: 'api-1', name: 'Work API', protocolId: 'openai', providerId: 'openai',
+    authMode: 'developer_api_key', baseUrl: 'https://api.example.com/v1',
+    secretRef: 'api-1', modelId: 'model-a', accountLabel: null, enabled: true,
+    credentialStorage: 'session', sessionCredentialMissing: true,
+  };
+  const CLI = {
+    id: 'cli-1', name: 'Work CLI', protocolId: 'claude-code', providerId: 'claude-code',
+    authMode: 'subscription_login', baseUrl: null, secretRef: 'cli-1', modelId: '',
+    accountLabel: null, enabled: true, credentialStorage: 'native',
+    env: [
+      { key: 'PERSISTENT', secret: true, secretRef: 'provider-connection::cli-1::env::PERSISTENT' },
+      { key: 'SESSION_TOKEN', secret: true, secretRef: 'provider-session::cli-1::env::SESSION_TOKEN', sessionSecretMissing: true },
+    ],
+  };
+
+  beforeEach(() => {
+    document.documentElement.setAttribute('data-platform', 'linux');
+    client.listProviderCatalog.mockResolvedValue([{
+      id: 'openai', protocolId: 'openai', displayName: 'OpenAI', description: '',
+      category: 'hosted', requiresApiKey: true, defaultBaseUrl: 'https://api.example.com/v1',
+      baseUrlLocked: true, logoAsset: '', curatedModels: [], docsUrl: null,
+      extraHeaders: [], modelsEndpointStyle: 'openai', capabilities: null,
+    }]);
+    client.listAvailableProviderAdapters.mockResolvedValue([{
+      id: 'claude-code', displayName: 'Claude Code', protocolFamily: 'anthropic',
+      supportedAuthModes: ['subscription_login'], configurableBaseUrl: true, isCliBacked: true,
+    }]);
+    client.listProviderConnections.mockReset().mockResolvedValue([]);
+    client.createProviderConnection.mockReset().mockResolvedValue({});
+    client.updateProviderConnection.mockReset().mockResolvedValue({});
+  });
+
+  afterEach(() => document.documentElement.removeAttribute('data-platform'));
+
+  it('warns that keyring verification remains on a session-only connection', async () => {
+    client.listProviderConnections.mockResolvedValue([{
+      ...API, sessionCredentialMissing: false, pendingCredentialCleanup: true,
+    }]);
+    openSettings();
+
+    const row = (await screen.findByText('Work API')).closest<HTMLElement>('[role="button"]')!;
+    expect(within(row).getByText('session-only secrets')).toBeInTheDocument();
+    expect(within(row).getByText(/CLAI still needs to check the OS keyring and remove any old credentials/)).toHaveTextContent(
+      'Start or unlock your keyring, then reopen Provider Settings.'
+    );
+  });
+
+  it('preserves a typed API key and endpoint after native failure, then retries only by explicit choice', async () => {
+    const user = userEvent.setup();
+    client.createProviderConnection.mockRejectedValueOnce('CREDENTIAL_STORE_UNAVAILABLE: Start a Secret Service keyring and try again.');
+    openSettings();
+    await user.click(await screen.findByRole('button', { name: '+ Add Connection' }));
+    await user.click(await screen.findByText('OpenAI'));
+    await user.type(screen.getByLabelText(/^API Key/), 'synthetic-key');
+    await user.type(screen.getByLabelText(/^Model ID/), 'model-a');
+    await user.click(screen.getByRole('button', { name: 'Add Connection' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Start a Secret Service keyring');
+    expect(screen.getByLabelText(/^API Key/)).toHaveValue('synthetic-key');
+    expect(client.createProviderConnection).toHaveBeenCalledTimes(1);
+    expect(client.createProviderConnection.mock.calls[0]![0]).toMatchObject({
+      apiKey: 'synthetic-key', baseUrl: 'https://api.example.com/v1', modelId: 'model-a',
+    });
+    expect(client.createProviderConnection.mock.calls[0]![0].credentialStorage).toBeUndefined();
+
+    await user.click(screen.getByRole('button', { name: 'Save for this app session' }));
+    await waitFor(() => expect(client.createProviderConnection).toHaveBeenCalledTimes(2));
+    expect(client.createProviderConnection.mock.calls[1]![0]).toMatchObject({
+      apiKey: 'synthetic-key', baseUrl: 'https://api.example.com/v1',
+      credentialStorage: 'session',
+    });
+    expect(await screen.findByText(/New secrets are available for this app session/)).toBeInTheDocument();
+  });
+
+  it('offers no session retry for an unrelated save failure', async () => {
+    const user = userEvent.setup();
+    client.createProviderConnection.mockRejectedValueOnce('Invalid model');
+    openSettings();
+    await user.click(await screen.findByRole('button', { name: '+ Add Connection' }));
+    await user.click(await screen.findByText('OpenAI'));
+    await user.type(screen.getByLabelText(/^API Key/), 'synthetic-key');
+    await user.type(screen.getByLabelText(/^Model ID/), 'invalid');
+    await user.click(screen.getByRole('button', { name: 'Add Connection' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid model');
+    expect(screen.queryByRole('button', { name: 'Save for this app session' })).toBeNull();
+  });
+
+  it('offers no session retry outside Linux', async () => {
+    document.documentElement.setAttribute('data-platform', 'windows');
+    const user = userEvent.setup();
+    client.createProviderConnection.mockRejectedValueOnce('CREDENTIAL_STORE_LOCKED: Unlock the keyring.');
+    openSettings();
+    await user.click(await screen.findByRole('button', { name: '+ Add Connection' }));
+    await user.click(await screen.findByText('OpenAI'));
+    await user.type(screen.getByLabelText(/^API Key/), 'synthetic-key');
+    await user.type(screen.getByLabelText(/^Model ID/), 'model-a');
+    await user.click(screen.getByRole('button', { name: 'Add Connection' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unlock the keyring');
+    expect(screen.queryByRole('button', { name: 'Save for this app session' })).toBeNull();
+  });
+
+  it('shows re-entry status but allows metadata edits without replacing a missing API key', async () => {
+    client.listProviderConnections.mockResolvedValue([API]);
+    const user = userEvent.setup();
+    openSettings();
+    const row = (await screen.findByText('Work API')).closest<HTMLElement>('[role="button"]')!;
+    expect(within(row).getByText('re-entry required')).toBeInTheDocument();
+    expect(within(row).getByText('session-only secrets')).toBeInTheDocument();
+    await user.click(row);
+    expect(screen.getByRole('status')).toHaveTextContent('Re-enter it below');
+    const name = screen.getByLabelText('Connection Name');
+    await user.clear(name);
+    await user.type(name, 'Work API renamed');
+    await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+    await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(1));
+    expect(client.updateProviderConnection.mock.calls[0]![0]).toMatchObject({
+      name: 'Work API renamed', apiKey: null,
+    });
+  });
+
+  it('re-enters a missing API key while keeping the selected endpoint', async () => {
+    client.listProviderConnections.mockResolvedValue([API]);
+    const user = userEvent.setup();
+    openSettings();
+    await user.click(await screen.findByText('Work API'));
+    await user.type(screen.getByLabelText(/^API Key/), 'replacement-key');
+    await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+    await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(1));
+    expect(client.updateProviderConnection.mock.calls[0]![0]).toMatchObject({
+      id: 'api-1', apiKey: 'replacement-key', baseUrl: 'https://api.example.com/v1',
+    });
+    expect(client.updateProviderConnection.mock.calls[0]![0].credentialStorage).toBeUndefined();
+  });
+
+  it('retries a typed CLI secret without resending an omitted persistent secret', async () => {
+    client.listProviderConnections.mockResolvedValue([CLI]);
+    client.updateProviderConnection.mockRejectedValueOnce('CREDENTIAL_STORE_LOCKED: Unlock the keyring and try again.');
+    const user = userEvent.setup();
+    openSettings();
+    const row = (await screen.findByText('Work CLI')).closest<HTMLElement>('[role="button"]')!;
+    expect(within(row).getByText('re-entry required')).toBeInTheDocument();
+    await user.click(row);
+    expect(screen.getByRole('status')).toHaveTextContent('Re-enter the marked values');
+    await user.type(screen.getByPlaceholderText('Session secret expired — re-enter'), 'synthetic-token');
+    await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unlock the keyring');
+    expect(screen.getByDisplayValue('synthetic-token')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save for this app session' }));
+    await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(2));
+    expect(client.updateProviderConnection.mock.calls[1]![0]).toMatchObject({
+      credentialStorage: 'session',
+      env: [
+        { key: 'PERSISTENT', secret: true },
+        { key: 'SESSION_TOKEN', secret: true, value: 'synthetic-token' },
+      ],
+    });
   });
 });

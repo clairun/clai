@@ -561,6 +561,7 @@ pub fn run() {
             commands::provider_connections::provider_connection_update,
             commands::provider_connections::provider_connection_delete,
             commands::provider_connections::provider_connection_list,
+            commands::provider_connections::provider_connection_pending_cleanup_count,
             commands::provider_connections::provider_connection_secret_hint,
             commands::provider_connections::provider_descriptor_models,
             commands::provider_connections::provider_connection_test,
@@ -659,6 +660,9 @@ fn register_detected_providers(config_manager: &ConfigManager) {
                 .unwrap_or_else(|| provider_id.to_string());
             let connection = crate::assistant::types::ProviderConnection {
                 secret_ref: format!("provider-connection::{}", id),
+                credential_storage: crate::assistant::types::CredentialStorage::Native,
+                session_credential_missing: false,
+                pending_credential_cleanup: false,
                 id,
                 name,
                 protocol_id: provider_id.to_string(),

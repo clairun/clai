@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -5,10 +6,16 @@ use tauri::State;
 use ts_rs::TS;
 
 use crate::assistant::auth::env_vars::validate_env_vars;
+use crate::assistant::auth::secrets::{
+    is_provider_session_ref, provider_session_ref, provider_storage_error,
+};
 use crate::assistant::auth::ProviderSecretStorage;
 use crate::assistant::providers::catalog::ProviderCatalogEntry;
 use crate::assistant::providers::{self, catalog, cli};
-use crate::assistant::types::{AuthMode, ModelInfo, ProviderConnection, ProviderDescriptor};
+use crate::assistant::types::{
+    AuthMode, CredentialStorage, ModelInfo, ProviderConnection, ProviderDescriptor,
+};
+use crate::config::types::PendingProviderCredentialCleanup;
 use crate::config::{ConfigManager, McpEnvVar};
 use crate::AppState;
 
@@ -23,6 +30,9 @@ pub struct CreateProviderConnectionRequest {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub credential_storage: Option<CredentialStorage>,
     #[serde(default)]
     pub auth_mode: Option<AuthMode>,
     #[serde(default)]
@@ -49,6 +59,9 @@ pub struct UpdateProviderConnectionRequest {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub credential_storage: Option<CredentialStorage>,
     #[serde(default)]
     pub auth_mode: Option<AuthMode>,
     #[serde(default)]
@@ -105,8 +118,7 @@ pub async fn provider_catalog_list() -> Result<Vec<ProviderCatalogEntry>, String
 }
 
 /// Probe a provider's live model list at creation time — before a connection
-/// is saved. Builds an ephemeral connection (transient secret, cleared after
-/// the call) and reuses the adapter's `list_models`. On failure the caller
+/// is saved. Passes a typed key only to this request. On failure the caller
 /// falls back to the catalog entry's `curated_models`.
 #[tauri::command]
 pub async fn provider_catalog_probe_models(
@@ -129,23 +141,11 @@ async fn probe_models(
 
     let connection = probe_connection(config_manager, &request, probe_id)?;
     let typed_key = request.typed_key();
-    if let Some(key) = typed_key {
-        ProviderSecretStorage::set_secret(&connection.secret_ref, key)
-            .map_err(|e| format!("Failed to store probe credential: {}", e))?;
-    }
-
-    let adapter = providers::resolve_connection_adapter(&connection).map_err(|e| e.to_string());
-    let result = match adapter {
-        Ok(adapter) => adapter
-            .list_models(&connection)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e),
-    };
-
-    if typed_key.is_some() {
-        let _ = ProviderSecretStorage::clear_secret(&connection.secret_ref);
-    }
+    let adapter = providers::resolve_connection_adapter(&connection).map_err(|e| e.to_string())?;
+    let result = adapter
+        .list_models_with_key(&connection, typed_key)
+        .await
+        .map_err(|e| e.to_string());
     result
 }
 
@@ -159,7 +159,7 @@ impl ProbeModelsRequest {
 }
 
 /// The connection a probe lists models with: the request's fields over the
-/// saved connection's, if any. A typed key gets its own transient secret.
+/// saved connection's, if any. A typed key bypasses stored credentials.
 fn probe_connection(
     config_manager: &Mutex<ConfigManager>,
     request: &ProbeModelsRequest,
@@ -205,11 +205,7 @@ fn probe_connection(
             protocol_id,
             provider_id: brand_id,
             base_url,
-            secret_ref: if request.typed_key().is_some() {
-                probe_secret_ref
-            } else {
-                existing.secret_ref
-            },
+            secret_ref: existing.secret_ref,
             enabled: true,
             env: Vec::new(),
             ..existing
@@ -222,6 +218,9 @@ fn probe_connection(
             auth_mode: AuthMode::DeveloperApiKey,
             base_url,
             secret_ref: probe_secret_ref,
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: String::new(),
             account_label: None,
             enabled: true,
@@ -247,6 +246,9 @@ fn create_connection(
     request: CreateProviderConnectionRequest,
     id: String,
 ) -> Result<ProviderConnection, String> {
+    let config_manager = config_manager
+        .lock()
+        .map_err(|e| format!("Lock error: {e}"))?;
     let descriptor = providers::get_provider_descriptor(&request.protocol_id)
         .ok_or_else(|| format!("Unsupported provider: {}", request.protocol_id))?;
 
@@ -274,24 +276,36 @@ fn create_connection(
     let base_url = trimmed(request.base_url);
     check_brand_protocol(&brand_id, &request.protocol_id)?;
     check_base_url(&brand_id, base_url.as_deref(), None)?;
-    // Keyless self-hosted catalog entries (ollama / LM Studio / vLLM) may be
-    // created without an API key; store one only when provided.
-    let requires_key = catalog::requires_api_key(&brand_id);
-    if auth_mode == AuthMode::DeveloperApiKey {
-        let api_key = request
+    let api_key = if auth_mode == AuthMode::DeveloperApiKey {
+        request
             .api_key
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty());
-        match api_key {
-            Some(key) => ProviderSecretStorage::set_secret(&secret_ref, key)
-                .map_err(|e| format!("Failed to store provider credential: {}", e))?,
-            None if requires_key => return Err("API key is required for this provider".to_string()),
-            None => { /* keyless: no secret stored */ }
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    if auth_mode == AuthMode::DeveloperApiKey
+        && api_key.is_none()
+        && catalog::requires_api_key(&brand_id)
+    {
+        return Err("API key is required for this provider".to_string());
+    }
+    let storage = request.credential_storage.unwrap_or_default();
+    check_storage_choice(storage)?;
+    let secret_ref = match api_key {
+        Some(_) if storage == CredentialStorage::Session => provider_session_ref(&secret_ref),
+        Some(_) => secret_ref,
+        None => String::new(),
+    };
+    let (env, mut writes) =
+        prepare_connection_env(&id, &request.protocol_id, request.env, &[], storage)?;
+    if auth_mode == AuthMode::DeveloperApiKey {
+        if let Some(key) = api_key {
+            writes.push((secret_ref.clone(), key.to_string()));
         }
     }
-
-    let env = store_connection_env(&id, &request.protocol_id, request.env, &[])?;
+    let changes = apply_secret_writes(&writes, &HashSet::new())?;
     let now = chrono::Utc::now().timestamp_millis();
     let connection = ProviderConnection {
         id,
@@ -301,6 +315,13 @@ fn create_connection(
         auth_mode,
         base_url,
         secret_ref,
+        credential_storage: if api_key.is_some() {
+            storage
+        } else {
+            CredentialStorage::Native
+        },
+        session_credential_missing: false,
+        pending_credential_cleanup: false,
         model_id: request.model_id.trim().to_string(),
         account_label: request
             .account_label
@@ -311,11 +332,15 @@ fn create_connection(
         updated_at: now,
         env,
     };
-    config_manager
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?
-        .add_provider_connection(connection.clone())
-        .map_err(|e| format!("Failed to create provider connection: {}", e))?;
+    if let Err(error) = config_manager.add_provider_connection(connection.clone()) {
+        rollback_secret_writes(changes);
+        return Err(format!("Failed to create provider connection: {error}"));
+    }
+    retry_pending_provider_cleanup(&config_manager);
+    let mut connection = connection;
+    annotate_session_status(&mut connection);
+    connection.pending_credential_cleanup =
+        has_pending_provider_cleanup(&config_manager, &connection.id);
     Ok(connection)
 }
 
@@ -360,22 +385,114 @@ fn trimmed(value: Option<String>) -> Option<String> {
 /// Validates a connection's env vars and moves secret values into the vault,
 /// returning the entries to persist. Only CLI connections take env: API
 /// adapters spawn no process, so env there would be stored and never used.
+fn check_storage_choice(storage: CredentialStorage) -> Result<(), String> {
+    if storage == CredentialStorage::Session && !cfg!(target_os = "linux") {
+        return Err("Session credential storage is available only on Linux".to_string());
+    }
+    Ok(())
+}
+
+fn prepare_connection_env(
+    connection_id: &str,
+    protocol_id: &str,
+    env: Vec<McpEnvVar>,
+    previous: &[McpEnvVar],
+    storage: CredentialStorage,
+) -> Result<(Vec<McpEnvVar>, Vec<(String, String)>), String> {
+    if !env.is_empty() && !providers::is_cli_provider(protocol_id) {
+        return Err(format!(
+            "Environment variables are supported only for CLI providers, not '{protocol_id}'"
+        ));
+    }
+    validate_env_vars(&env)?;
+    let mut out = Vec::with_capacity(env.len());
+    let mut writes = Vec::new();
+    for mut var in env {
+        if !var.secret {
+            var.secret_ref = None;
+            var.session_secret_missing = false;
+            out.push(var);
+            continue;
+        }
+        let secret_ref = if let Some(value) = var.value.as_deref().filter(|value| !value.is_empty())
+        {
+            let native_ref = format!("provider-connection::{connection_id}::env::{}", var.key);
+            let secret_ref = if storage == CredentialStorage::Session {
+                provider_session_ref(&native_ref)
+            } else {
+                native_ref
+            };
+            writes.push((secret_ref.clone(), value.to_string()));
+            secret_ref
+        } else {
+            previous
+                .iter()
+                .find(|old| old.secret && old.key == var.key)
+                .and_then(|old| old.secret_ref.clone())
+                .ok_or_else(|| format!("Enter a value for the secret `{}`", var.key))?
+        };
+        var.value = None;
+        var.secret_ref = Some(secret_ref);
+        var.session_secret_missing = false;
+        out.push(var);
+    }
+    Ok((out, writes))
+}
+
+fn apply_secret_writes(
+    writes: &[(String, String)],
+    existing_refs: &HashSet<&str>,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut changes = Vec::new();
+    for (secret_ref, value) in writes {
+        let old = if existing_refs.contains(secret_ref.as_str()) {
+            match ProviderSecretStorage::get_secret(secret_ref) {
+                Ok(value) => value,
+                Err(error) => {
+                    rollback_secret_writes(changes);
+                    return Err(provider_storage_error(&error));
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = ProviderSecretStorage::set_secret(secret_ref, value) {
+            rollback_secret_writes(changes);
+            return Err(provider_storage_error(&error));
+        }
+        changes.push((secret_ref.clone(), old));
+    }
+    Ok(changes)
+}
+
+fn rollback_secret_writes(changes: Vec<(String, Option<String>)>) {
+    for (secret_ref, old) in changes.into_iter().rev() {
+        let result = match old {
+            Some(value) => ProviderSecretStorage::set_secret(&secret_ref, &value),
+            None => ProviderSecretStorage::clear_secret(&secret_ref),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "Failed to restore provider credential after unsuccessful save");
+        }
+    }
+}
+
+#[cfg(test)]
 fn store_connection_env(
     connection_id: &str,
     protocol_id: &str,
     env: Vec<McpEnvVar>,
     previous: &[McpEnvVar],
 ) -> Result<Vec<McpEnvVar>, String> {
-    if env.is_empty() {
-        return Ok(env);
-    }
-    if !providers::is_cli_provider(protocol_id) {
-        return Err(format!(
-            "Environment variables are supported only for CLI providers, not '{protocol_id}'"
-        ));
-    }
-    validate_env_vars(&env)?;
-    cli::connection_env_secrets(connection_id).store(env, previous)
+    let (env, writes) = prepare_connection_env(
+        connection_id,
+        protocol_id,
+        env,
+        previous,
+        CredentialStorage::Native,
+    )?;
+    apply_secret_writes(&writes, &HashSet::new())?;
+    Ok(env)
 }
 
 #[tauri::command]
@@ -390,9 +507,10 @@ fn update_connection(
     config_manager: &Mutex<ConfigManager>,
     request: UpdateProviderConnectionRequest,
 ) -> Result<ProviderConnection, String> {
-    let existing = config_manager
+    let config_manager = config_manager
         .lock()
-        .map_err(|e| format!("Lock error: {}", e))?
+        .map_err(|e| format!("Lock error: {e}"))?;
+    let existing = config_manager
         .get_provider_connection(&request.id)
         .ok_or_else(|| format!("Provider connection not found: {}", request.id))?;
     // Sessions, models and env belong to the connection's CLI or API.
@@ -436,24 +554,41 @@ fn update_connection(
     check_base_url(&brand_id, base_url.as_deref(), Some(&existing))?;
 
     let auth_mode = request.auth_mode.unwrap_or(existing.auth_mode.clone());
-    if let Some(api_key) = request
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        if auth_mode == AuthMode::DeveloperApiKey {
-            ProviderSecretStorage::set_secret(&existing.secret_ref, api_key)
-                .map_err(|e| format!("Failed to store provider credential: {}", e))?;
+    let storage = request.credential_storage.unwrap_or_default();
+    check_storage_choice(storage)?;
+    let api_key = if auth_mode == AuthMode::DeveloperApiKey {
+        request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    let secret_ref = match api_key {
+        Some(_) if storage == CredentialStorage::Session => {
+            provider_session_ref(&format!("provider-connection::{}", existing.id))
         }
-    }
-
-    let env = store_connection_env(
+        Some(_) => format!("provider-connection::{}", existing.id),
+        None => existing.secret_ref.clone(),
+    };
+    let (env, mut writes) = prepare_connection_env(
         &request.id,
         &request.protocol_id,
         request.env.unwrap_or_else(|| existing.env.clone()),
         &existing.env,
+        storage,
     )?;
+    if let Some(key) = api_key {
+        writes.push((secret_ref.clone(), key.to_string()));
+    }
+    let mut existing_refs: HashSet<&str> = existing
+        .env
+        .iter()
+        .filter_map(|var| var.secret_ref.as_deref())
+        .collect();
+    existing_refs.insert(&existing.secret_ref);
+    let changes = apply_secret_writes(&writes, &existing_refs)?;
     let updated = ProviderConnection {
         id: request.id,
         name: request.name.trim().to_string(),
@@ -461,7 +596,14 @@ fn update_connection(
         provider_id: brand_id,
         auth_mode,
         base_url,
-        secret_ref: existing.secret_ref,
+        secret_ref,
+        credential_storage: if api_key.is_some() {
+            storage
+        } else {
+            existing.credential_storage
+        },
+        session_credential_missing: false,
+        pending_credential_cleanup: false,
         model_id: request.model_id.trim().to_string(),
         account_label: request
             .account_label
@@ -472,20 +614,40 @@ fn update_connection(
         updated_at: chrono::Utc::now().timestamp_millis(),
         env,
     };
-    config_manager
-        .lock()
-        .map_err(|e| format!("Lock error: {}", e))?
-        .update_provider_connection(updated.clone())
-        .map_err(|e| format!("Failed to update provider connection: {}", e))?;
-    cli::connection_env_secrets(&updated.id).clear_orphaned(&existing.env, &updated.env);
+    let dropped = dropped_provider_refs(&existing, Some(&updated));
+    if let Err(error) = config_manager.update(|config| {
+        if let Some(saved) = config
+            .provider_connections
+            .iter_mut()
+            .find(|saved| saved.id == updated.id)
+        {
+            *saved = updated.clone();
+        }
+        queue_provider_cleanup(config, &existing.id, &dropped);
+    }) {
+        rollback_secret_writes(changes);
+        return Err(format!("Failed to update provider connection: {error}"));
+    }
+    retry_pending_provider_cleanup(&config_manager);
+    let mut updated = updated;
+    annotate_session_status(&mut updated);
+    updated.pending_credential_cleanup = has_pending_provider_cleanup(&config_manager, &updated.id);
     Ok(updated)
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "bindings.ts")]
+pub struct DeleteProviderConnectionResult {
+    pub removed: bool,
+    pub pending_credential_cleanup: bool,
 }
 
 #[tauri::command]
 pub async fn provider_connection_delete(
     id: String,
     state: State<'_, AppState>,
-) -> Result<bool, String> {
+) -> Result<DeleteProviderConnectionResult, String> {
     let locators = state
         .workspace_index
         .read()
@@ -534,41 +696,183 @@ pub async fn provider_connection_delete(
     remove_connection(&state.config_manager, &id)
 }
 
-/// Removes the connection from config, then its secrets from the vault, so a
-/// failed removal leaves a connection that still authenticates.
-fn remove_connection(config_manager: &Mutex<ConfigManager>, id: &str) -> Result<bool, String> {
-    let (connection, removed) = {
-        let config_manager = config_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        let connection = config_manager.get_provider_connection(id);
-        let removed = config_manager
-            .remove_provider_connection(id)
-            .map_err(|e| format!("Failed to delete provider connection: {}", e))?;
-        (connection, removed)
+/// Native secrets that cannot be cleared remain in config for a later retry.
+fn remove_connection(
+    config_manager: &Mutex<ConfigManager>,
+    id: &str,
+) -> Result<DeleteProviderConnectionResult, String> {
+    let config_manager = config_manager
+        .lock()
+        .map_err(|e| format!("Lock error: {e}"))?;
+    let connection = config_manager.get_provider_connection(id);
+    let Some(connection) = connection else {
+        return Ok(DeleteProviderConnectionResult {
+            removed: false,
+            pending_credential_cleanup: false,
+        });
     };
-    if let Some(connection) = connection {
-        if let Err(error) = ProviderSecretStorage::clear_secret(&connection.secret_ref) {
-            tracing::warn!(
-                %error,
-                connection_id = %connection.id,
-                "Failed to clear a deleted provider connection's credential"
-            );
-        }
-        cli::connection_env_secrets(&connection.id).clear(&connection.env);
+    let dropped = dropped_provider_refs(&connection, None);
+    config_manager
+        .update(|config| {
+            config.provider_connections.retain(|saved| saved.id != id);
+            queue_provider_cleanup(config, id, &dropped);
+        })
+        .map_err(|error| format!("Failed to delete provider connection: {error}"))?;
+    retry_pending_provider_cleanup(&config_manager);
+    Ok(DeleteProviderConnectionResult {
+        removed: true,
+        pending_credential_cleanup: has_pending_provider_cleanup(&config_manager, id),
+    })
+}
+
+fn dropped_provider_refs(
+    previous: &ProviderConnection,
+    next: Option<&ProviderConnection>,
+) -> Vec<String> {
+    let mut next_refs = HashSet::new();
+    if let Some(next) = next {
+        next_refs.insert(next.secret_ref.as_str());
+        next_refs.extend(
+            next.env
+                .iter()
+                .filter(|var| var.secret)
+                .filter_map(|var| var.secret_ref.as_deref()),
+        );
     }
-    Ok(removed)
+    (!previous.secret_ref.is_empty())
+        .then_some(previous.secret_ref.as_str())
+        .into_iter()
+        .chain(
+            previous
+                .env
+                .iter()
+                .filter(|var| var.secret)
+                .filter_map(|var| var.secret_ref.as_deref()),
+        )
+        .filter(|secret_ref| !next_refs.contains(secret_ref))
+        .map(str::to_string)
+        .collect()
+}
+
+fn queue_provider_cleanup(
+    config: &mut crate::config::ClaiConfig,
+    connection_id: &str,
+    dropped: &[String],
+) {
+    for secret_ref in dropped {
+        let pending = PendingProviderCredentialCleanup {
+            connection_id: connection_id.to_string(),
+            secret_ref: secret_ref.clone(),
+        };
+        if !config
+            .pending_provider_credential_cleanup
+            .contains(&pending)
+        {
+            config.pending_provider_credential_cleanup.push(pending);
+        }
+    }
+}
+
+fn has_pending_provider_cleanup(config_manager: &ConfigManager, connection_id: &str) -> bool {
+    config_manager
+        .get()
+        .pending_provider_credential_cleanup
+        .iter()
+        .any(|pending| pending.connection_id == connection_id)
+}
+
+fn retry_pending_provider_cleanup(config_manager: &ConfigManager) {
+    retry_pending_provider_cleanup_with(config_manager, ProviderSecretStorage::clear_secret);
+}
+
+fn retry_pending_provider_cleanup_with(
+    config_manager: &ConfigManager,
+    mut clear: impl FnMut(&str) -> Result<(), keyring::Error>,
+) {
+    let config = config_manager.get();
+    if config.pending_provider_credential_cleanup.is_empty() {
+        return;
+    }
+    let active: HashSet<&str> = config
+        .provider_connections
+        .iter()
+        .flat_map(|connection| {
+            std::iter::once(connection.secret_ref.as_str()).chain(
+                connection
+                    .env
+                    .iter()
+                    .filter(|var| var.secret)
+                    .filter_map(|var| var.secret_ref.as_deref()),
+            )
+        })
+        .collect();
+    let mut completed = Vec::new();
+    for pending in &config.pending_provider_credential_cleanup {
+        if active.contains(pending.secret_ref.as_str()) {
+            completed.push(pending.clone()); // Reused reference belongs to the current connection.
+        } else if let Err(error) = clear(&pending.secret_ref) {
+            tracing::warn!(%error, "Provider credential cleanup is pending until the keyring is available");
+        } else {
+            completed.push(pending.clone());
+        }
+    }
+    if !completed.is_empty() {
+        if let Err(error) = config_manager.update(|config| {
+            config
+                .pending_provider_credential_cleanup
+                .retain(|pending| !completed.contains(pending));
+        }) {
+            tracing::warn!(%error, "Could not save provider credential cleanup status");
+        }
+    }
+}
+
+fn annotate_session_status(connection: &mut ProviderConnection) {
+    connection.session_credential_missing = is_provider_session_ref(&connection.secret_ref)
+        && ProviderSecretStorage::get_secret(&connection.secret_ref)
+            .ok()
+            .flatten()
+            .is_none();
+    for var in &mut connection.env {
+        var.session_secret_missing = var
+            .secret_ref
+            .as_deref()
+            .is_some_and(is_provider_session_ref)
+            && var
+                .secret_ref
+                .as_deref()
+                .and_then(|secret_ref| ProviderSecretStorage::get_secret(secret_ref).ok().flatten())
+                .is_none();
+    }
 }
 
 #[tauri::command]
 pub async fn provider_connection_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<ProviderConnection>, String> {
-    Ok(state
+    let manager = state
         .config_manager
         .lock()
-        .map_err(|e| format!("Lock error: {}", e))?
-        .get_provider_connections())
+        .map_err(|e| format!("Lock error: {e}"))?;
+    retry_pending_provider_cleanup(&manager);
+    let mut connections = manager.get_provider_connections();
+    for connection in &mut connections {
+        annotate_session_status(connection);
+        connection.pending_credential_cleanup =
+            has_pending_provider_cleanup(&manager, &connection.id);
+    }
+    Ok(connections)
+}
+
+#[tauri::command]
+pub async fn provider_connection_pending_cleanup_count(
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let manager = state
+        .config_manager
+        .lock()
+        .map_err(|e| format!("Lock error: {e}"))?;
+    Ok(manager.get().pending_provider_credential_cleanup.len())
 }
 
 /// Last-4 identification hint for ONE connection's stored API key (design
@@ -918,6 +1222,9 @@ mod tests {
             auth_mode: AuthMode::DeveloperApiKey,
             base_url: Some(base_url),
             secret_ref: format!("provider-connection::{id}"),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: "openrouter/auto".into(),
             account_label: None,
             enabled: true,
@@ -933,6 +1240,7 @@ mod tests {
             value: Some(value.to_string()),
             secret_ref: None,
             secret,
+            session_secret_missing: false,
         }
     }
 
@@ -945,6 +1253,9 @@ mod tests {
             auth_mode: AuthMode::SubscriptionLogin,
             base_url: None,
             secret_ref: format!("provider-connection::{id}"),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: "default".into(),
             account_label: None,
             enabled: true,
@@ -1030,6 +1341,7 @@ mod tests {
             protocol_id: connection.protocol_id.clone(),
             provider_id: None,
             api_key: None,
+            credential_storage: None,
             auth_mode: None,
             base_url: None,
             model_id: connection.model_id.clone(),
@@ -1167,6 +1479,7 @@ mod tests {
             protocol_id: protocol_id.into(),
             provider_id: Some(provider_id.into()),
             api_key: Some("sk-custom".into()),
+            credential_storage: None,
             auth_mode: None,
             base_url: base_url.map(Into::into),
             model_id: "m".into(),
@@ -1340,10 +1653,8 @@ mod tests {
                 "p".into(),
             )
             .unwrap();
-            assert_eq!(
-                probe.secret_ref, "provider-probe::p",
-                "a typed key is transient"
-            );
+            assert_eq!(probe.secret_ref, saved.secret_ref);
+            assert_eq!(stored("provider-probe::p"), None);
         }
     }
 
@@ -1430,6 +1741,232 @@ mod tests {
         assert_eq!(stored("provider-probe::unresolved-probe"), None);
     }
 
+    #[tokio::test]
+    async fn typed_probe_uses_only_the_selected_endpoint_and_never_stores_a_key() {
+        let server = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer typed-key");
+                axum::Json(serde_json::json!({"data": [{"id": "selected-model"}]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let models = probe_models(
+            &config,
+            ProbeModelsRequest {
+                protocol_id: "openai".into(),
+                connection_id: None,
+                provider_id: Some("custom-openai".into()),
+                base_url: Some(base_url),
+                api_key: Some("typed-key".into()),
+            },
+            "typed-probe-only".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models[0].id, "selected-model");
+        assert_eq!(stored("provider-probe::typed-probe-only"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_key_requires_reentry_after_restart_without_native_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let mut request = create_request("openai", "openai", None);
+        request.credential_storage = Some(CredentialStorage::Session);
+        let mut created = create_connection(&config, request, "session-api".into()).unwrap();
+        let native_ref = "provider-connection::session-api";
+        assert_eq!(created.secret_ref, provider_session_ref(native_ref));
+        assert_eq!(stored(native_ref), None);
+        assert_eq!(stored(&created.secret_ref).as_deref(), Some("sk-custom"));
+        ProviderSecretStorage::clear_secret(&created.secret_ref).unwrap();
+        annotate_session_status(&mut created);
+        assert!(created.session_credential_missing);
+        assert_eq!(stored(native_ref), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_env_update_keeps_omitted_native_secret_and_reports_missing_session_secret() {
+        let id = "mixed-env";
+        let native_ref = format!("provider-connection::{id}::env::NATIVE");
+        ProviderSecretStorage::set_secret(&native_ref, "saved").unwrap();
+        let native = McpEnvVar {
+            key: "NATIVE".into(),
+            value: None,
+            secret_ref: Some(native_ref.clone()),
+            secret: true,
+            session_secret_missing: false,
+        };
+        let connection = cli_connection(id, cli::CLAUDE_CODE_PROVIDER_ID, vec![native.clone()]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with(&connection, dir.path().join("config.json"));
+        let mut request = update_request(
+            &connection,
+            Some(vec![native, env_var("SESSION", "temporary", true)]),
+        );
+        request.credential_storage = Some(CredentialStorage::Session);
+        let mut updated = update_connection(&config, request).unwrap();
+        let session_ref = updated.env[1].secret_ref.clone().unwrap();
+        assert!(is_provider_session_ref(&session_ref));
+        assert_eq!(stored(&native_ref).as_deref(), Some("saved"));
+        ProviderSecretStorage::clear_secret(&session_ref).unwrap();
+        annotate_session_status(&mut updated);
+        assert!(!updated.env[0].session_secret_missing);
+        assert!(updated.env[1].session_secret_missing);
+        assert!(crate::assistant::auth::env_vars::resolve_env_value(
+            crate::assistant::auth::Vault::PROVIDERS,
+            &updated.env[1]
+        )
+        .is_err());
+        ProviderSecretStorage::clear_secret(&native_ref).unwrap();
+    }
+
+    #[test]
+    fn failed_save_keeps_the_live_manager_view_and_secret() {
+        let connection = openrouter_connection("failed-live-view", "http://127.0.0.1:1".into());
+        ProviderSecretStorage::set_secret(&connection.secret_ref, "old").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with(&connection, dir.path().join("missing/config.json"));
+        let mut request = update_request(&connection, None);
+        request.api_key = Some("replacement".into());
+        request.name = "Changed".into();
+        assert!(update_connection(&config, request).is_err());
+        let saved = config
+            .lock()
+            .unwrap()
+            .get_provider_connection(&connection.id)
+            .unwrap();
+        assert_eq!(saved.name, connection.name);
+        assert_eq!(stored(&connection.secret_ref).as_deref(), Some("old"));
+        ProviderSecretStorage::clear_secret(&connection.secret_ref).unwrap();
+        assert!(config
+            .lock()
+            .unwrap()
+            .get()
+            .pending_provider_credential_cleanup
+            .is_empty());
+    }
+
+    #[test]
+    fn failed_create_does_not_publish_a_connection_or_leave_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Mutex::new(ConfigManager::new_for_tests(
+            crate::AppConfig::default(),
+            dir.path().join("missing/config.json"),
+        ));
+        let id = "failed-create";
+        assert!(
+            create_connection(&config, create_request("openai", "openai", None), id.into())
+                .is_err()
+        );
+        assert!(config.lock().unwrap().get_provider_connections().is_empty());
+        assert_eq!(stored(&format!("provider-connection::{id}")), None);
+    }
+
+    #[test]
+    fn legacy_secret_refs_wait_for_store_recovery_whether_or_not_a_value_exists() {
+        for (id, present) in [("legacy-present", true), ("legacy-missing", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = empty_config(&dir);
+            let manager = config.lock().unwrap();
+            let secret_ref = format!("provider-connection::{id}");
+            if present {
+                ProviderSecretStorage::set_secret(&secret_ref, "legacy").unwrap();
+            }
+            manager
+                .update(|config| {
+                    queue_provider_cleanup(config, id, std::slice::from_ref(&secret_ref))
+                })
+                .unwrap();
+            retry_pending_provider_cleanup_with(&manager, |_| {
+                Err(keyring::Error::NoStorageAccess("locked".into()))
+            });
+            assert_eq!(manager.get().pending_provider_credential_cleanup.len(), 1);
+            assert_eq!(stored(&secret_ref).is_some(), present);
+            retry_pending_provider_cleanup(&manager);
+            assert!(manager.get().pending_provider_credential_cleanup.is_empty());
+            assert_eq!(stored(&secret_ref), None);
+        }
+    }
+
+    #[test]
+    fn keyless_delete_queues_no_absent_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let mut request = create_request("openai", "ollama", Some("http://127.0.0.1:11434"));
+        request.api_key = None;
+        let created = create_connection(&config, request, "keyless-delete".into()).unwrap();
+        assert!(created.secret_ref.is_empty());
+        let deleted = remove_connection(&config, &created.id).unwrap();
+        assert!(deleted.removed);
+        assert!(!deleted.pending_credential_cleanup);
+        assert!(config
+            .lock()
+            .unwrap()
+            .get()
+            .pending_provider_credential_cleanup
+            .is_empty());
+    }
+
+    #[test]
+    fn deleted_pending_cleanup_survives_unavailable_store_and_clears_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let manager = config.lock().unwrap();
+        manager
+            .update(|config| {
+                queue_provider_cleanup(config, "deleted", &["provider-connection::deleted".into()])
+            })
+            .unwrap();
+        retry_pending_provider_cleanup_with(&manager, |_| {
+            Err(keyring::Error::NoStorageAccess("locked".into()))
+        });
+        assert_eq!(manager.get().pending_provider_credential_cleanup.len(), 1);
+        retry_pending_provider_cleanup_with(&manager, |_| Ok(()));
+        assert!(manager.get().pending_provider_credential_cleanup.is_empty());
+    }
+
+    #[test]
+    fn cleanup_never_deletes_a_reused_active_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let manager = config.lock().unwrap();
+        let connection = openrouter_connection("reused", "http://127.0.0.1:1".into());
+        manager
+            .update(|config| {
+                queue_provider_cleanup(config, "deleted", &[connection.secret_ref.clone()]);
+                config.provider_connections.push(connection);
+            })
+            .unwrap();
+        retry_pending_provider_cleanup_with(&manager, |_| {
+            panic!("active reference must not be deleted")
+        });
+        assert!(manager.get().pending_provider_credential_cleanup.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_session_update_restores_prior_secret() {
+        let mut connection = openrouter_connection("session-rollback", "http://127.0.0.1:1".into());
+        connection.secret_ref = provider_session_ref(&connection.secret_ref);
+        connection.credential_storage = CredentialStorage::Session;
+        ProviderSecretStorage::set_secret(&connection.secret_ref, "old").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with(&connection, dir.path().join("missing/config.json"));
+        let mut request = update_request(&connection, None);
+        request.api_key = Some("new".into());
+        request.credential_storage = Some(CredentialStorage::Session);
+        assert!(update_connection(&config, request).is_err());
+        assert_eq!(stored(&connection.secret_ref).as_deref(), Some("old"));
+        ProviderSecretStorage::clear_secret(&connection.secret_ref).unwrap();
+    }
+
     /// Delete clears the connection's secrets only once config no longer
     /// holds it: a failed removal leaves a connection that still works.
     #[test]
@@ -1454,7 +1991,9 @@ mod tests {
         assert_eq!(stored(&connection.secret_ref).as_deref(), Some("api-key"));
 
         let config = config_with(&connection, dir.path().join("config.json"));
-        assert_eq!(remove_connection(&config, id), Ok(true));
+        let result = remove_connection(&config, id).unwrap();
+        assert!(result.removed);
+        assert!(!result.pending_credential_cleanup);
         assert_eq!(stored(&token_ref), None);
         assert_eq!(stored(&connection.secret_ref), None);
     }

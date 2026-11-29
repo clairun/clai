@@ -57,10 +57,21 @@ impl ProviderAdapter for AnthropicAdapter {
         &self,
         connection: &ProviderConnection,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_key(connection, None).await
+    }
+
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
         let url = match super::models_source(connection, endpoint_url) {
             ModelsSource::Curated(models) => return Ok(models),
             ModelsSource::OpenAiCompatible { url, capabilities } => {
-                let api_key = get_api_key(connection)?;
+                let api_key = typed_key
+                    .map(str::to_string)
+                    .map(Ok)
+                    .unwrap_or_else(|| get_api_key(connection))?;
                 return super::fetch_models_openai_compatible(
                     &catalog::error_code_brand(connection),
                     &url,
@@ -71,7 +82,10 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             ModelsSource::Endpoint(url) => url,
         };
-        let api_key = get_api_key(connection)?;
+        let api_key = typed_key
+            .map(str::to_string)
+            .map(Ok)
+            .unwrap_or_else(|| get_api_key(connection))?;
 
         tracing::info!(
             url = %url,
@@ -914,6 +928,9 @@ mod tests {
             auth_mode: AuthMode::DeveloperApiKey,
             base_url: base_url.map(Into::into),
             secret_ref: "provider-connection::conn".into(),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: "m".into(),
             account_label: None,
             enabled: true,

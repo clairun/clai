@@ -859,6 +859,9 @@ mod tests {
             auth_mode: AuthMode::SubscriptionLogin,
             base_url: None,
             secret_ref: String::new(),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: "default".to_string(),
             account_label: None,
             enabled: true,
@@ -883,6 +886,7 @@ mod tests {
                     value: Some("vault-value".to_string()),
                     secret_ref: None,
                     secret: true,
+                    session_secret_missing: false,
                 }],
                 &[],
             )
@@ -930,6 +934,7 @@ mod tests {
             value: Some(value.to_string()),
             secret_ref: None,
             secret: false,
+            session_secret_missing: false,
         };
         connection.env = vec![
             var("XDG_CONFIG_HOME", "work"),

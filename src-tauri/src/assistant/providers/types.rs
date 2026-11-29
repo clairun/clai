@@ -87,6 +87,15 @@ pub trait ProviderAdapter: Send + Sync {
         Err(ProviderError::NotImplemented)
     }
 
+    /// A typed model-probe credential is passed only to this request.
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        _key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models(connection).await
+    }
+
     async fn stream_completion(
         &self,
         _connection: &ProviderConnection,

@@ -21,6 +21,25 @@ import { askOnce } from '../../utils/askOnce';
 import { notifySettingsChanged } from '../../utils/settingsEvents';
 
 const CONNECTIONS_CHANGED_EVENT = 'assistant-provider-connections-changed';
+const CREDENTIAL_CLEANUP_MESSAGE = 'CLAI still needs to check the OS keyring and remove any old credentials. Start or unlock your keyring, then reopen Provider Settings.';
+
+const credentialStoreFailure = (error: unknown): 'unavailable' | 'locked' | null => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+  if (message.startsWith('CREDENTIAL_STORE_UNAVAILABLE:')) return 'unavailable';
+  if (message.startsWith('CREDENTIAL_STORE_LOCKED:')) return 'locked';
+  return null;
+};
+
+const credentialStoreMessage = (error: unknown, failure: 'unavailable' | 'locked'): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+  const detail = message.slice(message.indexOf(':') + 1).trim();
+  if (detail) return detail;
+  return failure === 'locked'
+    ? 'Unlock your OS keyring, then save again.'
+    : 'Start or install a Secret Service keyring, then save again.';
+};
+
+const isLinux = () => document.documentElement.getAttribute('data-platform') === 'linux';
 
 interface ConnectionForm {
   id: string | null;
@@ -266,7 +285,9 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
   // save) — the latter renders inside the form modal where the user is.
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [storageFailure, setStorageFailure] = useState<'unavailable' | 'locked' | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [pendingCleanupCount, setPendingCleanupCount] = useState(0);
   const [descriptorModels, setDescriptorModels] = useState<ModelInfo[]>([]);
 
   const selectedAdapter = useMemo(
@@ -303,13 +324,18 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
         assistantClient.listAvailableProviderAdapters().catch(() => []),
         assistantClient.listProviderCatalog().catch(() => []),
       ]);
+      // Listing retries queued keyring cleanup; read its remaining count afterward.
+      const remainingCleanup = await assistantClient.getProviderPendingCleanupCount();
       setConnections(nextConnections || []);
+      setPendingCleanupCount(remainingCleanup);
       setAdapters(nextAdapters || []);
       setCatalog(nextCatalog || []);
       setError(null);
+      return remainingCleanup;
     } catch (err) {
       console.error('[AssistantProviderSettings] Failed to load:', err);
       setError('Failed to load provider connections.');
+      return null;
     } finally {
       setLoading(false);
     }
@@ -349,6 +375,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     setEditSecretHint(null);
     setSelectedEntry(null);
     setFormError(null);
+    setStorageFailure(null);
     setSuccess(null);
     setProbeModels([]);
     setShowAdvancedUrl(false);
@@ -370,6 +397,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
       authMode: 'developer_api_key',
     });
     setFormError(null);
+    setStorageFailure(null);
     setSuccess(null);
     setPickerOpen(false);
     setFormOpen(true);
@@ -390,6 +418,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
       authMode: 'subscription_login',
     });
     setFormError(null);
+    setStorageFailure(null);
     setSuccess(null);
     setPickerOpen(false);
     setFormOpen(true);
@@ -421,6 +450,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
         envRows: rowsFromEntries(connection.env),
       });
       setFormError(null);
+      setStorageFailure(null);
       setSuccess(null);
       setFormOpen(true);
       // Lazy hint fetch: one keyring read, only for the connection the user
@@ -438,6 +468,9 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
   const closeForm = useCallback(() => {
     if (saving) return;
     setFormOpen(false);
+    setForm(initialForm);
+    setFormError(null);
+    setStorageFailure(null);
     setEditingId(null);
     setSelectedEntry(null);
     setProbeModels([]);
@@ -485,7 +518,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     }
   }, [editingId, form.protocolId, form.providerId, form.baseUrl, form.apiKey, selectedEntry]);
 
-  const handleSubmit = useCallback(async () => {
+  const handleSubmit = useCallback(async (credentialStorage: 'native' | 'session' = 'native') => {
     if (!form.name.trim()) {
       setFormError('Connection name is required.');
       return;
@@ -509,6 +542,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     }
 
     setSaving(true);
+    setStorageFailure(null);
     setFormError(null);
     setSuccess(null);
 
@@ -525,6 +559,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
           protocolId: form.protocolId,
           providerId: brandId,
           apiKey: isCliAdapter ? null : form.apiKey.trim() || null,
+          ...(credentialStorage === 'session' ? { credentialStorage } : {}),
           authMode,
           baseUrl: form.baseUrl.trim() || null,
           modelId: form.modelId.trim(),
@@ -534,30 +569,39 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
           // clears it; a stored secret sent without a value is kept.
           env,
         });
-        setSuccess('Connection updated.');
+        setSuccess(credentialStorage === 'session' ? 'Connection updated. New secrets are available for this app session.' : 'Connection updated.');
       } else {
         await assistantClient.createProviderConnection({
           name: form.name.trim(),
           protocolId: form.protocolId,
           providerId: brandId,
           apiKey: isCliAdapter ? null : form.apiKey.trim() || null,
+          ...(credentialStorage === 'session' ? { credentialStorage } : {}),
           authMode,
           baseUrl: form.baseUrl.trim() || null,
           modelId: form.modelId.trim(),
           accountLabel: null,
           env: env?.length ? env : undefined,
         });
-        setSuccess('Connection created.');
+        setSuccess(credentialStorage === 'session' ? 'Connection created. New secrets are available for this app session.' : 'Connection created.');
       }
 
       setFormOpen(false);
+      setForm(initialForm);
       setEditingId(null);
       setSelectedEntry(null);
       await loadData();
       notifySettingsChanged(CONNECTIONS_CHANGED_EVENT);
     } catch (err) {
-      console.error('[AssistantProviderSettings] Save failed:', err);
-      setFormError(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to save provider connection.');
+      const failure = credentialStoreFailure(err);
+      const hasTypedSecret = Boolean(!isCliAdapter && form.apiKey.trim())
+        || Boolean(isCliAdapter && form.envRows.some((row) => row.secret && row.key.trim() && row.value.trim()));
+      if (failure) {
+        setFormError(credentialStoreMessage(err, failure));
+        if (isLinux() && credentialStorage === 'native' && hasTypedSecret) setStorageFailure(failure);
+      } else {
+        setFormError(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to save provider connection.');
+      }
     } finally {
       setSaving(false);
     }
@@ -576,14 +620,21 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     setError(null);
     setSuccess(null);
     try {
-      await assistantClient.deleteProviderConnection(connection.id);
+      const result = await assistantClient.deleteProviderConnection(connection.id);
+      if (!result.removed) {
+        await loadData();
+        setError('Connection was not found. Provider Settings has been refreshed.');
+        return;
+      }
       if (editingId === connection.id) {
         setFormOpen(false);
         setEditingId(null);
       }
-      await loadData();
+      const remainingCleanup = await loadData();
       notifySettingsChanged(CONNECTIONS_CHANGED_EVENT);
-      setSuccess('Connection deleted.');
+      setSuccess(result.pendingCredentialCleanup && remainingCleanup !== 0
+        ? `Connection deleted. ${CREDENTIAL_CLEANUP_MESSAGE}`
+        : 'Connection deleted.');
     } catch (err) {
       console.error('[AssistantProviderSettings] Delete failed:', err);
       setError(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to delete provider connection.');
@@ -622,6 +673,11 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
           : [];
 
   const providerHeaderName = selectedEntry?.displayName || selectedAdapter?.displayName || form.providerId;
+  const missingCliSecrets = (connection: ProviderConnection) =>
+    connection.env?.filter((entry) => entry.secret && entry.sessionSecretMissing).length ?? 0;
+  const isSessionConnection = (connection: ProviderConnection) =>
+    connection.credentialStorage === 'session'
+    || Boolean(connection.env?.some((entry) => entry.secretRef?.startsWith('provider-session::')));
 
   if (loading) {
     return (
@@ -717,6 +773,12 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
         </div>
       )}
 
+      {pendingCleanupCount > 0 && (
+        <div className={styles.cleanupBanner} role="status">
+          {CREDENTIAL_CLEANUP_MESSAGE}
+        </div>
+      )}
+
       {success && (
         <div style={{
           display: 'flex',
@@ -763,7 +825,18 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                     {connection.authMode === 'subscription_login' && (
                       <span className={styles.providerVersion}>via CLI</span>
                     )}
+                    {isSessionConnection(connection) && (
+                      <span className={styles.providerVersion}>session-only secrets</span>
+                    )}
+                    {(connection.sessionCredentialMissing || missingCliSecrets(connection) > 0) && (
+                      <span className={styles.providerVersion}>re-entry required</span>
+                    )}
                   </div>
+                  {connection.pendingCredentialCleanup && (
+                    <span className={styles.pendingCleanupNotice}>
+                      {CREDENTIAL_CLEANUP_MESSAGE}
+                    </span>
+                  )}
                   <span className={styles.providerCommand}>
                     <code>{connection.modelId.trim() || 'default model'}</code> • <code>
                       {connection.authMode === 'subscription_login'
@@ -804,7 +877,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
 
       <div className={styles.hint}>
         <p>
-          Provider credentials are stored securely in your OS keychain. The first enabled connection becomes the default for non-agent tabs until the user switches it from the tab context.
+          Provider credentials normally use your OS keychain. Session-only secrets, when chosen on Linux, last until this app closes and must be re-entered after restart. The first enabled connection becomes the default for non-agent tabs until the user switches it from the tab context.
         </p>
       </div>
 
@@ -886,7 +959,21 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                 handleSubmit();
               }}
             >
-              {formError && <div className={modalStyles.errorBanner}>{formError}</div>}
+              {formError && <div className={modalStyles.errorBanner} role="alert">{formError}</div>}
+              {storageFailure && (
+                <div className={styles.sessionChoice}>
+                  <p>Save the typed secrets for this app session? They will be cleared when the app closes. You will need to re-enter them after restart.</p>
+                  <button type="button" className={modalStyles.submitButton} onClick={() => handleSubmit('session')} disabled={saving}>
+                    Save for this app session
+                  </button>
+                </div>
+              )}
+              {editingConnection?.sessionCredentialMissing && (
+                <p className={styles.reentryNotice} role="status">This connection’s session API key was cleared when the app closed. Re-enter it below to use the connection.</p>
+              )}
+              {editingConnection && missingCliSecrets(editingConnection) > 0 && (
+                <p className={styles.reentryNotice} role="status">Session-only CLI secrets were cleared when the app closed. Re-enter the marked values below to use this connection.</p>
+              )}
 
               <div className={modalStyles.field}>
                 <label className={modalStyles.label} htmlFor="provider-conn-name">Connection Name</label>
@@ -927,9 +1014,12 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                     value={form.apiKey}
                     onChange={(e) => setForm((current) => ({ ...current, apiKey: e.target.value }))}
                     placeholder={apiKeyPlaceholder(Boolean(editingId), editSecretHint)}
-                    aria-describedby={requiresKey ? undefined : 'provider-conn-api-key-hint'}
+                    aria-describedby={editingConnection?.sessionCredentialMissing ? 'provider-conn-api-key-reentry' : requiresKey ? undefined : 'provider-conn-api-key-hint'}
                     disabled={saving}
                   />
+                  {editingConnection?.sessionCredentialMissing && (
+                    <p id="provider-conn-api-key-reentry" className={modalStyles.hint}>Re-enter the key to restore this connection; leave it blank to save other settings without restoring access.</p>
+                  )}
                   {!requiresKey && (
                     <p id="provider-conn-api-key-hint" className={modalStyles.sectionDescription}>
                       Only needed if the server is set up to require a key. Make sure the server is running at the endpoint below.
@@ -1076,6 +1166,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                   rows={form.envRows}
                   onChange={(envRows) => setForm((current) => ({ ...current, envRows }))}
                   disabled={saving}
+                  sessionOption={isLinux()}
                 />
               )}
 

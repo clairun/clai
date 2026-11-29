@@ -408,6 +408,15 @@ pub struct ToolInvocation {
     pub completed_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "bindings.ts")]
+pub enum CredentialStorage {
+    #[default]
+    Native,
+    Session,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "bindings.ts")]
@@ -433,6 +442,12 @@ pub struct ProviderConnection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     pub secret_ref: String,
+    #[serde(default)]
+    pub credential_storage: CredentialStorage,
+    #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
+    pub session_credential_missing: bool,
+    #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
+    pub pending_credential_cleanup: bool,
     pub model_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
@@ -709,4 +724,8 @@ mod tests {
             r#"{"automationId":"main","cliSessionId":"cli-1","cliSessionProvider":"claude"}"#
         );
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

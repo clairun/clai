@@ -6,6 +6,52 @@ use keyring::Entry;
 // under the old service names are simply orphaned and must be re-entered.
 const SERVICE_NAME: &str = "run.clai.providers";
 const MCP_SERVICE_NAME: &str = "run.clai.mcp";
+/// References in this namespace are never looked up in a native keyring.
+pub const PROVIDER_SESSION_PREFIX: &str = "provider-session::";
+
+fn session_secrets() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static SECRETS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    SECRETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn session_key(service: &str, secret_ref: &str) -> String {
+    format!("{service}::{secret_ref}")
+}
+
+pub fn provider_session_ref(secret_ref: &str) -> String {
+    format!("{PROVIDER_SESSION_PREFIX}{secret_ref}")
+}
+
+pub fn is_provider_session_ref(secret_ref: &str) -> bool {
+    secret_ref.starts_with(PROVIDER_SESSION_PREFIX)
+}
+
+/// Only Linux offers an explicit process-lifetime alternative for provider secrets.
+pub fn provider_storage_error(error: &keyring::Error) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if matches!(
+            error,
+            keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+        ) {
+            let locked = error.to_string().to_ascii_lowercase().contains("lock");
+            let code = if locked {
+                "CREDENTIAL_STORE_LOCKED"
+            } else {
+                "CREDENTIAL_STORE_UNAVAILABLE"
+            };
+            let guidance = if locked {
+                "Unlock your system keyring and retry, or choose 'Use for this app session' to enter the key until CLAI closes."
+            } else {
+                "Start or unlock a system keyring and retry, or choose 'Use for this app session' to enter the key until CLAI closes."
+            };
+            return format!("{code}: {guidance} ({error})");
+        }
+    }
+    format!("Failed to store credential: {error}")
+}
 
 #[cfg(not(test))]
 fn entry_for(service_name: &str, secret_ref: &str) -> Result<Entry, keyring::Error> {
@@ -91,6 +137,13 @@ impl Vault {
 
     #[cfg_attr(test, allow(clippy::unnecessary_wraps))]
     pub fn set(self, secret_ref: &str, secret: &str) -> Result<(), keyring::Error> {
+        if self == Self::PROVIDERS && is_provider_session_ref(secret_ref) {
+            session_secrets()
+                .lock()
+                .expect("session secret lock")
+                .insert(session_key(self.0, secret_ref), secret.to_string());
+            return Ok(());
+        }
         #[cfg(test)]
         {
             test_vault::set(self.0, secret_ref, secret);
@@ -105,6 +158,13 @@ impl Vault {
 
     #[cfg_attr(test, allow(clippy::unnecessary_wraps))]
     pub fn get(self, secret_ref: &str) -> Result<Option<String>, keyring::Error> {
+        if self == Self::PROVIDERS && is_provider_session_ref(secret_ref) {
+            return Ok(session_secrets()
+                .lock()
+                .expect("session secret lock")
+                .get(&session_key(self.0, secret_ref))
+                .cloned());
+        }
         #[cfg(test)]
         {
             Ok(test_vault::get(self.0, secret_ref))
@@ -122,6 +182,13 @@ impl Vault {
 
     #[cfg_attr(test, allow(clippy::unnecessary_wraps))]
     pub fn clear(self, secret_ref: &str) -> Result<(), keyring::Error> {
+        if self == Self::PROVIDERS && is_provider_session_ref(secret_ref) {
+            session_secrets()
+                .lock()
+                .expect("session secret lock")
+                .remove(&session_key(self.0, secret_ref));
+            return Ok(());
+        }
         #[cfg(test)]
         {
             test_vault::clear(self.0, secret_ref);

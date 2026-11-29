@@ -957,6 +957,7 @@ mod tests {
             value: Some("debug".into()),
             secret_ref: None,
             secret: false,
+            session_secret_missing: false,
         });
         assert_eq!(r.value.as_deref(), Some("debug"));
         assert!(!r.secret);
@@ -1131,6 +1132,7 @@ mod tests {
             value: Some(value.to_string()),
             secret_ref: None,
             secret: true,
+            session_secret_missing: false,
         }
     }
 

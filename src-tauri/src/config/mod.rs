@@ -201,8 +201,11 @@ impl ConfigManager {
         F: FnOnce(&mut ClaiConfig),
     {
         let mut config = self.config.lock().unwrap();
-        f(&mut config);
-        self.save_to_file(&config)
+        let mut next = config.clone();
+        f(&mut next);
+        self.save_to_file(&next)?;
+        *config = next;
+        Ok(())
     }
 
     /// Gets all configured MCP servers.
@@ -993,6 +996,9 @@ mod tests {
             auth_mode: AuthMode::DeveloperApiKey,
             base_url: None,
             secret_ref: "provider-connection::x".into(),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: String::new(),
             account_label: None,
             enabled: true,

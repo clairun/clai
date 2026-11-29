@@ -159,12 +159,16 @@ export type CreateProviderConnectionRequest = { name: string, protocolId: string
 /**
  * Brand/catalog id. Defaults to `protocol_id` when omitted.
  */
-providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, 
+providerId: string | null, apiKey: string | null, credentialStorage?: CredentialStorage, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, 
 /**
  * Env vars for a CLI-backed connection's process. A secret entry sends
  * its value once; it is stored in the vault and never returned.
  */
 env?: Array<McpEnvVar>, };
+
+export type CredentialStorage = "native" | "session";
+
+export type DeleteProviderConnectionResult = { removed: boolean, pendingCredentialCleanup: boolean, };
 
 export type ExecutionCapabilityConfig = { sandbox: ExecutionSandboxConfig, filesystem: FilesystemCapabilityConfig, shell: ShellCapabilityConfig, web: WebCapabilityConfig, };
 
@@ -333,7 +337,7 @@ secretRef?: string | null,
  * When true the value lives in the vault under `secret_ref`; otherwise
  * the plain `value` is used.
  */
-secret: boolean, };
+secret: boolean, sessionSecretMissing?: boolean, };
 
 export type McpEnvVarResponse = { key: string, 
 /**
@@ -585,7 +589,7 @@ protocolId: string,
  * Drives the logo, display grouping, and per-provider quirk data. For a
  * vanilla OpenAI/Anthropic or CLI connection, brand == protocol value.
  */
-providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, modelId: string, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
+providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, credentialStorage: CredentialStorage, sessionCredentialMissing?: boolean, pendingCredentialCleanup?: boolean, modelId: string, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
 /**
  * Environment variables for a CLI-backed connection's process (e.g.
  * `CLAUDE_CONFIG_DIR` to pick an account). Secret entries carry only a
@@ -780,7 +784,7 @@ export type UpdateProviderConnectionRequest = { id: string, name: string, protoc
 /**
  * Brand/catalog id. Defaults to `protocol_id` when omitted.
  */
-providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, enabled: boolean, 
+providerId: string | null, apiKey: string | null, credentialStorage?: CredentialStorage, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, enabled: boolean, 
 /**
  * Replaces the connection's env vars; omitted keeps them. A secret
  * entry sent without a value keeps its stored secret.

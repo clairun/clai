@@ -157,6 +157,8 @@ pub struct McpEnvVar {
     /// the plain `value` is used.
     #[serde(default)]
     pub secret: bool,
+    #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
+    pub session_secret_missing: bool,
 }
 
 /// User-configured MCP server transport.
@@ -937,6 +939,13 @@ fn default_workspace_dirs() -> Vec<PathBuf> {
 }
 
 /// Root app configuration persisted at `~/.clai/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProviderCredentialCleanup {
+    pub connection_id: String,
+    pub secret_ref: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -959,6 +968,10 @@ pub struct AppConfig {
     /// User-configured provider connections for the app-owned assistant runtime.
     #[serde(default)]
     pub provider_connections: Vec<ProviderConnection>,
+
+    /// Native provider secrets awaiting deletion after a successful connection edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_provider_credential_cleanup: Vec<PendingProviderCredentialCleanup>,
 
     /// Editor/terminal selections for "open in app" actions
     /// (Settings → Applications).
@@ -983,6 +996,7 @@ impl Default for AppConfig {
             mcp_servers: Vec::new(),
             skill_sources: Vec::new(),
             provider_connections: Vec::new(),
+            pending_provider_credential_cleanup: Vec::new(),
             system_apps: crate::system_apps::SystemAppsConfig::default(),
             scheduler_paused: false,
         }
@@ -1018,6 +1032,9 @@ mod tests {
             auth_mode: AuthMode::SubscriptionLogin,
             base_url: None,
             secret_ref: format!("provider-connection::{id}"),
+            credential_storage: crate::assistant::types::CredentialStorage::Native,
+            session_credential_missing: false,
+            pending_credential_cleanup: false,
             model_id: String::new(),
             account_label: None,
             enabled,
@@ -1328,6 +1345,7 @@ mod tests {
             value: Some("debug".into()),
             secret_ref: None,
             secret: false,
+            session_secret_missing: false,
         };
         let j = serde_json::to_string(&plain).unwrap();
         assert!(j.contains("\"value\":\"debug\""));
@@ -1340,6 +1358,7 @@ mod tests {
             value: None,
             secret_ref: Some("mcp-server::abc::env::API_KEY".into()),
             secret: true,
+            session_secret_missing: false,
         };
         let j = serde_json::to_string(&secret).unwrap();
         assert!(j.contains("secretRef"));
@@ -1850,4 +1869,8 @@ mod tests {
             );
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
