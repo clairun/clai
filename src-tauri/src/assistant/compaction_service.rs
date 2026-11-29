@@ -23,6 +23,15 @@ pub async fn commit_compaction(
     conversation: &mut RunConversation,
     prepared: PreparedCompaction,
 ) -> Result<CompactionOutcome, String> {
+    commit_compaction_with_order(pool, conversation, prepared, None).await
+}
+
+async fn commit_compaction_with_order(
+    pool: &DbPool,
+    conversation: &mut RunConversation,
+    prepared: PreparedCompaction,
+    summary_order_key: Option<i64>,
+) -> Result<CompactionOutcome, String> {
     let PreparedCompaction {
         session_id,
         trigger,
@@ -51,25 +60,33 @@ pub async fn commit_compaction(
         },
     )
     .await?;
-    let summary_message = repository::create_message(
-        pool,
-        CreateMessageParams {
-            session_id,
-            role: MessageRole::System,
-            content: vec![ContentPart::Text { text: summary_text }],
-            provider_metadata: Some(serde_json::json!({
-                "source": COMPACTION_METADATA_SOURCE,
-                "compactionId": compaction.id,
-                "trigger": trigger,
-                "strategy": strategy,
-                "sourceFromMessageId": source_from_message_id,
-                "sourceToMessageId": source_to_message_id,
-                "createdAt": chrono::Utc::now().timestamp_millis(),
-            })),
-            run_id: created_run_id,
-        },
-    )
-    .await?;
+    let summary_params = CreateMessageParams {
+        session_id,
+        role: MessageRole::System,
+        content: vec![ContentPart::Text { text: summary_text }],
+        provider_metadata: Some(serde_json::json!({
+            "source": COMPACTION_METADATA_SOURCE,
+            "compactionId": compaction.id,
+            "trigger": trigger,
+            "strategy": strategy,
+            "sourceFromMessageId": source_from_message_id,
+            "sourceToMessageId": source_to_message_id,
+            "createdAt": chrono::Utc::now().timestamp_millis(),
+        })),
+        run_id: created_run_id,
+    };
+    let summary_message = match summary_order_key {
+        Some(order_key) => {
+            repository::create_message_at(
+                pool,
+                summary_params,
+                repository::now_ms(),
+                Some(order_key),
+            )
+            .await?
+        }
+        None => repository::create_message(pool, summary_params).await?,
+    };
     let compaction =
         repository::complete_compaction(pool, &compaction.id, &summary_message.id).await?;
     conversation.apply_compaction(consumed, summary_message.clone());
@@ -90,6 +107,7 @@ pub async fn compact_conversation(
     verbatim_tail_tokens: usize,
     conversation: &mut RunConversation,
     retry: &RetryHooks<'_>,
+    summary_order_key: Option<i64>,
 ) -> Result<Option<CompactionOutcome>, String> {
     let prepared = compaction::prepare_compaction(
         session,
@@ -103,9 +121,11 @@ pub async fn compact_conversation(
     )
     .await?;
     match prepared {
-        Some(prepared) => commit_compaction(pool, conversation, prepared)
-            .await
-            .map(Some),
+        Some(prepared) => {
+            commit_compaction_with_order(pool, conversation, prepared, summary_order_key)
+                .await
+                .map(Some)
+        }
         None => Ok(None),
     }
 }

@@ -19,7 +19,7 @@ pub(crate) fn is_compaction_summary_message(message: &AssistantMessage) -> bool 
 
 /// The conversation one run sends to the provider, owned in memory for the
 /// whole run: `[standing summary] + the messages it does not cover`, in
-/// insertion order (`created_at`, then rowid), with tool results placed by
+/// durable `order_key` order, with tool results placed by
 /// their issuing assistant. It is loaded once when the run starts; from then
 /// on the run writes its rows through it and feeds it queue rows at request
 /// boundaries, so history is never re-read while the run is active.
@@ -133,6 +133,19 @@ impl RunConversation {
         Ok(message)
     }
 
+    pub async fn create_message_at(
+        &mut self,
+        pool: &DbPool,
+        params: CreateMessageParams,
+        created_at: i64,
+        order_key: i64,
+    ) -> Result<AssistantMessage, String> {
+        let message =
+            repository::create_message_at(pool, params, created_at, Some(order_key)).await?;
+        self.upsert(message.clone());
+        Ok(message)
+    }
+
     pub async fn update_message_content(
         &mut self,
         pool: &DbPool,
@@ -153,7 +166,7 @@ impl RunConversation {
     /// Record a persisted row: replace an existing row with the same id
     /// (assistant placeholders are finalized in place), otherwise insert it
     /// after every row created at the same time or earlier, which is the
-    /// insertion order `list_messages` returns, and re-join tool groups the
+    /// `order_key` order `list_messages` returns, and re-join tool groups the
     /// same way `from_history` does.
     pub fn upsert(&mut self, message: AssistantMessage) {
         self.tokens
@@ -165,7 +178,7 @@ impl RunConversation {
         let start = self.summary_len();
         let offset = self.messages[start..]
             .iter()
-            .rposition(|m| m.created_at <= message.created_at)
+            .rposition(|m| m.order_key <= message.order_key)
             .map_or(0, |index| index + 1);
         self.messages.insert(start + offset, message);
         self.messages = join_tool_groups(std::mem::take(&mut self.messages));

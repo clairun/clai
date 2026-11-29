@@ -96,9 +96,9 @@ export type AssistantEventEnvelope = { sessionId: string, runId: string | null,
  */
 workspaceId: string, timestamp: bigint, event: AssistantUiEvent, };
 
-export type AssistantMessage = { id: string, sessionId: string, role: MessageRole, content: Array<ContentPart>, createdAt: bigint, providerMetadata: JsonValue | null, origin: MessageOrigin, };
+export type AssistantMessage = { id: string, sessionId: string, role: MessageRole, content: Array<ContentPart>, createdAt: bigint, orderKey: bigint, providerMetadata: JsonValue | null, origin: MessageOrigin, };
 
-export type AssistantMessageCursor = { sessionId: string, createdAt: bigint, messageId: string, };
+export type AssistantMessageCursor = { sessionId: string, createdAt: bigint, orderKey: bigint, messageId: string, };
 
 export type AssistantMessagePage = { messages: Array<AssistantMessage>, toolCalls: Array<ToolInvocation>, nextCursor: AssistantMessageCursor | null, hasMore: boolean, 
 /**

@@ -110,6 +110,7 @@ const msg = (
 ): AssistantMessage => ({
   sessionId: 'sess-1',
   createdAt: 0n,
+  orderKey: 0n,
   providerMetadata: null,
   origin: { kind: 'user' },
   ...over,

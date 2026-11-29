@@ -66,11 +66,6 @@ export interface SessionState {
   olderMessageCursor: AssistantMessageCursor | null;
   hasOlderMessages: boolean;
   isLoadingOlderMessages: boolean;
-  /** Total messages in the whole conversation, not just the loaded window.
-   *  Seeded from the backend's page responses and kept live by
-   *  add/removeMessage; null until the first page load reports it (fall back
-   *  to messages.length). */
-  totalMessageCount: number | null;
 }
 
 export interface AssistantStoreState {
@@ -112,6 +107,8 @@ export interface AssistantStoreState {
    */
   deliveredQueuedMessageIds: Record<string, string[]>;
   activeSessionByTab: Record<string, string>;
+  messageCountRefreshBySession: Record<string, number>;
+  invalidateMessageCount: (sessionId: string) => void;
 
   setActiveSessionForTab: (tabId: string, sessionId: string) => void;
 
@@ -132,7 +129,6 @@ export interface AssistantStoreState {
     toolCalls: ToolInvocation[],
     cursor: AssistantMessageCursor | null | undefined,
     hasMore: boolean,
-    totalCount?: number,
   ) => void;
   setOlderMessagesLoading: (sessionId: string, loading: boolean) => void;
   appendDelta: (sessionId: string, messageId: string, text: string) => void;
@@ -154,7 +150,6 @@ export interface AssistantStoreState {
     queuedMessageIds?: string[],
     olderMessageCursor?: AssistantMessageCursor | null,
     hasOlderMessages?: boolean,
-    totalMessageCount?: number | null,
   ) => void;
   removeSession: (sessionId: string) => void;
 }
@@ -172,7 +167,6 @@ const createInitialSessionState = (session: AssistantSession): SessionState => (
   olderMessageCursor: null,
   hasOlderMessages: false,
   isLoadingOlderMessages: false,
-  totalMessageCount: null,
 });
 
 /** Per-session cap on delivered-queue tombstones. Only ids that were queued
@@ -204,7 +198,14 @@ const useAssistantStore = create<AssistantStoreState>()(
       streamingText: {},
       deliveredQueuedMessageIds: {},
       activeSessionByTab: {},
+      messageCountRefreshBySession: {},
       recoverablePrompts: {},
+
+      invalidateMessageCount: (sessionId) =>
+        set((state) => {
+          state.messageCountRefreshBySession[sessionId] =
+            (state.messageCountRefreshBySession[sessionId] ?? 0) + 1;
+        }),
 
       setActiveSessionForTab: (tabId, sessionId) =>
         set((state) => {
@@ -221,16 +222,12 @@ const useAssistantStore = create<AssistantStoreState>()(
       addMessage: (sessionId, message) =>
         set((state) => {
           const s = state.sessions[sessionId];
-          if (s) {
-            if (!s.messages.find((m) => m.id === message.id)) {
-              s.messages.push(message);
-              // A genuinely new message grows the conversation total; the
-              // dedup guard above keeps replays/races from double-counting.
-              if (s.totalMessageCount !== null) {
-                s.totalMessageCount += 1;
-              }
-            }
-          }
+          if (!s || s.messages.some((m) => m.id === message.id)) return;
+          // Keep the loaded window after its cursor. The count comes from the backend.
+          const cursor = s.olderMessageCursor;
+          if (cursor && message.orderKey <= cursor.orderKey) return;
+          const at = s.messages.findIndex((current) => current.orderKey > message.orderKey);
+          s.messages.splice(at < 0 ? s.messages.length : at, 0, message);
         }),
 
       // Backend retracted a message — e.g. a user message whose run failed
@@ -255,11 +252,7 @@ const useAssistantStore = create<AssistantStoreState>()(
               state.recoverablePrompts[sessionId] = text;
             }
           }
-          const before = s.messages.length;
           s.messages = s.messages.filter((m) => m.id !== messageId);
-          if (s.messages.length < before && s.totalMessageCount !== null) {
-            s.totalMessageCount = Math.max(0, s.totalMessageCount - 1);
-          }
           s.queuedMessageIds = s.queuedMessageIds.filter((id) => id !== messageId);
           const acc = state.streamingText[sessionId];
           if (acc) delete acc[messageId];
@@ -316,7 +309,7 @@ const useAssistantStore = create<AssistantStoreState>()(
           s.queuedMessageIds = s.queuedMessageIds.filter((id) => !delivered.has(id));
         }),
 
-      prependMessagePage: (sessionId, messages, toolCalls, cursor, hasMore, totalCount) =>
+      prependMessagePage: (sessionId, messages, toolCalls, cursor, hasMore) =>
         set((state) => {
           const s = state.sessions[sessionId];
           if (!s) return;
@@ -336,11 +329,6 @@ const useAssistantStore = create<AssistantStoreState>()(
           s.olderMessageCursor = cursor ?? null;
           s.hasOlderMessages = hasMore;
           s.isLoadingOlderMessages = false;
-          // Each page response carries a fresh backend count — adopt it so
-          // any drift from missed events self-corrects on every page load.
-          if (totalCount !== undefined) {
-            s.totalMessageCount = totalCount;
-          }
         }),
 
       setOlderMessagesLoading: (sessionId, loading) =>
@@ -478,7 +466,6 @@ const useAssistantStore = create<AssistantStoreState>()(
         queuedMessageIds,
         olderMessageCursor,
         hasOlderMessages,
-        totalMessageCount,
       ) =>
         set((state) => {
           const existing = state.sessions[sessionId];
@@ -526,10 +513,6 @@ const useAssistantStore = create<AssistantStoreState>()(
                 ? hasOlderMessages
                 : existing?.hasOlderMessages ?? false,
             isLoadingOlderMessages: false,
-            totalMessageCount:
-              totalMessageCount !== undefined
-                ? totalMessageCount
-                : existing?.totalMessageCount ?? null,
             // Preserve in-flight streaming state across snapshot refreshes.
             // The DB only persists assistant text at end-of-run, so a poll
             // tick that lands mid-stream would otherwise wipe the deltas the
@@ -556,6 +539,7 @@ const useAssistantStore = create<AssistantStoreState>()(
       removeSession: (sessionId) =>
         set((state) => {
           delete state.sessions[sessionId];
+          delete state.messageCountRefreshBySession[sessionId];
           delete state.streamingText[sessionId];
           // Callers remove a session that was deleted or superseded by a
           // config change; neither re-seeds queue ids from a snapshot, so the

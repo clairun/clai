@@ -338,6 +338,7 @@ mod tests {
                 completed_at: Some(2),
             }],
             created_at: 2,
+            order_key: 0,
             provider_metadata: None,
         };
         let displayed = event(AssistantUiEvent::MessageCreated { message });
@@ -366,6 +367,7 @@ mod tests {
                 thought_signature: Some("signature-for-the-provider".into()),
             }],
             created_at: 1,
+            order_key: 0,
             provider_metadata: None,
         };
         let mut invocation = call("fs_write", Value::Null);
@@ -456,6 +458,7 @@ mod tests {
                     thought_signature: None,
                 }],
                 created_at: 1,
+                order_key: 0,
                 provider_metadata: None,
             }],
             tool_calls: vec![],

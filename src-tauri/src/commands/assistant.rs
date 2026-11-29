@@ -153,6 +153,24 @@ pub async fn assistant_delete_session(
     Ok(deleted)
 }
 
+async fn count_session_messages_in_workspace(
+    state: &AppState,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<u32, String> {
+    let (pool, _session) = session_in_workspace(state, workspace_id, session_id).await?;
+    repository::count_session_messages(&pool, session_id).await
+}
+
+#[tauri::command]
+pub async fn assistant_count_session_messages(
+    workspace_id: String,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<u32, String> {
+    count_session_messages_in_workspace(state.inner(), &workspace_id, &session_id).await
+}
+
 #[tauri::command]
 pub async fn assistant_load_session_messages_page(
     request: LoadSessionMessagesPageRequest,
@@ -164,10 +182,7 @@ pub async fn assistant_load_session_messages_page(
         .limit
         .unwrap_or(DEFAULT_MESSAGE_PAGE_LIMIT)
         .clamp(1, MAX_MESSAGE_PAGE_LIMIT) as usize;
-    let before = request
-        .before
-        .as_ref()
-        .map(|cursor| (cursor.created_at, cursor.message_id.as_str()));
+    let before = request.before.as_ref().map(|cursor| cursor.order_key);
     let newest_first = repository::list_messages_before(
         &target_pool,
         &request.session_id,
@@ -235,6 +250,7 @@ fn build_message_page(
             .map(|oldest| AssistantMessageCursor {
                 session_id: oldest.session_id.clone(),
                 created_at: oldest.created_at,
+                order_key: oldest.order_key,
                 message_id: oldest.id.clone(),
             });
     (newest_first, has_more, next_cursor)
@@ -485,6 +501,7 @@ pub async fn assistant_compact_session(
         compaction::VERBATIM_TAIL_MAX_TOKENS,
         &mut conversation,
         &RetryHooks::silent(&CancellationToken::new()),
+        None,
     )
     .await?;
 
@@ -736,6 +753,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_session_messages_requires_session_in_named_workspace() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (_a_tmp, a) = crate::db::test_support::workspace_pool().await;
+        let (_b_tmp, b) = crate::db::test_support::workspace_pool().await;
+        let session = repository::create_session(&b, Default::default())
+            .await
+            .expect("session");
+        let other = repository::create_session(&b, Default::default())
+            .await
+            .expect("other session");
+        for session_id in [&session.id, &session.id, &other.id] {
+            repository::create_message(
+                &b,
+                repository::CreateMessageParams {
+                    run_id: None,
+                    session_id: session_id.clone(),
+                    role: crate::assistant::types::MessageRole::User,
+                    content: vec![ContentPart::Text {
+                        text: "message".into(),
+                    }],
+                    provider_metadata: None,
+                },
+            )
+            .await
+            .expect("message");
+        }
+        let mut index = crate::workspace_index::WorkspaceIndex::default();
+        index.attach_pool("ws-a".to_string(), a);
+        index.attach_pool("ws-b".to_string(), b);
+        let config_manager = crate::ConfigManager::new_for_tests(
+            Default::default(),
+            temp.path().join("config.json"),
+        );
+        let state = AppState::new_for_tests(config_manager, index).expect("app state");
+
+        assert_eq!(
+            count_session_messages_in_workspace(&state, "ws-b", &session.id)
+                .await
+                .expect("count in owning workspace"),
+            2
+        );
+        assert!(
+            count_session_messages_in_workspace(&state, "ws-a", &session.id)
+                .await
+                .is_err()
+        );
+        assert!(
+            count_session_messages_in_workspace(&state, "ws-b", "missing")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn message_in_session_rejects_another_sessions_message() {
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
         let owner = repository::create_session(&pool, Default::default())
@@ -804,6 +875,7 @@ mod tests {
             role: crate::assistant::types::MessageRole::User,
             content: Vec::new(),
             created_at,
+            order_key: created_at,
             provider_metadata: None,
         }
     }
@@ -823,6 +895,7 @@ mod tests {
             Some(AssistantMessageCursor {
                 session_id: "sess-1".into(),
                 created_at: 3,
+                order_key: 3,
                 message_id: "msg-3".into(),
             })
         );

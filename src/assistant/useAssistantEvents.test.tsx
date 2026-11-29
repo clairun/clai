@@ -44,7 +44,7 @@ const fire = (
 };
 
 beforeEach(() => {
-  useAssistantStore.setState({ sessions: {}, activeSessionByTab: {} });
+  useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, messageCountRefreshBySession: {} });
   useFleetActivityStore.setState({
     activeRunsByWorkspace: {},
     runNowSkipped: [],
@@ -100,6 +100,17 @@ describe('useAssistantEvents — ask_user envelope', () => {
     await Promise.resolve();
     fire({ type: 'ask_user_resolved', payload: { pending_id: 'p-1' } });
     expect(useAssistantStore.getState().sessions[SESSION.id]!.pendingAskUser).toBeNull();
+  });
+});
+
+describe('useAssistantEvents — message count refresh', () => {
+  it('invalidates the count for creation, deletion, and compaction', async () => {
+    mount();
+    await Promise.resolve();
+    fire({ type: 'message_created', payload: { message: { id: 'old', orderKey: 1n } } });
+    fire({ type: 'message_deleted', payload: { message_id: 'unloaded' } });
+    fire({ type: 'session_compacted', payload: { summary_message: { id: 'summary', orderKey: 2n } } });
+    expect(useAssistantStore.getState().messageCountRefreshBySession[SESSION.id]).toBe(3);
   });
 });
 

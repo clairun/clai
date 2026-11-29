@@ -51,7 +51,6 @@ const mountWithPending = (pending: PendingAskUser | null) => {
         olderMessageCursor: null,
         hasOlderMessages: false,
         isLoadingOlderMessages: false,
-        totalMessageCount: null,
       },
     },
     activeSessionByTab: {},

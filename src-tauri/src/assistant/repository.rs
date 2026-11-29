@@ -97,6 +97,7 @@ pub(crate) fn map_message_row(row: &sqlx::sqlite::SqliteRow) -> Result<Assistant
             "message content",
         )?,
         created_at: row.get("created_at"),
+        order_key: row.get("order_key"),
         provider_metadata: parse_optional_json::<serde_json::Value>(
             row.get("provider_metadata_json"),
             "provider metadata",
@@ -356,10 +357,10 @@ pub async fn list_messages(
 ) -> Result<Vec<AssistantMessage>, String> {
     let rows = sqlx::query(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
         WHERE session_id = ?
-        ORDER BY created_at ASC, rowid ASC
+        ORDER BY order_key ASC
         "#,
     )
     .bind(session_id)
@@ -379,10 +380,10 @@ pub async fn list_messages_for_run(
 ) -> Result<Vec<AssistantMessage>, String> {
     let rows = sqlx::query(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
         WHERE session_id = ? AND run_id = ?
-        ORDER BY created_at ASC, rowid ASC
+        ORDER BY order_key ASC
         "#,
     )
     .bind(&run.session_id)
@@ -396,10 +397,10 @@ pub async fn list_messages_for_run(
 
     let rows = sqlx::query(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
         WHERE session_id = ? AND run_id IS NULL AND created_at >= ? AND created_at <= ?
-        ORDER BY created_at ASC, rowid ASC
+        ORDER BY order_key ASC
         "#,
     )
     .bind(&run.session_id)
@@ -414,24 +415,22 @@ pub async fn list_messages_for_run(
 pub async fn list_messages_before(
     pool: &DbPool,
     session_id: &str,
-    before: Option<(i64, &str)>,
+    before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<AssistantMessage>, String> {
-    let rows = if let Some((before_created_at, before_message_id)) = before {
+    let rows = if let Some(before_order_key) = before {
         sqlx::query(
             r#"
-            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
             FROM assistant_messages
             WHERE session_id = ?
-              AND (created_at < ? OR (created_at = ? AND id < ?))
-            ORDER BY created_at DESC, id DESC
+              AND order_key < ?
+            ORDER BY order_key DESC
             LIMIT ?
             "#,
         )
         .bind(session_id)
-        .bind(before_created_at)
-        .bind(before_created_at)
-        .bind(before_message_id)
+        .bind(before_order_key)
         .bind(limit)
         .fetch_all(pool)
         .await
@@ -439,10 +438,10 @@ pub async fn list_messages_before(
     } else {
         sqlx::query(
             r#"
-            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
             FROM assistant_messages
             WHERE session_id = ?
-            ORDER BY created_at DESC, id DESC
+            ORDER BY order_key DESC
             LIMIT ?
             "#,
         )
@@ -483,12 +482,12 @@ pub async fn last_completed_assistant_text(
     let row = sqlx::query(&format!(
         r#"
         SELECT id, session_id, role, content_json, provider_metadata_json, origin_json,
-               created_at, run_id
+               created_at, order_key, run_id
         FROM assistant_messages AS m
         WHERE session_id = ?
           AND role = 'assistant'
           AND {}
-        ORDER BY created_at DESC, id DESC
+        ORDER BY order_key DESC
         LIMIT 1
         "#,
         completed_content_filter()
@@ -502,35 +501,59 @@ pub async fn last_completed_assistant_text(
         .transpose()
 }
 
-/// The newest `limit` user and assistant messages with text or an image
-/// across every session, oldest first, each with the run that wrote it.
-/// Skips tool rows, tool-only replies and runs in flight, like
-/// `last_completed_assistant_text`.
+/// The newest `limit` visible messages across sessions, oldest inserted first.
+/// A session's share of the limit is filled by its durable message order, so
+/// a delayed older reply cannot displace a newer input from that session.
 pub async fn recent_conversation_messages(
     pool: &DbPool,
     limit: i64,
 ) -> Result<Vec<(AssistantMessage, Option<String>)>, String> {
-    // Walks `idx_assistant_messages_created` backwards and stops after
-    // `limit` matches, so the cost doesn't grow with the transcript.
+    let filter = completed_content_filter();
     let rows = sqlx::query(&format!(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json,
-               created_at, run_id
-        FROM assistant_messages AS m
-        WHERE role IN ('user', 'assistant')
-          AND {}
-        ORDER BY created_at DESC, id DESC
-        LIMIT ?
-        "#,
-        completed_content_filter()
+        WITH candidates AS (
+            SELECT m.session_id, m.rowid
+            FROM assistant_messages AS m
+            WHERE m.role IN ('user', 'assistant') AND {filter}
+            ORDER BY m.rowid DESC
+            LIMIT ?
+        ), quotas AS (
+            SELECT session_id, COUNT(*) AS quota
+            FROM candidates
+            GROUP BY session_id
+        ), ranked AS (
+            SELECT latest.id, latest.session_id, latest.role, latest.content_json,
+                   latest.provider_metadata_json, latest.origin_json,
+                   latest.created_at, latest.order_key, latest.run_id, latest.rowid,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY latest.session_id
+                       ORDER BY latest.order_key DESC, latest.rowid DESC
+                   ) AS session_rank,
+                   quotas.quota
+            FROM quotas
+            JOIN assistant_messages AS latest ON latest.rowid IN (
+                SELECT m.rowid
+                FROM assistant_messages AS m
+                WHERE m.session_id = quotas.session_id
+                  AND m.role IN ('user', 'assistant') AND {filter}
+                ORDER BY m.order_key DESC, m.rowid DESC
+                LIMIT ?
+            )
+        )
+        SELECT id, session_id, role, content_json, provider_metadata_json,
+               origin_json, created_at, order_key, run_id
+        FROM ranked
+        WHERE session_rank <= quota
+        ORDER BY rowid ASC
+        "#
     ))
+    .bind(limit)
     .bind(limit)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to load recent messages: {}", e))?;
 
     rows.iter()
-        .rev()
         .map(|row| Ok((map_message_row(row)?, row.get("run_id"))))
         .collect()
 }
@@ -553,7 +576,7 @@ pub async fn get_message(
 ) -> Result<Option<AssistantMessage>, String> {
     let row = sqlx::query(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
         WHERE id = ?
         "#,
@@ -594,16 +617,49 @@ pub async fn delete_message(pool: &DbPool, message_id: &str) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) async fn reserve_message_order_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+) -> Result<i64, String> {
+    sqlx::query_scalar(
+        "UPDATE assistant_sessions SET next_message_order = next_message_order + 1 \
+         WHERE id = ? RETURNING next_message_order - 1",
+    )
+    .bind(session_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|e| format!("Failed to reserve message order: {e}"))
+}
+
 pub async fn create_message(
     pool: &DbPool,
     params: CreateMessageParams,
 ) -> Result<AssistantMessage, String> {
+    create_message_at(pool, params, now_ms(), None).await
+}
+
+/// [`create_message`] with a wall-clock timestamp and an optional reserved order.
+pub async fn create_message_at(
+    pool: &DbPool,
+    params: CreateMessageParams,
+    created_at: i64,
+    reserved_order_key: Option<i64>,
+) -> Result<AssistantMessage, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to start assistant message transaction: {e}"))?;
+    let order_key = match reserved_order_key {
+        Some(key) => key,
+        None => reserve_message_order_on(&mut tx, &params.session_id).await?,
+    };
     let message = AssistantMessage {
         id: Uuid::new_v4().to_string(),
         session_id: params.session_id,
         role: params.role,
         content: params.content,
-        created_at: now_ms(),
+        created_at,
+        order_key,
         provider_metadata: params.provider_metadata,
         origin: MessageOrigin::User,
     };
@@ -611,8 +667,8 @@ pub async fn create_message(
     sqlx::query(
         r#"
         INSERT INTO assistant_messages
-            (id, session_id, role, content_json, provider_metadata_json, run_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+            (id, session_id, role, content_json, provider_metadata_json, run_id, created_at, order_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&message.id)
@@ -628,9 +684,13 @@ pub async fn create_message(
     )
     .bind(params.run_id)
     .bind(message.created_at)
-    .execute(pool)
+    .bind(message.order_key)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create assistant message: {}", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit assistant message: {e}"))?;
 
     touch_session(pool, &message.session_id).await?;
 
@@ -665,12 +725,13 @@ pub async fn create_user_message_with_content(
     queue_connection_id: Option<&str>,
 ) -> Result<AssistantMessage, String> {
     let now = now_ms();
-    let message = AssistantMessage {
+    let mut message = AssistantMessage {
         id: Uuid::new_v4().to_string(),
         session_id,
         role: MessageRole::User,
         content,
         created_at: now,
+        order_key: 0,
         provider_metadata: None,
         origin: MessageOrigin::User,
     };
@@ -679,12 +740,13 @@ pub async fn create_user_message_with_content(
         .begin()
         .await
         .map_err(|e| format!("Failed to start assistant message transaction: {}", e))?;
+    message.order_key = reserve_message_order_on(&mut tx, &message.session_id).await?;
 
     sqlx::query(
         r#"
         INSERT INTO assistant_messages
-            (id, session_id, role, content_json, provider_metadata_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (id, session_id, role, content_json, provider_metadata_json, created_at, order_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&message.id)
@@ -693,6 +755,7 @@ pub async fn create_user_message_with_content(
     .bind(to_json_string(&message.content)?)
     .bind(Option::<String>::None)
     .bind(message.created_at)
+    .bind(message.order_key)
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create assistant message: {}", e))?;
@@ -1023,7 +1086,7 @@ pub async fn update_message_content(
 
     let row = sqlx::query(
         r#"
-        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at
+        SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
         WHERE id = ?
         "#,
@@ -1419,6 +1482,70 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    async fn insert_snapshot_message(
+        pool: &DbPool,
+        id: &str,
+        session_id: &str,
+        role: &str,
+        created_at: i64,
+        order_key: i64,
+    ) {
+        let content = serde_json::to_string(&vec![ContentPart::Text {
+            text: id.to_string(),
+        }])
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages \
+             (id, session_id, role, content_json, created_at, order_key) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(session_id)
+        .bind(role)
+        .bind(content)
+        .bind(created_at)
+        .bind(order_key)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_messages_keep_newer_session_order_after_clock_rollback() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_session(&pool, "one").await;
+        insert_session(&pool, "two").await;
+
+        insert_snapshot_message(&pool, "old-reply", "one", "assistant", 1_000, 1).await;
+        insert_snapshot_message(&pool, "other-session", "two", "user", 1_001, 1).await;
+        insert_snapshot_message(&pool, "queued-after-rollback", "one", "user", 1, 2).await;
+
+        let ids: Vec<_> = recent_conversation_messages(&pool, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(message, _)| message.id)
+            .collect();
+        assert_eq!(ids, ["other-session", "queued-after-rollback"]);
+    }
+
+    #[tokio::test]
+    async fn recent_messages_do_not_let_delayed_older_reply_evict_newer_input() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_session(&pool, "one").await;
+
+        insert_snapshot_message(&pool, "new-input", "one", "user", 10, 2).await;
+        insert_snapshot_message(&pool, "delayed-reply", "one", "assistant", 20, 1).await;
+
+        let ids: Vec<_> = recent_conversation_messages(&pool, 1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(message, _)| message.id)
+            .collect();
+        assert_eq!(ids, ["new-input"]);
     }
 
     #[tokio::test]
