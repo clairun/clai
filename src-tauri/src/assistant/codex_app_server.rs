@@ -537,12 +537,10 @@ fn disabled_configured_mcp_servers(
 }
 
 /// Build `thread/start` params. `approvalPolicy: never` + `sandbox:
-/// danger-full-access` is the app-server parallel of `exec`'s
-/// `--dangerously-bypass-approvals-and-sandbox`: CLAI provides the external
-/// sandbox (bwrap) and permission system through its MCP tools. Crucially, the
-/// `config` (see [`thread_config`]) also disables Codex's native `shell_tool`,
-/// so Codex has *no* unmediated execution path — every command routes through
-/// the permission-gated MCP `bash_exec`, matching the exec path exactly.
+/// danger-full-access` parallels `exec`'s bypass flag. CLAI mediates shell
+/// commands through its sandboxed, permission-gated MCP `bash_exec` because
+/// [`thread_config`] disables Codex's native `shell_tool`. Model-supplied
+/// `apply_patch` can still write files outside CLAI's approval path.
 fn thread_start_request(id: i64, options: &ThreadOptions, config: Value) -> Value {
     let mut params = json!({
         "approvalPolicy": "never",

@@ -2948,18 +2948,15 @@ fn add_codex_common_args(
             "mcp_servers.clai.tool_timeout_sec={}",
             crate::assistant::tools::CLI_MCP_CLIENT_TIMEOUT.as_secs()
         ))
-        // Bypass Codex's own approval/sandbox layer entirely — this is the
-        // direct parallel of `--permission-mode bypassPermissions` that we pass
-        // to Claude Code. CLAI provides the external sandbox (our MCP
-        // `bash_exec` runs under bwrap) and permission system, and Codex's
-        // own tools, `shell_tool` among them, are off, so Codex has no
-        // unmediated execution path of its own. Without this, non-interactive
-        // `exec` has no approval channel and auto-cancels every MCP tool call
-        // as "user cancelled MCP tool call" — neither `approval_policy=never`
-        // nor `--sandbox` fixes that, because the MCP call still goes through
-        // Codex's confirmation gate. The flag is documented for exactly this
-        // "externally sandboxed" case and is accepted by both `exec` and
-        // `exec resume`.
+        // Bypass Codex's approval/sandbox layer, as with Claude Code's
+        // `--permission-mode bypassPermissions`. With the native `shell_tool`
+        // disabled, CLAI mediates shell commands through its sandboxed,
+        // permission-gated MCP `bash_exec`. Model-supplied `apply_patch` can
+        // still write files outside CLAI's approval path. Without this flag,
+        // non-interactive `exec` has no approval channel and auto-cancels MCP
+        // calls as "user cancelled MCP tool call"; `approval_policy=never` and
+        // `--sandbox` do not bypass that confirmation gate. The flag also
+        // works with `exec resume`.
         .arg("--dangerously-bypass-approvals-and-sandbox");
 
     let model = connection.model_id.trim();
