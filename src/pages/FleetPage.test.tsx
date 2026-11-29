@@ -54,7 +54,7 @@ const workspace = (workspaceId: string, title: string, ageMs = 0): FleetWorkspac
 
 const said = (id: string, text: string, ago: number, patch = {}) =>
   ({
-    message: { id, sessionId: 'main-a', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text }], createdAt: BigInt(Date.now() - ago), providerMetadata: null, ...patch },
+    message: { id, sessionId: 'main-a', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text }], createdAt: BigInt(Date.now() - ago), orderKey: BigInt(Date.now() - ago), providerMetadata: null, ...patch },
     runId: null,
     truncated: false,
   }) as FleetHighlight;
@@ -903,7 +903,7 @@ describe('FleetPage', () => {
           runId: null,
           workspaceId,
           timestamp: BigInt(at),
-          event: { type: 'message_created', payload: { message: { id: `m${at}`, sessionId: 'main', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'Hi' }], createdAt: BigInt(at), providerMetadata: null } } },
+          event: { type: 'message_created', payload: { message: { id: `m${at}`, sessionId: 'main', role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'Hi' }], createdAt: BigInt(at), orderKey: BigInt(at), providerMetadata: null } } },
         } as never)
       );
 

@@ -420,7 +420,7 @@ async fn summarize_window(
 /// Stop reasons that mean the provider cut generation at its output-token
 /// budget — Anthropic `max_tokens`, OpenAI `length`. Anything else is a
 /// natural finish and the text is complete as written.
-fn is_budget_truncation(reason: &str) -> bool {
+pub(crate) fn is_budget_truncation(reason: &str) -> bool {
     matches!(reason, "max_tokens" | "length")
 }
 
@@ -753,6 +753,7 @@ mod tests {
             role,
             content: parts,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -773,6 +774,7 @@ mod tests {
                     tool_call_id: (*call_id).to_string(),
                     tool_name: "probe".to_string(),
                     arguments: serde_json::Value::Null,
+                    thought_signature: None,
                 })
                 .collect(),
         )
@@ -1006,36 +1008,25 @@ mod tests {
     }
 
     #[test]
-    fn upsert_replaces_by_id_and_inserts_in_insertion_order() {
+    fn upsert_replaces_by_id_and_inserts_in_order_key_order() {
+        let at = |order_key: i64, message: AssistantMessage| AssistantMessage {
+            order_key,
+            ..message
+        };
         let mut conversation = conversation(vec![
-            AssistantMessage {
-                created_at: 10,
-                ..msg("a", MessageRole::User, vec![text("a")])
-            },
-            AssistantMessage {
-                created_at: 30,
-                ..msg("c", MessageRole::User, vec![text("c")])
-            },
+            at(10, msg("a", MessageRole::User, vec![text("a")])),
+            at(30, msg("c", MessageRole::User, vec![text("c")])),
         ]);
 
-        conversation.upsert(AssistantMessage {
-            created_at: 20,
-            ..msg("b", MessageRole::Assistant, vec![text("")])
-        });
-        conversation.upsert(AssistantMessage {
-            created_at: 20,
-            ..msg("b", MessageRole::Assistant, vec![text("final")])
-        });
-        conversation.upsert(AssistantMessage {
-            created_at: 40,
-            ..msg("d", MessageRole::Tool, vec![text("d")])
-        });
-        // Same millisecond as `d` and a smaller id: still after `d`, like the
-        // rowid order `list_messages` returns.
-        conversation.upsert(AssistantMessage {
-            created_at: 40,
-            ..msg("0", MessageRole::Tool, vec![text("0")])
-        });
+        conversation.upsert(at(20, msg("b", MessageRole::Assistant, vec![text("")])));
+        conversation.upsert(at(
+            20,
+            msg("b", MessageRole::Assistant, vec![text("final")]),
+        ));
+        conversation.upsert(at(40, msg("d", MessageRole::Tool, vec![text("d")])));
+        // The smaller id and equal wall-clock timestamp do not override the
+        // later durable order key.
+        conversation.upsert(at(50, msg("0", MessageRole::Tool, vec![text("0")])));
 
         assert_eq!(ids(conversation.messages()), vec!["a", "b", "c", "d", "0"]);
         assert!(
@@ -1053,6 +1044,7 @@ mod tests {
     fn a_row_queued_during_a_tool_call_lands_after_the_group_and_is_never_summarized() {
         let at = |created_at: i64, message: AssistantMessage| AssistantMessage {
             created_at,
+            order_key: created_at,
             ..message
         };
         let mut group = tool_group("g", 1);
@@ -1737,6 +1729,7 @@ mod tests {
                             tool_call_id: call_id.clone(),
                             tool_name: "probe".to_string(),
                             arguments: serde_json::json!({"i": i}),
+                            thought_signature: None,
                         }],
                     )
                     .await
@@ -2181,6 +2174,7 @@ mod tests {
                     tool_call_id: "c1".to_string(),
                     tool_name: "probe".to_string(),
                     arguments: serde_json::Value::Null,
+                    thought_signature: None,
                 }],
             )
             .await;

@@ -81,6 +81,7 @@ const message: AssistantMessage = {
   role: 'assistant',
   content: [{ type: 'text', text: 'porting the reducer' }],
   createdAt: 0n,
+  orderKey: 0n,
   providerMetadata: null,
   origin: { kind: 'user' },
 };

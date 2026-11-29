@@ -109,10 +109,10 @@ pub struct SessionContext {
     pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_session_id: Option<String>,
-    /// The CLI provider that owns `cli_session_id`. A session id is
-    /// provider-specific (Claude generates its own UUID; Codex returns a
-    /// server-side thread id), so switching providers must NOT reuse it.
-    /// `None` for sessions created before this was tracked.
+    /// The provider connection that owns `cli_session_id`. A session id is
+    /// meaningful only to the CLI, and the account, that created it, so
+    /// switching connections must NOT reuse it. Sessions recorded before
+    /// connections owned them hold the CLI protocol id; older ones `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_session_provider: Option<String>,
 }
@@ -160,6 +160,11 @@ pub enum ContentPart {
         tool_name: String,
         #[serde(default)]
         arguments: serde_json::Value,
+        /// Gemini's opaque `thought_signature` for this call, replayed
+        /// verbatim on the same call. Gemini 3 and 4 reject a tool-call
+        /// follow-up without it; of parallel calls only the first has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         tool_call_id: ToolCallId,
@@ -201,6 +206,8 @@ pub struct AssistantMessage {
     pub role: MessageRole,
     pub content: Vec<ContentPart>,
     pub created_at: i64,
+    #[serde(default)]
+    pub order_key: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_metadata: Option<serde_json::Value>,
     #[serde(default)]
@@ -260,6 +267,8 @@ pub struct AgentRefSnapshot {
 pub struct AssistantMessageCursor {
     pub session_id: SessionId,
     pub created_at: i64,
+    #[serde(default)]
+    pub order_key: i64,
     pub message_id: MessageId,
 }
 
@@ -430,6 +439,12 @@ pub struct ProviderConnection {
     pub enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Environment variables for a CLI-backed connection's process (e.g.
+    /// `CLAUDE_CONFIG_DIR` to pick an account). Secret entries carry only a
+    /// vault `secretRef`, never the value. CLAI's own variables win over
+    /// these; see `providers::cli::cli_command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<crate::config::McpEnvVar>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -520,6 +535,9 @@ pub struct ToolInvocationDraft {
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
     pub params: serde_json::Value,
+    /// See `ContentPart::ToolUse::thought_signature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,8 +573,8 @@ pub enum ProviderEvent {
     /// Why the provider stopped generating, when it reports one, verbatim:
     /// Anthropic `message_delta.delta.stop_reason`, OpenAI
     /// `choices[0].finish_reason`. `max_tokens` / `length` mean the output
-    /// was cut at its token budget; consumers that must not persist partial
-    /// output (compaction) treat those values as truncation.
+    /// was cut at its token budget: compaction rejects such a summary, and a
+    /// turn cut before any text or tool call fails.
     StopReason {
         reason: String,
     },
@@ -571,6 +589,48 @@ pub enum ProviderEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connections saved before `env` existed load with no env, and saving
+    /// them again writes them back without the field.
+    #[test]
+    fn provider_connection_without_env_round_trips_unchanged() {
+        let stored = serde_json::json!({
+            "id": "abc",
+            "name": "Claude Code",
+            "protocolId": "claude-code",
+            "providerId": "claude-code",
+            "authMode": "subscription_login",
+            "secretRef": "provider-connection::abc",
+            "modelId": "default",
+            "enabled": true,
+            "createdAt": 1,
+            "updatedAt": 2
+        });
+        let connection: ProviderConnection = serde_json::from_value(stored.clone()).unwrap();
+        assert!(connection.env.is_empty());
+        assert_eq!(serde_json::to_value(&connection).unwrap(), stored);
+    }
+
+    /// Tool calls stored before thought signatures existed load without
+    /// one and are written back unchanged.
+    #[test]
+    fn tool_use_without_thought_signature_round_trips_unchanged() {
+        let stored = serde_json::json!({
+            "type": "tool_use",
+            "tool_call_id": "call-1",
+            "tool_name": "bash_exec",
+            "arguments": { "cmd": "ls" }
+        });
+        let part: ContentPart = serde_json::from_value(stored.clone()).unwrap();
+        assert!(matches!(
+            &part,
+            ContentPart::ToolUse {
+                thought_signature: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&part).unwrap(), stored);
+    }
 
     #[test]
     fn finished_run_statuses_are_terminal() {

@@ -25,6 +25,10 @@ pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+/// `max_tokens` when neither the request nor the brand sets one: the
+/// largest value every current Claude model accepts (Claude Sonnet 4.5,
+/// Opus 4.5 and Haiku 4.5 cap output at 64000).
+const DEFAULT_MAX_TOKENS: u32 = 64_000;
 
 pub fn provider_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
@@ -128,7 +132,7 @@ impl ProviderAdapter for AnthropicAdapter {
     > {
         let api_key = get_api_key(connection)?;
         let url = endpoint_url(connection, "messages");
-        let body = build_request_body(&request);
+        let body = build_request_body(connection, &request);
 
         let client = Client::new();
         let resp = client
@@ -161,11 +165,15 @@ fn get_api_key(connection: &ProviderConnection) -> Result<String, ProviderError>
 }
 
 /// Anthropic-compatible bases omit the version, as the Anthropic SDKs'
-/// `base_url` does (e.g. `https://api.minimax.io/anthropic`).
+/// `base_url` does (e.g. `https://api.minimax.io/anthropic`). A connection
+/// without a base uses its brand's catalog base, so a brand's key never goes
+/// to Anthropic by default.
 pub(super) fn endpoint_url(connection: &ProviderConnection, endpoint: &str) -> String {
+    let catalog_base = catalog::get_entry(&connection.provider_id).and_then(|e| e.default_base_url);
     let base = connection
         .base_url
         .as_deref()
+        .or(catalog_base.as_deref())
         .unwrap_or(DEFAULT_BASE_URL)
         .trim_end_matches('/');
     format!("{base}/v1/{endpoint}")
@@ -175,7 +183,10 @@ pub(super) fn endpoint_url(connection: &ProviderConnection, endpoint: &str) -> S
 // Request Building
 // =============================================================================
 
-fn build_request_body(request: &CompletionRequest) -> serde_json::Value {
+fn build_request_body(
+    connection: &ProviderConnection,
+    request: &CompletionRequest,
+) -> serde_json::Value {
     // Anthropic separates system from messages
     let mut system_parts: Vec<serde_json::Value> = Vec::new();
     let mut messages: Vec<serde_json::Value> = Vec::new();
@@ -198,7 +209,7 @@ fn build_request_body(request: &CompletionRequest) -> serde_json::Value {
             }
             MessageRole::User | MessageRole::Assistant | MessageRole::Tool => {
                 if let Some(m) = build_message(msg, &request.images) {
-                    messages.push(m);
+                    push_turn(&mut messages, m);
                 }
             }
         }
@@ -208,7 +219,10 @@ fn build_request_body(request: &CompletionRequest) -> serde_json::Value {
         "model": request.model_id,
         "messages": messages,
         "stream": true,
-        "max_tokens": request.max_output_tokens.unwrap_or(8192),
+        "max_tokens": request
+            .max_output_tokens
+            .or_else(|| catalog::default_max_output_tokens(connection))
+            .unwrap_or(DEFAULT_MAX_TOKENS),
     });
 
     if !system_parts.is_empty() {
@@ -235,6 +249,28 @@ fn build_request_body(request: &CompletionRequest) -> serde_json::Value {
     }
 
     body
+}
+
+/// Appends `turn`, folding it into the previous message when both are user
+/// turns. The API combines consecutive user turns anyway, but Anthropic's
+/// parallel tool use guide warns that a separate user message per tool result
+/// teaches Claude to stop calling tools in parallel.
+fn push_turn(messages: &mut Vec<serde_json::Value>, mut turn: serde_json::Value) {
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|last| last["role"] == "user" && turn["role"] == "user")
+    {
+        if let (Some(blocks), Some(more)) = (
+            last.get_mut("content")
+                .and_then(serde_json::Value::as_array_mut),
+            turn.get_mut("content")
+                .and_then(serde_json::Value::as_array_mut),
+        ) {
+            blocks.append(more);
+            return;
+        }
+    }
+    messages.push(turn);
 }
 
 /// Build a single Anthropic message. Tool results become role: "user" with tool_result content.
@@ -282,6 +318,7 @@ fn build_message(
                         tool_call_id,
                         tool_name,
                         arguments,
+                        ..
                     } => {
                         content.push(json!({
                             "type": "tool_use",
@@ -641,6 +678,7 @@ fn parse_sse_frame(
                         tool_call_id: tc.id.clone(),
                         tool_name: tc.name.clone(),
                         params,
+                        thought_signature: None,
                     },
                 }));
             }
@@ -712,7 +750,7 @@ mod tests {
             images: Default::default(),
         };
 
-        let body = build_request_body(&request);
+        let body = build_request_body(&connection_at("anthropic", None), &request);
 
         // System should be at top level, not in messages
         assert!(body.get("system").is_some());
@@ -736,6 +774,7 @@ mod tests {
                     tool_call_id: "toolu_123".into(),
                     tool_name: "get_weather".into(),
                     arguments: json!({"city": "London"}),
+                    thought_signature: None,
                 },
             ],
         };
@@ -854,7 +893,7 @@ mod tests {
             images: Default::default(),
         };
 
-        let body = build_request_body(&request);
+        let body = build_request_body(&connection_at("anthropic", None), &request);
         let temp = body["temperature"].as_f64().unwrap();
         assert!((temp - 0.7).abs() < 0.001);
         assert_eq!(body["max_tokens"], 2048);
@@ -864,6 +903,87 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "get_weather");
         assert!(tools[0].get("input_schema").is_some());
+    }
+
+    fn connection_at(provider_id: &str, base_url: Option<&str>) -> ProviderConnection {
+        ProviderConnection {
+            id: "conn".into(),
+            name: "conn".into(),
+            protocol_id: ANTHROPIC_PROVIDER_ID.into(),
+            provider_id: provider_id.into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: base_url.map(Into::into),
+            secret_ref: "provider-connection::conn".into(),
+            model_id: "m".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn endpoint_url_falls_back_to_the_brand_base_then_anthropic() {
+        #[rustfmt::skip]
+        let cases = [
+            (connection_at("minimax", None), "https://api.minimax.io/anthropic/v1/messages"),
+            (connection_at("anthropic", None), "https://api.anthropic.com/v1/messages"),
+            (connection_at("custom-anthropic", None), "https://api.anthropic.com/v1/messages"),
+            (
+                connection_at("minimax", Some("https://proxy.example.com/")),
+                "https://proxy.example.com/v1/messages",
+            ),
+        ];
+        for (connection, expected) in cases {
+            assert_eq!(
+                endpoint_url(&connection, "messages"),
+                expected,
+                "{} at {:?}",
+                connection.provider_id,
+                connection.base_url
+            );
+        }
+    }
+
+    #[test]
+    fn max_tokens_defaults_per_brand_and_yields_to_the_request() {
+        let minimax = connection_at("minimax", None);
+        let minimax_by_origin =
+            connection_at("custom-anthropic", Some("https://api.minimax.io/anthropic"));
+        let anthropic = connection_at("anthropic", None);
+        let legacy_anthropic_at_minimax =
+            connection_at("anthropic", Some("https://api.minimax.io/anthropic"));
+        let custom = connection_at("custom-anthropic", Some("https://llm.example.com"));
+        #[rustfmt::skip]
+        let cases = [
+            (&minimax, None, 131_072),
+            (&minimax_by_origin, None, 131_072),
+            (&legacy_anthropic_at_minimax, None, 131_072),
+            (&anthropic, None, 64_000),
+            (&custom, None, 64_000),
+            (&minimax, Some(1024), 1024),
+            (&anthropic, Some(1024), 1024),
+        ];
+        for (connection, requested, expected) in cases {
+            let request = CompletionRequest {
+                run_id: "run_1".into(),
+                session_id: "sess_1".into(),
+                model_id: "m".into(),
+                messages: vec![],
+                tools: vec![],
+                temperature: None,
+                max_output_tokens: requested,
+                images: Default::default(),
+            };
+            assert_eq!(
+                build_request_body(connection, &request)["max_tokens"],
+                expected,
+                "{} at {:?}, requested {requested:?}",
+                connection.provider_id,
+                connection.base_url
+            );
+        }
     }
 
     #[tokio::test]
@@ -1030,6 +1150,7 @@ mod tests {
                     tool_call_id: "toolu_1".into(),
                     tool_name: "bash".into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 },
             ],
         };
@@ -1082,6 +1203,189 @@ mod tests {
         let frame = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":null}}\n\n";
         assert!(
             parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls).is_empty()
+        );
+    }
+
+    fn input(role: MessageRole, content: Vec<ContentPart>) -> ProviderInputMessage {
+        ProviderInputMessage { role, content }
+    }
+
+    fn user_text(text: &str) -> ProviderInputMessage {
+        input(
+            MessageRole::User,
+            vec![ContentPart::Text { text: text.into() }],
+        )
+    }
+
+    fn reply_calling(ids: &[&str]) -> ProviderInputMessage {
+        let calls = ids
+            .iter()
+            .map(|id| ContentPart::ToolUse {
+                tool_call_id: (*id).into(),
+                tool_name: "bash_exec".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            })
+            .collect();
+        input(MessageRole::Assistant, calls)
+    }
+
+    fn result_of(id: &str) -> ProviderInputMessage {
+        input(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                tool_call_id: id.into(),
+                payload: json!({ "ok": id }),
+                started_at: None,
+                completed_at: None,
+            }],
+        )
+    }
+
+    fn request_messages(messages: Vec<ProviderInputMessage>) -> Vec<serde_json::Value> {
+        let request = CompletionRequest {
+            run_id: "run_1".into(),
+            session_id: "sess_1".into(),
+            model_id: "m".into(),
+            messages,
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: Some(1024),
+            images: Default::default(),
+        };
+        let body = build_request_body(&connection_at("anthropic", None), &request);
+        body["messages"].as_array().unwrap().clone()
+    }
+
+    /// `(role, [block type or tool_use_id])` per message, to assert shape.
+    fn shape(messages: &[serde_json::Value]) -> Vec<(String, Vec<String>)> {
+        messages
+            .iter()
+            .map(|m| {
+                let blocks = m["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| match b["type"].as_str().unwrap() {
+                        "tool_result" => b["tool_use_id"].as_str().unwrap().to_string(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                (m["role"].as_str().unwrap().to_string(), blocks)
+            })
+            .collect()
+    }
+
+    fn turn(role: &str, blocks: &[&str]) -> (String, Vec<String>) {
+        (
+            role.to_string(),
+            blocks.iter().map(|b| (*b).to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn results_of_one_reply_share_one_user_message() {
+        let messages = request_messages(vec![
+            user_text("do three things"),
+            reply_calling(&["a", "b", "c"]),
+            result_of("a"),
+            result_of("b"),
+            result_of("c"),
+        ]);
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                turn("user", &["text"]),
+                turn("assistant", &["tool_use", "tool_use", "tool_use"]),
+                turn("user", &["a", "b", "c"]),
+            ]
+        );
+        assert_eq!(messages[2]["content"][1]["content"], r#"{"ok":"b"}"#);
+    }
+
+    /// A user message typed while the tools ran is persisted between the
+    /// results; history normalization moves it after the result group, and
+    /// the request carries it as text after every tool_result block.
+    #[test]
+    fn user_text_between_results_lands_after_all_results() {
+        use crate::assistant::api_turn::normalize_history_for_provider;
+        use crate::assistant::types::AssistantMessage;
+
+        let history: Vec<AssistantMessage> = [
+            user_text("go"),
+            reply_calling(&["a", "b"]),
+            result_of("a"),
+            user_text("also check the logs"),
+            result_of("b"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| AssistantMessage {
+            id: format!("msg-{i}"),
+            session_id: "sess_1".into(),
+            role: m.role,
+            content: m.content,
+            created_at: 0,
+            order_key: 0,
+            provider_metadata: None,
+            origin: Default::default(),
+        })
+        .collect();
+
+        let messages = request_messages(normalize_history_for_provider(&history));
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                turn("user", &["text"]),
+                turn("assistant", &["tool_use", "tool_use"]),
+                turn("user", &["a", "b", "text"]),
+            ]
+        );
+        assert_eq!(messages[2]["content"][2]["text"], "also check the logs");
+    }
+
+    #[test]
+    fn each_reply_keeps_its_own_result_message() {
+        let messages = request_messages(vec![
+            user_text("go"),
+            reply_calling(&["a", "b"]),
+            result_of("a"),
+            result_of("b"),
+            reply_calling(&["c", "d"]),
+            result_of("c"),
+            result_of("d"),
+        ]);
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                turn("user", &["text"]),
+                turn("assistant", &["tool_use", "tool_use"]),
+                turn("user", &["a", "b"]),
+                turn("assistant", &["tool_use", "tool_use"]),
+                turn("user", &["c", "d"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_call_request_is_unchanged() {
+        let messages =
+            request_messages(vec![user_text("go"), reply_calling(&["a"]), result_of("a")]);
+
+        assert_eq!(
+            json!(messages),
+            json!([
+                { "role": "user", "content": [{ "type": "text", "text": "go" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "a", "name": "bash_exec", "input": {} }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "a", "content": r#"{"ok":"a"}"# }
+                ] },
+            ])
         );
     }
 }

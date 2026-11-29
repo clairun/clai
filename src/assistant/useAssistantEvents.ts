@@ -38,6 +38,7 @@ const handleEvent = (envelope: AssistantEventEnvelope): void => {
 
     case 'message_created':
       store.addMessage(sessionId, event.payload.message);
+      store.invalidateMessageCount(sessionId);
       break;
 
     case 'message_deleted':
@@ -46,6 +47,7 @@ const handleEvent = (envelope: AssistantEventEnvelope): void => {
       // message the user removed before pickup — drop it so it doesn't
       // linger unanswered.
       store.removeMessage(sessionId, event.payload.message_id);
+      store.invalidateMessageCount(sessionId);
       break;
 
     case 'queued_messages_delivered':
@@ -55,6 +57,7 @@ const handleEvent = (envelope: AssistantEventEnvelope): void => {
 
     case 'session_compacted':
       store.addMessage(sessionId, event.payload.summary_message);
+      store.invalidateMessageCount(sessionId);
       break;
 
     case 'run_queued':

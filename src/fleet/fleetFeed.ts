@@ -1,6 +1,7 @@
 import type { TaskStatus, WorkspaceTaskResponse } from '../generated/bindings';
 import type { ImagePart } from '../assistant/imageParts';
 import { taskDisplayStatus } from '../utils/taskDisplay';
+import { orderFleetEvents } from './fleetOrder';
 import {
   agentRef,
   assigneeOf,
@@ -39,6 +40,8 @@ type FleetOutcome = 'done' | 'failed' | 'stopped';
 export interface FleetLine {
   key: string;
   at: number;
+  sessionId?: string;
+  orderKey?: bigint;
   from: FleetSpeaker;
   to: FleetSpeaker;
   /** As plain text, for a one-line row. */
@@ -168,7 +171,7 @@ const resultOf = (task: WorkspaceTaskResponse): string =>
   (task.status === 'failed' ? taskDisplayStatus(task).label : task.title);
 
 type LineParts = Pick<FleetLine, 'key' | 'at' | 'from' | 'to' | 'markdown'> &
-  Partial<Pick<FleetLine, 'images' | 'outcome' | 'live' | 'cut' | 'blocks'>>;
+  Partial<Pick<FleetLine, 'images' | 'outcome' | 'live' | 'cut' | 'blocks' | 'sessionId' | 'orderKey'>>;
 
 const line = ({ markdown, images = [], outcome = null, live = null, cut = [], blocks, ...said }: LineParts): FleetLine => ({
   ...said,
@@ -185,7 +188,7 @@ const line = ({ markdown, images = [], outcome = null, live = null, cut = [], bl
 const cutOf = (said: FleetSaid): FleetLine['cut'] => (said.truncated ? [{ sessionId: said.sessionId, id: said.id }] : []);
 
 const fromSaid = (said: FleetSaid, from: FleetSpeaker, to: FleetSpeaker, outcome: FleetOutcome | null = null) =>
-  line({ key: said.id, at: said.at, from, to, markdown: said.text, images: said.images, outcome, cut: cutOf(said) });
+  line({ key: said.id, at: said.at, sessionId: said.sessionId, orderKey: said.orderKey, from, to, markdown: said.text, images: said.images, outcome, cut: cutOf(said) });
 
 /** A block of Main's words to you, before `speak` joins it into a bubble. */
 interface Stretch {
@@ -194,6 +197,8 @@ interface Stretch {
   run: string | null;
   markdown: string;
   id: string;
+  sessionId: string;
+  orderKey: bigint;
   cut: FleetLine['cut'];
 }
 
@@ -203,7 +208,7 @@ const isStretch = (item: FleetLine | Stretch): item is Stretch => 'run' in item;
 const stretches = (said: FleetSaid): Stretch[] =>
   said.marks.flatMap((mark, i) => {
     const markdown = said.text.slice(i ? said.marks[i - 1]!.end : 0, mark.end).trim();
-    return markdown ? [{ key: i ? `${said.id}:${i}` : said.id, at: mark.at, run: said.runId, markdown, id: said.id, cut: cutOf(said) }] : [];
+    return markdown ? [{ key: i ? `${said.id}:${i}` : said.id, at: mark.at, run: said.runId, markdown, id: said.id, sessionId: said.sessionId, orderKey: said.orderKey, cut: cutOf(said) }] : [];
   });
 
 /**
@@ -234,7 +239,7 @@ const speak = (items: readonly (FleetLine | Stretch)[], asked: readonly number[]
       previousMessageId = stretch.id;
       start = end + 2;
     }
-    lines.push(line({ key: first.key, at: bubble.at(-1)!.at, from: MAIN, to: YOU, markdown, blocks, cut }));
+    lines.push(line({ key: first.key, at: bubble.at(-1)!.at, sessionId: first.sessionId, orderKey: first.orderKey, from: MAIN, to: YOU, markdown, blocks, cut }));
     bubble = [];
   };
   for (const item of items) {
@@ -298,8 +303,7 @@ export const cardFeed = (card: FleetCard, live: FleetLive, now: number): FleetFe
       lines.push(line({ key: `ended:${task.id}`, at: Number(task.completedAt ?? task.updatedAt), from: agent, to: boss, markdown: resultOf(task), outcome }));
     }
   }
-  lines.sort((a, b) => a.at - b.at);
-  const held = speak(lines, card.asked);
+  const held = speak(orderFleetEvents(lines), card.asked);
   const shown = held.slice(-FEED_LIMIT);
 
   const working = tasks.filter((t) => isTaskLive(t.status)).length;

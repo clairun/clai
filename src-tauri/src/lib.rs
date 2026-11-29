@@ -515,6 +515,7 @@ pub fn run() {
             // Assistant runtime commands
             commands::assistant::assistant_get_session,
             commands::assistant::assistant_delete_session,
+            commands::assistant::assistant_count_session_messages,
             commands::assistant::assistant_load_session_messages_page,
             commands::assistant::assistant_get_message,
             commands::assistant::assistant_list_runs,
@@ -669,6 +670,7 @@ fn register_detected_providers(config_manager: &ConfigManager) {
                 enabled: true,
                 created_at: now,
                 updated_at: now,
+                env: Vec::new(),
             };
             match config_manager.add_provider_connection(connection) {
                 Ok(()) => tracing::info!(

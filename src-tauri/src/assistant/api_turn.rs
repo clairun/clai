@@ -68,7 +68,7 @@ pub async fn run_session_turn(
             return Ok(());
         }
 
-        let (request, queued_message_ids_in_request) = prepare_api_request(
+        let (request, queued_message_ids_in_request, reply_order_key) = prepare_api_request(
             deps,
             &session,
             &connection,
@@ -120,6 +120,7 @@ pub async fn run_session_turn(
             &session,
             &run_id,
             &queued_message_ids_in_request,
+            reply_order_key,
             &mut state,
         )
         .await?;
@@ -283,22 +284,78 @@ async fn fail_terminal_api_stream(
     Ok(message)
 }
 
-async fn accept_api_stream(
-    deps: &AssistantDeps,
+#[async_trait::async_trait]
+trait ApiTurnHost: Sync {
+    fn pool(&self) -> &crate::db::DbPool;
+    fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent);
+    async fn fail(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+        error: &str,
+    ) -> Result<(), AssistantEngineError>;
+
+    fn retry_hooks<'a>(
+        &'a self,
+        session: &'a AssistantSession,
+        run_id: &'a str,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> RetryHooks<'a> {
+        RetryHooks {
+            cancel,
+            on_retry: Box::new(move |notice| {
+                self.emit_event(
+                    session,
+                    run_id,
+                    AssistantUiEvent::RunRetrying {
+                        run_id: run_id.to_string(),
+                        attempt: notice.attempt,
+                        max_attempts: MAX_ATTEMPTS,
+                        delay_ms: u32::try_from(notice.delay.as_millis()).unwrap_or(u32::MAX),
+                    },
+                );
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ApiTurnHost for AssistantDeps {
+    fn pool(&self) -> &crate::db::DbPool {
+        &self.pool
+    }
+
+    fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent) {
+        let _ = self.emit(session, Some(run_id), event);
+    }
+
+    async fn fail(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+        error: &str,
+    ) -> Result<(), AssistantEngineError> {
+        fail_run(self, session, run_id, error, None).await
+    }
+}
+
+async fn accept_api_stream<H: ApiTurnHost>(
+    deps: &H,
     session: &AssistantSession,
     run_id: &str,
     queued_message_ids_in_request: &[String],
+    reply_order_key: i64,
     state: &mut ApiTurnState,
 ) -> Result<AssistantMessage, AssistantEngineError> {
     if let Err(e) = signals::consume(
-        &deps.pool,
+        deps.pool(),
         &session.id,
         run_id,
         queued_message_ids_in_request,
     )
     .await
     {
-        fail_run(deps, session, run_id, &e, None).await?;
+        deps.fail(session, run_id, &e).await?;
         return Err(AssistantEngineError::Persistence(e));
     }
     state
@@ -307,9 +364,9 @@ async fn accept_api_stream(
     if !queued_message_ids_in_request.is_empty() {
         // The queued messages just became part of this run's request —
         // tell the FE so their "Queued" chips clear.
-        let _ = deps.emit(
+        deps.emit_event(
             session,
-            Some(run_id),
+            run_id,
             AssistantUiEvent::QueuedMessagesDelivered {
                 message_ids: queued_message_ids_in_request.to_vec(),
             },
@@ -319,8 +376,8 @@ async fn accept_api_stream(
     // Create assistant message placeholder
     let assistant_message = state
         .conversation
-        .create_message(
-            &deps.pool,
+        .create_message_at(
+            deps.pool(),
             CreateMessageParams {
                 session_id: session.id.clone(),
                 role: MessageRole::Assistant,
@@ -330,12 +387,14 @@ async fn accept_api_stream(
                 provider_metadata: None,
                 run_id: Some(run_id.to_string()),
             },
+            repository::now_ms(),
+            reply_order_key,
         )
         .await?;
 
-    let _ = deps.emit(
+    deps.emit_event(
         session,
-        Some(run_id),
+        run_id,
         AssistantUiEvent::MessageCreated {
             message: assistant_message.clone(),
         },
@@ -464,15 +523,15 @@ struct ApiTurnState {
     tool_context: ToolExecutionContext,
 }
 
-async fn prepare_api_request(
-    deps: &AssistantDeps,
+async fn prepare_api_request<H: ApiTurnHost>(
+    deps: &H,
     session: &crate::assistant::types::AssistantSession,
     connection: &crate::assistant::types::ProviderConnection,
     run_id: &str,
     system_message: &ProviderInputMessage,
     tool_defs: &[crate::assistant::types::ToolDefinition],
     state: &mut ApiTurnState,
-) -> Result<(CompletionRequest, Vec<String>), AssistantEngineError> {
+) -> Result<(CompletionRequest, Vec<String>, i64), AssistantEngineError> {
     let system_prompt_text = content_text(&system_message.content);
     // Reconcile queued user input (sent, edited, or deleted while the run
     // was busy) before sizing and shaping the request; pending rows are
@@ -482,13 +541,14 @@ async fn prepare_api_request(
     // consecutive same-role messages. The DB stays the source of truth;
     // this only shapes what the provider sees so a mid-stream hangup or
     // stacked user typing can't poison subsequent runs.
-    let pending = signals::list_open_content(&deps.pool, &session.id).await?;
+    let (mut reply_order_key, pending) =
+        signals::list_open_content_for_request(deps.pool(), &session.id).await?;
     state
         .conversation
         .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
     if compaction::should_auto_compact(&state.conversation, &system_prompt_text, tool_defs) {
         match compaction_service::compact_conversation(
-            &deps.pool,
+            deps.pool(),
             session,
             connection,
             None,
@@ -496,15 +556,16 @@ async fn prepare_api_request(
             Some(run_id),
             compaction::verbatim_tail_tokens(&system_prompt_text, tool_defs),
             &mut state.conversation,
-            &run_retry_hooks(deps, session, run_id, &state.tool_context.cancel_token),
+            &deps.retry_hooks(session, run_id, &state.tool_context.cancel_token),
+            None,
         )
         .await
         {
             Ok(Some(outcome)) => {
                 state.compaction_attempt.record_success();
-                let _ = deps.emit(
+                deps.emit_event(
                     session,
-                    Some(run_id),
+                    run_id,
                     AssistantUiEvent::SessionCompacted {
                         compaction: outcome.compaction,
                         summary_message: outcome.summary_message,
@@ -524,7 +585,9 @@ async fn prepare_api_request(
             }
         }
         // Summarization may have waited while the user edited or deleted queued input.
-        let pending = signals::list_open_content(&deps.pool, &session.id).await?;
+        let (new_order_key, pending) =
+            signals::list_open_content_for_request(deps.pool(), &session.id).await?;
+        reply_order_key = new_order_key;
         state
             .conversation
             .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
@@ -570,7 +633,7 @@ async fn prepare_api_request(
         images,
     };
 
-    Ok((request, queued_message_ids_in_request))
+    Ok((request, queued_message_ids_in_request, reply_order_key))
 }
 
 async fn try_context_limit_recovery(
@@ -749,6 +812,7 @@ async fn consume_api_stream_with_sink(
 ) -> (StreamExit, Vec<ContentPart>, Vec<ToolInvocationDraft>) {
     let mut content_parts: Vec<ContentPart> = Vec::new();
     let mut tool_calls: Vec<ToolInvocationDraft> = Vec::new();
+    let mut stop_reason: Option<String> = None;
 
     let stream_exit = loop {
         match tokio::select! {
@@ -788,18 +852,14 @@ async fn consume_api_stream_with_sink(
                         tool_call_id: tool_call.tool_call_id.clone(),
                         tool_name: tool_call.tool_name.clone(),
                         arguments: tool_call.params.clone(),
+                        thought_signature: tool_call.thought_signature.clone(),
                     });
                     tool_calls.push(tool_call);
                 }
                 ProviderEvent::ToolCallDelta { .. } => {
                     // Could emit live UI updates here in the future
                 }
-                ProviderEvent::StopReason { .. } => {
-                    // A budget-capped finish (max_tokens / length) is legal
-                    // on a normal turn: the partial reply is stored as-is,
-                    // as before. Compaction is the consumer that must
-                    // reject truncated output.
-                }
+                ProviderEvent::StopReason { reason } => stop_reason = Some(reason),
                 ProviderEvent::MessageComplete => {
                     // Finalization happens once after the stream loop exits
                     // so we also capture in-memory state (text + tool_calls)
@@ -814,11 +874,42 @@ async fn consume_api_stream_with_sink(
                     message: e.to_string(),
                 };
             }
-            None => break StreamExit::Completed,
+            None => {
+                break answerless_truncation(stop_reason.as_deref(), &content_parts, &tool_calls)
+                    .map_or(StreamExit::Completed, StreamExit::ProviderReported);
+            }
         }
     };
 
     (stream_exit, content_parts, tool_calls)
+}
+
+/// The failure for a turn the provider cut at its output-token budget before
+/// it produced any text or tool call, typically because thinking used the
+/// whole budget. Completing it would end the run with no answer. A truncated
+/// turn that has text or a tool call completes as usual.
+fn answerless_truncation(
+    stop_reason: Option<&str>,
+    parts: &[ContentPart],
+    tool_calls: &[ToolInvocationDraft],
+) -> Option<ProviderFailure> {
+    let reason = stop_reason.filter(|reason| compaction::is_budget_truncation(reason))?;
+    let has_text = parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::Text { text } if !text.trim().is_empty()));
+    if has_text || !tool_calls.is_empty() {
+        return None;
+    }
+    // Shown verbatim in the run's failure banner. Avoid the phrases
+    // `is_context_limit_error` matches, or the message is rewritten as a
+    // context-window failure.
+    Some(ProviderFailure::in_stream(
+        FailureKind::Other,
+        format!(
+            "The model reached its maximum output length (stop reason: {reason}) before \
+             answering, so no answer was received. Try again, or ask for a shorter answer."
+        ),
+    ))
 }
 
 // The existing helper tests still precede their private functions; keep the
@@ -831,6 +922,231 @@ mod tests {
     use crate::assistant::types::ContentPart;
     use crate::assistant::types::RunTrigger;
     use crate::assistant::types::SessionContext;
+
+    struct TestHost(crate::db::DbPool);
+
+    #[async_trait::async_trait]
+    impl ApiTurnHost for TestHost {
+        fn pool(&self) -> &crate::db::DbPool {
+            &self.0
+        }
+        fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
+        async fn fail(
+            &self,
+            _: &AssistantSession,
+            _: &str,
+            _: &str,
+        ) -> Result<(), AssistantEngineError> {
+            Ok(())
+        }
+    }
+
+    struct DelayedProvider {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for DelayedProvider {
+        fn provider_id(&self) -> &'static str {
+            "delayed"
+        }
+        fn protocol_family(&self) -> crate::assistant::types::ProtocolFamily {
+            crate::assistant::types::ProtocolFamily::OpenAiCompatible
+        }
+        async fn stream_completion(
+            &self,
+            _: &ProviderConnection,
+            _: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let release = self.release.lock().unwrap().take().unwrap();
+            release.await.unwrap();
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::TextDelta {
+                    text: "answer".into(),
+                },
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the delayed provider fixture and transcript checks form one regression"
+    )]
+    async fn queued_input_during_provider_silence_follows_the_reserved_reply() {
+        use crate::assistant::repository::{
+            create_run, create_user_message_with_content, CreateRunParams,
+        };
+        use crate::assistant::types::{AuthMode, RunStatus};
+        use crate::db::test_support::workspace_pool;
+        use std::sync::{atomic::AtomicBool, Mutex};
+
+        let (_tmp, pool) = workspace_pool().await;
+        let host = TestHost(pool.clone());
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first = create_user_message_with_content(
+            &pool,
+            session.id.clone(),
+            vec![text("first")],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        let run = create_run(
+            &pool,
+            CreateRunParams {
+                session_id: session.id.clone(),
+                status: RunStatus::Running,
+                trigger: RunTrigger::SignalWake,
+                connection_id: "conn".into(),
+                protocol_id: "openai".into(),
+                model_id: "m".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        let connection = ProviderConnection {
+            id: "conn".into(),
+            name: "test".into(),
+            protocol_id: "openai".into(),
+            provider_id: "openai".into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: None,
+            secret_ref: String::new(),
+            model_id: "m".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        };
+        let run_context = Arc::new(RunContext::default());
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let network = Arc::new(RunNetwork::default());
+        let mut state = ApiTurnState {
+            conversation: RunConversation::load(&pool, &session.id).await.unwrap(),
+            iteration: 0,
+            retried_after_context_compaction: false,
+            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            tool_context: ToolExecutionContext {
+                session_id: session.id.clone(),
+                run_id: run.id.clone(),
+                tool_call_id: None,
+                cancel_token,
+                run_context,
+                had_warnings: Arc::new(AtomicBool::new(false)),
+                session_grants: Arc::new(Mutex::new(Vec::new())),
+                run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
+                run_network: network,
+            },
+        };
+        let system = ProviderInputMessage {
+            role: MessageRole::System,
+            content: vec![text("system")],
+        };
+        let (request, delivered, boundary) = prepare_api_request(
+            &host,
+            &session,
+            &connection,
+            &run.id,
+            &system,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivered, vec![first.id.clone()]);
+        assert!(request
+            .messages
+            .iter()
+            .any(|m| content_text(&m.content).contains("first")));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let provider = DelayedProvider {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+        };
+        let future = provider
+            .stream_completion(&connection, request)
+            .and_then(until_first_output);
+        tokio::pin!(future);
+        tokio::select! {
+            _ = started_rx => {}
+            result = &mut future => panic!("provider answered before release: {}", result.is_ok()),
+        }
+        let queued = create_user_message_with_content(
+            &pool,
+            session.id.clone(),
+            vec![text("later")],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        // Wall-clock ties and rollback must not change the reserved request order.
+        sqlx::query("UPDATE assistant_messages SET created_at = ? WHERE id IN (?, ?)")
+            .bind(first.created_at + 100_000)
+            .bind(&first.id)
+            .bind(&queued.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(first.order_key < boundary && boundary < queued.order_key);
+        release_tx.send(()).unwrap();
+        let _stream = future.await.unwrap();
+        let reply = accept_api_stream(&host, &session, &run.id, &delivered, boundary, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(reply.order_key, boundary);
+        sqlx::query("UPDATE assistant_messages SET created_at = 42 WHERE session_id = ?")
+            .bind(&session.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        state.conversation.refresh_pending(
+            signals::list_open_content(&pool, &session.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.message)
+                .collect(),
+        );
+        let expected = [&first.id, &reply.id, &queued.id];
+        let live: Vec<_> = state
+            .conversation
+            .messages()
+            .iter()
+            .map(|m| &m.id)
+            .collect();
+        assert_eq!(live, expected);
+        let stored = repository::list_messages(&pool, &session.id).await.unwrap();
+        assert_eq!(stored.iter().map(|m| &m.id).collect::<Vec<_>>(), expected);
+        let mut page = repository::list_messages_before(&pool, &session.id, None, 10)
+            .await
+            .unwrap();
+        page.reverse();
+        assert_eq!(page.iter().map(|m| &m.id).collect::<Vec<_>>(), expected);
+        assert!(page.iter().all(|m| m.created_at == 42));
+        let older =
+            repository::list_messages_before(&pool, &session.id, Some(queued.order_key), 10)
+                .await
+                .unwrap();
+        assert_eq!(
+            older.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            [&reply.id, &first.id]
+        );
+    }
 
     #[tokio::test]
     async fn partial_assistant_output_survives_database_reload() {
@@ -901,6 +1217,7 @@ mod tests {
             tool_call_id: "call-1".into(),
             tool_name: "test".into(),
             params: serde_json::json!({"x": 1}),
+            thought_signature: Some("sig-1".into()),
         };
         let stream: ProviderStream = Box::pin(futures::stream::iter(vec![
             Ok(ProviderEvent::TextDelta {
@@ -951,10 +1268,12 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0].role, MessageRole::Assistant));
         assert!(matches!(rows[1].role, MessageRole::Tool));
+        // Read back from the database, the call keeps its thought signature.
         let replay = normalize_history_for_provider(&rows);
         assert!(matches!(
             &replay[0].content[..],
-            [ContentPart::Text { .. }, ContentPart::ToolUse { .. }]
+            [ContentPart::Text { .. }, ContentPart::ToolUse { thought_signature: Some(signature), .. }]
+                if signature == "sig-1"
         ));
         assert!(matches!(
             &replay[1].content[..],
@@ -1018,6 +1337,124 @@ mod tests {
     fn text(t: &str) -> ContentPart {
         ContentPart::Text {
             text: t.to_string(),
+        }
+    }
+
+    async fn consume_events(
+        events: Vec<ProviderEvent>,
+    ) -> (StreamExit, Vec<ContentPart>, Vec<ToolInvocationDraft>) {
+        let stream: ProviderStream = Box::pin(futures::stream::iter(events.into_iter().map(Ok)));
+        consume_api_stream_with_sink(
+            stream,
+            &tokio_util::sync::CancellationToken::new(),
+            "assistant",
+            |_| {},
+        )
+        .await
+    }
+
+    fn thinking() -> ProviderEvent {
+        ProviderEvent::ThinkingDelta { text: "Hmm".into() }
+    }
+
+    fn text_delta(text: &str) -> ProviderEvent {
+        ProviderEvent::TextDelta { text: text.into() }
+    }
+
+    fn stop(reason: &str) -> ProviderEvent {
+        ProviderEvent::StopReason {
+            reason: reason.into(),
+        }
+    }
+
+    fn tool_call_ready() -> ProviderEvent {
+        ProviderEvent::ToolCallReady {
+            tool_call: ToolInvocationDraft {
+                tool_call_id: "call-1".into(),
+                tool_name: "bash_exec".into(),
+                params: serde_json::json!({}),
+                thought_signature: None,
+            },
+        }
+    }
+
+    /// Anthropic's and OpenAI's stop for an exhausted output budget.
+    const BUDGET_STOPS: [&str; 2] = ["max_tokens", "length"];
+
+    /// A turn that spends its whole output budget on thinking used to end
+    /// the run green with no answer. It fails, and keeps the streamed thinking.
+    #[tokio::test]
+    async fn output_budget_stop_without_an_answer_fails_the_turn() {
+        for reason in BUDGET_STOPS {
+            for answer in [None, Some(text_delta(" \n"))] {
+                let events = [Some(thinking()), answer, Some(stop(reason))];
+                let (exit, parts, _) = consume_events(events.into_iter().flatten().collect()).await;
+                let StreamExit::ProviderReported(failure) = &exit else {
+                    panic!("{reason}: expected a failure, got {exit:?}");
+                };
+                assert_eq!(failure.kind, FailureKind::Other, "{reason}");
+                assert!(failure.message.contains(reason), "{}", failure.message);
+                assert!(matches!(parts.first(), Some(ContentPart::Thinking { .. })));
+                assert!(exit_keeps_streamed_message(
+                    &exit,
+                    run_produced_no_content(&parts)
+                ));
+            }
+        }
+    }
+
+    /// The failure reaches the run as written: a message that reads like a
+    /// context-window failure is replaced with compaction advice.
+    #[tokio::test]
+    async fn answerless_truncation_message_is_not_rewritten() {
+        for reason in BUDGET_STOPS {
+            let (exit, _, _) = consume_events(vec![thinking(), stop(reason)]).await;
+            let StreamExit::ProviderReported(failure) = exit else {
+                panic!("{reason}: expected a failure, got {exit:?}");
+            };
+            let message = failure.to_string();
+            assert_eq!(
+                failure_message_with_compaction_context(
+                    &message,
+                    &compaction::CompactionAttempt::NotAttempted
+                ),
+                message
+            );
+        }
+    }
+
+    /// Truncated text is still an answer: the turn completes as before.
+    #[tokio::test]
+    async fn output_budget_stop_with_text_completes() {
+        for reason in BUDGET_STOPS {
+            let (exit, _, _) =
+                consume_events(vec![thinking(), text_delta("Partial answer"), stop(reason)]).await;
+            assert!(matches!(exit, StreamExit::Completed), "{reason}: {exit:?}");
+        }
+    }
+
+    /// A tool call goes on to the tool loop, whatever the stop reason. The
+    /// OpenAI adapter emits buffered tool calls after the stop reason, at
+    /// `[DONE]`; Anthropic emits them before it.
+    #[tokio::test]
+    async fn output_budget_stop_with_a_tool_call_completes() {
+        for events in [
+            vec![thinking(), stop("length"), tool_call_ready()],
+            vec![thinking(), tool_call_ready(), stop("max_tokens")],
+        ] {
+            let (exit, _, calls) = consume_events(events).await;
+            assert!(matches!(exit, StreamExit::Completed), "{exit:?}");
+            assert_eq!(calls.len(), 1);
+        }
+    }
+
+    /// Only the output-budget stop fails a turn with no answer: a natural
+    /// stop completes it, as before.
+    #[tokio::test]
+    async fn natural_stop_without_text_completes() {
+        for reason in ["end_turn", "stop"] {
+            let (exit, _, _) = consume_events(vec![thinking(), stop(reason)]).await;
+            assert!(matches!(exit, StreamExit::Completed), "{reason}: {exit:?}");
         }
     }
 
@@ -1166,6 +1603,7 @@ mod tests {
                 text: text.to_string(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1184,6 +1622,7 @@ mod tests {
             role: MessageRole::Assistant,
             content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1201,6 +1640,7 @@ mod tests {
                 completed_at: None,
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1223,6 +1663,7 @@ mod tests {
                 tool_call_id: "call_b".into(),
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
             tool_message("call_b"),
         ];
@@ -1296,6 +1737,7 @@ mod tests {
                     tool_call_id: "call_a".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
             ]),
             tool_message("call_a"),
@@ -1345,6 +1787,7 @@ mod tests {
                 tool_call_id: "call_old".into(),
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
             tool_message("call_old"),
             user_message("any update?"),
@@ -1378,16 +1821,19 @@ mod tests {
                     tool_call_id: "call_a".into(),
                     tool_name: "mcp__clai__web_fetch".into(),
                     arguments: serde_json::json!({"url": "https://example.com"}),
+                    thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
                     tool_name: "mcp__clai__mcp__1c47ed2d__search".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_c".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
             ]),
             // Every tool_use needs a result or the orphan-stripping pass
@@ -1425,6 +1871,7 @@ mod tests {
                     tool_call_id: "call_a".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
             ]),
             tool_message("call_a"),
@@ -1470,11 +1917,13 @@ mod tests {
                     tool_call_id: "call_a".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
             ]),
             tool_message("call_a"),
@@ -1505,6 +1954,7 @@ mod tests {
                 text: text.to_string(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1531,11 +1981,13 @@ mod tests {
                     tool_call_id: "call_a".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
             ]),
             tool_message("call_a"),
@@ -1572,6 +2024,7 @@ mod tests {
                 tool_call_id: "call_orphan".into(),
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
         ];
 
@@ -1638,6 +2091,7 @@ mod tests {
                 text: "not a tool result".into(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         };
         let messages = vec![
@@ -1646,6 +2100,7 @@ mod tests {
                 tool_call_id: "call_a".into(),
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }]),
             bogus_tool,
             tool_message("call_a"),
@@ -1755,6 +2210,7 @@ mod tests {
             tool_call_id: "call_a".into(),
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }]));
         // ToolResult alone is always non-empty (irrelevant for assistant but
         // the helper still treats it as not-empty).
@@ -1792,6 +2248,7 @@ mod tests {
             tool_call_id: "call_a".into(),
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }];
         let source = vec![ContentPart::Text {
             text: "hello".to_string(),
@@ -1813,6 +2270,7 @@ mod tests {
             tool_call_id: "call_a".into(),
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }];
 
         append_text_with_separator(&mut target, &source);
@@ -1880,6 +2338,7 @@ mod tests {
             tool_call_id: "call_1".into(),
             tool_name: "bash".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         });
         push_thinking_delta(&mut parts, "tool worked");
         set_thinking_signature(&mut parts, "sig-2".into());
@@ -2067,12 +2526,14 @@ fn normalized_assistant_parts(parts: &[ContentPart]) -> Vec<ContentPart> {
                 tool_call_id,
                 tool_name,
                 arguments,
+                thought_signature,
             } => {
                 let canonical = tools::strip_local_mcp_qualifier(&tool_name).to_string();
                 ContentPart::ToolUse {
                     tool_call_id,
                     tool_name: canonical,
                     arguments,
+                    thought_signature,
                 }
             }
             other => other,
@@ -2442,7 +2903,8 @@ enum StreamExit {
     /// The user pressed Stop.
     Cancelled,
     /// The provider reported an error inside the stream after output; one
-    /// before output fails the request in `until_first_output`.
+    /// before output fails the request in `until_first_output`. Also a turn
+    /// cut at the output-token limit with no answer (`answerless_truncation`).
     ProviderReported(ProviderFailure),
     /// The stream itself yielded a transport error.
     StreamFailed { message: String },

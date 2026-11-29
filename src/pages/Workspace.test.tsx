@@ -85,6 +85,7 @@ vi.mock('../api/client', async (importOriginal) => ({
 vi.mock('../assistant/client', () => ({
   getSession: vi.fn(async () => null),
   loadSessionMessagesPage: vi.fn(),
+  countSessionMessages: vi.fn(async () => 0),
   listRuns: vi.fn(),
   cancelRun: vi.fn(async () => {}),
   sendMessage: vi.fn(async () => {}),
@@ -109,6 +110,7 @@ const workspaceDeleteAgent = vi.mocked((await import('../api/client')).workspace
 // `loadDetails` — stops compiling instead of feeding `undefined` into the store.
 const assistantClient = await import('../assistant/client');
 const loadSessionMessagesPage = vi.mocked(assistantClient.loadSessionMessagesPage);
+const countSessionMessages = vi.mocked(assistantClient.countSessionMessages);
 const listRuns = vi.mocked(assistantClient.listRuns);
 const cancelRun = vi.mocked(assistantClient.cancelRun);
 
@@ -139,6 +141,7 @@ const userMessage = (sessionId: string, id: string, text: string): AssistantMess
   role: 'user',
   content: [{ type: 'text', text }],
   createdAt: 1n,
+  orderKey: 0n,
   providerMetadata: null,
   origin: { kind: 'user' },
 });
@@ -153,6 +156,7 @@ const streamingAssistantMessage = (sessionId: string, id: string): AssistantMess
   role: 'assistant',
   content: [],
   createdAt: 2n,
+  orderKey: 0n,
   providerMetadata: null,
   origin: { kind: 'user' },
 });
@@ -366,7 +370,9 @@ beforeEach(() => {
   // test below leaves deltas keyed by `sess-a`, and every other test here
   // hydrates that same session id — a leftover accumulator would render a
   // phantom assistant turn in an unrelated test.
-  useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, streamingText: {} });
+  useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, messageCountRefreshBySession: {}, streamingText: {} });
+  countSessionMessages.mockReset();
+  countSessionMessages.mockResolvedValue(0);
   useTaskStore.setState({ tasks: {}, seeded: {} });
   getWorkspaceDetails.mockImplementation(async (_workspaceId, options) => detailsFor(options));
   setWorkspaceTitle.mockReset();
@@ -408,6 +414,32 @@ describe('Workspace window header', () => {
     await userEvent.click(screen.getByRole('button', { name: '1 other workspace needs you' }));
     expect(screen.getByRole('button', { name: 'Hide workspaces' })).toHaveAttribute('aria-expanded', 'true');
     await waitFor(() => expect(screen.getByText('Beta').closest('[data-workspace-id]')).toHaveFocus());
+  });
+});
+
+describe('Workspace header message total', () => {
+  it('refreshes after a missed event and ignores an older page that resolves late', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    countSessionMessages.mockResolvedValueOnce(250).mockResolvedValueOnce(251);
+    loadSessionMessagesPage.mockResolvedValue(messagePage([userMessage('sess-a', 'm20', 'recent')]));
+    renderWorkspace();
+    await waitFor(() => expect(screen.getByText('250 msgs')).toBeInTheDocument());
+
+    let releasePage!: (page: AssistantMessagePage) => void;
+    const latePage = new Promise<AssistantMessagePage>((resolve) => { releasePage = resolve; });
+    loadSessionMessagesPage.mockReturnValue(latePage);
+    getWorkspaceDetails.mockImplementation(async (_id, options) =>
+      detailsFor(options, { session: sessionFor('a', 20n) })
+    );
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    await waitFor(() => expect(screen.getByText('251 msgs')).toBeInTheDocument());
+
+    await act(async () => {
+      releasePage({ ...messagePage([userMessage('sess-a', 'm20', 'recent')]), totalCount: 999 });
+      await latePage;
+    });
+    expect(screen.getByText('251 msgs')).toBeInTheDocument();
+    expect(countSessionMessages).toHaveBeenCalledWith('a', 'sess-a');
   });
 });
 
@@ -1827,6 +1859,7 @@ describe('Workspace nested task logs', () => {
     role: 'user',
     content: [{ type: 'text', text: 'parse() fixed' }],
     createdAt: 1n,
+    orderKey: 0n,
     providerMetadata: null,
     origin: {
       kind: 'task',
@@ -1857,6 +1890,7 @@ describe('Workspace nested task logs', () => {
         role: 'assistant',
         content: [{ type: 'text', text: 'child log' }],
         createdAt: 1n,
+        orderKey: 0n,
         providerMetadata: null,
         origin: { kind: 'user' },
       },

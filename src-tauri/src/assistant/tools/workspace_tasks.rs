@@ -741,7 +741,7 @@ pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<Sto
 async fn announce_stop(deps: &AssistantDeps, outcome: &StopOutcome) {
     match outcome {
         StopOutcome::Requested(task) => emit_task_updated(deps, task.clone()).await,
-        StopOutcome::Stopped(finished) => announce_finished(deps, finished.clone()).await,
+        StopOutcome::Stopped(finished) => announce_finished(deps, finished.as_ref().clone()).await,
         StopOutcome::AlreadyStopping(_) | StopOutcome::AlreadyTerminal(_) => {}
     }
 }
@@ -752,7 +752,7 @@ pub(crate) enum StopOutcome {
     /// sees the request before it does (`dispatcher::spawn_run`).
     Requested(WorkspaceTaskRow),
     /// No run was active: the cycle ended `stopped` here.
-    Stopped(FinishedCycle),
+    Stopped(Box<FinishedCycle>),
     AlreadyStopping(WorkspaceTaskRow),
     AlreadyTerminal(WorkspaceTaskRow),
 }
@@ -796,7 +796,7 @@ pub(crate) async fn request_stop(
     }
     Ok(
         match finish_task_cycle(pool, &task.id, task.run_id.as_deref(), roster).await? {
-            Some(finished) => StopOutcome::Stopped(finished),
+            Some(finished) => StopOutcome::Stopped(Box::new(finished)),
             // The run's own teardown finalized the cycle first.
             None => StopOutcome::Requested(
                 workspace_tasks_repo::load_task(pool, &task.id)
@@ -1270,6 +1270,7 @@ mod tests {
             role,
             content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1312,6 +1313,7 @@ mod tests {
                     tool_call_id: "t1".to_string(),
                     tool_name: "bash_exec".to_string(),
                     arguments: serde_json::json!({}),
+                    thought_signature: None,
                 },
                 text("Verdict: production_quality. No findings."),
             ],
@@ -1445,6 +1447,7 @@ mod tests {
             enabled: true,
             created_at: 0,
             updated_at: 0,
+            env: Vec::new(),
         }
     }
 

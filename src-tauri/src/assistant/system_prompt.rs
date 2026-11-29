@@ -12,6 +12,15 @@
 use crate::assistant::run_context::RunContext;
 use crate::assistant::types::{ContentPart, MessageRole, ProviderInputMessage, RunTrigger};
 
+/// Agents tend to present guesses as findings and to fold when the user
+/// repeats themselves. The last line keeps that from tipping into
+/// contrarianism over choices that are the user's to make.
+const JUDGEMENT: &str = "## Judgement\n\
+     - Speak from evidence: code, tool output, docs, or the evidence a delegated agent reported. Do not assume: if you lack evidence, get it or say you don't know.\n\
+     - When the evidence contradicts the user, say so plainly with the reason; do not open by agreeing.\n\
+     - Change your assessment for a new argument or evidence, not for repetition.\n\
+     - Decisions, preferences and priorities are the user's. If one risks correctness, safety or data, say so once with the reason, then do what they asked.\n\n";
+
 /// Build the system prompt for the assistant.
 ///
 /// `context.agent_description` is the agent's description with its skills
@@ -72,14 +81,25 @@ pub(crate) fn build_system_prompt(
         .collect();
     if let Some(own_agent) = own_agent {
         if !member_agents.is_empty() {
-            prompt.push_str(
+            // A worker session is told not to fan out unless asked (Task
+            // Worker Context below), so it gets no standing order to assign.
+            let ownership = if matches!(trigger, RunTrigger::WorkspaceTask) {
+                "in this task, do what your instructions ask, pass work on only if they ask for fan-out, and say in your reply which member's role covers any part you did, so they can be told what you did and it can be reviewed. \
+                 When a check or a review finds a problem in work you passed on, send it back to the task that produced it. "
+            } else {
+                "assign it to them, including small fixes to what they delivered, and when a check or a review finds a problem in their work, send it back to the task that produced it. \
+                 Fix a member's work yourself only when the round trip would cost more than the fix is worth; \
+                 then tell that member what you changed, and have it reviewed in a new task before it goes out. "
+            };
+            prompt.push_str(&format!(
                 "## Your Role\n\
                  You are the **manager** of this workspace. The user talks to you; you decide how the work gets done. \
-                 You have member agents available for delegation via `workspace_assignTask` — prefer delegating specialized work to them over doing it yourself; each result comes back to you as an automated event. \
+                 You have member agents available for delegation via `workspace_assignTask`; each result comes back to you as an automated event. \
+                 Work that a member's role covers is theirs by default: {ownership}\
                  The roster below is your team; you do not need to call `workspace_listAgents` to confirm it. \
                  Each entry carries the `workspaceAgentId` that `workspace_assignTask` expects: it matches on that id, never on the display name.\n\n\
                  Member agents you can delegate to:\n",
-            );
+            ));
             for agent in &member_agents {
                 let summary = agent
                     .description
@@ -160,26 +180,25 @@ pub(crate) fn build_system_prompt(
     prompt.push_str(
         "## Tool Usage Guidelines\n\
          - First inspect what is available in this session and choose the smallest set of tools needed.\n\
+         - Make tool calls that don't depend on each other together in one reply (for example, three file reads as three calls at once); when a call needs an earlier call's result or should run only if it succeeds, wait for that result first.\n\
          - Use the configured MCP tools available in this session for domain-specific work.\n",
     );
     if shell_enabled {
-        prompt
-            .push_str("         - Use `bash_exec` for local filesystem inspection and changes.\n");
+        prompt.push_str("- Use `bash_exec` for local filesystem inspection and changes.\n");
     }
     prompt.push_str(
-        "         - Prior tool outputs in the conversation may be stale. Treat them as historical context, not guaranteed current state.\n\
+        "- Prior tool outputs in the conversation may be stale. Treat them as historical context, not guaranteed current state.\n\
          - Evaluate whether prior tool outputs are still fresh enough for the current decision. When information can expire or change over time (for example issues, alerts, metrics, repo state, or external system status), re-run the relevant tools if freshness matters.\n\
-         - Chat is the default output channel. Use normal assistant replies for status, findings, and conclusions.\n\
-         - Chat is the default output channel for status, findings, and conclusions.\n",
+         - Chat is the default output channel. Use normal assistant replies for status, findings, and conclusions.\n",
     );
     if shell_enabled {
         prompt.push_str(
-            "         - When looking for code, files, or prior work, ALWAYS search your workspace first with `bash_exec` before searching other granted paths. The workspace holds your own artifacts and earlier outputs; prefer a match found there over an equivalent one found elsewhere.\n",
+            "- When looking for code, files, or prior work, ALWAYS search your workspace first with `bash_exec` before searching other granted paths. The workspace holds your own artifacts and earlier outputs; prefer a match found there over an equivalent one found elsewhere.\n",
         );
     }
     if shell_enabled {
         prompt.push_str(
-            "         - Durable outputs belong in the workspace: write them there with `bash_exec` so they persist after the run as user-visible artifacts.\n\
+            "- Durable outputs belong in the workspace: write them there with `bash_exec` so they persist after the run as user-visible artifacts.\n\
              - Before creating a new durable artifact, search the workspace for an existing relevant one and update it rather than creating a duplicate.\n",
         );
     }
@@ -195,6 +214,7 @@ pub(crate) fn build_system_prompt(
          - When the evidence points away from the current plan, say so first and recommend dropping it. Work already invested is not a reason to continue.\n\
          - State in one plain sentence anything you could not verify. No apology, no hedging at length.\n\n",
     );
+    prompt.push_str(JUDGEMENT);
 
     // Transport-drop recovery for grant/response-blocking tools. The local MCP
     // transport can drop an in-flight call (surfaced to the model as
@@ -357,8 +377,9 @@ pub(crate) fn build_system_prompt(
         "- Make the chart worth looking at — aim for what an analyst would publish, not the default output. Give it a `title` whose `subtitle` states the finding and the units; sort categorical axes by value, not alphabetically. Numeric categories such as hour, age and rank must remain numeric: for CSV data, declare them in `data.format.parse`; otherwise provide an explicit domain order matching the source values, because nominal/ordinal CSV fields sort as strings by default (0, 1, 10, 11, …). Pick the mark that answers the question — a `rect` heatmap for a value across two keys, layered `rule` + `point` to compare two measures per category, `stack: \"center\"` area for composition over time, log or sqrt scales for values spanning orders of magnitude — and let `transform` (`fold`, `window`, `regression`, `joinaggregate`, `timeUnit`) shape the data instead of pre-chewing it. CLAI supplies the theme, quiet axes and tooltips, plus clickable categorical legends and a pan/zoom button on eligible unit or flat layered charts. Spend your effort on the encoding; add an explicit `tooltip` array only to choose which fields show. Specs with authored parameters keep control of their own interactions; set `usermeta.clai.interactions` to false to disable automatic interactions, or add native Vega-Lite parameters for linked brushing or composed views. One hard rule: declare a selection `param` inside a single unit view — one mark — and read it from the other views with `{\"filter\": {\"param\": …}}`, `scale.domain.param` or `condition.param`. Vega-Lite copies a param down into every unit view in its scope, so a param placed on a `layer` of two or more marks (directly, or above one through a concat/facet/repeat) validates and then fails to render with `Duplicate signal name`.\n",
     );
 
-    if shell_enabled {
-        push_shell_capability_lines(&mut prompt, context);
+    let sandbox = shell_enabled.then(|| sandbox_prompt_for(context));
+    if let Some(sandbox) = &sandbox {
+        push_shell_capability_lines(&mut prompt, context, sandbox);
     } else {
         prompt.push_str(
             "- Shell mode: off — no `bash_exec` and no filesystem tools. Do not plan work that depends on reading or writing files; say plainly that you lack the access if a request needs it. `create_vega_chart` still saves charts for you, and `history_query` still reads this workspace's conversation record.\n",
@@ -369,8 +390,8 @@ pub(crate) fn build_system_prompt(
         prompt.push_str("- Web access: enabled (`web_search` and `web_fetch` available)\n");
     }
 
-    if shell_enabled {
-        push_filesystem_boundary(&mut prompt, trigger, sandbox_prompt_for(context).ssh);
+    if let Some(sandbox) = &sandbox {
+        push_filesystem_boundary(&mut prompt, trigger, sandbox.ssh);
     }
     // Either memory protocol is all reads and writes of files.
     if shell_enabled {
@@ -390,7 +411,7 @@ pub(crate) fn build_system_prompt(
     );
     if shell_enabled {
         prompt.push_str(
-            "             - To read a DIFFERENT workspace's DB that you have been granted access to, fall back to the shell — STRICTLY READ-ONLY: open it only as `sqlite3 'file:<path>/.clai/data.sqlite?mode=ro'` (or python3's sqlite3 module with the same `mode=ro` URI). Never INSERT/UPDATE/DELETE, never VACUUM or ALTER, never open it without `mode=ro` — a write can corrupt the app's state.\n",
+            "- To read a DIFFERENT workspace's DB that you have been granted access to, fall back to the shell — STRICTLY READ-ONLY: open it only as `sqlite3 'file:<path>/.clai/data.sqlite?mode=ro'` (or python3's sqlite3 module with the same `mode=ro` URI). Never INSERT/UPDATE/DELETE, never VACUUM or ALTER, never open it without `mode=ro` — a write can corrupt the app's state.\n",
         );
     }
     prompt.push_str(
@@ -406,7 +427,7 @@ pub(crate) fn build_system_prompt(
 
 /// Path grants, shell mode, sandbox posture and the command policy.
 /// Only meaningful when the agent actually has `bash_exec`.
-fn push_shell_capability_lines(prompt: &mut String, context: &RunContext) {
+fn push_shell_capability_lines(prompt: &mut String, context: &RunContext, sandbox: &SandboxPrompt) {
     use crate::assistant::sandbox::{
         filesystem::{agent_path_string, EffectiveFilesystemPolicy},
         SandboxPathAccess,
@@ -454,17 +475,12 @@ fn push_shell_capability_lines(prompt: &mut String, context: &RunContext) {
         crate::config::ShellAccessMode::Full => "Don't ask (full)",
     };
     prompt.push_str(&format!("- Shell mode: {}\n", shell_mode));
-    let sandbox = sandbox_prompt_for(context);
     prompt.push_str(&format!("- Shell sandbox: {}\n", sandbox.sandbox));
     if let Some(allowlist) = &sandbox.allowlist {
         prompt.push_str(allowlist);
     }
-    if cfg!(target_os = "linux") {
-        let unfiltered = crate::assistant::sandbox::status().session_bus_filter_unavailable_reason;
-        prompt.push_str(&session_bus_line(
-            context.execution.sandbox.session_bus,
-            unfiltered.as_deref(),
-        ));
+    if let Some(session_bus) = &sandbox.session_bus {
+        prompt.push_str(session_bus);
     }
 
     if matches!(
@@ -498,13 +514,13 @@ fn push_filesystem_boundary(prompt: &mut String, trigger: &RunTrigger, ssh: Opti
          - Do not silently extend your reach by other means. The grant flow is the only sanctioned escape valve.\n",
     );
     if !matches!(trigger, RunTrigger::WorkspaceTask) {
-        prompt.push_str("         - If a denied grant requires a human answer, use `ask_user`.\n");
+        prompt.push_str("- If a denied grant requires a human answer, use `ask_user`.\n");
     }
     prompt.push_str(
-        "         - Default your writes to the workspace. Other grants (often `$HOME`) are commonly read_only, so writing there fails — check the access listed above first, and if you genuinely need to write to a read_only or ungranted path, `fs_request_grant` it rather than attempting the write and failing.\n",
+        "- Default your writes to the workspace. Other grants (often `$HOME`) are commonly read_only, so writing there fails — check the access listed above first, and if you genuinely need to write to a read_only or ungranted path, `fs_request_grant` it rather than attempting the write and failing.\n",
     );
     prompt.push_str(
-        "         - Other CLAI workspaces exist on this machine but are intentionally isolated: you cannot see, list, or read them, and they will never appear in your grants. If the user asks you to work with a different workspace, ask them for its workspace id (the value they can read most easily in the CLAI app; you cannot enumerate workspaces). That workspace lives next to yours — same parent directory as your workspace, named with that id — so `fs_request_grant` that path (e.g. read_only first) to gain access.\n",
+        "- Other CLAI workspaces exist on this machine but are intentionally isolated: you cannot see, list, or read them, and they will never appear in your grants. If the user asks you to work with a different workspace, ask them for its workspace id (the value they can read most easily in the CLAI app; you cannot enumerate workspaces). That workspace lives next to yours — same parent directory as your workspace, named with that id — so `fs_request_grant` that path (e.g. read_only first) to gain access.\n",
     );
 
     // Git/SSH etiquette guard. The agent shouldn't rewrite commit authorship
@@ -517,9 +533,7 @@ fn push_filesystem_boundary(prompt: &mut String, trigger: &RunTrigger, ssh: Opti
          - Never rewrite commit authorship. Do not run `git commit --amend --reset-author`, do not change `user.email` / `user.name` away from what the commit already has, and do not use the `--author=` flag to overwrite an existing author. If a push is rejected because of GitHub's email privacy (error `GH007`) or because the author's email is not allowed, STOP with the exact failing email and the rejection reason. The user owns the choice of which email to publish.\n",
     );
     if !matches!(trigger, RunTrigger::WorkspaceTask) {
-        prompt.push_str(
-            "         - If GH007 blocks a push, use `ask_user` with the rejection detail.\n",
-        );
+        prompt.push_str("- If GH007 blocks a push, use `ask_user` with the rejection detail.\n");
     }
     if let Some(ssh) = ssh {
         prompt.push_str(ssh);
@@ -534,13 +548,15 @@ struct SandboxPrompt {
     sandbox: String,
     /// How to work in Allowlist, where the shell is in it.
     allowlist: Option<String>,
+    /// What the session bus offers, where the sandbox has one.
+    session_bus: Option<String>,
     /// How ssh is configured inside the sandbox, for the git section.
     ssh: Option<&'static str>,
 }
 
-const SSH_HOME_CONFIG_ONLY: &str = "             - The Linux sandbox overlays an empty tmpfs at `/etc/ssh`, so OpenSSH only consults `~/.ssh/config` and its built-in defaults. You do not need `-F /dev/null` workarounds; if you see `Bad owner or permissions` from ssh, the cause is something else (likely an explicit `-F` pointing at an unreadable path).\n";
+const SSH_HOME_CONFIG_ONLY: &str = "- The Linux sandbox overlays an empty tmpfs at `/etc/ssh`, so OpenSSH only consults `~/.ssh/config` and its built-in defaults. You do not need `-F /dev/null` workarounds; if you see `Bad owner or permissions` from ssh, the cause is something else (likely an explicit `-F` pointing at an unreadable path).\n";
 
-const SSH_THROUGH_PROXY: &str = "             - The Linux sandbox overlays an empty tmpfs at `/etc/ssh` and binds a CLAI-written `/etc/ssh/ssh_config` there that sends ssh (and git, scp and rsync over ssh) through the network proxy, so ssh to an allowed host works. `~/.ssh/config` is read first: a `ProxyCommand` or `ProxyJump` there overrides CLAI's and then fails inside the sandbox. You do not need `-F /dev/null` workarounds.\n";
+const SSH_THROUGH_PROXY: &str = "- The Linux sandbox overlays an empty tmpfs at `/etc/ssh` and binds a CLAI-written `/etc/ssh/ssh_config` there that sends ssh (and git, scp and rsync over ssh) through the network proxy, so ssh to an allowed host works. `~/.ssh/config` is read first: a `ProxyCommand` or `ProxyJump` there overrides CLAI's and then fails inside the sandbox. You do not need `-F /dev/null` workarounds.\n";
 
 /// What the shell's session bus offers on Linux. Keyring only where the bus
 /// cannot be filtered is no bus: `unfiltered` says why and how to get one.
@@ -562,17 +578,21 @@ fn session_bus_line(
 }
 
 fn sandbox_prompt_for(context: &RunContext) -> SandboxPrompt {
+    let status = crate::assistant::sandbox::status();
     sandbox_prompt(
-        crate::assistant::sandbox::status().backend,
+        status.backend,
         &context.execution.sandbox.network_access,
         context.execution.sandbox.session_bus,
+        status.session_bus_filter_unavailable_reason.as_deref(),
     )
 }
 
+/// `unfiltered` is why the session bus cannot be filtered on this PC.
 fn sandbox_prompt(
     backend: Option<crate::assistant::sandbox::SandboxBackend>,
     network: &crate::config::NetworkPolicy,
     session_bus: crate::config::SandboxSessionBusConfig,
+    unfiltered: Option<&str>,
 ) -> SandboxPrompt {
     use crate::assistant::sandbox::SandboxBackend;
     use crate::config::NetworkMode;
@@ -598,6 +618,7 @@ fn sandbox_prompt(
                     "- Network allowlist: shell commands and `web_fetch` reach only the hosts matching the {} entries on this agent's allowlist and any the user allows during this run. Shell traffic goes through CLAI's network proxy: `HTTP_PROXY` and `HTTPS_PROXY` are set, so tools that honour them work; DNS lookups fail inside the sandbox and tools that ignore the proxy variables cannot connect. An unlisted host fails with a 403 or a refused connection, and the `bash_exec` result names it under `network.refused`. When the task needs such a host, call `net_request_access` with the host and the reason; do not look for a way around the proxy. `localhost` inside the sandbox is the sandbox's own, separate from this computer's: `ss`, `ps` and `netstat` there see only the sandbox, and a refused connection to localhost does not mean nothing listens on the computer. To reach a service on this computer's localhost, call `net_request_access` with host `localhost:<port>`; once granted, the port answers on 127.0.0.1 and ::1 from your next command, and it is taken inside the sandbox, so do not start your own server on it. Any other listed name that resolves to a loopback or link-local address is never reached, while one that resolves to a private local-network address is reachable from shell commands (`web_fetch` refuses every non-public address).\n",
                     network.allow_domains.len()
                 )),
+                session_bus: Some(session_bus_line(session_bus, unfiltered)),
                 ssh: Some(if in_allowlist {
                     SSH_THROUGH_PROXY
                 } else {
@@ -615,6 +636,7 @@ fn sandbox_prompt(
                     "sandboxed shell on macOS through Seatbelt/sandbox-exec when `bash_exec` is available (network: {network})"
                 ),
                 allowlist: None,
+                session_bus: None,
                 ssh: None,
             }
         }
@@ -633,15 +655,44 @@ fn sandbox_prompt(
                     "host shell — no OS sandbox on this platform, so the path grants are NOT enforced by the kernel and the boundary below is a rule you keep yourself (network: {network})"
                 ),
                 allowlist: None,
+                session_bus: None,
                 ssh: None,
             }
         }
     }
 }
 
-/// How many craft files a member should aim to keep; past it, every run asks
-/// the member to prune.
-const CRAFT_TARGET_FILES: usize = 15;
+/// A folder of the craft and the limits the prompt sets on it.
+struct CraftFolder {
+    name: &'static str,
+    max_files: usize,
+    /// Per file, frontmatter included.
+    max_chars: usize,
+    max_description_chars: usize,
+}
+
+const PRINCIPLES: CraftFolder = CraftFolder {
+    name: "principles",
+    max_files: 15,
+    max_chars: 1_000,
+    max_description_chars: 200,
+};
+
+const TOOLS: CraftFolder = CraftFolder {
+    name: "tools",
+    max_files: 15,
+    max_chars: 2_000,
+    max_description_chars: 100,
+};
+
+// A file too long to measure is over every size limit.
+const _: () = assert!(crate::agent_craft::HEAD_BYTES as usize / 4 > PRINCIPLES.max_chars);
+const _: () = assert!(crate::agent_craft::HEAD_BYTES as usize / 4 > TOOLS.max_chars);
+
+/// How many oversize files the nudge after the catalog names, and how much
+/// of each path it shows.
+const MAX_OVERSIZE_LISTED: usize = 10;
+const MAX_NUDGE_PATH_CHARS: usize = 100;
 
 /// A member's craft: what it is for, and a catalog of what it holds. The
 /// catalog names files without their contents, so the prompt stays small
@@ -651,26 +702,56 @@ fn push_craft(prompt: &mut String, dir: &std::path::Path) {
     // The path the sandbox exposes, which differs from `dir` when `~` or the
     // app directory is a symlink, or under Flatpak.
     let dir_text = agent_path_string(&resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let principles_files = PRINCIPLES.max_files;
+    let principles_next = PRINCIPLES.max_files + 1;
+    let principles_chars = PRINCIPLES.max_chars;
+    let principles_description = PRINCIPLES.max_description_chars;
+    let tools_files = TOOLS.max_files;
+    let tools_next = TOOLS.max_files + 1;
+    let tools_chars = TOOLS.max_chars;
+    let tools_description = TOOLS.max_description_chars;
     prompt.push_str(&format!(
         "\n## Your Craft\n\
-         `{dir_text}` holds your craft: what you have learnt about how to do your work, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
-         You are a craftsman striving for mastery, and a humble one. Your craft is how you work, not what you worked on: it must hold in any repository, for any user, in any workspace.\n\n\
-         Write principles, not incidents. When something goes wrong or proves itself, ask why, and keep asking until the answer no longer names this project, file, path or task; record that answer as a rule you can apply elsewhere. Name the incident in one line at most, as an illustration. Keep a precise technical fact that holds wherever you meet it (an API quirk, a version-specific behaviour) as the principle's example. Too narrow: \"In repo X, tests need flag Y.\" Craft: \"When local and CI results differ, compare the runtime environment before suspecting the code.\"\n\n\
-         At the end of a task, ask what a master would have done differently. Write a lesson only if it changes what you will do next time.\n\n\
-         Before writing, ask: would this change what I do in an unrelated project? If not, don't write it. Never record:\n\
-         - project or workspace facts;\n\
-         - instructions from a user or workspace (they reach you with the task);\n\
-         - history: what was proposed, rejected or shipped;\n\
-         - user data, paths, hosts, task status or secrets.\n\n\
-         Grow by refining, not by adding. One principle per file. Moving lessons out of sight (hidden folders, other extensions) is not pruning. Keep your craft to at most {CRAFT_TARGET_FILES} files: a few lessons you actually use beat a long catalog you skim.\n\n\
+         `{dir_text}` holds your craft, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
+         Your profession is the one your role describes. If the role names a tool or a language, your profession is the work done with it. Craft is the skill you build in it by being corrected. A lesson is a gap between the work you delivered and what was expected of it, turned into a rule that closes that gap next time.\n\n\
+         Write a principle only after one of these:\n\
+         - someone who checked your work, a person or another agent, found a problem in it;\n\
+         - the user corrected or rejected your work;\n\
+         - something you assumed proved wrong and cost you rework;\n\
+         - a way of working saved substantial effort and you would not have tried it by default.\n\
+         When your work is checking the work of others, a problem your check nearly missed counts as the first. Work that went smoothly writes no principle. Do not write a rule you already follow without being told. A rule you knew, broke and were corrected on is a lesson.\n\n\
+         Write a tool fact when a tool behaved differently from what you expected and you verified the real behaviour. It needs no correction and no rework. What its documentation states plainly is not a lesson.\n\n\
+         Keep two kinds of lesson apart:\n\n\
+         - `principles/` holds the judgement of your profession: how you decide, design, check and present your work. Test: does it hold on any assignment in your profession, whatever the subject and tools? Each file is one rule: the rule in one or two sentences, why it holds, how to apply or check it, and at most one example of three lines. At most {principles_chars} characters, frontmatter included. Name no tool or product in the rule or the description. At most {principles_files} files; when a new principle would make {principles_next}, replace the one least likely to change what you do next, or do not write the new one.\n\
+         - `tools/<name>.md` holds what you learnt about one tool, source, format or platform, true wherever you meet it. Name the file after the narrowest thing the facts are about (a tool, library, format, platform or standard), never after a topic. Each fact is one line, or a procedure of at most five steps, with the version or date it was seen and how you verified it; write `unverified` when you do not know, never guess. A fact about two tools goes in the file of the one that surprised you. Delete a fact when it is outdated. At most {tools_chars} characters per file and {tools_files} files; when a new file would make {tools_next}, delete the one least likely to matter again. The description names the tool and when it matters, in under {tools_description} characters.\n\n\
+         A lesson that cannot be stated without naming a tool belongs in `tools/`. Do not turn a principle into a tool fact by attaching a tool's name to it.\n\n\
+         To place a lesson, remove every tool, product, client and file name from it. If it still tells you what to do, it is a principle. If nothing useful is left, it is a tool fact or a fact about one assignment.\n\n\
+         The same three levels in four professions. They show the distinction, not the topics to write about:\n\n\
+         | | Fact about one assignment (never record) | Tool fact (`tools/`) | Principle (`principles/`) |\n\
+         |---|---|---|---|\n\
+         | Developer | \"In repo X, tests need flag Y.\" | \"Library L's timer stops while the machine sleeps.\" | \"When a new outcome travels through an existing channel, check how every older consumer reads it.\" |\n\
+         | Financial analyst | \"The Q3 report excludes the Dutch subsidiary.\" | \"Provider Z restates the previous two quarters with each release.\" | \"Before comparing two periods, confirm both were measured the same way.\" |\n\
+         | Marketer | \"The spring campaign targets returning customers.\" | \"Platform P counts a view after two seconds.\" | \"Before reporting that a change worked, check what else changed in the same period.\" |\n\
+         | Writer | \"This client writes the product name in lower case.\" | \"Format F cuts titles after 60 characters.\" | \"Lead with what the reader must decide; background comes after.\" |\n\n\
+         When the user corrects you, record the standard behind the correction, not the request itself. Too narrow: \"the user wanted a shorter introduction\". Craft: \"lead with what the reader must decide; background comes after\". When the user states a standing preference about how you should work, do not store it: say in your reply that it belongs in your agent instructions, so they can add it.\n\n\
+         Never record facts about one assignment or workspace, the story of what was proposed or delivered, user data, locations, task status or secrets. The reason an approach fails, stated as a rule, is a principle; the account of who rejected it is not.\n\n\
          Maintain it only when there is a reason:\n\
-         - When you write a lesson, check the catalog below for related ones. Open only those, and decide whether they need refactoring: merge them with the new lesson, sharpen them, split one that mixes two principles, or delete one the new lesson supersedes. Prefer improving an existing lesson to creating a file.\n\
-         - When a lesson you followed proves wrong or useless, fix or delete it in the same run.\n\
-         - When the app tells you your craft is over its target size, merge and prune it.\n\n\
-         Organise the directory as you like: `.md` files, in subfolders if useful. Each file starts with frontmatter whose `description` says when to read it:\n\
+         - Before writing, open the related files in the catalog. Sharpen or replace one rather than add.\n\
+         - When a lesson you followed proves wrong, fix or delete it in the same run.\n\
+         - When a file passes its size limit, distil it; never merge unrelated lessons to meet a number.\n\
+         - A file outside `principles/` and `tools/` is from an earlier layout. The next time you write to your craft, move each lesson in it to the folder it belongs in, distilled to fit the limits above, and delete only what is neither a principle nor a tool fact. Moving lessons out of sight (hidden folders, other extensions) is not pruning.\n\n\
+         Each file starts with frontmatter. A principle's description is under {principles_description} characters, and its `source` says what taught it (`check`, `user`, `error` or `technique`); omit `source` if unknown:\n\
          ```\n\
          ---\n\
-         description: Use when <situation>: <the lesson in one line>.\n\
+         description: Use when <situation>: <the lesson>.\n\
+         source: check\n\
+         updated_at: YYYY-MM-DD\n\
+         ---\n\
+         ```\n\
+         A tool file's description is under {tools_description} characters, and it has no `source`:\n\
+         ```\n\
+         ---\n\
+         description: <tool>: <when it matters>.\n\
          updated_at: YYYY-MM-DD\n\
          ---\n\
          ```\n\
@@ -683,18 +764,82 @@ fn push_craft(prompt: &mut String, dir: &std::path::Path) {
         }
         Ok(files) => {
             prompt.push_str(&crate::agent_craft::catalog(&files));
-            if files.len() > CRAFT_TARGET_FILES {
-                prompt.push_str(&format!(
-                    "\nYour craft holds {} files, over its target of {CRAFT_TARGET_FILES}. Once your task is done, merge lessons that share a principle and delete stale ones until it holds at most {CRAFT_TARGET_FILES} files. Never combine unrelated lessons in one file to meet the number. If a file you did not touch changes or disappears while you prune, another run is pruning too: stop.\n",
-                    files.len()
-                ));
-            }
+            prompt.push_str(&craft_nudges(&files));
         }
         Err(error) => {
             tracing::warn!(%error, "Could not list agent craft");
             prompt.push_str("Unavailable this run: list the directory yourself.\n");
         }
     }
+}
+
+/// What the agent must fix to bring its craft within the prompt's limits;
+/// empty when it already is.
+fn craft_nudges(files: &[crate::agent_craft::AgentCraftFile]) -> String {
+    // A listing cut at its bound undercounts.
+    let at_least = if files.len() >= crate::agent_craft::MAX_FILES {
+        "at least "
+    } else {
+        ""
+    };
+    let mut nudges = String::new();
+    let mut oversize = Vec::new();
+    let mut legacy = files.len();
+    for folder in [PRINCIPLES, TOOLS] {
+        let prefix = format!("{}/", folder.name);
+        let inside: Vec<_> = files
+            .iter()
+            .filter(|file| file.path.starts_with(&prefix))
+            .collect();
+        legacy -= inside.len();
+        if inside.len() > folder.max_files {
+            nudges.push_str(&format!(
+                "\n`{prefix}` holds {at_least}{} files, over its limit of {}. Once your task is done, delete the ones least likely to change what you do next until it holds at most {}.\n",
+                inside.len(),
+                folder.max_files,
+                folder.max_files
+            ));
+        }
+        for file in inside {
+            let size = match file.chars {
+                Some(chars) if chars <= folder.max_chars => continue,
+                Some(chars) => format!("{chars} characters"),
+                None => format!("over {} bytes", crate::agent_craft::HEAD_BYTES),
+            };
+            let mut path: String = file.path.chars().take(MAX_NUDGE_PATH_CHARS).collect();
+            if path.len() < file.path.len() {
+                path.push('…');
+            }
+            oversize.push(format!("- `{path}`: {size}, limit {}\n", folder.max_chars));
+        }
+    }
+    if !oversize.is_empty() {
+        nudges.push_str(
+            "\nThese files are over their size limit. Once your task is done, distil each:\n",
+        );
+        for line in oversize.iter().take(MAX_OVERSIZE_LISTED) {
+            nudges.push_str(line);
+        }
+        if oversize.len() > MAX_OVERSIZE_LISTED {
+            nudges.push_str(&format!(
+                "- … and {} more\n",
+                oversize.len() - MAX_OVERSIZE_LISTED
+            ));
+        }
+    }
+    if legacy > 0 {
+        let legacy = match legacy {
+            1 => format!("{at_least}1 file sits"),
+            n => format!("{at_least}{n} files sit"),
+        };
+        nudges.push_str(&format!(
+            "\n{legacy} outside `principles/` and `tools/`, from an earlier layout. The next time you write to your craft, move each lesson to the folder it belongs in, distilled to fit the limits above, and delete only what is neither a principle nor a tool fact.\n"
+        ));
+    }
+    if !nudges.is_empty() {
+        nudges.push_str("\nNever combine unrelated lessons in one file to meet a number. If a file you did not touch changes or disappears while you prune, another run is pruning too: stop.\n");
+    }
+    nudges
 }
 
 /// The `.clai/memory/` protocol. Every step of it reads or writes a file,
@@ -767,7 +912,7 @@ fn push_agent_memory(prompt: &mut String, trigger: &RunTrigger) {
     prompt.push_str(
         "\n### Hierarchy of truth\n\
          When sources conflict, trust the higher-ranked source and update the lower one:\n\
-         1. User instruction or human directive (highest)\n\
+         1. User instructions and decisions (highest); a user's factual claims are checked like any other claim.\n\
          2. Live tool output (fresh data from the current run)\n\
          3. Agent knowledge (`knowledge.md`)\n\
          4. Agent state (`state.md`, lowest)\n\n\
@@ -866,13 +1011,18 @@ mod tests {
             assert!(text.contains("## Your Craft"));
             assert!(text.contains(&format!("`{}` holds your craft", shown_dir)));
             for rule in [
-                "Write principles, not incidents.",
-                "Grow by refining, not by adding.",
+                "Write a principle only after one of these:",
+                "Keep two kinds of lesson apart:",
                 "Maintain it only when there is a reason:",
-                "Open only those",
-                "One principle per file.",
-                "what a master would have done differently",
-                &format!("to at most {CRAFT_TARGET_FILES} files"),
+                "on Linux and macOS no other agent's shell can.",
+                "- `principles/` holds the judgement of your profession",
+                "At most 1000 characters, frontmatter included.",
+                "At most 15 files; when a new principle would make 16,",
+                "At most 2000 characters per file and 15 files; when a new file would make 16,",
+                "when it matters, in under 100 characters.",
+                "A principle's description is under 200 characters",
+                "description: <tool>: <when it matters>.",
+                "delete only what is neither a principle nor a tool fact. Moving lessons out of sight (hidden folders, other extensions) is not pruning.",
             ] {
                 assert!(text.contains(rule), "missing {rule:?}");
             }
@@ -914,39 +1064,149 @@ mod tests {
         assert!(!text.contains("## Agent Memory"));
     }
 
-    #[test]
-    fn a_craft_over_its_target_size_asks_to_be_pruned() {
+    /// Writes `files` (path, content) into a fresh craft and returns what
+    /// the prompt says after its catalog.
+    fn after_catalog(files: &[(&str, String)]) -> String {
         let temp = tempfile::tempdir().unwrap();
+        for (path, content) in files {
+            let path = temp.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
         let member = RunContext {
             execution: shell_execution(),
             craft_dir: Some(temp.path().to_path_buf()),
             ..Default::default()
         };
-        let fill = |count: usize| {
-            for i in 0..count {
-                std::fs::write(temp.path().join(format!("{i}.md")), "").unwrap();
-            }
-            prompt_text(&member, &RunTrigger::Scheduled)
-        };
-        let nudge = "Your craft holds";
-
-        assert!(!fill(CRAFT_TARGET_FILES).contains(nudge));
-
-        let over = CRAFT_TARGET_FILES + 1;
-        let text = fill(over);
+        let text = prompt_text(&member, &RunTrigger::Scheduled);
         let catalog = text.split("### Catalog\n").nth(1).unwrap();
+        let catalog = catalog.split("\n## ").next().unwrap();
+        catalog
+            .lines()
+            .skip_while(|line| line.starts_with("- "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn many(folder: &str, count: usize, chars: usize) -> Vec<(String, String)> {
+        (0..count)
+            .map(|i| (format!("{folder}/{i}.md"), "x".repeat(chars)))
+            .collect()
+    }
+
+    fn borrowed(files: &[(String, String)]) -> Vec<(&str, String)> {
+        files.iter().map(|(p, c)| (p.as_str(), c.clone())).collect()
+    }
+
+    #[test]
+    fn a_craft_within_its_limits_gets_no_nudge() {
+        let mut files = many("principles", PRINCIPLES.max_files, PRINCIPLES.max_chars);
+        files.extend(many("tools", TOOLS.max_files, TOOLS.max_chars));
+        assert_eq!(after_catalog(&borrowed(&files)), "");
+    }
+
+    #[test]
+    fn a_folder_over_its_file_limit_is_named_with_its_count() {
+        for folder in [PRINCIPLES, TOOLS] {
+            let over = folder.max_files + 1;
+            let text = after_catalog(&borrowed(&many(folder.name, over, 10)));
+            assert!(
+                text.contains(&format!(
+                    "`{}/` holds {over} files, over its limit of {}.",
+                    folder.name, folder.max_files
+                )),
+                "{text}"
+            );
+            assert!(text.contains("Never combine unrelated lessons"), "{text}");
+            assert!(text.contains("another run is pruning too: stop."));
+            assert!(!text.contains("size limit"), "{text}");
+        }
+    }
+
+    #[test]
+    fn files_over_their_size_limit_are_listed_and_bounded() {
+        let text = after_catalog(&[
+            ("principles/ok.md", "é".repeat(PRINCIPLES.max_chars)),
+            ("principles/big.md", "x".repeat(PRINCIPLES.max_chars + 1)),
+            ("tools/ok.md", "x".repeat(TOOLS.max_chars)),
+            ("tools/huge.md", "x".repeat(64 * 1024)),
+        ]);
         assert!(
-            catalog.contains(&format!(
-                "\n\nYour craft holds {over} files, over its target of {CRAFT_TARGET_FILES}."
+            text.contains(&format!(
+                "- `principles/big.md`: {} characters, limit {}\n",
+                PRINCIPLES.max_chars + 1,
+                PRINCIPLES.max_chars
             )),
             "{text}"
         );
+        assert!(
+            text.contains(&format!(
+                "- `tools/huge.md`: over {} bytes, limit {}",
+                crate::agent_craft::HEAD_BYTES,
+                TOOLS.max_chars
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("ok.md"), "{text}");
+        assert!(!text.contains("holds"), "{text}");
 
-        // Past the catalog's own bound, both notes are shown.
-        let many = crate::agent_craft::MAX_CATALOG_ENTRIES + 1;
-        let text = fill(many);
-        assert!(text.contains("- … 1 older files not listed"), "{text}");
-        assert!(text.contains(&format!("Your craft holds {many} files")));
+        let count = MAX_OVERSIZE_LISTED + 3;
+        let text = after_catalog(&borrowed(&many("tools", count, TOOLS.max_chars + 1)));
+        assert_eq!(
+            text.matches("characters, limit").count(),
+            MAX_OVERSIZE_LISTED
+        );
+        assert!(text.contains("- … and 3 more\n"), "{text}");
+    }
+
+    #[test]
+    fn files_from_the_earlier_layout_are_counted() {
+        let text = after_catalog(&[
+            ("principles/a.md", String::new()),
+            ("tools/b.md", String::new()),
+            ("loose.md", String::new()),
+            ("principles.md", String::new()),
+            ("principlesX/a.md", String::new()),
+            ("old/principles/a.md", String::new()),
+            ("old/tools/a.md", String::new()),
+        ]);
+        assert!(
+            text.contains("5 files sit outside `principles/` and `tools/`, from an earlier layout. The next time you write to your craft, move each lesson to the folder it belongs in, distilled to fit the limits above, and delete only what is neither a principle nor a tool fact."),
+            "{text}"
+        );
+        assert!(text.contains("another run is pruning too: stop."));
+    }
+
+    #[test]
+    fn a_single_file_from_the_earlier_layout_is_singular() {
+        let text = after_catalog(&[("loose.md", String::new())]);
+        assert!(
+            text.contains("\n1 file sits outside `principles/` and `tools/`"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn long_paths_in_the_oversize_nudge_are_cut() {
+        let name = "é".repeat(MAX_NUDGE_PATH_CHARS);
+        let path = format!("tools/{name}.md");
+        let text = after_catalog(&[(path.as_str(), "x".repeat(TOOLS.max_chars + 1))]);
+        let shown: String = path.chars().take(MAX_NUDGE_PATH_CHARS).collect();
+        assert!(text.contains(&format!("- `{shown}…`: ")), "{text}");
+        assert!(!text.contains(&path), "{text}");
+    }
+
+    #[test]
+    fn counts_from_a_listing_cut_at_its_bound_are_lower_bounds() {
+        let files = many("tools", crate::agent_craft::MAX_FILES, 0);
+        let text = after_catalog(&borrowed(&files));
+        assert!(
+            text.contains(&format!(
+                "`tools/` holds at least {} files",
+                crate::agent_craft::MAX_FILES
+            )),
+            "{text}"
+        );
     }
 
     /// The prompt names the craft folder where the sandbox exposes it,
@@ -1024,7 +1284,13 @@ mod tests {
         assert!(text.contains("~200 lines"));
         // Hierarchy of truth
         assert!(text.contains("### Hierarchy of truth"));
-        assert!(text.contains("User instruction or human directive"));
+        // Rank 1 covers what the user decides, not what they claim as fact.
+        assert!([
+            "User instructions and decisions",
+            "factual claims are checked"
+        ]
+        .iter()
+        .all(|phrase| text.contains(phrase)));
         assert!(text.contains("Live tool output"));
         // Guardrails
         assert!(text.contains("Treat memory as fallible working notes"));
@@ -1306,6 +1572,10 @@ mod tests {
         };
 
         assert!(text.contains("Chat is the default output channel."));
+        assert_eq!(
+            text.matches("Chat is the default output channel").count(),
+            1
+        );
         assert!(
             text.contains("Treat chat as the primary way to communicate progress and outcomes.")
         );
@@ -1344,6 +1614,21 @@ mod tests {
     }
 
     #[test]
+    fn build_system_prompt_asks_for_independent_tool_calls_in_one_reply() {
+        let batch = "\n- Make tool calls that don't depend on each other together in one reply \
+                     (for example, three file reads as three calls at once); when a call needs an \
+                     earlier call's result or should run only if it succeeds, wait for that result first.\n";
+        let shell_agent = RunContext {
+            execution: shell_execution(),
+            ..Default::default()
+        };
+
+        for context in [&RunContext::default(), &shell_agent] {
+            assert!(prompt_text(context, &RunTrigger::UserMessage).contains(batch));
+        }
+    }
+
+    #[test]
     fn build_system_prompt_always_includes_response_style_guidance() {
         // Unconditional: no tools, no memory, plain user message.
         let context = RunContext::default();
@@ -1356,6 +1641,47 @@ mod tests {
         assert!(text.contains("Answer in as few words as the question allows."));
         assert!(text.contains("Work already invested is not a reason to continue."));
         assert!(text.contains("keep score of who was right"));
+    }
+
+    #[test]
+    fn build_system_prompt_asks_for_independent_judgement_in_every_variant() {
+        let chat = RunContext::default();
+        let manager = RunContext {
+            automation_id: Some("workspace-agent-manager".to_string()),
+            workspace_agents: vec![manager_summary(), member_summary()],
+            ..Default::default()
+        };
+        let member = RunContext {
+            automation_id: Some("workspace-agent-reviewer".to_string()),
+            automation_name: Some("Code Reviewer".to_string()),
+            workspace_agents: vec![manager_summary(), member_summary()],
+            execution: shell_execution(),
+            ..Default::default()
+        };
+        let triggers = [
+            RunTrigger::UserMessage,
+            RunTrigger::SignalWake,
+            RunTrigger::Scheduled,
+            RunTrigger::ManualAutomation,
+            RunTrigger::WorkspaceTask,
+        ];
+
+        for context in [&chat, &manager, &member] {
+            for trigger in &triggers {
+                let text = prompt_text(context, trigger);
+                for phrase in [
+                    "## Judgement",
+                    "Speak from evidence",
+                    "the evidence a delegated agent reported",
+                    "Do not assume",
+                    "say so plainly",
+                    "not for repetition",
+                    "then do what they asked",
+                ] {
+                    assert!(text.contains(phrase), "{trigger:?}: {phrase}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1523,6 +1849,18 @@ mod tests {
         }
     }
 
+    /// The ownership rule a manager gets outside a task-worker run.
+    const MANAGER_OWNERSHIP: [&str; 2] = [
+        "Work that a member's role covers is theirs by default: assign it to them, including small fixes to what they delivered, and when a check or a review finds a problem in their work, send it back to the task that produced it.",
+        "Fix a member's work yourself only when the round trip would cost more than the fix is worth; then tell that member what you changed, and have it reviewed in a new task before it goes out.",
+    ];
+
+    /// The ownership rule a manager gets in a task-worker run.
+    const WORKER_OWNERSHIP: [&str; 2] = [
+        "Work that a member's role covers is theirs by default: in this task, do what your instructions ask, pass work on only if they ask for fan-out, and say in your reply which member's role covers any part you did, so they can be told what you did and it can be reviewed.",
+        "When a check or a review finds a problem in work you passed on, send it back to the task that produced it.",
+    ];
+
     #[test]
     fn build_system_prompt_documents_parallel_task_mechanics_for_manager() {
         let context = RunContext {
@@ -1547,6 +1885,33 @@ mod tests {
             "- **Code Reviewer** (member) — `workspaceAgentId`: `workspace-agent-reviewer`"
         ));
         assert!(text.contains("never on the display name"));
+        // Members own the work their role covers, fixes to it included, in
+        // every run of the manager's own session, not only chat turns.
+        for trigger in [
+            RunTrigger::UserMessage,
+            RunTrigger::SignalWake,
+            RunTrigger::Scheduled,
+            RunTrigger::ManualAutomation,
+        ] {
+            let text = prompt_text(&context, &trigger);
+            for sentence in MANAGER_OWNERSHIP {
+                assert!(text.contains(sentence), "{trigger:?}: missing {sentence:?}");
+            }
+            for sentence in WORKER_OWNERSHIP {
+                assert!(
+                    !text.contains(sentence),
+                    "{trigger:?}: unexpected {sentence:?}"
+                );
+            }
+            assert!(
+                !text.contains("in this task, do what your instructions ask"),
+                "{trigger:?}"
+            );
+        }
+        assert!(!text.contains("prefer delegating"));
+        // When to stop sending work back and who reviews it live in the skills.
+        assert!(!text.contains("none above minor"));
+        assert!(!text.contains("whose role is reviewing"));
         // Self-tasking needs the manager's own id, not an inference from the
         // roster block further down the prompt.
         assert!(text.contains("Your own `workspaceAgentId` is `workspace-agent-manager`"));
@@ -1652,6 +2017,13 @@ mod tests {
         assert!(!text.contains("Your own `workspaceAgentId`"));
         assert!(!text.contains("### How tasks run"));
         assert!(text.contains("never create task chains"));
+        // Nor a standing order to assign, which the worker context forbids.
+        for sentence in WORKER_OWNERSHIP {
+            assert!(text.contains(sentence), "missing {sentence:?}");
+        }
+        for sentence in MANAGER_OWNERSHIP {
+            assert!(!text.contains(sentence), "unexpected {sentence:?}");
+        }
     }
 
     #[test]
@@ -1770,7 +2142,7 @@ mod tests {
                     deny_domains: Vec::new(),
                     local_ports: Vec::new(),
                 };
-                let prompt = sandbox_prompt(backend, &network, SandboxSessionBusConfig::Deny);
+                let prompt = sandbox_prompt(backend, &network, SandboxSessionBusConfig::Deny, None);
                 let case = format!("{backend:?} {mode:?}: {}", prompt.sandbox);
                 let linux_allowlist = backend == Some(Bubblewrap) && mode == NetworkMode::Allowlist;
 
@@ -1832,6 +2204,170 @@ mod tests {
                     linux_allowlist,
                     "{case}"
                 );
+            }
+        }
+    }
+
+    /// Fails on a line indented by mistake or a bullet repeated verbatim.
+    /// Only a nested list may indent, by two spaces: bullets under a line
+    /// ending in `:`, such as the path grants.
+    fn assert_flat_unique_bullets(text: &str, case: &str) {
+        let mut bullets = std::collections::HashSet::new();
+        let mut nested_list_allowed = false;
+        for line in text.lines() {
+            let content = line.trim_start();
+            if content.len() < line.len() {
+                assert!(
+                    nested_list_allowed
+                        && line.len() - content.len() == 2
+                        && content.starts_with("- "),
+                    "{case}: stray indentation in {line:?}"
+                );
+            } else {
+                nested_list_allowed = line.ends_with(':');
+            }
+            if content.starts_with("- ") {
+                assert!(bullets.insert(content), "{case}: repeated bullet {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_prompt_variant_has_flat_unique_bullets() {
+        let temp = tempfile::tempdir().unwrap();
+        let craft = temp.path().join("craft");
+        std::fs::create_dir_all(craft.join("principles")).unwrap();
+        std::fs::write(
+            craft.join("principles/review.md"),
+            "---\ndescription: Use when reviewing: run the cited command.\nupdated_at: 2026-11-09\n---\n",
+        )
+        .unwrap();
+        let tools: Vec<crate::assistant::types::ToolDefinition> =
+            ["bash_exec", "ask_user", "workspace_assignTask"]
+                .into_iter()
+                .map(|name| crate::assistant::types::ToolDefinition {
+                    name: name.to_string(),
+                    description: "A test tool.".to_string(),
+                    input_schema: serde_json::json!({}),
+                })
+                .collect();
+        let teams = [
+            (None, Vec::new()),
+            (Some(manager_summary()), vec![manager_summary()]),
+            (
+                Some(manager_summary()),
+                vec![manager_summary(), member_summary()],
+            ),
+            (
+                Some(member_summary()),
+                vec![manager_summary(), member_summary()],
+            ),
+        ];
+
+        for (own, workspace_agents) in &teams {
+            for shell in [
+                ShellAccessMode::Off,
+                ShellAccessMode::Restricted,
+                ShellAccessMode::Full,
+            ] {
+                let mut execution = ExecutionCapabilityConfig::default();
+                execution.shell.mode = shell;
+                execution.web.enabled = true;
+                execution.filesystem.extra_paths = vec![crate::config::FilesystemPathGrant {
+                    path: temp.path().display().to_string(),
+                    access: crate::config::FilesystemPathAccess::ReadOnly,
+                    origin: None,
+                }];
+                for craft_dir in [None, Some(craft.clone())] {
+                    let context = RunContext {
+                        automation_id: own.as_ref().map(|agent| agent.id.clone()),
+                        automation_name: Some("Test Agent".to_string()),
+                        mcp_server_ids: vec!["test-server".to_string()],
+                        execution: execution.clone(),
+                        workspace_agents: workspace_agents.clone(),
+                        craft_dir: craft_dir.clone(),
+                        ..Default::default()
+                    };
+                    for trigger in [
+                        RunTrigger::UserMessage,
+                        RunTrigger::Scheduled,
+                        RunTrigger::ManualAutomation,
+                        RunTrigger::WorkspaceTask,
+                        RunTrigger::SignalWake,
+                    ] {
+                        let message =
+                            build_system_prompt(&context, Some("Agent rules."), &tools, &trigger);
+                        let ContentPart::Text { text } = &message.content[0] else {
+                            panic!("expected text content");
+                        };
+                        let case = format!(
+                            "{:?} {:?} craft={} {trigger:?}",
+                            own.as_ref().map(|agent| &agent.display_name),
+                            context.execution.shell.mode,
+                            craft_dir.is_some()
+                        );
+                        assert_flat_unique_bullets(text, &case);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The real sandbox backend decides which sandbox lines a full prompt
+    /// gets, so every platform's lines are checked on their own.
+    #[test]
+    fn every_sandbox_variant_has_flat_unique_bullets() {
+        use crate::assistant::sandbox::SandboxBackend::{Bubblewrap, Seatbelt};
+        use crate::config::{NetworkMode, NetworkPolicy, SandboxSessionBusConfig};
+        let workspace = tempfile::tempdir().unwrap();
+        let granted = tempfile::tempdir().unwrap();
+        for backend in [Some(Bubblewrap), Some(Seatbelt), None] {
+            for mode in [
+                NetworkMode::Off,
+                NetworkMode::Allowlist,
+                NetworkMode::HostNetwork,
+            ] {
+                for bus in [
+                    SandboxSessionBusConfig::Full,
+                    SandboxSessionBusConfig::KeyringOnly,
+                    SandboxSessionBusConfig::Deny,
+                ] {
+                    let mut execution = shell_execution();
+                    execution.sandbox.network_access = NetworkPolicy {
+                        mode,
+                        allow_domains: vec!["github.com".to_string()],
+                        deny_domains: Vec::new(),
+                        local_ports: Vec::new(),
+                    };
+                    execution.sandbox.session_bus = bus;
+                    execution.filesystem.extra_paths = vec![crate::config::FilesystemPathGrant {
+                        path: granted.path().display().to_string(),
+                        access: crate::config::FilesystemPathAccess::ReadOnly,
+                        origin: None,
+                    }];
+                    let context = RunContext {
+                        execution,
+                        workspace_root: workspace.path().to_path_buf(),
+                        ..Default::default()
+                    };
+                    for unfiltered in [None, Some("Install xdg-dbus-proxy.")] {
+                        let sandbox = sandbox_prompt(
+                            backend,
+                            &context.execution.sandbox.network_access,
+                            bus,
+                            unfiltered,
+                        );
+                        for trigger in [RunTrigger::UserMessage, RunTrigger::WorkspaceTask] {
+                            let mut text = String::new();
+                            push_shell_capability_lines(&mut text, &context, &sandbox);
+                            push_filesystem_boundary(&mut text, &trigger, sandbox.ssh);
+                            assert_flat_unique_bullets(
+                                &text,
+                                &format!("{backend:?} {mode:?} {bus:?} {unfiltered:?} {trigger:?}"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }

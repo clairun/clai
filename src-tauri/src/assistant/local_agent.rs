@@ -23,7 +23,7 @@ use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::local_mcp::{self, ToolBinding};
 use crate::assistant::providers::cli::{
-    CLAUDE_CODE_PROVIDER_ID, CODEX_PROVIDER_ID, OPENCODE_PROVIDER_ID,
+    cli_command, is_cli_provider, CLAUDE_CODE_PROVIDER_ID, CODEX_PROVIDER_ID, OPENCODE_PROVIDER_ID,
 };
 use crate::assistant::providers::retry::RetryHooks;
 use crate::assistant::repository::{self, CreateMessageParams};
@@ -40,7 +40,7 @@ use crate::assistant::turn_common::{
 };
 use crate::assistant::types::{
     AssistantMessage, AssistantSession, CompactionTrigger, ContentPart, MessageRole,
-    ProviderConnection, ProviderInputMessage, RunStatus,
+    ProviderConnection, ProviderInputMessage, RunStatus, SessionContext,
 };
 use crate::assistant::{compaction, compaction_service};
 
@@ -87,6 +87,34 @@ fn claude_code_host_env(idle_ms: &str) -> [(&'static str, &str); 3] {
         ("ENABLE_TOOL_SEARCH", "false"),
     ]
 }
+
+/// Env for the Codex host process (`exec` and `app-server`): the MCP bearer
+/// token CLAI's tool server expects, and the MCP startup timeout.
+fn codex_host_env(mcp_token: &str) -> [(&'static str, &str); 2] {
+    [
+        (MCP_TOKEN_ENV, mcp_token),
+        ("MCP_TIMEOUT", MCP_STARTUP_TIMEOUT_MS),
+    ]
+}
+
+/// Env for the OpenCode host process: CLAI's MCP config (which carries the
+/// token), switches that keep OpenCode from loading the user's or the
+/// workspace's own extensions, and the MCP startup timeout.
+fn opencode_host_env(config_content: &str) -> [(&'static str, &str); 10] {
+    [
+        ("OPENCODE_CONFIG_CONTENT", config_content),
+        ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
+        ("OPENCODE_DISABLE_PRUNE", "true"),
+        ("OPENCODE_DISABLE_CLAUDE_CODE", "true"),
+        ("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "true"),
+        ("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "true"),
+        ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true"),
+        ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true"),
+        crate::assistant::providers::cli::OPENCODE_NO_PROJECT_CONFIG_ENV,
+        ("MCP_TIMEOUT", MCP_STARTUP_TIMEOUT_MS),
+    ]
+}
+
 const CLI_FRESH_CONTEXT_MAX_MESSAGES: usize = 16;
 const CLI_FRESH_CONTEXT_MAX_CHARS: usize = 32_000;
 const CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES: usize = 64_000;
@@ -295,21 +323,12 @@ pub async fn run_session_turn(
             crate::assistant::providers::types::ProviderError::RequestFailed(message),
         ));
     };
-    // A CLI session id is provider-specific (Claude generates its own UUID;
-    // Codex returns a server-side thread id), so an id created by one CLI is
-    // meaningless to another — resuming it fails (e.g. Codex: "no rollout
-    // found for thread id"). If the session was last driven by a *known,
-    // different* provider, drop the stale id so this run starts fresh. We only
-    // act when the owning provider is known: legacy sessions (provider `None`,
-    // created before this was tracked) are left alone and recover via the
-    // session-lost path instead, so we don't needlessly reset live sessions.
-    if session
-        .context
-        .cli_session_provider
-        .as_deref()
-        .is_some_and(|owner| owner != connection.protocol_id)
-        && session.context.cli_session_id.is_some()
-    {
+    // A CLI session id belongs to the connection that recorded it: another
+    // CLI cannot resume it (e.g. Codex: "no rollout found for thread id"),
+    // and neither can the same CLI under another account (a different
+    // `CLAUDE_CONFIG_DIR`). Drop an id another connection recorded so this
+    // run starts fresh.
+    if holds_foreign_cli_session(&session.context, &connection) {
         clear_cli_session_id(deps, &mut session).await?;
     }
 
@@ -321,16 +340,9 @@ pub async fn run_session_turn(
     // persist so a compaction or fresh-session prompt later in this run sees
     // them without re-reading history. Native CLI sessions are resumed with
     // only the new input; the conversation feeds fresh/rotated sessions.
-    let mut conversation = compaction_service::load_with_pending(&deps.pool, &session.id).await?;
     let trigger_message = build_trigger_message(&run_context, &input.trigger);
-    let run_input = run_input_messages(
-        deps,
-        &session,
-        &run_id,
-        trigger_message.is_some(),
-        &conversation,
-    )
-    .await?;
+    let (mut conversation, run_input, summary_order_key) =
+        prepare_cli_input(&deps.pool, &session, &run_id, trigger_message.is_some()).await?;
     let system_prompt = system_prompt_text(deps, &run_context, &input.trigger);
     if compaction::should_auto_compact(&conversation, &system_prompt, &[]) {
         match compaction_service::compact_conversation(
@@ -343,6 +355,7 @@ pub async fn run_session_turn(
             compaction::verbatim_tail_tokens(&system_prompt, &[]),
             &mut conversation,
             &RetryHooks::silent(&input.cancel_token),
+            Some(summary_order_key),
         )
         .await
         {
@@ -402,13 +415,14 @@ pub async fn run_session_turn(
     // the same chat bubble. That keeps recovery bounded without showing the
     // user a stray empty turn or a "send your message again" error.
     let mut assistant_slot: Option<AssistantMessage> = None;
+    let mut reply_order_key = None;
     let mut recoveries_used = RecoveriesUsed::default();
 
     let run_result = loop {
         let attempt = match provider_runtime {
             CliProviderRuntime::ClaudeCode => {
                 let (cli_session_id, is_new_session) =
-                    ensure_cli_session_id(deps, &mut session, &connection.protocol_id).await?;
+                    ensure_cli_session_id(deps, &mut session, &connection).await?;
                 run_claude_turn(
                     deps,
                     &run_context.workspace_root,
@@ -425,6 +439,7 @@ pub async fn run_session_turn(
                     &mut assistant_slot,
                     &mut conversation,
                     &run_input,
+                    &mut reply_order_key,
                 )
                 .await
             }
@@ -444,6 +459,7 @@ pub async fn run_session_turn(
                         &mut assistant_slot,
                         &mut conversation,
                         &run_input,
+                        &mut reply_order_key,
                     )
                     .await
                 } else {
@@ -461,6 +477,7 @@ pub async fn run_session_turn(
                         &mut assistant_slot,
                         &mut conversation,
                         &run_input,
+                        &mut reply_order_key,
                     )
                     .await
                 }
@@ -480,6 +497,7 @@ pub async fn run_session_turn(
                     &mut assistant_slot,
                     &mut conversation,
                     &run_input,
+                    &mut reply_order_key,
                 )
                 .await
             }
@@ -604,13 +622,34 @@ pub async fn run_session_turn(
     }
 }
 
+/// Reserve the summary position with the initial input snapshot. The reply
+/// position is reserved after compaction and the final prompt input snapshot.
+async fn prepare_cli_input(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    is_automation_trigger: bool,
+) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to start CLI request boundary: {e}"))
+    })?;
+    let summary_order_key = repository::reserve_message_order_on(&mut tx, &session.id).await?;
+    let conversation = compaction_service::load_with_pending(pool, &session.id).await?;
+    let run_input =
+        run_input_messages(pool, session, run_id, is_automation_trigger, &conversation).await?;
+    tx.commit().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to commit CLI request boundary: {e}"))
+    })?;
+    Ok((conversation, run_input, summary_order_key))
+}
+
 /// The input this run answers, resolved once at run start: the queued batch
 /// already delivered to this run when there is one, otherwise the latest user
 /// message. Empty for automation triggers, whose prompt is the trigger marker
 /// `prepare_prompt` writes. Kept apart from the conversation so a compaction
 /// between attempts cannot summarize away the prompt or its images.
 async fn run_input_messages(
-    deps: &AssistantDeps,
+    pool: &crate::db::DbPool,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
@@ -619,7 +658,7 @@ async fn run_input_messages(
     if is_automation_trigger {
         return Ok(Vec::new());
     }
-    let queued = signals::list_content_for_run(&deps.pool, &session.id, run_id).await?;
+    let queued = signals::list_content_for_run(pool, &session.id, run_id).await?;
     if !queued.is_empty() {
         return Ok(queued.into_iter().map(|queued| queued.message).collect());
     }
@@ -763,19 +802,51 @@ async fn clear_cli_session_id(
     Ok(())
 }
 
+/// Whether the session's CLI session id was recorded by a connection other
+/// than `connection`. Sessions recorded before connections owned them name
+/// the CLI protocol instead and are compared by protocol, so upgrading
+/// resets none of them; sessions older still name no owner and are kept,
+/// recovering through the session-lost path if the id is stale.
+fn holds_foreign_cli_session(context: &SessionContext, connection: &ProviderConnection) -> bool {
+    context.cli_session_id.is_some()
+        && context
+            .cli_session_provider
+            .as_deref()
+            .is_some_and(|owner| {
+                if is_cli_provider(owner) {
+                    owner != connection.protocol_id
+                } else {
+                    owner != connection.id
+                }
+            })
+}
+
+/// Records `cli_session_id` as `connection`'s. Returns whether the context
+/// changed and needs saving.
+fn record_cli_session(
+    context: &mut SessionContext,
+    cli_session_id: String,
+    connection: &ProviderConnection,
+) -> bool {
+    if context.cli_session_id.as_deref() == Some(cli_session_id.as_str())
+        && context.cli_session_provider.as_deref() == Some(connection.id.as_str())
+    {
+        return false;
+    }
+    context.cli_session_id = Some(cli_session_id);
+    context.cli_session_provider = Some(connection.id.clone());
+    true
+}
+
 async fn set_cli_session_id(
     deps: &AssistantDeps,
     session: &mut AssistantSession,
     cli_session_id: String,
-    provider_id: &str,
+    connection: &ProviderConnection,
 ) -> Result<(), LocalAgentRunError> {
-    if session.context.cli_session_id.as_deref() == Some(cli_session_id.as_str())
-        && session.context.cli_session_provider.as_deref() == Some(provider_id)
-    {
+    if !record_cli_session(&mut session.context, cli_session_id, connection) {
         return Ok(());
     }
-    session.context.cli_session_id = Some(cli_session_id);
-    session.context.cli_session_provider = Some(provider_id.to_string());
     session.updated_at = chrono::Utc::now().timestamp_millis();
     *session = repository::update_session(&deps.pool, session)
         .await
@@ -783,28 +854,23 @@ async fn set_cli_session_id(
     Ok(())
 }
 
+/// The session's CLI session id, and whether it is new. An existing id is
+/// claimed for `connection`, so a legacy owner is replaced by the connection
+/// that resumes it.
 async fn ensure_cli_session_id(
     deps: &AssistantDeps,
     session: &mut AssistantSession,
-    provider_id: &str,
+    connection: &ProviderConnection,
 ) -> Result<(String, bool), AssistantEngineError> {
-    if let Some(id) = session.context.cli_session_id.clone() {
-        // Backfill the owning provider for sessions created before it was
-        // tracked, so a future provider switch is detected proactively.
-        if session.context.cli_session_provider.as_deref() != Some(provider_id) {
-            session.context.cli_session_provider = Some(provider_id.to_string());
-            session.updated_at = chrono::Utc::now().timestamp_millis();
-            *session = repository::update_session(&deps.pool, session).await?;
-        }
-        return Ok((id, false));
+    let (id, is_new) = match session.context.cli_session_id.clone() {
+        Some(id) => (id, false),
+        None => (Uuid::new_v4().to_string(), true),
+    };
+    if record_cli_session(&mut session.context, id.clone(), connection) {
+        session.updated_at = chrono::Utc::now().timestamp_millis();
+        *session = repository::update_session(&deps.pool, session).await?;
     }
-
-    let id = Uuid::new_v4().to_string();
-    session.context.cli_session_id = Some(id.clone());
-    session.context.cli_session_provider = Some(provider_id.to_string());
-    session.updated_at = chrono::Utc::now().timestamp_millis();
-    *session = repository::update_session(&deps.pool, session).await?;
-    Ok((id, true))
+    Ok((id, is_new))
 }
 
 /// Resolve the turn's assistant message from a reusable slot.
@@ -822,24 +888,28 @@ async fn ensure_assistant_message_slot(
     metadata_source: &str,
     slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
+    reserved_order_key: Option<i64>,
 ) -> Result<AssistantMessage, LocalAgentRunError> {
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
-    let assistant_message = conversation
-        .create_message(
-            &deps.pool,
-            CreateMessageParams {
-                session_id: session.id.clone(),
-                role: MessageRole::Assistant,
-                content: vec![ContentPart::Text {
-                    text: String::new(),
-                }],
-                provider_metadata: Some(serde_json::json!({ "source": metadata_source })),
-                run_id: Some(run_id.to_string()),
-            },
-        )
-        .await?;
+    let params = CreateMessageParams {
+        session_id: session.id.clone(),
+        role: MessageRole::Assistant,
+        content: vec![ContentPart::Text {
+            text: String::new(),
+        }],
+        provider_metadata: Some(serde_json::json!({ "source": metadata_source })),
+        run_id: Some(run_id.to_string()),
+    };
+    let assistant_message = match reserved_order_key {
+        Some(order_key) => {
+            conversation
+                .create_message_at(&deps.pool, params, repository::now_ms(), order_key)
+                .await?
+        }
+        None => conversation.create_message(&deps.pool, params).await?,
+    };
     let _ = deps.emit(
         session,
         Some(run_id),
@@ -857,9 +927,9 @@ async fn ensure_assistant_message_slot(
 /// constraints pin it there:
 ///
 /// - It must be LATE enough that the messages it separates already exist.
-///   A user message row is stamped when the user *sends* it, and the
-///   transcript sorts by `created_at`, so a bubble opened before the next
-///   message arrives renders the reply ABOVE the question. Rotating on any
+///   A user message gets its order key when the user *sends* it, so a
+///   bubble opened before the next message arrives renders the reply above
+///   the question. Rotating on any
 ///   outstanding slot did exactly that.
 /// - It must fall between API messages. The echo of absorbed input can
 ///   arrive mid-turn, but only after the previous message's blocks have
@@ -898,6 +968,7 @@ async fn rotate_assistant_bubble(
         metadata_source,
         assistant_slot,
         conversation,
+        None,
     )
     .await?;
     let mut next = ClaudeStreamState::new();
@@ -1169,19 +1240,18 @@ async fn try_deliver_queued_to_claude(
 
 /// The Claude Code command for one turn, without the prompt.
 struct ClaudeTurnCommand<'turn> {
-    binary: &'turn str,
+    connection: &'turn ProviderConnection,
     workspace_root: &'turn Path,
     cli_session_id: &'turn str,
     is_new_session: bool,
     mcp_url: &'turn str,
     mcp_token: &'turn str,
     system_prompt: &'turn str,
-    model_id: &'turn str,
     midrun_input: bool,
 }
 
 impl ClaudeTurnCommand<'_> {
-    fn build(&self) -> Command {
+    fn build(&self) -> Result<(Command, String), String> {
         // Pin the subprocess cwd to the agent's workspace root. Without it, Claude
         // Code inherits CLAI's launch cwd (the repo on a dev box) and its
         // auto-memory loader pulls in unrelated projects's memory.
@@ -1193,8 +1263,7 @@ impl ClaudeTurnCommand<'_> {
             .to_string();
         let mut env = claude_code_host_env(&idle_ms).to_vec();
         env.push((MCP_TOKEN_ENV, self.mcp_token));
-        let mut command =
-            crate::providers::build_host_cli_command(self.binary, &env, Some(self.workspace_root));
+        let (mut command, binary) = cli_command(self.connection, &env, Some(self.workspace_root))?;
         command
             .arg("-p")
             .arg("--output-format")
@@ -1229,8 +1298,9 @@ impl ClaudeTurnCommand<'_> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if !self.model_id.trim().is_empty() {
-            command.arg("--model").arg(self.model_id.trim());
+        let model_id = self.connection.model_id.trim();
+        if !model_id.is_empty() {
+            command.arg("--model").arg(model_id);
         }
 
         // Opt-in: when `CLAI_CC_DEBUG` is truthy, route Claude Code's own debug
@@ -1248,7 +1318,7 @@ impl ClaudeTurnCommand<'_> {
             );
             command.arg("--debug-file").arg(&debug_path);
         }
-        command
+        Ok((command, binary))
     }
 }
 
@@ -1277,6 +1347,7 @@ async fn run_claude_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let prompt = prepare_prompt(
         deps,
@@ -1288,6 +1359,7 @@ async fn run_claude_turn(
         is_new_session,
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let mut assistant_message = ensure_assistant_message_slot(
@@ -1297,33 +1369,23 @@ async fn run_claude_turn(
         CliProviderRuntime::ClaudeCode.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
     let midrun_input = claude_midrun_input_enabled();
 
-    let configured_binary = connection
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("claude");
-    // Resolve to an absolute host path: a GUI-launched app or a Flatpak has a
-    // minimal/runtime PATH that often can't find a bare `claude`. Falls back to
-    // the bare name (and the usual "not found" error) if unresolvable.
-    let binary = crate::providers::resolve_command_path(configured_binary)
-        .unwrap_or_else(|| configured_binary.to_string());
-    let mut command = ClaudeTurnCommand {
-        binary: &binary,
+    let (mut command, binary) = ClaudeTurnCommand {
+        connection,
         workspace_root,
         cli_session_id,
         is_new_session,
         mcp_url,
         mcp_token,
         system_prompt,
-        model_id: &connection.model_id,
         midrun_input,
     }
-    .build();
+    .build()
+    .map_err(LocalAgentRunError::failed)?;
 
     let mut child = command.spawn().map_err(|e| {
         LocalAgentRunError::failed(format!(
@@ -1557,6 +1619,7 @@ async fn run_codex_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let existing_thread_id = session.context.cli_session_id.clone();
     let prompt = prepare_prompt(
@@ -1569,6 +1632,7 @@ async fn run_codex_turn(
         existing_thread_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let developer_instructions = codex_developer_instructions(system_prompt);
@@ -1587,36 +1651,24 @@ async fn run_codex_turn(
         CliProviderRuntime::Codex.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
-    let configured_binary = connection
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("codex");
-    let binary = crate::providers::resolve_command_path(configured_binary)
-        .unwrap_or_else(|| configured_binary.to_string());
+    let (version_command, _) =
+        cli_command(connection, &codex_host_env(mcp_token), Some(workspace_root))
+            .map_err(LocalAgentRunError::failed)?;
     let codex = tokio::select! {
         _ = cancel_token.cancelled() => return Err(LocalAgentRunError::Cancelled),
-        checked = codex_app_server::check_codex_cli(crate::providers::build_host_cli_command(
-            &binary,
-            &[],
-            Some(workspace_root),
-        )) => checked.map_err(LocalAgentRunError::failed)?,
+        checked = codex_app_server::check_codex_cli(version_command) =>
+            checked.map_err(LocalAgentRunError::failed)?,
     };
     // Env (MCP token + timeout) goes through the helper so it survives the
     // `flatpak-spawn --host` hop — under Flatpak the host CLI runs in the
     // host's environment, not the sandbox's.
-    let mut command = crate::providers::build_host_cli_command(
-        &binary,
-        &[
-            (MCP_TOKEN_ENV, mcp_token),
-            ("MCP_TIMEOUT", MCP_STARTUP_TIMEOUT_MS),
-        ],
-        Some(workspace_root),
-    );
+    let (mut command, binary) =
+        cli_command(connection, &codex_host_env(mcp_token), Some(workspace_root))
+            .map_err(LocalAgentRunError::failed)?;
     command.arg("exec");
     match existing_thread_id.as_deref() {
         Some(thread_id) => {
@@ -1730,6 +1782,7 @@ async fn run_codex_turn(
         let handled = handle_codex_event(
             deps,
             session,
+            connection,
             run_id,
             &assistant_message,
             &value,
@@ -1798,6 +1851,7 @@ async fn run_codex_turn_app_server(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     use crate::assistant::codex_app_server as aps;
 
@@ -1812,6 +1866,7 @@ async fn run_codex_turn_app_server(
         existing_thread_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let developer_instructions = codex_developer_instructions(system_prompt);
@@ -1830,25 +1885,12 @@ async fn run_codex_turn_app_server(
         CliProviderRuntime::Codex.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
-    let configured_binary = connection
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("codex");
-    let binary = crate::providers::resolve_command_path(configured_binary)
-        .unwrap_or_else(|| configured_binary.to_string());
-    let command = crate::providers::build_host_cli_command(
-        &binary,
-        &[
-            (MCP_TOKEN_ENV, mcp_token),
-            ("MCP_TIMEOUT", MCP_STARTUP_TIMEOUT_MS),
-        ],
-        Some(workspace_root),
-    );
+    let (command, _) = cli_command(connection, &codex_host_env(mcp_token), Some(workspace_root))
+        .map_err(LocalAgentRunError::failed)?;
     let mut transport =
         aps::AppServerTransport::spawn(command).map_err(LocalAgentRunError::failed)?;
 
@@ -1902,7 +1944,7 @@ async fn run_codex_turn_app_server(
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
     {
-        set_cli_session_id(deps, session, thread_id.to_string(), CODEX_PROVIDER_ID).await?;
+        set_cli_session_id(deps, session, thread_id.to_string(), connection).await?;
     }
     let thread_id =
         session.context.cli_session_id.clone().ok_or_else(|| {
@@ -2069,6 +2111,7 @@ async fn run_codex_turn_app_server(
         let turn_done = handle_app_server_notification(
             deps,
             session,
+            connection,
             run_id,
             &assistant_message,
             method,
@@ -2181,6 +2224,7 @@ async fn aps_request_await(
 async fn handle_app_server_notification(
     deps: &AssistantDeps,
     session: &mut AssistantSession,
+    connection: &ProviderConnection,
     run_id: &str,
     assistant_message: &AssistantMessage,
     method: &str,
@@ -2199,7 +2243,7 @@ async fn handle_app_server_notification(
                 .and_then(|t| t.get("id"))
                 .and_then(Value::as_str)
             {
-                set_cli_session_id(deps, session, thread_id.to_string(), CODEX_PROVIDER_ID).await?;
+                set_cli_session_id(deps, session, thread_id.to_string(), connection).await?;
             }
         }
         "turn/started" => {
@@ -2400,7 +2444,16 @@ async fn split_codex_assistant_message(
     state.parts.clear();
     state.update_throttle = UpdateThrottle::default();
     *slot = None;
-    ensure_assistant_message_slot(deps, session, run_id, metadata_source, slot, conversation).await
+    ensure_assistant_message_slot(
+        deps,
+        session,
+        run_id,
+        metadata_source,
+        slot,
+        conversation,
+        None,
+    )
+    .await
 }
 
 /// Resolve a `turn/steer` response: on accept, mark the carried messages
@@ -2571,6 +2624,7 @@ async fn run_opencode_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let existing_session_id = session.context.cli_session_id.clone();
     let prompt = prepare_prompt(
@@ -2583,6 +2637,7 @@ async fn run_opencode_turn(
         existing_session_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let prompt = opencode_turn_prompt(system_prompt, &prompt);
@@ -2594,38 +2649,21 @@ async fn run_opencode_turn(
         CliProviderRuntime::OpenCode.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
-    let configured_binary = connection
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("opencode");
-    let binary = crate::providers::resolve_command_path(configured_binary)
-        .unwrap_or_else(|| configured_binary.to_string());
     let config_content = opencode_config_content(mcp_url, mcp_token)?;
 
     // Env (incl. the MCP config blob) goes through the helper so it survives
     // the `flatpak-spawn --host` hop — under Flatpak the host CLI runs in the
     // host's environment, not the sandbox's.
-    let mut command = crate::providers::build_host_cli_command(
-        &binary,
-        &[
-            ("OPENCODE_CONFIG_CONTENT", config_content.as_str()),
-            ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
-            ("OPENCODE_DISABLE_PRUNE", "true"),
-            ("OPENCODE_DISABLE_CLAUDE_CODE", "true"),
-            ("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "true"),
-            ("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "true"),
-            ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true"),
-            ("OPENCODE_DISABLE_LSP_DOWNLOAD", "true"),
-            crate::assistant::providers::cli::OPENCODE_NO_PROJECT_CONFIG_ENV,
-            ("MCP_TIMEOUT", "3600000"),
-        ],
+    let (mut command, binary) = cli_command(
+        connection,
+        &opencode_host_env(&config_content),
         Some(workspace_root),
-    );
+    )
+    .map_err(LocalAgentRunError::failed)?;
     command
         .arg("--pure")
         .arg("run")
@@ -2717,6 +2755,7 @@ async fn run_opencode_turn(
         let handled = handle_opencode_event(
             deps,
             session,
+            connection,
             run_id,
             &assistant_message,
             &value,
@@ -3000,29 +3039,27 @@ async fn prepare_prompt(
     include_fresh_session_context: bool,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<String, LocalAgentRunError> {
     let prompt = if let Some(trigger_content) = trigger_message {
-        let boundary_msg = conversation
-            .create_message(
+        if reply_order_key.is_none() {
+            let boundary_msg = persist_cli_trigger_marker(
                 &deps.pool,
-                CreateMessageParams {
-                    session_id: session.id.clone(),
-                    role: trigger_content.role.clone(),
-                    content: trigger_content.content.clone(),
-                    provider_metadata: Some(serde_json::json!({
-                        "source": format!("{}-trigger", metadata_source),
-                    })),
-                    run_id: Some(run_id.to_string()),
-                },
+                session,
+                run_id,
+                trigger_content,
+                metadata_source,
+                conversation,
             )
             .await?;
-        let _ = deps.emit(
-            session,
-            Some(run_id),
-            AssistantUiEvent::MessageCreated {
-                message: boundary_msg,
-            },
-        );
+            let _ = deps.emit(
+                session,
+                Some(run_id),
+                AssistantUiEvent::MessageCreated {
+                    message: boundary_msg,
+                },
+            );
+        }
         provider_message_text(trigger_content)
     } else if run_input.is_empty() {
         return Err(LocalAgentRunError::failed(format!(
@@ -3035,39 +3072,72 @@ async fn prepare_prompt(
         queued_messages_prompt(run_input)
     };
 
+    if reply_order_key.is_none() {
+        *reply_order_key =
+            Some(snapshot_cli_pending_for_reply(&deps.pool, &session.id, conversation).await?);
+    }
     if include_fresh_session_context {
-        fresh_cli_session_context_prompt_from_current_queue(
-            &deps.pool,
-            &session.id,
+        Ok(with_fresh_cli_session_context_prompt_before(
             conversation,
             prompt,
-        )
-        .await
-        .map_err(Into::into)
+            reply_order_key.expect("CLI reply order was reserved"),
+        ))
     } else {
         Ok(prompt)
     }
 }
 
-async fn fresh_cli_session_context_prompt_from_current_queue(
+async fn persist_cli_trigger_marker(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    trigger: &ProviderInputMessage,
+    metadata_source: &str,
+    conversation: &mut RunConversation,
+) -> Result<AssistantMessage, String> {
+    conversation
+        .create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session.id.clone(),
+                role: trigger.role.clone(),
+                content: trigger.content.clone(),
+                provider_metadata: Some(serde_json::json!({
+                    "source": format!("{}-trigger", metadata_source),
+                })),
+                run_id: Some(run_id.to_string()),
+            },
+        )
+        .await
+}
+
+async fn snapshot_cli_pending_for_reply(
     pool: &crate::db::DbPool,
     session_id: &str,
     conversation: &mut RunConversation,
-    prompt: String,
-) -> Result<String, String> {
-    let pending = signals::list_open_content(pool, session_id).await?;
+) -> Result<i64, String> {
+    let (reply_order_key, pending) =
+        signals::list_open_content_for_request(pool, session_id).await?;
     conversation.refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
-    Ok(with_fresh_cli_session_context_prompt(conversation, prompt))
+    Ok(reply_order_key)
 }
 
-/// Seed a fresh (new or rotated) CLI session from the run's conversation:
-/// the standing summary plus the recent tail. Resumed sessions skip this and
-/// send only the new input, because the CLI already holds its own history.
-fn with_fresh_cli_session_context_prompt(conversation: &RunConversation, prompt: String) -> String {
+/// Seed a fresh or rotated CLI session from the conversation before this
+/// reply's reserved position. Later queued input belongs to the next turn.
+fn with_fresh_cli_session_context_prompt_before(
+    conversation: &RunConversation,
+    prompt: String,
+    reply_order_key: i64,
+) -> String {
     let summary = conversation
         .summary()
         .map(|message| content_text(&message.content));
-    let recent_messages = conversation.tail();
+    let recent_messages = conversation
+        .tail()
+        .iter()
+        .filter(|message| message.order_key < reply_order_key)
+        .cloned()
+        .collect::<Vec<_>>();
 
     let has_summary = summary
         .as_deref()
@@ -3081,7 +3151,7 @@ fn with_fresh_cli_session_context_prompt(conversation: &RunConversation, prompt:
         return prompt;
     }
 
-    fresh_cli_session_context_prompt(summary.as_deref(), recent_messages, &prompt)
+    fresh_cli_session_context_prompt(summary.as_deref(), &recent_messages, &prompt)
 }
 
 fn fresh_cli_session_context_prompt(
@@ -3607,6 +3677,7 @@ impl OpenCodeStreamState {
 async fn handle_opencode_event(
     deps: &AssistantDeps,
     session: &mut AssistantSession,
+    connection: &ProviderConnection,
     run_id: &str,
     assistant_message: &AssistantMessage,
     value: &Value,
@@ -3615,7 +3686,7 @@ async fn handle_opencode_event(
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     if let Some(session_id) = value.get("sessionID").and_then(Value::as_str) {
-        set_cli_session_id(deps, session, session_id.to_string(), OPENCODE_PROVIDER_ID).await?;
+        set_cli_session_id(deps, session, session_id.to_string(), connection).await?;
     }
 
     match value.get("type").and_then(Value::as_str) {
@@ -3735,6 +3806,7 @@ async fn persist_opencode_tool_use_and_result(
         tool_call_id: tool_call_id.clone(),
         tool_name,
         arguments: params,
+        thought_signature: None,
     });
     state.persisted_tool_part_ids.insert(raw_part_id);
     flush_opencode_assistant_message_content(
@@ -3893,6 +3965,7 @@ async fn flush_opencode_assistant_message_content(
 async fn handle_codex_event(
     deps: &AssistantDeps,
     session: &mut AssistantSession,
+    connection: &ProviderConnection,
     run_id: &str,
     assistant_message: &AssistantMessage,
     value: &Value,
@@ -3903,7 +3976,7 @@ async fn handle_codex_event(
     match value.get("type").and_then(Value::as_str) {
         Some("thread.started") => {
             if let Some(thread_id) = value.get("thread_id").and_then(Value::as_str) {
-                set_cli_session_id(deps, session, thread_id.to_string(), CODEX_PROVIDER_ID).await?;
+                set_cli_session_id(deps, session, thread_id.to_string(), connection).await?;
             }
         }
         Some("turn.failed") => {
@@ -4090,6 +4163,7 @@ async fn persist_codex_mcp_tool_use(
         tool_call_id: tool_call_id.clone(),
         tool_name,
         arguments: params,
+        thought_signature: None,
     });
     state.persisted_tool_item_ids.insert(raw_item_id.clone());
     state.tool_item_to_call_id.insert(raw_item_id, tool_call_id);
@@ -4663,6 +4737,7 @@ async fn persist_tool_use(
         tool_call_id: tool_call_id.to_string(),
         tool_name: tool_name.to_string(),
         arguments: params,
+        thought_signature: None,
     });
     state
         .persisted_tool_use_ids
@@ -5112,6 +5187,7 @@ mod tests {
             model_id: String::new(),
             account_label: None,
             enabled: true,
+            env: Vec::new(),
             created_at: 0,
             updated_at: 0,
         };
@@ -5144,18 +5220,20 @@ mod tests {
     /// write; it must not load project settings or MCP servers from there.
     #[test]
     fn claude_turn_ignores_project_settings_and_mcp_servers() {
-        let command = ClaudeTurnCommand {
-            binary: "claude",
+        let mut connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, Vec::new());
+        connection.model_id = String::new();
+        let (command, _) = ClaudeTurnCommand {
+            connection: &connection,
             workspace_root: Path::new("/ws"),
             cli_session_id: "00000000-0000-0000-0000-000000000000",
             is_new_session: true,
             mcp_url: "http://127.0.0.1:4000/mcp",
             mcp_token: "secret-token",
             system_prompt: "system",
-            model_id: "",
             midrun_input: false,
         }
-        .build();
+        .build()
+        .unwrap();
         let args: Vec<String> = command
             .as_std()
             .get_args()
@@ -5186,6 +5264,155 @@ mod tests {
         );
     }
 
+    fn cli_connection(protocol_id: &str, env: Vec<crate::config::McpEnvVar>) -> ProviderConnection {
+        ProviderConnection {
+            id: "connection".to_string(),
+            name: "CLI".to_string(),
+            protocol_id: protocol_id.to_string(),
+            provider_id: protocol_id.to_string(),
+            auth_mode: crate::assistant::types::AuthMode::SubscriptionLogin,
+            base_url: None,
+            secret_ref: String::new(),
+            model_id: "default".to_string(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env,
+        }
+    }
+
+    /// Two connections of one CLI are two accounts: a session id one of them
+    /// recorded must not be resumed through the other. Owners recorded before
+    /// connections owned sessions name the protocol and survive the upgrade.
+    #[test]
+    fn cli_session_belongs_to_the_connection_that_recorded_it() {
+        let a = ProviderConnection {
+            id: "conn-a".to_string(),
+            ..cli_connection(CLAUDE_CODE_PROVIDER_ID, Vec::new())
+        };
+        let b = ProviderConnection {
+            id: "conn-b".to_string(),
+            ..cli_connection(CLAUDE_CODE_PROVIDER_ID, Vec::new())
+        };
+        let codex = cli_connection(CODEX_PROVIDER_ID, Vec::new());
+
+        let mut context = SessionContext::default();
+        assert!(record_cli_session(&mut context, "sid".into(), &a));
+        assert!(!record_cli_session(&mut context, "sid".into(), &a));
+        assert!(
+            !holds_foreign_cli_session(&context, &a),
+            "A then A keeps it"
+        );
+        assert!(holds_foreign_cli_session(&context, &b), "A then B drops it");
+
+        let mut legacy = SessionContext {
+            cli_session_id: Some("sid".into()),
+            cli_session_provider: Some(CLAUDE_CODE_PROVIDER_ID.into()),
+            ..Default::default()
+        };
+        assert!(!holds_foreign_cli_session(&legacy, &a));
+        assert!(!holds_foreign_cli_session(&legacy, &b));
+        assert!(holds_foreign_cli_session(&legacy, &codex));
+        // Resuming a legacy session claims it for the connection.
+        assert!(record_cli_session(&mut legacy, "sid".into(), &a));
+        assert!(holds_foreign_cli_session(&legacy, &b));
+
+        let untracked = SessionContext {
+            cli_session_id: Some("sid".into()),
+            ..Default::default()
+        };
+        assert!(!holds_foreign_cli_session(&untracked, &codex));
+    }
+
+    fn plain_var(key: &str, value: &str) -> crate::config::McpEnvVar {
+        crate::config::McpEnvVar {
+            key: key.to_string(),
+            value: Some(value.to_string()),
+            secret_ref: None,
+            secret: false,
+        }
+    }
+
+    fn command_env(command: &Command) -> HashMap<String, String> {
+        command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    /// A connection's env reaches every CLI's turn process, and CLAI's own
+    /// variables keep their values when the user sets the same names. The
+    /// CLAI env lists are the ones the turn spawns use.
+    #[test]
+    fn turn_commands_carry_connection_env_and_keep_clai_env() {
+        let workspace = std::env::temp_dir();
+        let claude_env = {
+            let idle_ms = crate::assistant::tools::CLI_MCP_CLIENT_TIMEOUT
+                .as_millis()
+                .to_string();
+            let mut env: Vec<(String, String)> = claude_code_host_env(&idle_ms)
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            env.push((MCP_TOKEN_ENV.to_string(), "clai-token".to_string()));
+            env
+        };
+        let owned = |env: &[(&str, &str)]| -> Vec<(String, String)> {
+            env.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        let cases: Vec<(&str, Vec<(String, String)>)> = vec![
+            (CLAUDE_CODE_PROVIDER_ID, claude_env),
+            (CODEX_PROVIDER_ID, owned(&codex_host_env("clai-token"))),
+            (OPENCODE_PROVIDER_ID, owned(&opencode_host_env("{}"))),
+        ];
+        for (protocol_id, clai_env) in cases {
+            let mut user_env = vec![plain_var("CLAUDE_CONFIG_DIR", "work-account")];
+            user_env.extend(clai_env.iter().map(|(key, _)| plain_var(key, "user-value")));
+            let connection = cli_connection(protocol_id, user_env);
+
+            let command = if protocol_id == CLAUDE_CODE_PROVIDER_ID {
+                ClaudeTurnCommand {
+                    connection: &connection,
+                    workspace_root: &workspace,
+                    cli_session_id: "00000000-0000-0000-0000-000000000000",
+                    is_new_session: true,
+                    mcp_url: "http://127.0.0.1:4000/mcp",
+                    mcp_token: "clai-token",
+                    system_prompt: "system",
+                    midrun_input: false,
+                }
+                .build()
+                .unwrap()
+                .0
+            } else {
+                let env: Vec<(&str, &str)> = clai_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                cli_command(&connection, &env, Some(&workspace)).unwrap().0
+            };
+
+            let env = command_env(&command);
+            assert_eq!(
+                env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+                Some("work-account"),
+                "{protocol_id}: {env:?}"
+            );
+            for (key, value) in &clai_env {
+                assert_eq!(env.get(key), Some(value), "{protocol_id}: {key}");
+            }
+        }
+    }
+
     fn test_message(id: &str, role: MessageRole, content: Vec<ContentPart>) -> AssistantMessage {
         AssistantMessage {
             origin: Default::default(),
@@ -5194,6 +5421,7 @@ mod tests {
             role,
             content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -5481,7 +5709,8 @@ mod tests {
             vec![text_part("yes, merge it")],
         ));
 
-        let prompt = with_fresh_cli_session_context_prompt(&conversation, "go".to_string());
+        let prompt =
+            with_fresh_cli_session_context_prompt_before(&conversation, "go".to_string(), i64::MAX);
 
         assert!(prompt.contains("Earlier compacted summary:\nEarlier: PR #64 was reviewed."));
         assert!(prompt.contains("Ready to merge?"));
@@ -5537,14 +5766,14 @@ mod tests {
             .await
             .unwrap();
 
-        let prompt = fresh_cli_session_context_prompt_from_current_queue(
-            &pool,
-            &session.id,
-            &mut conversation,
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
             "current task".into(),
-        )
-        .await
-        .unwrap();
+            reply_key,
+        );
         assert!(prompt.contains("Earlier task context"), "{prompt}");
         assert!(prompt.contains("new queued text"), "{prompt}");
         assert!(!prompt.contains("old queued text"), "{prompt}");
@@ -5565,7 +5794,7 @@ mod tests {
         );
 
         assert_eq!(
-            with_fresh_cli_session_context_prompt(&conversation, "hi".to_string()),
+            with_fresh_cli_session_context_prompt_before(&conversation, "hi".to_string(), i64::MAX),
             "hi"
         );
     }
@@ -5661,6 +5890,7 @@ mod tests {
                 tool_call_id: format!("call-{i}"),
                 tool_name: "bash_exec".to_string(),
                 arguments: serde_json::json!({ "command": format!("echo {i}") }),
+                thought_signature: None,
             })
             .collect::<Vec<_>>();
         let mut out = vec![test_message("asst", MessageRole::Assistant, calls)];
@@ -6732,5 +6962,210 @@ mod tests {
             .expect("fires by its deadline");
         let never = tokio::time::timeout(window() * 50, sleep_until_due(None)).await;
         assert!(never.is_err(), "no deadline never fires");
+    }
+    #[tokio::test]
+    async fn scheduled_and_manual_cli_markers_precede_their_reply() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        for trigger_name in ["scheduled", "manual"] {
+            let session = repository::create_session(&pool, SessionContext::default())
+                .await
+                .unwrap();
+            let trigger_kind = if trigger_name == "scheduled" {
+                crate::assistant::types::RunTrigger::Scheduled
+            } else {
+                crate::assistant::types::RunTrigger::ManualAutomation
+            };
+            let run = repository::create_run(
+                &pool,
+                repository::CreateRunParams {
+                    session_id: session.id.clone(),
+                    status: RunStatus::Running,
+                    trigger: trigger_kind,
+                    connection_id: "connection".into(),
+                    protocol_id: "codex".into(),
+                    model_id: "model".into(),
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+            let (mut conversation, run_input, _) =
+                prepare_cli_input(&pool, &session, &run.id, true)
+                    .await
+                    .unwrap();
+            assert!(run_input.is_empty());
+            let trigger = ProviderInputMessage {
+                role: MessageRole::User,
+                content: vec![ContentPart::Text {
+                    text: format!("{trigger_name} run"),
+                }],
+            };
+            let marker = persist_cli_trigger_marker(
+                &pool,
+                &session,
+                &run.id,
+                &trigger,
+                "cli",
+                &mut conversation,
+            )
+            .await
+            .unwrap();
+            let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+                .await
+                .unwrap();
+            assert!(marker.order_key < reply_key, "{trigger_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_cli_prompt_includes_input_queued_after_initial_snapshot() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "original".into(), None)
+            .await
+            .unwrap();
+        let (mut conversation, _, _) = prepare_cli_input(&pool, &session, "run", false)
+            .await
+            .unwrap();
+        let queued = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "arrived during preparation".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
+            "original".into(),
+            reply_key,
+        );
+        assert!(prompt.contains("arrived during preparation"), "{prompt}");
+        assert!(queued.order_key < reply_key);
+
+        let later = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "arrived after reply boundary".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        conversation.upsert(later.clone());
+        let retry_prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
+            "original".into(),
+            reply_key,
+        );
+        assert!(!retry_prompt.contains("arrived after reply boundary"));
+        assert!(later.order_key > reply_key);
+    }
+
+    #[tokio::test]
+    async fn queued_during_cli_compaction_precedes_reply() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "original input".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (mut conversation, run_input, summary_key) =
+            prepare_cli_input(&pool, &session, "run", false)
+                .await
+                .unwrap();
+        assert_eq!(
+            run_input.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![first.id.as_str()]
+        );
+
+        // Hold compaction before its summary write while another send completes.
+        let (resume, wait_for_send) = tokio::sync::oneshot::channel::<()>();
+        let pool_for_send = pool.clone();
+        let session_id = session.id.clone();
+        let sender = tokio::spawn(async move {
+            wait_for_send.await.unwrap();
+            repository::create_user_message(
+                &pool_for_send,
+                session_id,
+                "queued during compaction".into(),
+                Some("connection"),
+            )
+            .await
+            .unwrap()
+        });
+        resume.send(()).unwrap();
+        let queued = sender.await.unwrap();
+
+        let summary = conversation
+            .create_message_at(
+                &pool,
+                CreateMessageParams {
+                    session_id: session.id.clone(),
+                    role: MessageRole::System,
+                    content: vec![ContentPart::Text {
+                        text: "summary".into(),
+                    }],
+                    provider_metadata: Some(serde_json::json!({"source": "clai-compaction"})),
+                    run_id: None,
+                },
+                repository::now_ms(),
+                summary_key,
+            )
+            .await
+            .unwrap();
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let reply = conversation
+            .create_message_at(
+                &pool,
+                CreateMessageParams {
+                    session_id: session.id.clone(),
+                    role: MessageRole::Assistant,
+                    content: vec![ContentPart::Text {
+                        text: "reply".into(),
+                    }],
+                    provider_metadata: None,
+                    run_id: None,
+                },
+                repository::now_ms(),
+                reply_key,
+            )
+            .await
+            .unwrap();
+        assert!(summary_key < queued.order_key);
+        assert!(queued.order_key < reply_key);
+        assert_eq!(
+            run_input.len(),
+            1,
+            "the queued send was absent from this turn's input"
+        );
+        let history = repository::list_messages(&pool, &session.id).await.unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                first.id.as_str(),
+                summary.id.as_str(),
+                queued.id.as_str(),
+                reply.id.as_str()
+            ]
+        );
     }
 }

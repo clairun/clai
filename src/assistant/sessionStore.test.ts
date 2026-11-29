@@ -1,13 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import useAssistantStore from './sessionStore';
-import type { AssistantMessage, AssistantRun, AssistantSession } from '../generated/bindings';
+import type {
+  AssistantMessage,
+  AssistantMessageCursor,
+  AssistantRun,
+  AssistantSession,
+} from '../generated/bindings';
 
 // Minimal typed fixtures — the store only reads ids/status/content, so we
 // cast partial shapes rather than spell out every required field.
 const SESSION = { id: 'sess-1' } as unknown as AssistantSession;
 
 const msg = (id: string): AssistantMessage =>
-  ({ id, content: [] }) as unknown as AssistantMessage;
+  ({ id, content: [], orderKey: 0n }) as unknown as AssistantMessage;
 const run = (id: string, status: string, startedAt = 0): AssistantRun =>
   ({ id, status, startedAt }) as unknown as AssistantRun;
 
@@ -28,6 +33,7 @@ beforeEach(() => {
     streamingText: {},
     deliveredQueuedMessageIds: {},
     activeSessionByTab: {},
+    messageCountRefreshBySession: {},
     recoverablePrompts: {},
   });
 });
@@ -226,6 +232,40 @@ describe('addMessage', () => {
     store.addMessage(SESSION.id, msg('msg-1'));
     expect(useAssistantStore.getState().sessions[SESSION.id]!.messages).toHaveLength(1);
   });
+
+  describe('places the message by durable order key', () => {
+    const at = (id: string, createdAt: number, orderKey: number): AssistantMessage =>
+      ({ id, content: [], createdAt: BigInt(createdAt), orderKey: BigInt(orderKey) }) as unknown as AssistantMessage;
+    const ids = () => useAssistantStore.getState().sessions[SESSION.id]!.messages.map((m) => m.id);
+
+    it('puts a reply before a queued message even when its wall clock is later', () => {
+      const store = useAssistantStore.getState();
+      store.loadSessionData(SESSION.id, SESSION, [at('u-1', 100, 10), at('q-1', 200, 30)]);
+      store.addMessage(SESSION.id, at('a-1', 300, 20));
+      expect(ids()).toEqual(['u-1', 'a-1', 'q-1']);
+    });
+
+    it('orders messages with equal creation times by key', () => {
+      const store = useAssistantStore.getState();
+      store.loadSessionData(SESSION.id, SESSION, [at('m-2', 100, 20), at('q-1', 300, 40)]);
+      store.addMessage(SESSION.id, at('m-1', 100, 10));
+      store.addMessage(SESSION.id, at('m-3', 100, 30));
+      expect(ids()).toEqual(['m-1', 'm-2', 'm-3', 'q-1']);
+    });
+
+    it('leaves keys at or below the older-page cursor for pagination', () => {
+      const cursor: AssistantMessageCursor = {
+        sessionId: SESSION.id, createdAt: 100n, messageId: 'm-2', orderKey: 20n,
+      };
+      const store = useAssistantStore.getState();
+      store.loadSessionData(SESSION.id, SESSION, [at('m-2', 100, 20), at('m-4', 100, 40)], [], [], [], cursor, true);
+      store.addMessage(SESSION.id, at('m-1', 300, 10));
+      store.addMessage(SESSION.id, at('m-3', 50, 30));
+      expect(ids()).toEqual(['m-2', 'm-3', 'm-4']);
+      store.prependMessagePage(SESSION.id, [at('m-1', 300, 10)], [], null, false);
+      expect(ids()).toEqual(['m-1', 'm-2', 'm-3', 'm-4']);
+    });
+  });
 });
 
 describe('queuedMessageIds — live events win over snapshot hydrations', () => {
@@ -357,54 +397,6 @@ describe('queuedMessageIds — live events win over snapshot hydrations', () => 
   });
 });
 
-describe('totalMessageCount — conversation total, not the loaded window', () => {
-  it('is seeded by loadSessionData and survives a refresh that omits it', () => {
-    const store = useAssistantStore.getState();
-    store.loadSessionData(
-      SESSION.id, SESSION, [msg('m-1')], [], [], undefined, null, true, 250,
-    );
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBe(250);
-    store.loadSessionData(SESSION.id, SESSION, [msg('m-1')], [], []);
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBe(250);
-  });
-
-  it('increments on a genuinely new message, not on a duplicate', () => {
-    const store = useAssistantStore.getState();
-    store.loadSessionData(
-      SESSION.id, SESSION, [msg('m-1')], [], [], undefined, null, true, 250,
-    );
-    store.addMessage(SESSION.id, msg('m-2'));
-    store.addMessage(SESSION.id, msg('m-2'));
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBe(251);
-  });
-
-  it('decrements when a message is retracted, only if it existed', () => {
-    const store = useAssistantStore.getState();
-    store.loadSessionData(
-      SESSION.id, SESSION, [msg('m-1')], [], [], undefined, null, true, 250,
-    );
-    store.removeMessage(SESSION.id, 'm-1');
-    store.removeMessage(SESSION.id, 'not-loaded');
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBe(249);
-  });
-
-  it('adopts the fresh backend count from a prepended page', () => {
-    const store = useAssistantStore.getState();
-    store.loadSessionData(
-      SESSION.id, SESSION, [msg('m-2')], [], [], undefined, null, true, 250,
-    );
-    store.prependMessagePage(SESSION.id, [msg('m-1')], [], null, false, 252);
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBe(252);
-  });
-
-  it('stays null (unknown) when no page has reported it, even as messages arrive', () => {
-    const store = useAssistantStore.getState();
-    store.initSession(SESSION);
-    store.addMessage(SESSION.id, msg('m-1'));
-    expect(useAssistantStore.getState().sessions[SESSION.id]!.totalMessageCount).toBeNull();
-  });
-});
-
 describe('setRunStatus', () => {
   it('clears streaming state on terminal status', () => {
     const store = useAssistantStore.getState();
@@ -426,7 +418,7 @@ describe('setRunStatus', () => {
 
 describe('removeMessage — recoverable prompt capture', () => {
   const userMsg = (id: string, text: string): AssistantMessage =>
-    ({ id, role: 'user', content: [{ type: 'text', text }] }) as unknown as AssistantMessage;
+    ({ id, role: 'user', content: [{ type: 'text', text }], orderKey: 0n }) as unknown as AssistantMessage;
 
   it('stashes a retracted user message text so the composer can restore it', () => {
     const store = useAssistantStore.getState();
@@ -440,7 +432,7 @@ describe('removeMessage — recoverable prompt capture', () => {
   it('does not stash when an assistant message is removed', () => {
     const store = useAssistantStore.getState();
     store.initSession(SESSION);
-    const assistant = { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'hi' }] } as unknown as AssistantMessage;
+    const assistant = { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'hi' }], orderKey: 0n } as unknown as AssistantMessage;
     store.addMessage(SESSION.id, assistant);
     store.removeMessage(SESSION.id, 'a-1');
     expect(useAssistantStore.getState().recoverablePrompts[SESSION.id]).toBeUndefined();

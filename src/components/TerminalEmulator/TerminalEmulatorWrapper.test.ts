@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantMessage, AssistantRun, AssistantSession } from '../../generated/bindings';
+import useAssistantStore from '../../assistant/sessionStore';
 
 const createWorkspace = vi.fn<() => Promise<string>>();
 const getOrCreateWorkspaceSession = vi.fn();
@@ -126,8 +127,14 @@ describe('sending from a workspace', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useFleetStore.setState({ fleet: EMPTY_FLEET, buffer: null });
+    useAssistantStore.setState({ sessions: {}, messageCountRefreshBySession: {} });
     getOrCreateWorkspaceSession.mockResolvedValue({ session: { id: 's' } as AssistantSession, providerConnectionId: 'c' });
     sendMessage.mockResolvedValue({ message, queued: false });
+  });
+
+  it('invalidates the header count after a successful local send', async () => {
+    await sendToWorkspace('ws', 'hi', []);
+    expect(useAssistantStore.getState().messageCountRefreshBySession.s).toBe(1);
   });
 
   it("shows the first send's credits failure on its Fleet card", async () => {

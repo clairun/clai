@@ -144,7 +144,6 @@ export default function WorkspaceTaskTranscriptPanel({
             undefined,
             messagePage.nextCursor ?? null,
             messagePage.hasMore,
-            messagePage.totalCount,
           );
       } catch (err) {
         if (cancelled) return;
@@ -196,8 +195,7 @@ export default function WorkspaceTaskTranscriptPanel({
             page.messages,
             page.toolCalls,
             page.nextCursor ?? null,
-            page.hasMore,
-            page.totalCount
+            page.hasMore
           );
       })
       .catch((err) => {

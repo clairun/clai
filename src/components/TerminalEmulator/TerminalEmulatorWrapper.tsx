@@ -126,6 +126,7 @@ export async function sendToWorkspace(
     images,
   );
   store.addMessage(binding.session.id, result.message);
+  store.invalidateMessageCount(binding.session.id);
   if (result.queued) {
     // Sent while a run was active — show the "Queued" chip until a
     // run picks it up (queued_messages_delivered clears it).
