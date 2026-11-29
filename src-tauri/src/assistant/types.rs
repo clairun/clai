@@ -206,6 +206,8 @@ pub struct AssistantMessage {
     pub role: MessageRole,
     pub content: Vec<ContentPart>,
     pub created_at: i64,
+    #[serde(default)]
+    pub order_key: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_metadata: Option<serde_json::Value>,
     #[serde(default)]
@@ -265,6 +267,8 @@ pub struct AgentRefSnapshot {
 pub struct AssistantMessageCursor {
     pub session_id: SessionId,
     pub created_at: i64,
+    #[serde(default)]
+    pub order_key: i64,
     pub message_id: MessageId,
 }
 

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
-use crate::assistant::repository::{map_message_row, now_ms};
+use crate::assistant::repository::{map_message_row, now_ms, reserve_message_order_on};
 use crate::assistant::types::{AssistantMessage, ContentPart, MessageOrigin, MessageRole};
 use crate::db::{enum_text, DbPool};
 
@@ -36,7 +36,7 @@ pub struct SignalContent {
 }
 
 const CONTENT_COLUMNS: &str = "m.id, m.session_id, m.role, m.content_json, \
-     m.provider_metadata_json, m.origin_json, m.created_at, s.connection_id";
+     m.provider_metadata_json, m.origin_json, m.created_at, m.order_key, s.connection_id";
 
 fn map_content_row(row: &sqlx::sqlite::SqliteRow) -> Result<SignalContent, String> {
     Ok(SignalContent {
@@ -135,19 +135,21 @@ pub(crate) async fn insert_event(
         }
     }
 
+    let order_key = reserve_message_order_on(conn, event.session_id).await?;
     let message = AssistantMessage {
         id: Uuid::new_v4().to_string(),
         session_id: event.session_id.to_string(),
         role: MessageRole::User,
         content: vec![ContentPart::Text { text: event.text }],
         created_at: now_ms(),
+        order_key,
         provider_metadata: None,
         origin: event.origin,
     };
     sqlx::query(
         r#"
-        INSERT INTO assistant_messages (id, session_id, role, content_json, origin_json, created_at)
-        VALUES (?, ?, 'user', ?, ?, ?)
+        INSERT INTO assistant_messages (id, session_id, role, content_json, origin_json, created_at, order_key)
+        VALUES (?, ?, 'user', ?, ?, ?, ?)
         "#,
     )
     .bind(&message.id)
@@ -155,6 +157,7 @@ pub(crate) async fn insert_event(
     .bind(json_text(&message.content)?)
     .bind(json_text(&message.origin)?)
     .bind(message.created_at)
+    .bind(message.order_key)
     .execute(&mut *conn)
     .await
     .map_err(|e| format!("Failed to create event message: {}", e))?;
@@ -218,7 +221,7 @@ pub async fn list_open_content(
         FROM session_signals s
         JOIN assistant_messages m ON m.id = s.message_id
         WHERE s.target_session_id = ? AND s.status = 'pending'
-        ORDER BY s.created_at ASC, s.id ASC
+        ORDER BY m.order_key ASC
         "#
     ))
     .bind(session_id)
@@ -227,6 +230,37 @@ pub async fn list_open_content(
     .map_err(|e| format!("Failed to list pending session signals: {}", e))?;
 
     rows.iter().map(map_content_row).collect()
+}
+
+/// Snapshot pending input and reserve its reply's order in one write transaction.
+/// A new message cannot enter between the reservation and this read.
+pub async fn list_open_content_for_request(
+    pool: &DbPool,
+    session_id: &str,
+) -> Result<(i64, Vec<SignalContent>), String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to start request boundary: {e}"))?;
+    let order_key = reserve_message_order_on(&mut tx, session_id).await?;
+    let rows = sqlx::query(&format!(
+        "SELECT {CONTENT_COLUMNS} FROM session_signals s \
+         JOIN assistant_messages m ON m.id = s.message_id \
+         WHERE s.target_session_id = ? AND s.status = 'pending' \
+         ORDER BY m.order_key ASC"
+    ))
+    .bind(session_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to list pending content at request boundary: {e}"))?;
+    let messages = rows
+        .iter()
+        .map(map_content_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit request boundary: {e}"))?;
+    Ok((order_key, messages))
 }
 
 /// Sessions with pending content signals, the one waiting longest first.
@@ -249,11 +283,11 @@ pub async fn sessions_with_pending(pool: &DbPool) -> Result<Vec<String>, String>
 pub async fn list_open_message_ids(pool: &DbPool, session_id: &str) -> Result<Vec<String>, String> {
     sqlx::query_scalar(
         r#"
-        SELECT message_id
-        FROM session_signals
-        WHERE target_session_id = ? AND status = 'pending'
-          AND message_id IS NOT NULL
-        ORDER BY created_at ASC, id ASC
+        SELECT s.message_id
+        FROM session_signals s
+        JOIN assistant_messages m ON m.id = s.message_id
+        WHERE s.target_session_id = ? AND s.status = 'pending'
+        ORDER BY m.order_key ASC
         "#,
     )
     .bind(session_id)
@@ -275,7 +309,7 @@ pub async fn list_content_for_run(
         JOIN assistant_messages m ON m.id = s.message_id
         WHERE s.target_session_id = ?
           AND (s.claimed_run_id = ? OR s.consumed_run_id = ?)
-        ORDER BY s.created_at ASC, s.id ASC
+        ORDER BY m.order_key ASC
         "#
     ))
     .bind(session_id)
@@ -457,9 +491,9 @@ pub async fn edit_pending_user_message(
         .await
         .map_err(|e| format!("Failed to start pending message edit transaction: {}", e))?;
 
-    let created_at: Option<i64> = sqlx::query_scalar(
+    let order: Option<(i64, i64)> = sqlx::query_as(
         r#"
-        SELECT m.created_at
+        SELECT m.created_at, m.order_key
         FROM session_signals s
         JOIN assistant_messages m ON m.id = s.message_id
         WHERE s.message_id = ? AND s.target_session_id = ?
@@ -471,7 +505,7 @@ pub async fn edit_pending_user_message(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| format!("Failed to read pending session signal: {}", e))?;
-    let Some(created_at) = created_at else {
+    let Some((created_at, order_key)) = order else {
         return Ok(None);
     };
 
@@ -481,6 +515,7 @@ pub async fn edit_pending_user_message(
         role: MessageRole::User,
         content: vec![ContentPart::Text { text }],
         created_at,
+        order_key,
         provider_metadata: None,
         origin: MessageOrigin::User,
     };

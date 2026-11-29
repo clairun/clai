@@ -62,7 +62,7 @@ const env = (event: AssistantUiEvent, at: number, sessionId = MAIN, workspaceId 
   ({ sessionId, runId: null, workspaceId, timestamp: BigInt(at), event }) as AssistantEventEnvelope;
 
 const message = (id: string, role: 'user' | 'assistant', text: string, origin: AssistantMessage['origin'] = { kind: 'user' }, sessionId = MAIN): AssistantMessage =>
-  ({ id, sessionId, role, content: [{ type: 'text', text }], createdAt: 0n, providerMetadata: null, origin }) as AssistantMessage;
+  ({ id, sessionId, role, content: [{ type: 'text', text }], createdAt: 0n, orderKey: 0n, providerMetadata: null, origin }) as AssistantMessage;
 
 const run = (id: string): AssistantRun =>
   ({ id, sessionId: MAIN, status: 'running', trigger: 'user_message', connectionId: 'c', protocolId: 'p', modelId: 'm', startedAt: 0n, completedAt: null, error: null }) as AssistantRun;
@@ -116,10 +116,12 @@ const text = (t: string) => ({ type: 'text', text: t }) as AssistantMessage['con
 const tool = (id: string) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash_exec', arguments: {} }) as AssistantMessage['content'][number];
 const withParts = (id: string, ...content: AssistantMessage['content']): AssistantMessage => ({ ...message(id, 'assistant', ''), content });
 /** Main's message as heard mid-run, at a tool call. */
+const stamped = (m: AssistantMessage, at: number): AssistantMessage =>
+  ({ ...m, createdAt: m.createdAt === 0n ? BigInt(at) : m.createdAt, orderKey: m.orderKey === 0n ? BigInt(at) : m.orderKey });
 const updated = (m: AssistantMessage, at: number, runId: string | null = 'r1') =>
-  ({ ...env({ type: 'assistant_message_updated', payload: { message: m } } as AssistantUiEvent, at, m.sessionId), runId }) as AssistantEventEnvelope;
-const created = (m: AssistantMessage, at: number) => env({ type: 'message_created', payload: { message: m } } as AssistantUiEvent, at, m.sessionId);
-const completed = (m: AssistantMessage, at: number) => env({ type: 'assistant_message_completed', payload: { message: m } } as AssistantUiEvent, at, m.sessionId);
+  ({ ...env({ type: 'assistant_message_updated', payload: { message: stamped(m, at) } } as AssistantUiEvent, at, m.sessionId), runId }) as AssistantEventEnvelope;
+const created = (m: AssistantMessage, at: number) => env({ type: 'message_created', payload: { message: stamped(m, at) } } as AssistantUiEvent, at, m.sessionId);
+const completed = (m: AssistantMessage, at: number) => env({ type: 'assistant_message_completed', payload: { message: stamped(m, at) } } as AssistantUiEvent, at, m.sessionId);
 
 /** A line as `from → to: headline [outcome|live]`, for readable expectations. */
 const said = (l: FleetLine) => {
@@ -483,6 +485,28 @@ describe("Main's bubbles", () => {
     expect(bubble).toMatchObject({ key: 'm1', markdown: 'Before.\n\nAfter.', at: T + 10, blocks: [{ at: T, start: 0, end: 15 }] });
   });
 
+  it('keeps a queued CLI input after every stretch of the reply that preceded it', () => {
+    const reply = { ...first, createdAt: BigInt(T), orderKey: 10n };
+    const continued = { ...both, createdAt: BigInt(T), orderKey: 10n };
+    const queued = { ...message('u', 'user', 'Queued later.'), createdAt: BigInt(T + 5), orderKey: 20n };
+    const s = apply(withMain(), updated(reply, T), created(queued, T + 5), updated(continued, T + 10));
+
+    expect(feedOf(s).lines.map((line) => [line.key, line.markdown, line.at])).toEqual([
+      ['m1', 'Before.\n\nAfter.', T + 10],
+      ['u', 'Queued later.', T + 5],
+    ]);
+  });
+
+  it('keeps a same-session task report after a continued CLI reply', () => {
+    const reply = { ...first, createdAt: BigInt(T), orderKey: 10n };
+    const continued = { ...both, createdAt: BigInt(T), orderKey: 10n };
+    const reportMessage = { ...message('rep', 'user', 'Found it.', report('t', 'completed')), createdAt: BigInt(T + 5), orderKey: 20n };
+    const s = apply(withMain(), updated(reply, T), created(reportMessage, T + 5), updated(continued, T + 10));
+
+    expect(feedOf(s).lines.map((line) => line.key)).toEqual(['m1', 'rep']);
+    expect(feedOf(s).lines[0]?.markdown).toBe('Before.\n\nAfter.');
+  });
+
   it('says nothing twice: completing a message adds only the text not yet heard', () => {
     let s = apply(withMain(), updated(first, T), updated(both, T + 10));
     const heard = s;
@@ -502,9 +526,7 @@ describe("Main's bubbles", () => {
 
   const between = T + 5;
   it.each<[string, (s: FleetState) => FleetState, FleetLive, string]>([
-    ['a message from you', (s) => apply(s, created(message('u', 'user', 'Wait.'), between)), NO_LIVE, 'You → Main: Wait.'],
     ['a task handed over', (s) => s, withTasks(task('t', 'running', between)), 'Main → Researcher: Task t [running]'],
-    ["a task's report", (s) => apply(s, created(message('rep', 'user', 'Found it.', report('t', 'completed')), between)), NO_LIVE, 'Researcher → Main: Found it. [done]'],
     ['a message to an agent', (s) => apply(s, created(message('m2t', 'user', 'Also staging.', fromAgent(), 'task-session-t'), between)), withTasks(task('t', 'running', T - 1)), 'Main → Researcher: Also staging.'],
     ['a message between agents', (s) => apply(s, created(message('w2t', 'user', 'Numbers?', fromAgent(WRITER), 'task-session-t'), between)), withTasks(task('t', 'running', T - 1)), 'Writer → Researcher: Numbers?'],
   ])('closes the bubble at %s: later words start a new one after it', (_, say, live, line) => {
@@ -647,11 +669,48 @@ describe('snapshot', () => {
   });
 
   const highlight = (m: AssistantMessage, at: number, runId: string | null = null, truncated = false): FleetHighlight => ({
-    message: { ...m, createdAt: BigInt(at) },
+    message: { ...m, createdAt: BigInt(at), orderKey: m.orderKey === 0n ? BigInt(at) : m.orderKey },
     runId,
     truncated,
   });
   const broke = `It **broke**${' and broke'.repeat(60)}`;
+
+  it('orders live and snapshot messages by key when the reply has a later wall clock', () => {
+    const reply = { ...message('a1', 'assistant', 'First reply.'), createdAt: BigInt(NOW), orderKey: 20n };
+    const queued = { ...message('u2', 'user', 'Queued later.'), createdAt: BigInt(NOW - 100), orderKey: 30n };
+    const live = apply(withMain(), created(queued, NOW - 100), completed(reply, NOW));
+    const reloaded = seedFleet(EMPTY_FLEET, [snapshotOf({
+      recentMessages: [highlight(queued, NOW - 100), highlight(reply, NOW)],
+    })]);
+
+    const expected = ['a1', 'u2'];
+    expect(feedOf(live).lines.map((line) => line.key)).toEqual(expected);
+    expect(feedOf(reloaded).lines.map((line) => line.key)).toEqual(expected);
+    expect(feedOf(live).lines.map((line) => line.at)).toEqual([NOW, NOW - 100]);
+  });
+
+  it('keeps session order across a three-message mixed-session cycle in live and snapshot feeds', () => {
+    const earlier = { ...message('a', 'user', 'First.'), createdAt: BigInt(NOW + 300), orderKey: 10n };
+    const later = { ...message('c', 'user', 'Third.'), createdAt: BigInt(NOW + 100), orderKey: 20n };
+    const other = { ...message('b', 'user', 'Second.', fromAgent(), 'task-session-t'), createdAt: BigInt(NOW + 200), orderKey: 10n };
+    const taskLive = withTasks(task('t', 'running', NOW));
+    const live = apply(withMain(), created(later, NOW + 100), created(other, NOW + 200), created(earlier, NOW + 300));
+    const reloaded = seedFleet(EMPTY_FLEET, [snapshotOf({
+      recentMessages: [highlight(later, NOW + 100), highlight(other, NOW + 200), highlight(earlier, NOW + 300)],
+    })]);
+
+    for (const state of [live, reloaded]) {
+      expect(card(state).said.map((entry) => entry.id)).toEqual(['b', 'a', 'c']);
+      expect(feedOf(state, taskLive).lines.filter((line) => ['a', 'b', 'c'].includes(line.key)).map((line) => line.key)).toEqual(['b', 'a', 'c']);
+    }
+  });
+
+  it('orders equal-createdAt messages by key in the feed', () => {
+    const first = { ...message('z', 'user', 'First.'), createdAt: BigInt(NOW), orderKey: 10n };
+    const second = { ...message('a', 'user', 'Second.'), createdAt: BigInt(NOW), orderKey: 20n };
+    const live = apply(withMain(), created(second, NOW), created(first, NOW));
+    expect(feedOf(live).lines.map((line) => line.key)).toEqual(['z', 'a']);
+  });
 
   it('seeds the feed from the recent messages and the last reply; an event a seed repeats keeps its own words', () => {
     let s = apply(withMain(), created(message('u1', 'user', 'Live words'), NOW - 50));

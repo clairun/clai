@@ -19,7 +19,7 @@ vi.mock('react-markdown', async (importOriginal) => {
 import { invoke } from '@tauri-apps/api/core';
 import FleetFeed from './FleetFeed';
 import { castFor } from './FleetFace';
-import { EMPTY_FLEET, applyAssistantEvent, applyUserSent, applyWholeMessage, seedFleet, type FleetLive, type FleetState } from '../../fleet/fleetModel';
+import { EMPTY_FLEET, applyAssistantEvent, applyUserSent as liveUserSent, applyWholeMessage, seedFleet, type FleetLive, type FleetState } from '../../fleet/fleetModel';
 import { FEED_LIMIT, cardFeed } from '../../fleet/fleetFeed';
 import { useFleetStore } from '../../fleet/fleetStore';
 
@@ -30,12 +30,19 @@ const IDLE: FleetLive = { runs: {}, tasks: {} };
 const RUNNING: FleetLive = { runs: { [WS]: ['r1'] }, tasks: {} };
 
 const message = (id: string, content: AssistantMessage['content']): AssistantMessage =>
-  ({ id, sessionId: MAIN, role: 'assistant', content, createdAt: 0n, providerMetadata: null, origin: { kind: 'user' } }) as AssistantMessage;
+  ({ id, sessionId: MAIN, role: 'assistant', content, createdAt: 0n, orderKey: 0n, providerMetadata: null, origin: { kind: 'user' } }) as AssistantMessage;
 const text = (t: string) => ({ type: 'text', text: t }) as AssistantMessage['content'][number];
 const tool = (id: string) => ({ type: 'tool_use', tool_call_id: id, tool_name: 'bash_exec', arguments: {} }) as AssistantMessage['content'][number];
 const event = (event: AssistantUiEvent, at: number): AssistantEventEnvelope =>
   ({ sessionId: MAIN, runId: 'r1', workspaceId: WS, timestamp: BigInt(at), event }) as AssistantEventEnvelope;
-const updated = (m: AssistantMessage, at: number) => event({ type: 'assistant_message_updated', payload: { message: m } } as AssistantUiEvent, at);
+const stamped = (m: AssistantMessage, at: number): AssistantMessage => ({
+  ...m,
+  createdAt: m.createdAt === 0n ? BigInt(at) : m.createdAt,
+  orderKey: m.orderKey === 0n ? BigInt(at) : m.orderKey,
+});
+const updated = (m: AssistantMessage, at: number) => event({ type: 'assistant_message_updated', payload: { message: stamped(m, at) } } as AssistantUiEvent, at);
+const applyUserSent = (state: FleetState, workspaceId: string, sessionId: string, m: AssistantMessage | null, at: number) =>
+  liveUserSent(state, workspaceId, sessionId, m ? stamped(m, at) : null, at);
 
 /** Main, in run `r1`, writes a block of text, calls a tool, and writes another. */
 const fleet = (...events: AssistantEventEnvelope[]): FleetState =>

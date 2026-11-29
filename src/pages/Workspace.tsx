@@ -18,6 +18,7 @@ import useAssistantStore, { isRunActive, type RunRetry } from '../assistant/sess
 import AskUserPanel from '../components/AskUserPanel/AskUserPanel';
 import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
+import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
@@ -1807,9 +1808,7 @@ const Workspace = () => {
   const storeMessages = useAssistantStore((state) =>
     sessionId ? state.sessions[sessionId]?.messages : undefined
   );
-  const storeTotalMessageCount = useAssistantStore((state) =>
-    sessionId ? state.sessions[sessionId]?.totalMessageCount : undefined
-  );
+  const authoritativeMessageCount = useSessionMessageCount(workspaceId, sessionId);
   const storeToolCalls = useAssistantStore((state) =>
     sessionId ? state.sessions[sessionId]?.toolCalls : undefined
   );
@@ -1850,6 +1849,7 @@ const Workspace = () => {
         setError('');
 
         if (nextDetails?.session) {
+          useAssistantStore.getState().invalidateMessageCount(nextDetails.session.id);
           const store = useAssistantStore.getState();
           store.setActiveSessionForTab(`workspace:${workspaceId}`, nextDetails.session.id);
 
@@ -2120,10 +2120,8 @@ const Workspace = () => {
   // "Start a conversation" empty state until loading settles so an existing
   // conversation doesn't flash the empty placeholder before its history lands.
   const isHydrating = messages.length === 0 && (isLoading || !detailsReady);
-  // Conversation total from the backend page responses (kept live by the
-  // store as messages stream in); before the first page load reports it,
-  // the loaded window is the best available answer.
-  const totalMessageCount = storeTotalMessageCount ?? messages.length;
+  // Before the scalar count arrives, the loaded window is the best available answer.
+  const totalMessageCount = authoritativeMessageCount ?? messages.length;
   const toolCalls = storeToolCalls || EMPTY_TOOL_CALLS;
   // Store is the live source once the session is hydrated; the workspace
   // details cover the first render before hydration.
@@ -2163,6 +2161,7 @@ const Workspace = () => {
         if (cancelled) return;
 
         store.addMessage(binding.session.id, result.message);
+        store.invalidateMessageCount(binding.session.id);
         if (result.queued) {
           store.markMessageQueued(binding.session.id, result.message.id);
         }

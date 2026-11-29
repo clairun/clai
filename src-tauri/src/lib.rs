@@ -515,6 +515,7 @@ pub fn run() {
             // Assistant runtime commands
             commands::assistant::assistant_get_session,
             commands::assistant::assistant_delete_session,
+            commands::assistant::assistant_count_session_messages,
             commands::assistant::assistant_load_session_messages_page,
             commands::assistant::assistant_get_message,
             commands::assistant::assistant_list_runs,

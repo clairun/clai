@@ -34,8 +34,7 @@ export async function hydrateSession(
       page.toolCalls,
       options.queuedMessageIds ?? [],
       page.nextCursor ?? null,
-      page.hasMore,
-      page.totalCount
+      page.hasMore
     );
   return true;
 }
@@ -80,7 +79,7 @@ export function useSessionChatActions(workspaceId: string, sessionId: string | n
           .then((page) =>
             useAssistantStore
               .getState()
-              .prependMessagePage(sessionId, page.messages, page.toolCalls, page.nextCursor ?? null, page.hasMore, page.totalCount)
+              .prependMessagePage(sessionId, page.messages, page.toolCalls, page.nextCursor ?? null, page.hasMore)
           )
           .catch((err) => {
             console.error('[assistant] Failed to load older messages:', err);

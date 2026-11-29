@@ -40,6 +40,11 @@ export async function deleteSession(workspaceId: string, sessionId: string): Pro
   return invoke('assistant_delete_session', { workspaceId, sessionId });
 }
 
+/** Count all persisted messages in one session, independent of the loaded page. */
+export async function countSessionMessages(workspaceId: string, sessionId: string): Promise<number> {
+  return invoke('assistant_count_session_messages', { workspaceId, sessionId });
+}
+
 export async function loadSessionMessagesPage(params: {
   workspaceId: string;
   sessionId: string;

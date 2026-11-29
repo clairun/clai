@@ -1327,6 +1327,7 @@ mod tests {
             role: m.role,
             content: m.content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
             origin: Default::default(),
         })

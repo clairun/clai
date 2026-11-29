@@ -68,7 +68,7 @@ pub async fn run_session_turn(
             return Ok(());
         }
 
-        let (request, queued_message_ids_in_request) = prepare_api_request(
+        let (request, queued_message_ids_in_request, reply_order_key) = prepare_api_request(
             deps,
             &session,
             &connection,
@@ -120,6 +120,7 @@ pub async fn run_session_turn(
             &session,
             &run_id,
             &queued_message_ids_in_request,
+            reply_order_key,
             &mut state,
         )
         .await?;
@@ -283,22 +284,78 @@ async fn fail_terminal_api_stream(
     Ok(message)
 }
 
-async fn accept_api_stream(
-    deps: &AssistantDeps,
+#[async_trait::async_trait]
+trait ApiTurnHost: Sync {
+    fn pool(&self) -> &crate::db::DbPool;
+    fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent);
+    async fn fail(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+        error: &str,
+    ) -> Result<(), AssistantEngineError>;
+
+    fn retry_hooks<'a>(
+        &'a self,
+        session: &'a AssistantSession,
+        run_id: &'a str,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> RetryHooks<'a> {
+        RetryHooks {
+            cancel,
+            on_retry: Box::new(move |notice| {
+                self.emit_event(
+                    session,
+                    run_id,
+                    AssistantUiEvent::RunRetrying {
+                        run_id: run_id.to_string(),
+                        attempt: notice.attempt,
+                        max_attempts: MAX_ATTEMPTS,
+                        delay_ms: u32::try_from(notice.delay.as_millis()).unwrap_or(u32::MAX),
+                    },
+                );
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ApiTurnHost for AssistantDeps {
+    fn pool(&self) -> &crate::db::DbPool {
+        &self.pool
+    }
+
+    fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent) {
+        let _ = self.emit(session, Some(run_id), event);
+    }
+
+    async fn fail(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+        error: &str,
+    ) -> Result<(), AssistantEngineError> {
+        fail_run(self, session, run_id, error, None).await
+    }
+}
+
+async fn accept_api_stream<H: ApiTurnHost>(
+    deps: &H,
     session: &AssistantSession,
     run_id: &str,
     queued_message_ids_in_request: &[String],
+    reply_order_key: i64,
     state: &mut ApiTurnState,
 ) -> Result<AssistantMessage, AssistantEngineError> {
     if let Err(e) = signals::consume(
-        &deps.pool,
+        deps.pool(),
         &session.id,
         run_id,
         queued_message_ids_in_request,
     )
     .await
     {
-        fail_run(deps, session, run_id, &e, None).await?;
+        deps.fail(session, run_id, &e).await?;
         return Err(AssistantEngineError::Persistence(e));
     }
     state
@@ -307,9 +364,9 @@ async fn accept_api_stream(
     if !queued_message_ids_in_request.is_empty() {
         // The queued messages just became part of this run's request —
         // tell the FE so their "Queued" chips clear.
-        let _ = deps.emit(
+        deps.emit_event(
             session,
-            Some(run_id),
+            run_id,
             AssistantUiEvent::QueuedMessagesDelivered {
                 message_ids: queued_message_ids_in_request.to_vec(),
             },
@@ -319,8 +376,8 @@ async fn accept_api_stream(
     // Create assistant message placeholder
     let assistant_message = state
         .conversation
-        .create_message(
-            &deps.pool,
+        .create_message_at(
+            deps.pool(),
             CreateMessageParams {
                 session_id: session.id.clone(),
                 role: MessageRole::Assistant,
@@ -330,12 +387,14 @@ async fn accept_api_stream(
                 provider_metadata: None,
                 run_id: Some(run_id.to_string()),
             },
+            repository::now_ms(),
+            reply_order_key,
         )
         .await?;
 
-    let _ = deps.emit(
+    deps.emit_event(
         session,
-        Some(run_id),
+        run_id,
         AssistantUiEvent::MessageCreated {
             message: assistant_message.clone(),
         },
@@ -464,15 +523,15 @@ struct ApiTurnState {
     tool_context: ToolExecutionContext,
 }
 
-async fn prepare_api_request(
-    deps: &AssistantDeps,
+async fn prepare_api_request<H: ApiTurnHost>(
+    deps: &H,
     session: &crate::assistant::types::AssistantSession,
     connection: &crate::assistant::types::ProviderConnection,
     run_id: &str,
     system_message: &ProviderInputMessage,
     tool_defs: &[crate::assistant::types::ToolDefinition],
     state: &mut ApiTurnState,
-) -> Result<(CompletionRequest, Vec<String>), AssistantEngineError> {
+) -> Result<(CompletionRequest, Vec<String>, i64), AssistantEngineError> {
     let system_prompt_text = content_text(&system_message.content);
     // Reconcile queued user input (sent, edited, or deleted while the run
     // was busy) before sizing and shaping the request; pending rows are
@@ -482,13 +541,14 @@ async fn prepare_api_request(
     // consecutive same-role messages. The DB stays the source of truth;
     // this only shapes what the provider sees so a mid-stream hangup or
     // stacked user typing can't poison subsequent runs.
-    let pending = signals::list_open_content(&deps.pool, &session.id).await?;
+    let (mut reply_order_key, pending) =
+        signals::list_open_content_for_request(deps.pool(), &session.id).await?;
     state
         .conversation
         .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
     if compaction::should_auto_compact(&state.conversation, &system_prompt_text, tool_defs) {
         match compaction_service::compact_conversation(
-            &deps.pool,
+            deps.pool(),
             session,
             connection,
             None,
@@ -496,15 +556,16 @@ async fn prepare_api_request(
             Some(run_id),
             compaction::verbatim_tail_tokens(&system_prompt_text, tool_defs),
             &mut state.conversation,
-            &run_retry_hooks(deps, session, run_id, &state.tool_context.cancel_token),
+            &deps.retry_hooks(session, run_id, &state.tool_context.cancel_token),
+            None,
         )
         .await
         {
             Ok(Some(outcome)) => {
                 state.compaction_attempt.record_success();
-                let _ = deps.emit(
+                deps.emit_event(
                     session,
-                    Some(run_id),
+                    run_id,
                     AssistantUiEvent::SessionCompacted {
                         compaction: outcome.compaction,
                         summary_message: outcome.summary_message,
@@ -524,7 +585,9 @@ async fn prepare_api_request(
             }
         }
         // Summarization may have waited while the user edited or deleted queued input.
-        let pending = signals::list_open_content(&deps.pool, &session.id).await?;
+        let (new_order_key, pending) =
+            signals::list_open_content_for_request(deps.pool(), &session.id).await?;
+        reply_order_key = new_order_key;
         state
             .conversation
             .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
@@ -570,7 +633,7 @@ async fn prepare_api_request(
         images,
     };
 
-    Ok((request, queued_message_ids_in_request))
+    Ok((request, queued_message_ids_in_request, reply_order_key))
 }
 
 async fn try_context_limit_recovery(
@@ -859,6 +922,231 @@ mod tests {
     use crate::assistant::types::ContentPart;
     use crate::assistant::types::RunTrigger;
     use crate::assistant::types::SessionContext;
+
+    struct TestHost(crate::db::DbPool);
+
+    #[async_trait::async_trait]
+    impl ApiTurnHost for TestHost {
+        fn pool(&self) -> &crate::db::DbPool {
+            &self.0
+        }
+        fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
+        async fn fail(
+            &self,
+            _: &AssistantSession,
+            _: &str,
+            _: &str,
+        ) -> Result<(), AssistantEngineError> {
+            Ok(())
+        }
+    }
+
+    struct DelayedProvider {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for DelayedProvider {
+        fn provider_id(&self) -> &'static str {
+            "delayed"
+        }
+        fn protocol_family(&self) -> crate::assistant::types::ProtocolFamily {
+            crate::assistant::types::ProtocolFamily::OpenAiCompatible
+        }
+        async fn stream_completion(
+            &self,
+            _: &ProviderConnection,
+            _: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let release = self.release.lock().unwrap().take().unwrap();
+            release.await.unwrap();
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::TextDelta {
+                    text: "answer".into(),
+                },
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the delayed provider fixture and transcript checks form one regression"
+    )]
+    async fn queued_input_during_provider_silence_follows_the_reserved_reply() {
+        use crate::assistant::repository::{
+            create_run, create_user_message_with_content, CreateRunParams,
+        };
+        use crate::assistant::types::{AuthMode, RunStatus};
+        use crate::db::test_support::workspace_pool;
+        use std::sync::{atomic::AtomicBool, Mutex};
+
+        let (_tmp, pool) = workspace_pool().await;
+        let host = TestHost(pool.clone());
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first = create_user_message_with_content(
+            &pool,
+            session.id.clone(),
+            vec![text("first")],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        let run = create_run(
+            &pool,
+            CreateRunParams {
+                session_id: session.id.clone(),
+                status: RunStatus::Running,
+                trigger: RunTrigger::SignalWake,
+                connection_id: "conn".into(),
+                protocol_id: "openai".into(),
+                model_id: "m".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        let connection = ProviderConnection {
+            id: "conn".into(),
+            name: "test".into(),
+            protocol_id: "openai".into(),
+            provider_id: "openai".into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: None,
+            secret_ref: String::new(),
+            model_id: "m".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        };
+        let run_context = Arc::new(RunContext::default());
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let network = Arc::new(RunNetwork::default());
+        let mut state = ApiTurnState {
+            conversation: RunConversation::load(&pool, &session.id).await.unwrap(),
+            iteration: 0,
+            retried_after_context_compaction: false,
+            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            tool_context: ToolExecutionContext {
+                session_id: session.id.clone(),
+                run_id: run.id.clone(),
+                tool_call_id: None,
+                cancel_token,
+                run_context,
+                had_warnings: Arc::new(AtomicBool::new(false)),
+                session_grants: Arc::new(Mutex::new(Vec::new())),
+                run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
+                run_network: network,
+            },
+        };
+        let system = ProviderInputMessage {
+            role: MessageRole::System,
+            content: vec![text("system")],
+        };
+        let (request, delivered, boundary) = prepare_api_request(
+            &host,
+            &session,
+            &connection,
+            &run.id,
+            &system,
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivered, vec![first.id.clone()]);
+        assert!(request
+            .messages
+            .iter()
+            .any(|m| content_text(&m.content).contains("first")));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let provider = DelayedProvider {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+        };
+        let future = provider
+            .stream_completion(&connection, request)
+            .and_then(until_first_output);
+        tokio::pin!(future);
+        tokio::select! {
+            _ = started_rx => {}
+            result = &mut future => panic!("provider answered before release: {}", result.is_ok()),
+        }
+        let queued = create_user_message_with_content(
+            &pool,
+            session.id.clone(),
+            vec![text("later")],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        // Wall-clock ties and rollback must not change the reserved request order.
+        sqlx::query("UPDATE assistant_messages SET created_at = ? WHERE id IN (?, ?)")
+            .bind(first.created_at + 100_000)
+            .bind(&first.id)
+            .bind(&queued.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(first.order_key < boundary && boundary < queued.order_key);
+        release_tx.send(()).unwrap();
+        let _stream = future.await.unwrap();
+        let reply = accept_api_stream(&host, &session, &run.id, &delivered, boundary, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(reply.order_key, boundary);
+        sqlx::query("UPDATE assistant_messages SET created_at = 42 WHERE session_id = ?")
+            .bind(&session.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        state.conversation.refresh_pending(
+            signals::list_open_content(&pool, &session.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.message)
+                .collect(),
+        );
+        let expected = [&first.id, &reply.id, &queued.id];
+        let live: Vec<_> = state
+            .conversation
+            .messages()
+            .iter()
+            .map(|m| &m.id)
+            .collect();
+        assert_eq!(live, expected);
+        let stored = repository::list_messages(&pool, &session.id).await.unwrap();
+        assert_eq!(stored.iter().map(|m| &m.id).collect::<Vec<_>>(), expected);
+        let mut page = repository::list_messages_before(&pool, &session.id, None, 10)
+            .await
+            .unwrap();
+        page.reverse();
+        assert_eq!(page.iter().map(|m| &m.id).collect::<Vec<_>>(), expected);
+        assert!(page.iter().all(|m| m.created_at == 42));
+        let older =
+            repository::list_messages_before(&pool, &session.id, Some(queued.order_key), 10)
+                .await
+                .unwrap();
+        assert_eq!(
+            older.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            [&reply.id, &first.id]
+        );
+    }
 
     #[tokio::test]
     async fn partial_assistant_output_survives_database_reload() {
@@ -1315,6 +1603,7 @@ mod tests {
                 text: text.to_string(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1333,6 +1622,7 @@ mod tests {
             role: MessageRole::Assistant,
             content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1350,6 +1640,7 @@ mod tests {
                 completed_at: None,
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1663,6 +1954,7 @@ mod tests {
                 text: text.to_string(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -1799,6 +2091,7 @@ mod tests {
                 text: "not a tool result".into(),
             }],
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         };
         let messages = vec![

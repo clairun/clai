@@ -753,6 +753,7 @@ mod tests {
             role,
             content: parts,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }

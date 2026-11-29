@@ -31,6 +31,7 @@ import { imageParts, type ImagePart } from '../assistant/imageParts';
 import { isRunMarkerText } from '../assistant/runMarker';
 import { requestTarget } from '../permissions/hostNames';
 import type { PendingAskUser } from '../assistant/sessionStore';
+import { orderFleetEvents } from './fleetOrder';
 
 /** A workspace with no event in this window and nothing live gets no card. */
 export const RECENT_WINDOW_MS = 12 * 60 * 60 * 1000;
@@ -76,8 +77,10 @@ export interface FleetSaid {
   truncated: boolean;
   /** A user message's pictures, which the chat draws too; none for an assistant message. */
   images: readonly ImagePart[];
-  /** When last heard. */
+  /** Wall-clock time shown in the feed. */
   at: number;
+  /** Durable order within this session. */
+  orderKey: bigint;
   runId: string | null;
   /** An assistant message, block by block as it was heard, oldest first; empty for a user message. */
   marks: readonly FleetMark[];
@@ -191,6 +194,7 @@ const userSaid = (message: AssistantMessage, at: number, runId: string | null, c
   truncated: cut,
   images: imageParts(message.content),
   at,
+  orderKey: message.orderKey,
   runId,
   marks: [],
 });
@@ -204,6 +208,7 @@ const assistantSaid = (message: AssistantMessage, text: string, runId: string | 
   truncated: false,
   images: [],
   at: marks.at(-1)!.at,
+  orderKey: message.orderKey,
   runId,
   marks,
 });
@@ -220,7 +225,7 @@ const addSaid = (card: FleetCard, said: readonly FleetSaid[], replace: boolean):
   );
   if (incoming.length === 0) return card;
   const ids = new Set(incoming.map((s) => s.id));
-  const next = [...card.said.filter((s) => !ids.has(s.id)), ...incoming].sort((a, b) => a.at - b.at);
+  const next = orderFleetEvents([...card.said.filter((s) => !ids.has(s.id)), ...incoming]);
   const youSaidAt = Math.max(card.youSaidAt, ...incoming.filter((s) => s.origin?.kind === 'user').map((s) => s.at));
   return { ...card, said: next.slice(-SAID_LIMIT), youSaidAt };
 };
@@ -238,7 +243,7 @@ const hear = (card: FleetCard, message: AssistantMessage, runId: string | null, 
   if (!text || text === held?.text) return card;
   const marks =
     held && text.startsWith(held.text) ? [...held.marks, { at, end: text.length }] : [{ at: held?.marks[0]?.at ?? at, end: text.length }];
-  return addSaid(card, [assistantSaid(message, text, runId ?? held?.runId ?? null, marks)], true);
+  return addSaid(card, [assistantSaid({ ...message, orderKey: held?.orderKey ?? message.orderKey }, text, runId ?? held?.runId ?? null, marks)], true);
 };
 
 const requestKey = (kind: FleetRequest['kind'], id: string) => `${kind}:${id}`;

@@ -342,16 +342,9 @@ pub async fn run_session_turn(
     // persist so a compaction or fresh-session prompt later in this run sees
     // them without re-reading history. Native CLI sessions are resumed with
     // only the new input; the conversation feeds fresh/rotated sessions.
-    let mut conversation = compaction_service::load_with_pending(&deps.pool, &session.id).await?;
     let trigger_message = build_trigger_message(&run_context, &input.trigger);
-    let run_input = run_input_messages(
-        deps,
-        &session,
-        &run_id,
-        trigger_message.is_some(),
-        &conversation,
-    )
-    .await?;
+    let (mut conversation, run_input, summary_order_key) =
+        prepare_cli_input(&deps.pool, &session, &run_id, trigger_message.is_some()).await?;
     let system_prompt = system_prompt_text(deps, &run_context, &input.trigger);
     if compaction::should_auto_compact(&conversation, &system_prompt, &[]) {
         match compaction_service::compact_conversation(
@@ -364,6 +357,7 @@ pub async fn run_session_turn(
             compaction::verbatim_tail_tokens(&system_prompt, &[]),
             &mut conversation,
             &RetryHooks::silent(&input.cancel_token),
+            Some(summary_order_key),
         )
         .await
         {
@@ -423,6 +417,7 @@ pub async fn run_session_turn(
     // the same chat bubble. That keeps recovery bounded without showing the
     // user a stray empty turn or a "send your message again" error.
     let mut assistant_slot: Option<AssistantMessage> = None;
+    let mut reply_order_key = None;
     let mut recoveries_used = RecoveriesUsed::default();
 
     let run_result = loop {
@@ -446,6 +441,7 @@ pub async fn run_session_turn(
                     &mut assistant_slot,
                     &mut conversation,
                     &run_input,
+                    &mut reply_order_key,
                 )
                 .await
             }
@@ -465,6 +461,7 @@ pub async fn run_session_turn(
                         &mut assistant_slot,
                         &mut conversation,
                         &run_input,
+                        &mut reply_order_key,
                     )
                     .await
                 } else {
@@ -482,6 +479,7 @@ pub async fn run_session_turn(
                         &mut assistant_slot,
                         &mut conversation,
                         &run_input,
+                        &mut reply_order_key,
                     )
                     .await
                 }
@@ -501,6 +499,7 @@ pub async fn run_session_turn(
                     &mut assistant_slot,
                     &mut conversation,
                     &run_input,
+                    &mut reply_order_key,
                 )
                 .await
             }
@@ -625,13 +624,34 @@ pub async fn run_session_turn(
     }
 }
 
+/// Reserve the summary position with the initial input snapshot. The reply
+/// position is reserved after compaction and the final prompt input snapshot.
+async fn prepare_cli_input(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    is_automation_trigger: bool,
+) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to start CLI request boundary: {e}"))
+    })?;
+    let summary_order_key = repository::reserve_message_order_on(&mut tx, &session.id).await?;
+    let conversation = compaction_service::load_with_pending(pool, &session.id).await?;
+    let run_input =
+        run_input_messages(pool, session, run_id, is_automation_trigger, &conversation).await?;
+    tx.commit().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to commit CLI request boundary: {e}"))
+    })?;
+    Ok((conversation, run_input, summary_order_key))
+}
+
 /// The input this run answers, resolved once at run start: the queued batch
 /// already delivered to this run when there is one, otherwise the latest user
 /// message. Empty for automation triggers, whose prompt is the trigger marker
 /// `prepare_prompt` writes. Kept apart from the conversation so a compaction
 /// between attempts cannot summarize away the prompt or its images.
 async fn run_input_messages(
-    deps: &AssistantDeps,
+    pool: &crate::db::DbPool,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
@@ -640,7 +660,7 @@ async fn run_input_messages(
     if is_automation_trigger {
         return Ok(Vec::new());
     }
-    let queued = signals::list_content_for_run(&deps.pool, &session.id, run_id).await?;
+    let queued = signals::list_content_for_run(pool, &session.id, run_id).await?;
     if !queued.is_empty() {
         return Ok(queued.into_iter().map(|queued| queued.message).collect());
     }
@@ -870,24 +890,28 @@ async fn ensure_assistant_message_slot(
     metadata_source: &str,
     slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
+    reserved_order_key: Option<i64>,
 ) -> Result<AssistantMessage, LocalAgentRunError> {
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
-    let assistant_message = conversation
-        .create_message(
-            &deps.pool,
-            CreateMessageParams {
-                session_id: session.id.clone(),
-                role: MessageRole::Assistant,
-                content: vec![ContentPart::Text {
-                    text: String::new(),
-                }],
-                provider_metadata: Some(serde_json::json!({ "source": metadata_source })),
-                run_id: Some(run_id.to_string()),
-            },
-        )
-        .await?;
+    let params = CreateMessageParams {
+        session_id: session.id.clone(),
+        role: MessageRole::Assistant,
+        content: vec![ContentPart::Text {
+            text: String::new(),
+        }],
+        provider_metadata: Some(serde_json::json!({ "source": metadata_source })),
+        run_id: Some(run_id.to_string()),
+    };
+    let assistant_message = match reserved_order_key {
+        Some(order_key) => {
+            conversation
+                .create_message_at(&deps.pool, params, repository::now_ms(), order_key)
+                .await?
+        }
+        None => conversation.create_message(&deps.pool, params).await?,
+    };
     let _ = deps.emit(
         session,
         Some(run_id),
@@ -905,9 +929,9 @@ async fn ensure_assistant_message_slot(
 /// constraints pin it there:
 ///
 /// - It must be LATE enough that the messages it separates already exist.
-///   A user message row is stamped when the user *sends* it, and the
-///   transcript sorts by `created_at`, so a bubble opened before the next
-///   message arrives renders the reply ABOVE the question. Rotating on any
+///   A user message gets its order key when the user *sends* it, so a
+///   bubble opened before the next message arrives renders the reply above
+///   the question. Rotating on any
 ///   outstanding slot did exactly that.
 /// - It must fall between API messages. The echo of absorbed input can
 ///   arrive mid-turn, but only after the previous message's blocks have
@@ -946,6 +970,7 @@ async fn rotate_assistant_bubble(
         metadata_source,
         assistant_slot,
         conversation,
+        None,
     )
     .await?;
     let mut next = ClaudeStreamState::new();
@@ -1324,6 +1349,7 @@ async fn run_claude_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let prompt = prepare_prompt(
         deps,
@@ -1335,6 +1361,7 @@ async fn run_claude_turn(
         is_new_session,
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let mut assistant_message = ensure_assistant_message_slot(
@@ -1344,6 +1371,7 @@ async fn run_claude_turn(
         CliProviderRuntime::ClaudeCode.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
     let midrun_input = claude_midrun_input_enabled();
@@ -1593,6 +1621,7 @@ async fn run_codex_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let existing_thread_id = session.context.cli_session_id.clone();
     let prompt = prepare_prompt(
@@ -1605,6 +1634,7 @@ async fn run_codex_turn(
         existing_thread_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let developer_instructions = codex_developer_instructions(system_prompt);
@@ -1623,6 +1653,7 @@ async fn run_codex_turn(
         CliProviderRuntime::Codex.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
@@ -1812,6 +1843,7 @@ async fn run_codex_turn_app_server(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     use crate::assistant::codex_app_server as aps;
 
@@ -1826,6 +1858,7 @@ async fn run_codex_turn_app_server(
         existing_thread_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let developer_instructions = codex_developer_instructions(system_prompt);
@@ -1844,6 +1877,7 @@ async fn run_codex_turn_app_server(
         CliProviderRuntime::Codex.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
@@ -2394,7 +2428,16 @@ async fn split_codex_assistant_message(
     state.parts.clear();
     state.update_throttle = UpdateThrottle::default();
     *slot = None;
-    ensure_assistant_message_slot(deps, session, run_id, metadata_source, slot, conversation).await
+    ensure_assistant_message_slot(
+        deps,
+        session,
+        run_id,
+        metadata_source,
+        slot,
+        conversation,
+        None,
+    )
+    .await
 }
 
 /// Resolve a `turn/steer` response: on accept, mark the carried messages
@@ -2565,6 +2608,7 @@ async fn run_opencode_turn(
     assistant_slot: &mut Option<AssistantMessage>,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<(), LocalAgentRunError> {
     let existing_session_id = session.context.cli_session_id.clone();
     let prompt = prepare_prompt(
@@ -2577,6 +2621,7 @@ async fn run_opencode_turn(
         existing_session_id.is_none(),
         conversation,
         run_input,
+        reply_order_key,
     )
     .await?;
     let prompt = opencode_turn_prompt(system_prompt, &prompt);
@@ -2588,6 +2633,7 @@ async fn run_opencode_turn(
         CliProviderRuntime::OpenCode.metadata_source(),
         assistant_slot,
         conversation,
+        *reply_order_key,
     )
     .await?;
 
@@ -2983,29 +3029,27 @@ async fn prepare_prompt(
     include_fresh_session_context: bool,
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
+    reply_order_key: &mut Option<i64>,
 ) -> Result<String, LocalAgentRunError> {
     let prompt = if let Some(trigger_content) = trigger_message {
-        let boundary_msg = conversation
-            .create_message(
+        if reply_order_key.is_none() {
+            let boundary_msg = persist_cli_trigger_marker(
                 &deps.pool,
-                CreateMessageParams {
-                    session_id: session.id.clone(),
-                    role: trigger_content.role.clone(),
-                    content: trigger_content.content.clone(),
-                    provider_metadata: Some(serde_json::json!({
-                        "source": format!("{}-trigger", metadata_source),
-                    })),
-                    run_id: Some(run_id.to_string()),
-                },
+                session,
+                run_id,
+                trigger_content,
+                metadata_source,
+                conversation,
             )
             .await?;
-        let _ = deps.emit(
-            session,
-            Some(run_id),
-            AssistantUiEvent::MessageCreated {
-                message: boundary_msg,
-            },
-        );
+            let _ = deps.emit(
+                session,
+                Some(run_id),
+                AssistantUiEvent::MessageCreated {
+                    message: boundary_msg,
+                },
+            );
+        }
         provider_message_text(trigger_content)
     } else if run_input.is_empty() {
         return Err(LocalAgentRunError::failed(format!(
@@ -3018,39 +3062,72 @@ async fn prepare_prompt(
         queued_messages_prompt(run_input)
     };
 
+    if reply_order_key.is_none() {
+        *reply_order_key =
+            Some(snapshot_cli_pending_for_reply(&deps.pool, &session.id, conversation).await?);
+    }
     if include_fresh_session_context {
-        fresh_cli_session_context_prompt_from_current_queue(
-            &deps.pool,
-            &session.id,
+        Ok(with_fresh_cli_session_context_prompt_before(
             conversation,
             prompt,
-        )
-        .await
-        .map_err(Into::into)
+            reply_order_key.expect("CLI reply order was reserved"),
+        ))
     } else {
         Ok(prompt)
     }
 }
 
-async fn fresh_cli_session_context_prompt_from_current_queue(
+async fn persist_cli_trigger_marker(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    trigger: &ProviderInputMessage,
+    metadata_source: &str,
+    conversation: &mut RunConversation,
+) -> Result<AssistantMessage, String> {
+    conversation
+        .create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session.id.clone(),
+                role: trigger.role.clone(),
+                content: trigger.content.clone(),
+                provider_metadata: Some(serde_json::json!({
+                    "source": format!("{}-trigger", metadata_source),
+                })),
+                run_id: Some(run_id.to_string()),
+            },
+        )
+        .await
+}
+
+async fn snapshot_cli_pending_for_reply(
     pool: &crate::db::DbPool,
     session_id: &str,
     conversation: &mut RunConversation,
-    prompt: String,
-) -> Result<String, String> {
-    let pending = signals::list_open_content(pool, session_id).await?;
+) -> Result<i64, String> {
+    let (reply_order_key, pending) =
+        signals::list_open_content_for_request(pool, session_id).await?;
     conversation.refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
-    Ok(with_fresh_cli_session_context_prompt(conversation, prompt))
+    Ok(reply_order_key)
 }
 
-/// Seed a fresh (new or rotated) CLI session from the run's conversation:
-/// the standing summary plus the recent tail. Resumed sessions skip this and
-/// send only the new input, because the CLI already holds its own history.
-fn with_fresh_cli_session_context_prompt(conversation: &RunConversation, prompt: String) -> String {
+/// Seed a fresh or rotated CLI session from the conversation before this
+/// reply's reserved position. Later queued input belongs to the next turn.
+fn with_fresh_cli_session_context_prompt_before(
+    conversation: &RunConversation,
+    prompt: String,
+    reply_order_key: i64,
+) -> String {
     let summary = conversation
         .summary()
         .map(|message| content_text(&message.content));
-    let recent_messages = conversation.tail();
+    let recent_messages = conversation
+        .tail()
+        .iter()
+        .filter(|message| message.order_key < reply_order_key)
+        .cloned()
+        .collect::<Vec<_>>();
 
     let has_summary = summary
         .as_deref()
@@ -3064,7 +3141,7 @@ fn with_fresh_cli_session_context_prompt(conversation: &RunConversation, prompt:
         return prompt;
     }
 
-    fresh_cli_session_context_prompt(summary.as_deref(), recent_messages, &prompt)
+    fresh_cli_session_context_prompt(summary.as_deref(), &recent_messages, &prompt)
 }
 
 fn fresh_cli_session_context_prompt(
@@ -5291,6 +5368,7 @@ mod tests {
             role,
             content,
             created_at: 0,
+            order_key: 0,
             provider_metadata: None,
         }
     }
@@ -5578,7 +5656,8 @@ mod tests {
             vec![text_part("yes, merge it")],
         ));
 
-        let prompt = with_fresh_cli_session_context_prompt(&conversation, "go".to_string());
+        let prompt =
+            with_fresh_cli_session_context_prompt_before(&conversation, "go".to_string(), i64::MAX);
 
         assert!(prompt.contains("Earlier compacted summary:\nEarlier: PR #64 was reviewed."));
         assert!(prompt.contains("Ready to merge?"));
@@ -5634,14 +5713,14 @@ mod tests {
             .await
             .unwrap();
 
-        let prompt = fresh_cli_session_context_prompt_from_current_queue(
-            &pool,
-            &session.id,
-            &mut conversation,
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
             "current task".into(),
-        )
-        .await
-        .unwrap();
+            reply_key,
+        );
         assert!(prompt.contains("Earlier task context"), "{prompt}");
         assert!(prompt.contains("new queued text"), "{prompt}");
         assert!(!prompt.contains("old queued text"), "{prompt}");
@@ -5662,7 +5741,7 @@ mod tests {
         );
 
         assert_eq!(
-            with_fresh_cli_session_context_prompt(&conversation, "hi".to_string()),
+            with_fresh_cli_session_context_prompt_before(&conversation, "hi".to_string(), i64::MAX),
             "hi"
         );
     }
@@ -6830,5 +6909,210 @@ mod tests {
             .expect("fires by its deadline");
         let never = tokio::time::timeout(window() * 50, sleep_until_due(None)).await;
         assert!(never.is_err(), "no deadline never fires");
+    }
+    #[tokio::test]
+    async fn scheduled_and_manual_cli_markers_precede_their_reply() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        for trigger_name in ["scheduled", "manual"] {
+            let session = repository::create_session(&pool, SessionContext::default())
+                .await
+                .unwrap();
+            let trigger_kind = if trigger_name == "scheduled" {
+                crate::assistant::types::RunTrigger::Scheduled
+            } else {
+                crate::assistant::types::RunTrigger::ManualAutomation
+            };
+            let run = repository::create_run(
+                &pool,
+                repository::CreateRunParams {
+                    session_id: session.id.clone(),
+                    status: RunStatus::Running,
+                    trigger: trigger_kind,
+                    connection_id: "connection".into(),
+                    protocol_id: "codex".into(),
+                    model_id: "model".into(),
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+            let (mut conversation, run_input, _) =
+                prepare_cli_input(&pool, &session, &run.id, true)
+                    .await
+                    .unwrap();
+            assert!(run_input.is_empty());
+            let trigger = ProviderInputMessage {
+                role: MessageRole::User,
+                content: vec![ContentPart::Text {
+                    text: format!("{trigger_name} run"),
+                }],
+            };
+            let marker = persist_cli_trigger_marker(
+                &pool,
+                &session,
+                &run.id,
+                &trigger,
+                "cli",
+                &mut conversation,
+            )
+            .await
+            .unwrap();
+            let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+                .await
+                .unwrap();
+            assert!(marker.order_key < reply_key, "{trigger_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_cli_prompt_includes_input_queued_after_initial_snapshot() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "original".into(), None)
+            .await
+            .unwrap();
+        let (mut conversation, _, _) = prepare_cli_input(&pool, &session, "run", false)
+            .await
+            .unwrap();
+        let queued = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "arrived during preparation".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
+            "original".into(),
+            reply_key,
+        );
+        assert!(prompt.contains("arrived during preparation"), "{prompt}");
+        assert!(queued.order_key < reply_key);
+
+        let later = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "arrived after reply boundary".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        conversation.upsert(later.clone());
+        let retry_prompt = with_fresh_cli_session_context_prompt_before(
+            &conversation,
+            "original".into(),
+            reply_key,
+        );
+        assert!(!retry_prompt.contains("arrived after reply boundary"));
+        assert!(later.order_key > reply_key);
+    }
+
+    #[tokio::test]
+    async fn queued_during_cli_compaction_precedes_reply() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "original input".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let (mut conversation, run_input, summary_key) =
+            prepare_cli_input(&pool, &session, "run", false)
+                .await
+                .unwrap();
+        assert_eq!(
+            run_input.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![first.id.as_str()]
+        );
+
+        // Hold compaction before its summary write while another send completes.
+        let (resume, wait_for_send) = tokio::sync::oneshot::channel::<()>();
+        let pool_for_send = pool.clone();
+        let session_id = session.id.clone();
+        let sender = tokio::spawn(async move {
+            wait_for_send.await.unwrap();
+            repository::create_user_message(
+                &pool_for_send,
+                session_id,
+                "queued during compaction".into(),
+                Some("connection"),
+            )
+            .await
+            .unwrap()
+        });
+        resume.send(()).unwrap();
+        let queued = sender.await.unwrap();
+
+        let summary = conversation
+            .create_message_at(
+                &pool,
+                CreateMessageParams {
+                    session_id: session.id.clone(),
+                    role: MessageRole::System,
+                    content: vec![ContentPart::Text {
+                        text: "summary".into(),
+                    }],
+                    provider_metadata: Some(serde_json::json!({"source": "clai-compaction"})),
+                    run_id: None,
+                },
+                repository::now_ms(),
+                summary_key,
+            )
+            .await
+            .unwrap();
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let reply = conversation
+            .create_message_at(
+                &pool,
+                CreateMessageParams {
+                    session_id: session.id.clone(),
+                    role: MessageRole::Assistant,
+                    content: vec![ContentPart::Text {
+                        text: "reply".into(),
+                    }],
+                    provider_metadata: None,
+                    run_id: None,
+                },
+                repository::now_ms(),
+                reply_key,
+            )
+            .await
+            .unwrap();
+        assert!(summary_key < queued.order_key);
+        assert!(queued.order_key < reply_key);
+        assert_eq!(
+            run_input.len(),
+            1,
+            "the queued send was absent from this turn's input"
+        );
+        let history = repository::list_messages(&pool, &session.id).await.unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                first.id.as_str(),
+                summary.id.as_str(),
+                queued.id.as_str(),
+                reply.id.as_str()
+            ]
+        );
     }
 }
