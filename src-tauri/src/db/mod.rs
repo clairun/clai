@@ -35,41 +35,70 @@ use std::time::Duration;
 /// that transaction holds the database write lock, so every other writer
 /// waits on it (and fails after `busy_timeout`), and the extra connection it
 /// asks for can wait on those writers in the pool. Nor ask the pool for a
-/// connection while holding one: CLI input loads may each hold one of all but
-/// two connections (`LONG_READS`) while waiting for a second, so two other
-/// callers doing the same could take the last two and leave everyone waiting.
-/// The one exception to both rules pins a read snapshot at a write
-/// (`pin_cli_input_snapshot`): it takes both connections before writing and
-/// runs only one trivial read under the lock.
+/// connection while holding one: long reads (`LongReadTurn`) may leave only
+/// one connection free, so two callers doing that could take the rest and
+/// leave everyone waiting. The one exception to both rules pins a read
+/// snapshot at a write (`pin_cli_input_snapshot`): it takes both connections
+/// before writing, under `LongReadTurn::second_connection`, and runs only
+/// one trivial read under the lock.
 pub type DbPool = Pool<Sqlite>;
 
 /// Connections in each workspace pool.
 const POOL_MAX_CONNECTIONS: u32 = 5;
 
-/// Long reads that may each hold a pooled connection at once, leaving one
-/// connection for a writer and one for a reader.
+/// Long reads that may each hold a pooled connection at once. One of them at
+/// a time may briefly hold a second, so one connection is always free for the
+/// rest of the app, and two while no long read is taking its second.
 pub(crate) const LONG_READS: usize = POOL_MAX_CONNECTIONS as usize - 2;
+
+#[derive(Clone)]
+struct LongReads {
+    turns: Arc<tokio::sync::Semaphore>,
+    second_connection: Arc<tokio::sync::Mutex<()>>,
+}
 
 /// Per database file, so pools of different workspaces (and tests) do not
 /// share turns.
-static LONG_READ_TURNS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>> =
-    OnceLock::new();
+static LONG_READS_BY_FILE: OnceLock<Mutex<HashMap<PathBuf, LongReads>>> = OnceLock::new();
 
-/// Wait, holding no connection, for a turn to keep one of `pool`'s
-/// connections for a long read. Hold the permit until that connection is
-/// released.
-pub(crate) async fn long_read_turn(pool: &DbPool) -> tokio::sync::OwnedSemaphorePermit {
-    let turns = LONG_READ_TURNS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(pool.connect_options().get_filename().to_path_buf())
-        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(LONG_READS)))
-        .clone();
-    turns
-        .acquire_owned()
-        .await
-        .expect("long read turns are never closed")
+/// A turn to keep one of a pool's connections for a long read. Hold it until
+/// that connection is released.
+pub(crate) struct LongReadTurn {
+    _turn: tokio::sync::OwnedSemaphorePermit,
+    second_connection: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LongReadTurn {
+    /// Wait, holding no connection, for a turn to keep one of `pool`'s
+    /// connections for a long read.
+    pub(crate) async fn take(pool: &DbPool) -> Self {
+        let long_reads = LONG_READS_BY_FILE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(pool.connect_options().get_filename().to_path_buf())
+            .or_insert_with(|| LongReads {
+                turns: Arc::new(tokio::sync::Semaphore::new(LONG_READS)),
+                second_connection: Arc::default(),
+            })
+            .clone();
+        let turn = long_reads
+            .turns
+            .acquire_owned()
+            .await
+            .expect("long read turns are never closed");
+        Self {
+            _turn: turn,
+            second_connection: long_reads.second_connection,
+        }
+    }
+
+    /// Wait, holding no connection, until no other long read on this file
+    /// holds a second connection. Hold the guard until the second connection
+    /// is released, and not during the long read itself.
+    pub(crate) async fn second_connection(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.second_connection.lock().await
+    }
 }
 
 /// Per database file: serializes opens and records whether this process
