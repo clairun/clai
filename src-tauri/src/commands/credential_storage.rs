@@ -6,11 +6,6 @@
 //! secrets, bearer tokens, OAuth tokens and client secrets), plus, for a
 //! move, any ref the credentials file still holds.
 
-// The commands are registered in `generate_handler!` together with the
-// Settings screen that invokes them: `tests/ipc_surface.rs` rejects a
-// registered command without a frontend caller. Remove this allow then.
-#![allow(dead_code)]
-
 use serde::Serialize;
 use tauri::State;
 use ts_rs::TS;

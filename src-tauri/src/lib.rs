@@ -562,6 +562,9 @@ pub fn run() {
             commands::mcp_servers::disconnect_mcp_oauth,
             // Provider commands
             // Provider connection commands for app-owned assistant runtime
+            commands::credential_storage::credential_storage_status,
+            commands::credential_storage::credential_storage_set_mode,
+            commands::credential_storage::credential_storage_move,
             commands::provider_connections::provider_connection_list_available,
             commands::provider_connections::provider_catalog_list,
             commands::provider_connections::provider_catalog_probe_models,
