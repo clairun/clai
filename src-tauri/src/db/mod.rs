@@ -99,7 +99,10 @@ pub(crate) async fn init_workspace_db(
         // happens to default it on, but the schema's ON DELETE CASCADEs are
         // load-bearing (`delete_session` relies on them), so say so rather
         // than inherit a dependency default that could change.
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Without a limit the WAL file stays at its high-water mark forever:
+        // one 28 s migration left a 532 MB WAL behind.
+        .pragma("journal_size_limit", "67108864");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
