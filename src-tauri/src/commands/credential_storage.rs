@@ -3,19 +3,19 @@
 //!
 //! The keyring cannot be listed, so the credentials are the refs the app
 //! config names (provider keys and env secrets, MCP env and header
-//! secrets, bearer tokens, OAuth tokens and client secrets), plus, for a
-//! move, any ref the credentials file still holds.
+//! secrets, bearer tokens, OAuth tokens and client secrets), plus any ref the
+//! credentials file still holds.
 
 use serde::Serialize;
 use tauri::State;
 use ts_rs::TS;
 
 use crate::assistant::auth::secrets::{
-    self, CredentialStorageMode, KeyringState, Location, MoveOutcome, Vault,
+    self, CredentialStorageMode, KeyringState, Location, MoveOutcome, Store, Vault,
 };
 use crate::config::{ClaiConfig, McpEnvVar, McpServerAuth, McpServerTransport};
 use crate::mcp::oauth::oauth_client_secret_ref;
-use crate::AppState;
+use crate::{AppState, ConfigManager};
 
 /// One stored credential, named for the user; never its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -87,9 +87,13 @@ struct KnownCredential {
     label: String,
 }
 
-fn inventory(config: &ClaiConfig) -> Vec<KnownCredential> {
+fn inventory(config: &ClaiConfig, store: &Store) -> Result<Vec<KnownCredential>, String> {
+    let mut seen = std::collections::HashSet::new();
     let mut known = Vec::new();
     let mut add = |vault, secret_ref: &str, owner: &str, label: String| {
+        if !seen.insert((vault, secret_ref.to_string())) {
+            return;
+        }
         known.push(KnownCredential {
             vault,
             secret_ref: secret_ref.to_string(),
@@ -145,16 +149,25 @@ fn inventory(config: &ClaiConfig) -> Vec<KnownCredential> {
             }
         }
     }
-    known
+    for (vault, secret_ref) in store.file_refs().map_err(|error| error.to_string())? {
+        add(
+            vault,
+            &secret_ref,
+            "No longer configured",
+            secret_ref.clone(),
+        );
+    }
+    Ok(known)
 }
 
-fn status(config: &ClaiConfig) -> CredentialStorageStatus {
-    let (mode, keyring, file_path) = secrets::storage_overview();
+fn status(known: Vec<KnownCredential>, store: &Store) -> CredentialStorageStatus {
+    let (mode, keyring, file_path) = store.storage_overview();
     let mut counts = CredentialCounts::default();
-    let credentials = inventory(config)
+    let credentials = known
         .into_iter()
         .filter_map(|known| {
-            let (location, error) = match known.vault.location(&known.secret_ref) {
+            let (location, error) = match store.credential_location(known.vault, &known.secret_ref)
+            {
                 Ok(None) => return None,
                 Ok(Some(location)) => (Some(location), None),
                 Err(error) => (None, Some(error.to_string())),
@@ -182,33 +195,17 @@ fn status(config: &ClaiConfig) -> CredentialStorageStatus {
     }
 }
 
-fn move_all(config: &ClaiConfig) -> Result<CredentialMoveReport, String> {
-    let mut known = inventory(config);
-    for (vault, secret_ref) in secrets::file_refs().map_err(|error| error.to_string())? {
-        let named = known
-            .iter()
-            .any(|credential| credential.vault == vault && credential.secret_ref == secret_ref);
-        if !named {
-            known.push(KnownCredential {
-                vault,
-                owner: "No longer configured".into(),
-                label: secret_ref.clone(),
-                secret_ref,
-            });
-        }
-    }
-    let refs: Vec<_> = known
-        .iter()
-        .map(|credential| (credential.vault, credential.secret_ref.clone()))
-        .collect();
-    let outcomes = secrets::move_credentials(&refs);
+fn move_all(config: &ClaiConfig, store: &Store) -> Result<CredentialMoveReport, String> {
+    let known = inventory(config, store)?;
+    let target = store.mode().target();
     let mut report = CredentialMoveReport {
-        target: secrets::storage_overview().0.target(),
+        target,
         moved: 0,
         failed: 0,
         results: Vec::new(),
     };
-    for (credential, outcome) in known.into_iter().zip(outcomes) {
+    for credential in known {
+        let outcome = store.move_credential(credential.vault, &credential.secret_ref, target);
         match outcome {
             MoveOutcome::Unchanged => continue,
             MoveOutcome::Moved | MoveOutcome::MovedOldCopyKept { .. } => report.moved += 1,
@@ -248,7 +245,11 @@ pub async fn credential_storage_status(
     state: State<'_, AppState>,
 ) -> Result<CredentialStorageStatus, String> {
     let config = current_config(&state)?;
-    blocking(move || status(&config)).await
+    blocking(move || {
+        let store = secrets::store();
+        Ok(status(inventory(&config, store)?, store))
+    })
+    .await?
 }
 
 /// Saves the mode for new credentials and returns the status. Moves
@@ -258,18 +259,28 @@ pub async fn credential_storage_set_mode(
     mode: CredentialStorageMode,
     state: State<'_, AppState>,
 ) -> Result<CredentialStorageStatus, String> {
-    let config = {
-        let config_manager = state
+    let store = secrets::store();
+    let known = {
+        let manager = state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {e}"))?;
-        config_manager
-            .update(|config| config.credential_storage = mode)
-            .map_err(|e| format!("Failed to save the credential storage mode: {e}"))?;
-        config_manager.get()
+        change_mode(&manager, store, mode)?
     };
-    secrets::set_mode(secrets::resolve(mode, None));
-    blocking(move || status(&config)).await
+    blocking(move || status(known, store)).await
+}
+
+fn change_mode(
+    manager: &ConfigManager,
+    store: &Store,
+    mode: CredentialStorageMode,
+) -> Result<Vec<KnownCredential>, String> {
+    let known = inventory(&manager.get(), store)?;
+    manager
+        .update(|config| config.credential_storage = mode)
+        .map_err(|e| format!("Failed to save the credential storage mode: {e}"))?;
+    store.set_mode(secrets::resolve(mode, None));
+    Ok(known)
 }
 
 /// Moves every credential to the store the current mode saves to, each
@@ -279,7 +290,7 @@ pub async fn credential_storage_move(
     state: State<'_, AppState>,
 ) -> Result<CredentialMoveReport, String> {
     let config = current_config(&state)?;
-    blocking(move || move_all(&config)).await?
+    blocking(move || move_all(&config, secrets::store())).await?
 }
 
 #[cfg(test)]
@@ -372,7 +383,8 @@ mod tests {
 
     #[test]
     fn the_inventory_names_every_configured_secret_ref() {
-        let found: Vec<_> = inventory(&config("inv"))
+        let found: Vec<_> = inventory(&config("inv"), secrets::store())
+            .unwrap()
             .into_iter()
             .map(|known| (known.vault, known.secret_ref, known.label))
             .collect();
@@ -414,7 +426,8 @@ mod tests {
         ProviderSecretStorage::set_secret("status::api-key", "sk-status-value").unwrap();
         McpSecretStorage::set_secret("status::bearer", "bearer-status-value").unwrap();
 
-        let status = status(&config);
+        let store = secrets::store();
+        let status = status(inventory(&config, store).unwrap(), store);
         assert_eq!(status.mode, CredentialStorageMode::Auto);
         assert_eq!(status.target, Location::Keyring);
         assert_eq!(status.keyring, KeyringState::Available);
@@ -460,7 +473,7 @@ mod tests {
     fn a_move_to_where_everything_is_reports_nothing() {
         let config = config("move");
         ProviderSecretStorage::set_secret("move::api-key", "sk-move").unwrap();
-        let report = move_all(&config).unwrap();
+        let report = move_all(&config, secrets::store()).unwrap();
         assert_eq!(report.target, Location::Keyring);
         assert_eq!((report.moved, report.failed), (0, 0));
         assert!(report.results.is_empty());
@@ -471,6 +484,53 @@ mod tests {
             Some("sk-move")
         );
         ProviderSecretStorage::clear_secret("move::api-key").unwrap();
+    }
+
+    #[test]
+    fn failed_mode_persistence_preserves_the_active_and_saved_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::for_tests(home.path().join("credentials"));
+        let path = home.path().join("config.json");
+        let manager = ConfigManager::new_for_tests(ClaiConfig::default(), path.clone());
+        manager.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let temp = path.with_extension("json.tmp");
+        std::fs::create_dir(&temp).unwrap();
+        assert!(change_mode(&manager, &store, CredentialStorageMode::File).is_err());
+        assert_eq!(store.mode(), CredentialStorageMode::Auto);
+        assert_eq!(
+            manager.get().credential_storage,
+            CredentialStorageMode::Auto
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir(temp).unwrap();
+        manager.save().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn status_counts_the_orphan_file_credential_that_move_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("credentials");
+        let store = Store::for_tests(dir);
+        store.set_mode(CredentialStorageMode::File);
+        store
+            .set("run.clai.providers", "orphan", "synthetic")
+            .unwrap();
+        store.set_mode(CredentialStorageMode::Auto);
+        let config = ClaiConfig::default();
+        let before = status(inventory(&config, &store).unwrap(), &store);
+        assert_eq!(before.counts.file, 1);
+        assert_eq!(before.credentials[0].owner, "No longer configured");
+        let report = move_all(&config, &store).unwrap();
+        assert_eq!(report.moved, before.counts.file);
+        assert_eq!(report.results[0].label, before.credentials[0].label);
+        assert_eq!(
+            store
+                .credential_location(Vault::PROVIDERS, "orphan")
+                .unwrap(),
+            Some(Location::Keyring)
+        );
     }
 
     #[test]

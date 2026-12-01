@@ -43,6 +43,8 @@ struct VersionOnly {
 
 pub(crate) struct FileStore {
     dir: PathBuf,
+    #[cfg(test)]
+    pub(super) fail_remove_after_unlink: Option<bool>,
     /// Serialises read-modify-write within the process (CLAI is single
     /// instance, so no other process writes the file).
     lock: Mutex<()>,
@@ -52,6 +54,8 @@ impl FileStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            #[cfg(test)]
+            fail_remove_after_unlink: None,
             lock: Mutex::new(()),
         }
     }
@@ -105,6 +109,13 @@ impl FileStore {
         }
         if refs.is_empty() {
             document.entries.remove(service);
+        }
+        #[cfg(test)]
+        if let Some(after_unlink) = self.fail_remove_after_unlink {
+            if after_unlink {
+                self.save(&document)?;
+            }
+            return Err(self.io_error("deleted", &io::Error::other("synthetic cleanup failure")));
         }
         self.save(&document)
     }
@@ -344,7 +355,9 @@ mod platform {
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         TOKEN_QUERY, TOKEN_USER,
     };
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{refuse, FILE_NAME};
@@ -494,13 +507,24 @@ mod platform {
         Ok(Some(text))
     }
 
+    pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
+        let security = OwnerOnly::new(true)?;
+        let attributes = security.attributes();
+        let path = wide(dir.as_os_str());
+        // SAFETY: both the terminated path and the descriptor live through creation.
+        if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::AlreadyExists && check_dir(dir)? {
+            return security.apply(dir);
+        }
+        Err(error)
+    }
+
     pub(super) fn write(dir: &Path, bytes: &[u8]) -> io::Result<()> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        if !check_dir(dir)? {
-            fs::create_dir(dir)?;
-            check_dir(dir)?;
-        }
-        OwnerOnly::new(true)?.apply(dir)?;
+        create_private_dir(dir)?;
         let file_security = OwnerOnly::new(false)?;
         let attributes = file_security.attributes();
         let temp = dir.join(format!(
@@ -738,19 +762,20 @@ mod tests {
     #[test]
     fn the_directory_and_file_are_owner_only() {
         let (home, store) = fixture();
-        store.put("svc", "a", Some("secret-a")).unwrap();
+        let dir = home.path().join("credentials");
+        platform::create_private_dir(&dir).unwrap();
         let sid = platform::current_user_sid().unwrap();
-        for (path, inherit) in [
-            (home.path().join("credentials"), "OICI"),
-            (store.path(), ""),
-        ] {
-            let actual = platform::dacl_sddl(&path).unwrap();
+        let assert_dacl = |path: &Path, inherit: &str| {
+            let actual = platform::dacl_sddl(path).unwrap();
             let expected =
                 platform::normalized_sddl(&format!("D:P(A;{inherit};FA;;;{sid})")).unwrap();
             let (flags, aces) = actual.strip_prefix("D:").unwrap().split_once('(').unwrap();
             assert!(flags.contains('P'), "{actual}");
             let expected_aces = &expected[expected.find('(').unwrap()..];
             assert_eq!(format!("({aces}"), expected_aces, "{actual} vs {expected}");
-        }
+        };
+        assert_dacl(&dir, "OICI");
+        store.put("svc", "a", Some("secret-a")).unwrap();
+        assert_dacl(&store.path(), "");
     }
 }

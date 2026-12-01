@@ -4,15 +4,14 @@
 //! Callers see [`Vault`] only and never branch on where a secret lives.
 //! Reads and deletes do not depend on the mode: a file entry is
 //! authoritative for its ref, otherwise the keyring is read. Saves follow
-//! the mode ([`Store::set`]). Nothing moves between stores except through
-//! [`move_credentials`].
+//! the mode ([`Store::set`]).
 
 mod file_store;
 mod system_keyring;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +168,7 @@ pub(crate) struct Store {
     keyring: Arc<dyn KeyringBackend>,
     file: FileStore,
     mode: AtomicU8,
+    mutation: Mutex<()>,
 }
 
 impl Store {
@@ -176,35 +176,70 @@ impl Store {
         Self {
             keyring,
             file,
+            mutation: Mutex::new(()),
             mode: AtomicU8::new(CredentialStorageMode::Auto.to_raw()),
         }
     }
 
-    fn mode(&self) -> CredentialStorageMode {
+    pub(crate) fn mode(&self) -> CredentialStorageMode {
         CredentialStorageMode::from_raw(self.mode.load(Ordering::Relaxed))
     }
 
-    fn set_mode(&self, mode: CredentialStorageMode) {
+    pub(crate) fn set_mode(&self, mode: CredentialStorageMode) {
         self.mode.store(mode.to_raw(), Ordering::Relaxed);
     }
 
-    /// The save policy. File: the file, keyring untouched. Otherwise the
-    /// keyring, and on success the ref leaves the file (that stores no
-    /// secret, so keyring-only does it too); a keyring that is unavailable
-    /// sends the secret to the file in Automatic and is an error in
-    /// keyring-only; any other failure is an error and writes nothing.
-    fn set(&self, service: &str, secret_ref: &str, secret: &str) -> Result<(), SecretError> {
+    pub(crate) fn set(
+        &self,
+        service: &str,
+        secret_ref: &str,
+        secret: &str,
+    ) -> Result<(), SecretError> {
+        let _guard = self.lock_mutation();
         let mode = self.mode();
         if mode == CredentialStorageMode::File {
             return self.file.put(service, secret_ref, Some(secret));
         }
-        match self.keyring.set(service, secret_ref, secret) {
-            Ok(()) => self.file.remove(service, secret_ref),
-            Err(KeyringFailure::Unavailable(_)) if mode == CredentialStorageMode::Auto => {
+        let fallback = |failure| match failure {
+            KeyringFailure::Unavailable(_) if mode == CredentialStorageMode::Auto => {
                 self.file.put(service, secret_ref, Some(secret))
             }
-            Err(failure) => Err(failure.into()),
+            failure => Err(SecretError::from(failure)),
+        };
+        // Make either side of removing the file entry expose the previous value.
+        // Even a directory sync failure after unlink leaves that value readable.
+        match self.file.entry(service, secret_ref)? {
+            FileEntry::Live(previous) => {
+                if let Err(failure) = self.keyring.set(service, secret_ref, &previous) {
+                    return fallback(failure);
+                }
+                let stored = self
+                    .keyring
+                    .get(service, secret_ref)
+                    .map_err(|failure| SecretError::Keyring(failure_reason(failure)))?;
+                if stored.as_ref() != Some(&previous) {
+                    return Err(SecretError::Keyring(MISMATCH.into()));
+                }
+                self.file.remove(service, secret_ref)?;
+            }
+            FileEntry::Tombstone => {
+                if let Err(failure) = self.keyring.delete(service, secret_ref) {
+                    return fallback(failure);
+                }
+                self.file.remove(service, secret_ref)?;
+            }
+            FileEntry::Absent => {}
         }
+        match self.keyring.set(service, secret_ref, secret) {
+            Ok(()) => Ok(()),
+            Err(failure) => fallback(failure),
+        }
+    }
+
+    fn lock_mutation(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn get(&self, service: &str, secret_ref: &str) -> Result<Option<String>, SecretError> {
@@ -222,6 +257,7 @@ impl Store {
     /// Deletes from both stores. A keyring that cannot be reached leaves a
     /// tombstone, so its copy cannot reappear when it comes back.
     fn clear(&self, service: &str, secret_ref: &str) -> Result<(), SecretError> {
+        let _guard = self.lock_mutation();
         match self.keyring.delete(service, secret_ref) {
             Ok(()) => self.file.remove(service, secret_ref),
             Err(KeyringFailure::Unavailable(_)) => self.file.put(service, secret_ref, None),
@@ -258,6 +294,7 @@ impl Store {
     /// then delete from the source. A failure leaves the credential where
     /// it was and readable.
     fn move_one(&self, service: &str, secret_ref: &str, target: Location) -> MoveOutcome {
+        let _guard = self.lock_mutation();
         let failed = |reason: String| MoveOutcome::Failed { reason };
         let entry = match self.file.entry(service, secret_ref) {
             Ok(entry) => entry,
@@ -327,7 +364,7 @@ fn failure_reason(failure: KeyringFailure) -> String {
     }
 }
 
-fn store() -> &'static Store {
+pub(crate) fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
         #[cfg(not(test))]
@@ -353,7 +390,7 @@ fn store() -> &'static Store {
 
 /// The service a kind of CLAI secret lives under, in the keyring and in
 /// the credentials file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vault(&'static str);
 
 impl Vault {
@@ -372,11 +409,6 @@ impl Vault {
         store().clear(self.0, secret_ref)
     }
 
-    /// Where the secret is stored, if anywhere.
-    pub fn location(self, secret_ref: &str) -> Result<Option<Location>, SecretError> {
-        store().location(self.0, secret_ref)
-    }
-
     fn from_service(service: &str) -> Option<Self> {
         [Self::PROVIDERS, Self::MCP]
             .into_iter()
@@ -384,33 +416,44 @@ impl Vault {
     }
 }
 
-/// The refs the credentials file holds, live or deleted, including refs
-/// the app config no longer names.
-pub fn file_refs() -> Result<Vec<(Vault, String)>, SecretError> {
-    Ok(store()
-        .file
-        .refs()?
-        .into_iter()
-        .filter_map(|(service, secret_ref)| Some((Vault::from_service(&service)?, secret_ref)))
-        .collect())
-}
+impl Store {
+    pub(crate) fn file_refs(&self) -> Result<Vec<(Vault, String)>, SecretError> {
+        Ok(self
+            .file
+            .refs()?
+            .into_iter()
+            .filter_map(|(service, secret_ref)| Some((Vault::from_service(&service)?, secret_ref)))
+            .collect())
+    }
 
-/// The current mode, the keyring's state and the file's path.
-pub fn storage_overview() -> (CredentialStorageMode, KeyringState, PathBuf) {
-    let store = store();
-    (store.mode(), store.keyring_state(), store.file.path())
-}
+    pub(crate) fn storage_overview(&self) -> (CredentialStorageMode, KeyringState, PathBuf) {
+        (self.mode(), self.keyring_state(), self.file.path())
+    }
 
-/// Moves each credential to the store the current mode saves to. Each one
-/// that fails stays readable where it was and is reported; the others
-/// proceed.
-pub fn move_credentials(credentials: &[(Vault, String)]) -> Vec<MoveOutcome> {
-    let store = store();
-    let target = store.mode().target();
-    credentials
-        .iter()
-        .map(|(vault, secret_ref)| store.move_one(vault.0, secret_ref, target))
-        .collect()
+    pub(crate) fn credential_location(
+        &self,
+        vault: Vault,
+        secret_ref: &str,
+    ) -> Result<Option<Location>, SecretError> {
+        self.location(vault.0, secret_ref)
+    }
+
+    pub(crate) fn move_credential(
+        &self,
+        vault: Vault,
+        secret_ref: &str,
+        target: Location,
+    ) -> MoveOutcome {
+        self.move_one(vault.0, secret_ref, target)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(dir: PathBuf) -> Self {
+        Self::new(
+            Arc::new(system_keyring::fake::FakeKeyring::default()),
+            FileStore::new(dir),
+        )
+    }
 }
 
 pub struct ProviderSecretStorage;
@@ -553,6 +596,34 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inconclusive_session_bus_connection_never_enables_file_fallback() {
+        use system_keyring::{classify_linux, probe_connection, BusProbe};
+        let (_home, keyring, store) = fixture();
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Disconnected",
+        ] {
+            let failure = classify_linux(
+                keyring::Error::PlatformFailure("unreachable".into()),
+                || probe_connection(Err(dbus::Error::new_custom(name, "synthetic failure"))),
+            );
+            keyring.fail(&[Op::Set], &failure);
+            assert!(store.set(SVC, "ref", "synthetic").is_err());
+            assert!(!store.file.path().exists());
+            keyring.heal();
+        }
+        let absent = classify_linux(
+            keyring::Error::PlatformFailure("unreachable".into()),
+            || BusProbe::NoProvider,
+        );
+        keyring.fail(&[Op::Set], &absent);
+        store.set(SVC, "ref", "synthetic").unwrap();
+        assert_eq!(store.location(SVC, "ref").unwrap(), Some(Location::File));
+    }
+
     #[test]
     fn keyring_only_never_writes_a_secret_to_the_file() {
         let (_home, keyring, store) = fixture();
@@ -595,6 +666,34 @@ mod tests {
             assert_eq!(store.file.entry(SVC, "ref").unwrap(), FileEntry::Absent);
             assert_eq!(store.get(SVC, "ref").unwrap().as_deref(), Some("new"));
             assert_eq!(store.get(SVC, "other").unwrap().as_deref(), Some("kept"));
+        }
+    }
+
+    #[test]
+    fn a_failed_file_cleanup_preserves_the_previous_value_after_restart() {
+        for mode in [Auto, Keyring] {
+            for previous in [Some("original"), None] {
+                for after_unlink in [false, true] {
+                    let (home, keyring, mut store) = fixture();
+                    store.set_mode(mode);
+                    keyring.insert(SVC, "ref", "older");
+                    store.file.put(SVC, "ref", previous).unwrap();
+                    store.file.fail_remove_after_unlink = Some(after_unlink);
+                    let error = store.set(SVC, "ref", "replacement").unwrap_err();
+                    assert!(matches!(error, SecretError::File { .. }));
+                    assert_eq!(store.get(SVC, "ref").unwrap().as_deref(), previous);
+                    assert_eq!(keyring.peek(SVC, "ref").as_deref(), previous);
+                    drop(store);
+                    let reopened =
+                        Store::new(keyring, FileStore::new(home.path().join("credentials")));
+                    assert_eq!(reopened.get(SVC, "ref").unwrap().as_deref(), previous);
+                    reopened.set(SVC, "ref", "replacement").unwrap();
+                    assert_eq!(
+                        reopened.get(SVC, "ref").unwrap().as_deref(),
+                        Some("replacement")
+                    );
+                }
+            }
         }
     }
 

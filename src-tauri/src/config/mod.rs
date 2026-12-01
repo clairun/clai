@@ -201,8 +201,11 @@ impl ConfigManager {
         F: FnOnce(&mut ClaiConfig),
     {
         let mut config = self.config.lock().unwrap();
-        f(&mut config);
-        self.save_to_file(&config)
+        let mut updated = config.clone();
+        f(&mut updated);
+        self.save_to_file(&updated)?;
+        *config = updated;
+        Ok(())
     }
 
     /// Gets all configured MCP servers.

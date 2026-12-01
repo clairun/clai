@@ -32,8 +32,6 @@ const RETRY_OR_SWITCH: &str =
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BusProbe {
-    /// No session bus could be connected.
-    NoBus(String),
     /// The bus answered: nobody owns `org.freedesktop.secrets` and nothing
     /// can be activated under that name.
     NoProvider,
@@ -68,9 +66,6 @@ pub(crate) fn classify_linux(
                 return KeyringFailure::Failed(no_access_message(Some(ss), inner.as_ref()));
             }
             match probe() {
-                BusProbe::NoBus(reason) => {
-                    KeyringFailure::Unavailable(format!("no D-Bus session bus ({reason})"))
-                }
                 BusProbe::NoProvider => KeyringFailure::Unavailable(format!(
                     "no Secret Service provider ({SECRET_SERVICE_NAME}) is running or installed"
                 )),
@@ -197,9 +192,6 @@ impl KeyringBackend for SystemKeyring {
         {
             match probe_session_bus() {
                 BusProbe::ProviderPresent => Ok(()),
-                BusProbe::NoBus(reason) => Err(KeyringFailure::Unavailable(format!(
-                    "no D-Bus session bus ({reason})"
-                ))),
                 BusProbe::NoProvider => Err(KeyringFailure::Unavailable(format!(
                     "no Secret Service provider ({SECRET_SERVICE_NAME}) is running or installed"
                 ))),
@@ -224,12 +216,20 @@ impl KeyringBackend for SystemKeyring {
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn probe_session_bus() -> BusProbe {
     use dbus::blocking::Connection;
+
+    probe_connection(Connection::new_session())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe_connection(
+    connection: Result<dbus::blocking::Connection, dbus::Error>,
+) -> BusProbe {
     use std::time::Duration;
 
-    let connection = match Connection::new_session() {
+    let connection = match connection {
         Ok(connection) => connection,
         Err(error) => {
-            return BusProbe::NoBus(error.message().unwrap_or("cannot connect").to_string())
+            return BusProbe::Unknown(error.message().unwrap_or("cannot connect").to_string())
         }
     };
     let bus = connection.with_proxy(
@@ -542,10 +542,6 @@ mod tests {
         use keyring::secret_service::decode_error;
         let failure = || decode_error(SsError::Unavailable);
         assert!(matches!(failure(), keyring::Error::PlatformFailure(_)));
-        assert!(matches!(
-            classify_linux(failure(), || BusProbe::NoBus("no address".into())),
-            KeyringFailure::Unavailable(reason) if reason.contains("no address")
-        ));
         assert!(matches!(
             classify_linux(failure(), || BusProbe::NoProvider),
             KeyringFailure::Unavailable(_)
