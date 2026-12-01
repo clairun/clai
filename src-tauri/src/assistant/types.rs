@@ -601,6 +601,10 @@ pub enum ProviderEvent {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,8 +728,4 @@ mod tests {
             r#"{"automationId":"main","cliSessionId":"cli-1","cliSessionProvider":"claude"}"#
         );
     }
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }

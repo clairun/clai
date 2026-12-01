@@ -8,7 +8,9 @@ use futures::{stream, Stream};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::assistant::auth::env_vars::{resolve_env_value, EnvSecrets};
+use crate::assistant::auth::env_vars::resolve_env_value;
+#[cfg(test)]
+use crate::assistant::auth::env_vars::EnvSecrets;
 use crate::assistant::auth::Vault;
 use crate::assistant::providers::types::{ProviderAdapter, ProviderError};
 use crate::assistant::types::{
@@ -296,7 +298,8 @@ async fn run_opencode_summary(
 }
 
 /// Where a provider connection's env var secrets live in the vault.
-pub(crate) fn connection_env_secrets(connection_id: &str) -> EnvSecrets {
+#[cfg(test)]
+fn connection_env_secrets(connection_id: &str) -> EnvSecrets {
     EnvSecrets::new(
         Vault::PROVIDERS,
         format!("provider-connection::{connection_id}::env"),

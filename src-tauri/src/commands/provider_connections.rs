@@ -392,13 +392,15 @@ fn check_storage_choice(storage: CredentialStorage) -> Result<(), String> {
     Ok(())
 }
 
+type SecretWrites = Vec<(String, String)>;
+
 fn prepare_connection_env(
     connection_id: &str,
     protocol_id: &str,
     env: Vec<McpEnvVar>,
     previous: &[McpEnvVar],
     storage: CredentialStorage,
-) -> Result<(Vec<McpEnvVar>, Vec<(String, String)>), String> {
+) -> Result<(Vec<McpEnvVar>, SecretWrites), String> {
     if !env.is_empty() && !providers::is_cli_provider(protocol_id) {
         return Err(format!(
             "Environment variables are supported only for CLI providers, not '{protocol_id}'"
@@ -503,36 +505,10 @@ pub async fn provider_connection_update(
     update_connection(&state.config_manager, request)
 }
 
-fn update_connection(
-    config_manager: &Mutex<ConfigManager>,
-    request: UpdateProviderConnectionRequest,
-) -> Result<ProviderConnection, String> {
-    let config_manager = config_manager
-        .lock()
-        .map_err(|e| format!("Lock error: {e}"))?;
-    let existing = config_manager
-        .get_provider_connection(&request.id)
-        .ok_or_else(|| format!("Provider connection not found: {}", request.id))?;
-    // Sessions, models and env belong to the connection's CLI or API.
-    if request.protocol_id != existing.protocol_id {
-        return Err("A connection's provider cannot be changed; add a new connection".to_string());
-    }
-
-    let descriptor = providers::get_provider_descriptor(&request.protocol_id)
-        .ok_or_else(|| format!("Unsupported provider: {}", request.protocol_id))?;
-
-    if !descriptor.supported_auth_modes.contains(
-        &request
-            .auth_mode
-            .clone()
-            .unwrap_or(existing.auth_mode.clone()),
-    ) {
-        return Err(format!(
-            "Provider '{}' does not support the requested auth mode",
-            request.protocol_id
-        ));
-    }
-
+fn updated_brand_and_url(
+    request: &UpdateProviderConnectionRequest,
+    existing: &ProviderConnection,
+) -> Result<(String, Option<String>), String> {
     let brand_id = request
         .provider_id
         .as_deref()
@@ -550,10 +526,46 @@ fn update_connection(
     if brand_id != existing.provider_id {
         check_brand_protocol(&brand_id, &request.protocol_id)?;
     }
-    let base_url = trimmed(request.base_url);
-    check_base_url(&brand_id, base_url.as_deref(), Some(&existing))?;
+    let base_url = trimmed(request.base_url.clone());
+    check_base_url(&brand_id, base_url.as_deref(), Some(existing))?;
+    Ok((brand_id, base_url))
+}
 
-    let auth_mode = request.auth_mode.unwrap_or(existing.auth_mode.clone());
+fn checked_update_auth_mode(
+    request: &UpdateProviderConnectionRequest,
+    existing: &ProviderConnection,
+) -> Result<AuthMode, String> {
+    // Sessions, models and env belong to the connection's CLI or API.
+    if request.protocol_id != existing.protocol_id {
+        return Err("A connection's provider cannot be changed; add a new connection".to_string());
+    }
+    let descriptor = providers::get_provider_descriptor(&request.protocol_id)
+        .ok_or_else(|| format!("Unsupported provider: {}", request.protocol_id))?;
+    let auth_mode = request
+        .auth_mode
+        .clone()
+        .unwrap_or(existing.auth_mode.clone());
+    if !descriptor.supported_auth_modes.contains(&auth_mode) {
+        return Err(format!(
+            "Provider '{}' does not support the requested auth mode",
+            request.protocol_id
+        ));
+    }
+    Ok(auth_mode)
+}
+
+fn update_connection(
+    config_manager: &Mutex<ConfigManager>,
+    request: UpdateProviderConnectionRequest,
+) -> Result<ProviderConnection, String> {
+    let config_manager = config_manager
+        .lock()
+        .map_err(|e| format!("Lock error: {e}"))?;
+    let existing = config_manager
+        .get_provider_connection(&request.id)
+        .ok_or_else(|| format!("Provider connection not found: {}", request.id))?;
+    let auth_mode = checked_update_auth_mode(&request, &existing)?;
+    let (brand_id, base_url) = updated_brand_and_url(&request, &existing)?;
     let storage = request.credential_storage.unwrap_or_default();
     check_storage_choice(storage)?;
     let api_key = if auth_mode == AuthMode::DeveloperApiKey {
@@ -1881,7 +1893,7 @@ mod tests {
             }
             manager
                 .update(|config| {
-                    queue_provider_cleanup(config, id, std::slice::from_ref(&secret_ref))
+                    queue_provider_cleanup(config, id, std::slice::from_ref(&secret_ref));
                 })
                 .unwrap();
             retry_pending_provider_cleanup_with(&manager, |_| {
@@ -1921,7 +1933,7 @@ mod tests {
         let manager = config.lock().unwrap();
         manager
             .update(|config| {
-                queue_provider_cleanup(config, "deleted", &["provider-connection::deleted".into()])
+                queue_provider_cleanup(config, "deleted", &["provider-connection::deleted".into()]);
             })
             .unwrap();
         retry_pending_provider_cleanup_with(&manager, |_| {
@@ -1940,7 +1952,11 @@ mod tests {
         let connection = openrouter_connection("reused", "http://127.0.0.1:1".into());
         manager
             .update(|config| {
-                queue_provider_cleanup(config, "deleted", &[connection.secret_ref.clone()]);
+                queue_provider_cleanup(
+                    config,
+                    "deleted",
+                    std::slice::from_ref(&connection.secret_ref),
+                );
                 config.provider_connections.push(connection);
             })
             .unwrap();

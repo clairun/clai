@@ -1014,6 +1014,10 @@ impl AppConfig {
 
 pub type ClaiConfig = AppConfig;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1869,8 +1873,4 @@ mod tests {
             );
         }
     }
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
