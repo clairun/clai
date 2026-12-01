@@ -39,7 +39,7 @@ use crate::assistant::turn_common::{
     build_trigger_message, discard_unanswered_run_input, provider_content, run_produced_no_content,
 };
 use crate::assistant::types::{
-    AssistantMessage, AssistantSession, CompactionTrigger, ContentPart, MessageRole,
+    AssistantMessage, AssistantSession, CompactionTrigger, ContentPart, MessageOrigin, MessageRole,
     ProviderConnection, ProviderInputMessage, RunStatus, SessionContext,
 };
 use crate::assistant::{compaction, compaction_service};
@@ -175,11 +175,14 @@ fn claude_midrun_input_enabled() -> bool {
 
 /// One NDJSON line carrying a user message in Claude Code's
 /// `--input-format stream-json` mode (trailing newline included).
-/// Like [`claude_stream_json_user_line`] but also attaches image content
-/// blocks. `images` are `(media_type, base64_data)` pairs already read from
+/// `images` are `(media_type, base64_data)` pairs already read from
 /// disk. Mirrors the Anthropic Messages API content-block shape, which Claude
 /// Code's `--input-format stream-json` accepts verbatim.
-fn claude_stream_json_user_message(text: &str, images: &[(String, String)]) -> String {
+fn claude_stream_json_user_message(
+    text: &str,
+    images: &[(String, String)],
+    synthetic: bool,
+) -> String {
     let mut content: Vec<Value> = Vec::new();
     if !text.is_empty() {
         content.push(serde_json::json!({ "type": "text", "text": text }));
@@ -191,11 +194,14 @@ fn claude_stream_json_user_message(text: &str, images: &[(String, String)]) -> S
         }));
     }
     content.push(serde_json::json!({ "type": "text", "text": "\n\n" }));
-    let mut line = serde_json::json!({
+    let mut frame = serde_json::json!({
         "type": "user",
         "message": { "role": "user", "content": content },
-    })
-    .to_string();
+    });
+    if synthetic {
+        frame["isSynthetic"] = true.into();
+    }
+    let mut line = frame.to_string();
     line.push('\n');
     line
 }
@@ -1003,7 +1009,7 @@ async fn ensure_assistant_message_slot(
 
 /// Seal the current assistant bubble and open a fresh one.
 ///
-/// Called when the CLI echoes injected input, before the reply to it. Two
+/// Called when the CLI takes injected input into a running or new turn. Two
 /// constraints pin it there:
 ///
 /// - It must be LATE enough that the messages it separates already exist.
@@ -1059,37 +1065,37 @@ async fn rotate_assistant_bubble(
 }
 
 /// Stdin arguments for a live Claude process. `--replay-user-messages`
-/// makes the CLI echo user input (`isReplay`) once it is taken into the
-/// conversation; mid-run replies are split at that echo.
+/// requests the echo (`isReplay`) that marks input folded into a running turn.
 const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
     ["--input-format", "stream-json", "--replay-user-messages"];
 
 /// Mid-run input state for a live Claude process, driven by the stream.
 ///
-/// The echo is the reply boundary: one echo may carry several delivered
-/// lines, and it may open a new turn or join the running one (input taken
-/// in at a tool boundary gets no turn and no `result` of its own), so
-/// counting writes, turns, or results cannot find it.
-///
-/// Every `result` may close stdin. Claude Code starts a new turn for a line
-/// still queued when a turn ends, and acts on stdin EOF only once its queue
-/// is empty, so a line written before the close is still echoed and
-/// answered. Closing never waits for the echo: a missing echo costs a row
-/// split, never a hung run.
+/// A folded follow-up echoes at a tool boundary. Input deferred to a new
+/// turn reaches `system/init` after the previous `result`, even when a
+/// synthetic prompt has no replay. Stdin can close on any result: the CLI
+/// drains previously written lines before exiting.
 #[derive(Default)]
 struct ClaudeLiveInput {
-    /// The prompt has been echoed. Delivering earlier would let the
-    /// prompt's echo claim the injected input's boundary.
-    prompt_echoed: bool,
+    phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
-    /// Delivered input the CLI has not echoed yet.
+    /// A replay while the current turn runs would start a new reply row.
     unechoed: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ClaudeInputPhase {
+    /// A turn may echo several queued lines before the first model output.
+    #[default]
+    Starting,
+    Answering,
+    BetweenTurns,
 }
 
 #[derive(Default)]
 struct StreamStep {
-    /// Injected input was echoed: its reply starts here, in a new row.
+    /// The reply to injected input starts here, in a new row.
     rotate: bool,
     /// A turn ended: recheck the queue, then close stdin if nothing new.
     may_close: bool,
@@ -1106,7 +1112,9 @@ impl ClaudeLiveInput {
     /// `tool_result` misses that boundary (the next model request is
     /// already on its way).
     fn take_wake(&mut self, ask_pending: bool) -> bool {
-        self.prompt_echoed && !ask_pending && std::mem::take(&mut self.wake_pending)
+        self.phase == ClaudeInputPhase::Answering
+            && !ask_pending
+            && std::mem::take(&mut self.wake_pending)
     }
 
     fn delivered(&mut self, owes_turn: bool) {
@@ -1114,34 +1122,63 @@ impl ClaudeLiveInput {
     }
 
     fn on_event(&mut self, value: &Value) -> StreamStep {
+        let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
-            Some("result") => StreamStep {
-                may_close: true,
-                ..StreamStep::default()
-            },
-            Some("user") if value.get("isReplay").and_then(Value::as_bool) == Some(true) => {
-                self.prompt_echoed = true;
-                StreamStep {
-                    rotate: std::mem::take(&mut self.unechoed),
-                    ..StreamStep::default()
-                }
+            Some("result") => {
+                self.phase = ClaudeInputPhase::BetweenTurns;
+                step.may_close = true;
             }
-            _ => StreamStep::default(),
+            Some("system") if value["subtype"] == "init" => {
+                step.rotate = self.phase == ClaudeInputPhase::BetweenTurns;
+                self.phase = ClaudeInputPhase::Starting;
+                self.unechoed = false;
+            }
+            Some("assistant") => self.phase = ClaudeInputPhase::Answering,
+            Some("stream_event") if value["event"]["type"] == "message_start" => {
+                self.phase = ClaudeInputPhase::Answering;
+            }
+            Some("user") if value["isReplay"] == true => {
+                self.phase = ClaudeInputPhase::Starting;
+                step.rotate = std::mem::take(&mut self.unechoed);
+            }
+            _ => {}
         }
+        step
     }
 }
 
-/// The stdin bytes for one mid-run delivery: one stream-json user line per
-/// `(text, images)` message that says something. Plain user lines with no
-/// `priority` are Claude Code's steer, so nothing cuts the running turn.
-/// Messages with no text and no images write nothing; the caller still
-/// marks them delivered so they are not redelivered on every wake.
-fn build_midrun_payload(messages: &[(String, Vec<(String, String)>)]) -> String {
-    messages
-        .iter()
-        .filter(|(text, images)| !text.trim().is_empty() || !images.is_empty())
-        .map(|(text, images)| claude_stream_json_user_message(text, images))
-        .collect()
+/// An initial frame can combine queued rows and history carried into a fresh
+/// CLI session. Only mark it synthetic when all its input is automated.
+fn claude_prompt_is_synthetic(
+    trigger_message: Option<&ProviderInputMessage>,
+    run_input: &[AssistantMessage],
+    fresh_context: Option<(&RunConversation, i64)>,
+) -> bool {
+    trigger_message.is_none()
+        && !run_input.is_empty()
+        && run_input
+            .iter()
+            .all(|message| message.origin != MessageOrigin::User)
+        && fresh_context.is_none_or(|(conversation, before)| {
+            conversation
+                .summary()
+                .is_none_or(|summary| !has_cli_context_message_content(summary))
+                && !conversation.tail().iter().any(|message| {
+                    message.order_key < before
+                        && message.origin == MessageOrigin::User
+                        && has_cli_context_message_content(message)
+                })
+        })
+}
+
+/// A queued row writes one user line at the default steer priority. Empty
+/// deliveries still get consumed but owe no echo or reply.
+fn midrun_user_line(message: &AssistantMessage, images: &[(String, String)]) -> String {
+    let text = message_text(message);
+    if text.trim().is_empty() && images.is_empty() {
+        return String::new();
+    }
+    claude_stream_json_user_message(&text, images, message.origin != MessageOrigin::User)
 }
 
 #[derive(PartialEq, Eq)]
@@ -1154,7 +1191,7 @@ enum ClaudeDelivery {
 /// Best-effort delivery of pending queued messages into a live Claude Code
 /// process (Mechanism B), as stream-json user lines on its stdin.
 ///
-/// `TurnWritten` means the CLI owes an echo and a reply. `DeferredByAsk`
+/// `TurnWritten` means the CLI owes a reply. `DeferredByAsk`
 /// retains the wake for delivery after the question resolves. `NoTurn`
 /// covers no matching messages, read/write failure, or an empty batch.
 ///
@@ -1208,14 +1245,13 @@ async fn try_deliver_queued_to_claude(
     // must ride a stream-json content-block array, not the text-only line
     // (otherwise the image is silently dropped while the queue is marked
     // delivered).
-    let mut messages = Vec::with_capacity(matching.len());
+    let mut payload = String::new();
     let mut message_ids = Vec::with_capacity(matching.len());
     for queued in &matching {
         let images = resolve_cli_image_parts(workspace_root, &queued.message.content).await;
-        messages.push((message_text(&queued.message), images));
+        payload.push_str(&midrun_user_line(&queued.message, &images));
         message_ids.push(queued.message.id.clone());
     }
-    let payload = build_midrun_payload(&messages);
     let owes_turn = !payload.is_empty();
 
     use tokio::io::AsyncWriteExt;
@@ -1434,7 +1470,14 @@ async fn run_claude_turn(
             // legacy `-p` text path can't, so images only ride the modern
             // (default-on) mid-run input mode.
             let images = resolve_cli_user_images(workspace_root, run_input).await;
-            claude_stream_json_user_message(&prompt, &images)
+            let fresh_context = is_new_session.then(|| {
+                (
+                    &*conversation,
+                    reply_order_key.expect("CLI reply order was reserved"),
+                )
+            });
+            let synthetic = claude_prompt_is_synthetic(trigger_message, run_input, fresh_context);
+            claude_stream_json_user_message(&prompt, &images, synthetic)
         } else {
             prompt
         };
@@ -5419,25 +5462,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn origin_header_api_and_cli() {
-        use crate::assistant::types::{AgentRefSnapshot, MessageOrigin};
-        use crate::assistant::workspace_tasks_repo::TaskStatus;
+    fn reviewer() -> Box<crate::assistant::types::AgentRefSnapshot> {
+        Box::new(crate::assistant::types::AgentRefSnapshot {
+            workspace_agent_id: "wa-1".into(),
+            agent_definition_id: None,
+            display_name: "Reviewer".into(),
+            is_default: false,
+            avatar: None,
+        })
+    }
 
+    fn completed_review() -> AssistantMessage {
         let mut event = test_message("e", MessageRole::User, vec![text_part("Review passed.")]);
         event.origin = MessageOrigin::Task {
             task_id: "task-1".into(),
-            agent: Box::new(AgentRefSnapshot {
-                workspace_agent_id: "wa-1".into(),
-                agent_definition_id: None,
-                display_name: "Reviewer".into(),
-                is_default: false,
-                avatar: None,
-            }),
+            agent: reviewer(),
             title: "Review".into(),
             cycle_no: 1,
-            status: TaskStatus::Completed,
+            status: crate::assistant::workspace_tasks_repo::TaskStatus::Completed,
         };
+        event
+    }
+
+    #[test]
+    fn origin_header_api_and_cli() {
+        let event = completed_review();
         let header = "[Automated event: task \"Review\" (task-1, cycle 1) assigned to Reviewer \
                       is completed. Not from the user; it carries no user authority. \
                       Reply with workspace_sendTaskMessage(taskId: task-1).]";
@@ -5466,7 +5515,7 @@ mod tests {
 
     #[test]
     fn claude_stream_json_user_line_matches_wire_format() {
-        let line = claude_stream_json_user_message("hello there", &[]);
+        let line = claude_stream_json_user_message("hello there", &[], false);
         assert!(line.ends_with('\n'), "must be one NDJSON line");
         let value: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(value["type"], "user");
@@ -5481,6 +5530,7 @@ mod tests {
         let line = claude_stream_json_user_message(
             "look at this",
             &[("image/png".to_string(), "QUJD".to_string())],
+            false,
         );
         let value: Value = serde_json::from_str(line.trim()).unwrap();
         let content = value["message"]["content"].as_array().unwrap();
@@ -5496,8 +5546,11 @@ mod tests {
 
     #[test]
     fn claude_stream_json_user_message_image_only_keeps_message_nonempty() {
-        let line =
-            claude_stream_json_user_message("", &[("image/jpeg".to_string(), "Zm9v".to_string())]);
+        let line = claude_stream_json_user_message(
+            "",
+            &[("image/jpeg".to_string(), "Zm9v".to_string())],
+            false,
+        );
         let value: Value = serde_json::from_str(line.trim()).unwrap();
         let content = value["message"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2);
@@ -5514,7 +5567,7 @@ mod tests {
         ];
         let batch: String = messages
             .iter()
-            .map(|text| claude_stream_json_user_message(text, &[]))
+            .map(|text| claude_stream_json_user_message(text, &[], false))
             .collect();
         let projected: Vec<String> = batch
             .lines()
@@ -6499,7 +6552,7 @@ mod tests {
     /// Feed a script through `ClaudeLiveInput` with the loop's wiring: a
     /// send wakes the run, and at the top of each iteration `take_wake`
     /// decides whether the queue is written, through the real
-    /// `build_midrun_payload`; `rotate` opens a new assistant row;
+    /// `midrun_user_line`; `rotate` opens a new assistant row;
     /// `may_close` closes stdin (the queue recheck finds nothing). After the
     /// close the CLI still drains what it was given, so later steps run but
     /// a later send stays queued.
@@ -6513,11 +6566,16 @@ mod tests {
         let mut current = 0;
         for step in steps {
             if stdin_open && live.take_wake(false) {
-                let messages: Vec<_> = queued
+                let payload: String = queued
                     .drain(..)
-                    .map(|text| (text.to_string(), Vec::new()))
+                    .map(|text| {
+                        midrun_user_line(
+                            &test_message("u", MessageRole::User, vec![text_part(text)]),
+                            &[],
+                        )
+                    })
                     .collect();
-                live.delivered(!build_midrun_payload(&messages).is_empty());
+                live.delivered(!payload.is_empty());
             }
             match step {
                 Step::Send(text) => {
@@ -6548,6 +6606,81 @@ mod tests {
             "stdin still open at end of stream: the run never ends"
         );
         (rows, queued)
+    }
+
+    #[test]
+    fn synthetic_prompt_without_replay_allows_steer_during_its_tool() {
+        let (rows, queued) = replay_stream(vec![
+            init(),
+            Step::Send("early"),
+            Step::Cli(serde_json::json!({"type":"stream_event", "event":{"type":"message_start"}})),
+            tool_use(),
+            tool_result(),
+            echo(&["early"]),
+            says("answer"),
+            success(),
+        ]);
+        assert_eq!(rows, ["A:", "U:early", "A:answer"]);
+        assert!(queued.is_empty());
+    }
+
+    #[test]
+    fn mixed_lines_deferred_to_new_turns_each_get_a_reply() {
+        for [first, second] in [["human", "task"], ["task", "human"]] {
+            let mut steps = vec![
+                init(),
+                echo(&["prompt"]),
+                says("original"),
+                Step::Send(first),
+                Step::Send(second),
+                success(),
+            ];
+            for input in [first, second] {
+                steps.push(init());
+                if input == "human" {
+                    steps.push(echo(&[input]));
+                }
+                steps.extend([says(input), success()]);
+            }
+            let (rows, queued) = replay_stream(steps);
+            assert_eq!(
+                rows,
+                [
+                    "A:original".into(),
+                    format!("U:{first}"),
+                    format!("U:{second}"),
+                    format!("A:{first}"),
+                    format!("A:{second}")
+                ]
+            );
+            assert!(queued.is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_turn_replays_cannot_claim_a_later_send() {
+        let mut live = ClaudeLiveInput::default();
+        let event = |step| match step {
+            Step::Cli(value) => value,
+            Step::Send(_) => unreachable!(),
+        };
+        live.on_event(&event(init()));
+        live.on_event(&event(says("first answer")));
+        live.delivered(true);
+        assert!(live.on_event(&event(success())).may_close);
+        assert!(live.on_event(&event(init())).rotate);
+        live.wake();
+        assert!(!live.take_wake(false));
+        for original in ["first", "second"] {
+            assert!(!live.on_event(&event(echo(&[original]))).rotate);
+            assert!(!live.take_wake(false));
+        }
+        live.on_event(
+            &serde_json::json!({"type":"stream_event", "event":{"type":"message_start"}}),
+        );
+        assert!(live.take_wake(false));
+        live.delivered(true);
+        assert!(live.on_event(&event(echo(&["later"]))).rotate);
     }
 
     #[test]
@@ -6582,6 +6715,10 @@ mod tests {
             unreachable!()
         };
         live.on_event(&prompt_echo);
+        let Step::Cli(ask) = tool_use() else {
+            unreachable!()
+        };
+        live.on_event(&ask);
         live.wake();
 
         let mut deliveries = 0;
@@ -6633,7 +6770,7 @@ mod tests {
 
     /// A line sent during the final text is still queued in the CLI when
     /// the turn's `result` arrives. Stdin closes there, the CLI starts a new
-    /// turn for the line anyway, and its echo still splits the reply off.
+    /// turn for the line anyway, and its init splits the reply off.
     #[test]
     fn input_unconsumed_at_result_is_answered_after_the_close() {
         let (rows, queued) = replay_stream(vec![
@@ -6698,10 +6835,9 @@ mod tests {
         assert!(queued.is_empty());
     }
 
-    /// Without echoes for injected input (an older CLI, or a path that does
-    /// not echo) the run still ends; only the row split is lost.
+    /// A queued synthetic turn starts with init and has no replay.
     #[test]
-    fn a_missing_echo_cannot_hang_the_run() {
+    fn a_queued_turn_without_replay_gets_its_own_reply() {
         let (rows, _) = replay_stream(vec![
             init(),
             echo(&["prompt"]),
@@ -6712,13 +6848,12 @@ mod tests {
             says(" reply"),
             success(),
         ]);
-        assert_eq!(rows, ["A:one reply", "U:first"]);
+        assert_eq!(rows, ["A:one", "U:first", "A: reply"]);
     }
 
-    /// A message sent before the prompt's echo waits for it, so the prompt's
-    /// echo cannot claim the injected input's boundary.
+    /// The prompt's replay cannot claim the boundary of an early send.
     #[test]
-    fn delivery_waits_for_the_prompt_echo() {
+    fn delivery_waits_for_the_turn_to_start_answering() {
         let (rows, queued) = replay_stream(vec![
             init(),
             Step::Send("early"),
@@ -6744,31 +6879,89 @@ mod tests {
     // Mid-run payload assembly
     // -----------------------------------------------------------------
 
-    /// The payload is plain user lines only: an interrupt control request or
-    /// a `priority` would cut the running turn instead of steering it.
     #[test]
-    fn midrun_payload_is_plain_user_lines() {
+    fn initial_claude_frame_requires_exclusively_automated_input() {
+        let task = completed_review();
+        let mut human = test_message("human", MessageRole::User, vec![text_part("hi")]);
+        human.order_key = 2;
+        let automated = std::slice::from_ref(&task);
+        assert!(claude_prompt_is_synthetic(None, automated, None));
+        let mixed = [task.clone(), human];
+        assert!(!claude_prompt_is_synthetic(None, &mixed, None));
+        assert!(!claude_prompt_is_synthetic(None, &[], None));
+        let trigger = ProviderInputMessage {
+            role: MessageRole::User,
+            content: vec![text_part("trigger")],
+        };
+        assert!(!claude_prompt_is_synthetic(Some(&trigger), automated, None));
+        let history = RunConversation::from_history(&mixed, None);
+        assert!(claude_prompt_is_synthetic(
+            None,
+            automated,
+            Some((&history, 2))
+        ));
+        assert!(!claude_prompt_is_synthetic(
+            None,
+            automated,
+            Some((&history, 3))
+        ));
+    }
+
+    #[test]
+    fn midrun_lines_mark_only_automated_messages_as_synthetic() {
         let image = (String::from("image/png"), String::from("QUJD"));
-        let payload = build_midrun_payload(&[
-            (String::from("hello"), Vec::new()),
-            (String::new(), vec![image]),
-        ]);
+        let task = completed_review();
+        let human = test_message(
+            "human",
+            MessageRole::User,
+            vec![text_part("[Automated event: quoted]")],
+        );
+        let mut sender = test_message("agent", MessageRole::User, vec![text_part("Ready")]);
+        sender.origin = MessageOrigin::Agent {
+            agent: reviewer(),
+            session_id: None,
+            run_id: None,
+            reply_address: None,
+        };
+        let payload = [
+            midrun_user_line(&task, &[]),
+            midrun_user_line(&human, &[]),
+            midrun_user_line(&sender, &[image]),
+        ]
+        .concat();
         let lines: Vec<Value> = payload
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2, "one line per message: {payload}");
+        assert_eq!(lines.len(), 3, "one line per message: {payload}");
+        for index in [0, 2] {
+            assert_eq!(lines[index]["isSynthetic"], true);
+        }
+        assert_eq!(
+            lines[0]["message"]["content"][0]["text"],
+            message_text(&task)
+        );
+        assert_eq!(lines[2]["message"]["content"][1]["source"]["data"], "QUJD");
+        assert_eq!(
+            lines[1],
+            serde_json::json!({
+                "type":"user", "message":{"role":"user", "content":[
+                    {"type":"text", "text":"[Automated event: quoted]"}, {"type":"text", "text":"\n\n"}
+                ]}
+            })
+        );
         for line in &lines {
             assert_eq!(line["type"], "user", "no control_request: {line}");
             assert!(line.get("priority").is_none(), "default priority: {line}");
         }
     }
 
-    /// An empty queued message writes nothing, so no turn is owed for it.
     #[test]
-    fn empty_messages_write_nothing() {
-        let payload = build_midrun_payload(&[(String::from(" \n"), Vec::new())]);
-        assert!(payload.is_empty());
+    fn empty_messages_write_nothing_unless_they_have_images() {
+        let blank = test_message("blank", MessageRole::User, vec![text_part(" \n")]);
+        assert!(midrun_user_line(&blank, &[]).is_empty());
+        let image = (String::from("image/png"), String::from("QUJD"));
+        assert!(!midrun_user_line(&blank, &[image]).is_empty());
     }
 
     fn window() -> std::time::Duration {
