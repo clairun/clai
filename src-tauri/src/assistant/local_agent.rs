@@ -656,11 +656,19 @@ async fn prepare_cli_input_with(
     is_automation_trigger: bool,
     mut hooks: CliInputHooks<'_>,
 ) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
-    // Dropped after `snapshot`, so the turn lasts until its connection is
-    // released, on every exit.
-    let turn = crate::db::LongReadTurn::take(pool).await;
-    let (mut snapshot, summary_order_key) =
-        pin_cli_input_snapshot(pool, &turn, &session.id, &mut hooks).await?;
+    use sqlx::Connection;
+
+    let (mut history, mut writer) = crate::db::LongReads::connections(pool).await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to acquire CLI input connections: {e}"))
+    })?;
+    // Deferred until the pinning read inside the reservation.
+    let mut snapshot = history.conn.begin().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to start CLI input snapshot: {e}"))
+    })?;
+    let summary_order_key =
+        pin_cli_input_snapshot(&mut snapshot, &mut writer.conn, &session.id, &mut hooks).await?;
+    drop(writer);
+    hooks.lock_released().await;
     let conversation = compaction_service::load_with_pending_on(&mut snapshot, &session.id).await?;
     hooks.loading().await;
     let run_input = run_input_messages(
@@ -677,28 +685,19 @@ async fn prepare_cli_input_with(
     Ok((conversation, run_input, summary_order_key))
 }
 
-/// Reserve the summary order key and return a read transaction pinned to
-/// everything committed before the reservation. The write lock is held only
-/// for the reservation and the pinning read, not for the history load. Both
-/// connections are taken before the write, so nothing waits on the pool
-/// while the lock is held. Only one long read at a time takes its two
-/// connections, so the pool keeps one free.
+/// Pin the read transaction before committing the reserved summary key.
 async fn pin_cli_input_snapshot(
-    pool: &crate::db::DbPool,
-    turn: &crate::db::LongReadTurn,
+    snapshot: &mut sqlx::SqliteConnection,
+    writer: &mut sqlx::SqliteConnection,
     session_id: &str,
     hooks: &mut CliInputHooks<'_>,
-) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, i64), AssistantEngineError> {
+) -> Result<i64, AssistantEngineError> {
+    use sqlx::Connection;
+
     let failed = |step: &'static str| {
         move |e: sqlx::Error| AssistantEngineError::Persistence(format!("Failed to {step}: {e}"))
     };
-    let second_connection = turn.second_connection().await;
-    // A deferred transaction: its snapshot starts at its first read.
-    let mut snapshot = pool
-        .begin()
-        .await
-        .map_err(failed("start CLI input snapshot"))?;
-    let mut reservation = pool
+    let mut reservation = writer
         .begin()
         .await
         .map_err(failed("start CLI request boundary"))?;
@@ -721,9 +720,7 @@ async fn pin_cli_input_snapshot(
         .commit()
         .await
         .map_err(failed("commit CLI request boundary"))?;
-    drop(second_connection);
-    hooks.lock_released().await;
-    Ok((snapshot, summary_order_key))
+    Ok(summary_order_key)
 }
 
 /// The input this run answers, resolved once at run start: the queued batch
@@ -7615,6 +7612,101 @@ mod tests {
         summary_keys.sort_unstable();
         summary_keys.dedup();
         assert_eq!(summary_keys.len(), crate::db::LONG_READS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_cli_reservation_leaves_capacity_for_a_reader() {
+        reader_during_cancelled_cli_reservations(2, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeated_cli_cancellations_leave_capacity_for_a_reader() {
+        reader_during_cancelled_cli_reservations(0, 3).await;
+    }
+
+    async fn reader_during_cancelled_cli_reservations(held_reads: usize, cancellations: usize) {
+        use crate::db::test_support::workspace_pool;
+        use sqlx::Connection;
+        use std::time::Duration;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        let load = |hooks| {
+            let (pool, session) = (pool.clone(), session.clone());
+            tokio::spawn(async move {
+                prepare_cli_input_with(&pool, &session, "run", false, hooks).await
+            })
+        };
+        let mut holders = Vec::new();
+        for _ in 0..held_reads {
+            let (ready, pinned) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let holder = load(CliInputHooks {
+                loading: Some(Box::pin(async move {
+                    ready.send(()).unwrap();
+                    let _ = released.await;
+                })),
+                ..Default::default()
+            });
+            tokio::time::timeout(Duration::from_secs(5), pinned)
+                .await
+                .unwrap()
+                .unwrap();
+            holders.push((release, holder));
+        }
+        // Keep SQLite busy without occupying the fifth pool slot.
+        let mut writer = sqlx::SqliteConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        let writer = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let blocked_load = || {
+            let (taken, ready) = tokio::sync::oneshot::channel();
+            let task = load(CliInputHooks {
+                connections_taken: Some(Box::pin(async move {
+                    let _ = taken.send(());
+                })),
+                ..Default::default()
+            });
+            (task, ready)
+        };
+        for attempt in 0..cancellations {
+            let (blocked, ready) = blocked_load();
+            if attempt == 0 {
+                tokio::time::timeout(Duration::from_secs(5), ready)
+                    .await
+                    .expect("first reservation did not take its connections")
+                    .unwrap();
+            } else {
+                // A replacement may be waiting for the busy connection to return.
+                let _ = tokio::time::timeout(Duration::from_millis(200), ready).await;
+            }
+            // Allow an admitted reservation to reach SQLite's busy handler.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            blocked.abort();
+            assert!(matches!(blocked.await, Err(error) if error.is_cancelled()));
+        }
+        let (replacement, ready) = blocked_load();
+        let _ = tokio::time::timeout(Duration::from_millis(400), ready).await;
+        let rows = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut reader = pool.acquire().await.unwrap();
+            repository::list_messages_on(&mut *reader, &session.id)
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("cancelled reservation and replacement exhausted the pool");
+        assert_eq!(rows.len(), 1);
+        writer.commit().await.unwrap();
+        for (release, holder) in holders {
+            release.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+        }
+        replacement.await.unwrap().unwrap();
     }
 
     #[tokio::test]
