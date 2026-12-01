@@ -78,7 +78,6 @@ impl ProviderAdapter for OpenAiAdapter {
         };
 
         tracing::info!(
-            url = %models_url,
             protocol_id = %connection.protocol_id,
             "Fetching models from provider"
         );
@@ -92,8 +91,8 @@ impl ProviderAdapter for OpenAiAdapter {
             builder = builder.header(name, value);
         }
         let resp = builder.send().await.map_err(|e| {
-            tracing::error!(url = %models_url, error = %e, "HTTP request failed");
-            ProviderError::RequestFailed(e.to_string())
+            tracing::error!(error_class = %super::types::http_error_class(&e), "HTTP request failed");
+            super::types::http_request_error(e)
         })?;
 
         let brand = catalog::error_code_brand(connection);
@@ -104,7 +103,7 @@ impl ProviderAdapter for OpenAiAdapter {
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+            .map_err(super::types::http_request_error)?;
 
         let models = body["data"]
             .as_array()
@@ -163,7 +162,7 @@ impl ProviderAdapter for OpenAiAdapter {
         let resp = builder
             .send()
             .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+            .map_err(super::types::http_request_error)?;
 
         if !resp.status().is_success() {
             return Err(ProviderError::Failed(read_failure(&brand, resp).await));
@@ -612,10 +611,7 @@ fn sse_to_provider_events(
             match state.stream.next().await {
                 Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
                 Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::RequestFailed(e.to_string()))],
-                        state,
-                    ));
+                    return Some((vec![Err(super::types::http_request_error(e))], state));
                 }
                 None => {
                     // Stream ended. Parse any remaining buffer.
@@ -758,8 +754,8 @@ fn parse_sse_frame(
                     .and_then(|r| r.as_str());
                 push_finish(brand, &json, finish_reason, tool_calls_buf, &mut events);
             }
-            Err(e) => {
-                tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
+            Err(_) => {
+                tracing::warn!("Failed to parse provider SSE JSON");
             }
         }
     }
@@ -949,6 +945,20 @@ mod tests {
             Ok(ProviderEvent::TextDelta { text }) if text == "€"
         )));
     }
+    #[derive(Clone)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn conn_with_brand(brand: &str) -> ProviderConnection {
         ProviderConnection {
             id: "t".into(),
@@ -968,6 +978,38 @@ mod tests {
             updated_at: 0,
             env: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn malformed_probe_url_does_not_reveal_synthetic_credential_in_error() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = CapturedLog(log.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut connection = conn_with_brand("openai");
+        let canary = "SYNTHETIC_PROBE_CREDENTIAL";
+        connection.base_url = Some(format!("{canary}http://127.0.0.1:1"));
+
+        let error = OpenAiAdapter
+            .list_models_with_key(&connection, Some("synthetic-typed-key"))
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert_eq!(
+            message,
+            "provider request failed: invalid request URL or headers"
+        );
+        assert!(!message.contains(canary));
+        assert!(!message.contains("127.0.0.1"));
+        let logged = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("Fetching models from provider"));
+        assert!(logged.contains("HTTP request failed"));
+        assert!(!logged.contains(canary));
+        assert!(!logged.contains("127.0.0.1"));
     }
 
     #[tokio::test]

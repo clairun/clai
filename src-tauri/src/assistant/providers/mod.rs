@@ -107,24 +107,21 @@ pub(crate) async fn fetch_models_openai_compatible(
     api_key: Option<&str>,
     caps: Option<&catalog::ProviderCaps>,
 ) -> Result<Vec<ModelInfo>, types::ProviderError> {
-    tracing::info!(url = %url, "Fetching models from dedicated models endpoint");
+    tracing::info!("Fetching models from dedicated models endpoint");
     let mut builder = reqwest::Client::new().get(url);
     if let Some(key) = api_key {
         builder = builder.header("Authorization", format!("Bearer {}", key));
     }
     let resp = builder.send().await.map_err(|e| {
-        tracing::error!(url = %url, error = %e, "HTTP request failed");
-        types::ProviderError::RequestFailed(e.to_string())
+        tracing::error!(error_class = %types::http_error_class(&e), "HTTP request failed");
+        types::http_request_error(e)
     })?;
     if !resp.status().is_success() {
         return Err(types::ProviderError::Failed(
             failure::read_failure(brand, resp).await,
         ));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| types::ProviderError::RequestFailed(e.to_string()))?;
+    let body: serde_json::Value = resp.json().await.map_err(types::http_request_error)?;
     let (supports_tools, supports_images) = caps
         .map(|c| (c.supports_tools, c.supports_images))
         .unwrap_or((true, true));

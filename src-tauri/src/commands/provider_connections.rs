@@ -953,7 +953,6 @@ async fn test_api_provider_connection(
         connection_name = %connection.name,
         protocol_id = %connection.protocol_id,
         model_id = %connection.model_id,
-        base_url = ?connection.base_url,
         auth_mode = ?connection.auth_mode,
         "Testing provider connection"
     );
@@ -1006,7 +1005,7 @@ async fn test_api_provider_connection(
             Err(error) => {
                 tracing::warn!(
                     connection_id = %connection.id,
-                    error = %error,
+                    error_class = error.log_class(),
                     "list_models failed, falling back to completion test"
                 );
             }
@@ -1054,7 +1053,7 @@ async fn test_api_provider_connection(
                         let message = failure.to_string();
                         tracing::error!(
                             connection_id = %connection.id,
-                            error = %message,
+                            error_kind = ?failure.kind,
                             "Completion test returned provider error"
                         );
                         return Ok(TestResult {
@@ -1065,7 +1064,7 @@ async fn test_api_provider_connection(
                     Err(e) => {
                         tracing::error!(
                             connection_id = %connection.id,
-                            error = %e,
+                            error_class = e.log_class(),
                             "Completion test stream error"
                         );
                         return Ok(TestResult {
@@ -1097,8 +1096,7 @@ async fn test_api_provider_connection(
                 connection_id = %connection.id,
                 connection_name = %connection.name,
                 protocol_id = %connection.protocol_id,
-                base_url = ?connection.base_url,
-                error = %error,
+                error_class = error.log_class(),
                 "Provider connection test failed"
             );
             Ok(TestResult {

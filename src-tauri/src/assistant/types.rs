@@ -417,6 +417,12 @@ pub enum CredentialStorage {
     Session,
 }
 
+impl CredentialStorage {
+    fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "bindings.ts")]
@@ -442,7 +448,8 @@ pub struct ProviderConnection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     pub secret_ref: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "CredentialStorage::is_native")]
+    #[ts(optional)]
     pub credential_storage: CredentialStorage,
     #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
     pub session_credential_missing: bool,
@@ -628,6 +635,13 @@ mod tests {
         let connection: ProviderConnection = serde_json::from_value(stored.clone()).unwrap();
         assert!(connection.env.is_empty());
         assert_eq!(serde_json::to_value(&connection).unwrap(), stored);
+
+        let mut session = connection;
+        session.credential_storage = CredentialStorage::Session;
+        assert_eq!(
+            serde_json::to_value(&session).unwrap()["credentialStorage"],
+            serde_json::json!("session")
+        );
     }
 
     /// Tool calls stored before thought signatures existed load without

@@ -88,7 +88,6 @@ impl ProviderAdapter for AnthropicAdapter {
             .unwrap_or_else(|| get_api_key(connection))?;
 
         tracing::info!(
-            url = %url,
             protocol_id = %connection.protocol_id,
             "Fetching models from Anthropic-compatible provider"
         );
@@ -101,8 +100,8 @@ impl ProviderAdapter for AnthropicAdapter {
             .send()
             .await
             .map_err(|e| {
-                tracing::error!(url = %url, error = %e, "HTTP request failed");
-                ProviderError::RequestFailed(e.to_string())
+                tracing::error!(error_class = %super::types::http_error_class(&e), "HTTP request failed");
+                super::types::http_request_error(e)
             })?;
 
         if !resp.status().is_success() {
@@ -113,7 +112,7 @@ impl ProviderAdapter for AnthropicAdapter {
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+            .map_err(super::types::http_request_error)?;
 
         let models = body["data"]
             .as_array()
@@ -157,7 +156,7 @@ impl ProviderAdapter for AnthropicAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+            .map_err(super::types::http_request_error)?;
 
         if !resp.status().is_success() {
             let brand = catalog::error_code_brand(connection);
@@ -480,10 +479,7 @@ fn sse_to_provider_events(
             match state.stream.next().await {
                 Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
                 Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::RequestFailed(e.to_string()))],
-                        state,
-                    ));
+                    return Some((vec![Err(super::types::http_request_error(e))], state));
                 }
                 None => {
                     if !state.buf.is_empty() {

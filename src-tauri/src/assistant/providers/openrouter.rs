@@ -82,7 +82,7 @@ async fn validate_openrouter_key_at(url: &str, key: &str) -> Result<(), Provider
         .bearer_auth(key)
         .send()
         .await
-        .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+        .map_err(super::types::http_request_error)?;
     if !response.status().is_success() {
         return Err(ProviderError::Failed(
             read_failure(OPENROUTER_PROVIDER_ID, response).await,

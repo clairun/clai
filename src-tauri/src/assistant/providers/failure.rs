@@ -117,12 +117,11 @@ impl fmt::Display for ProviderFailure {
 /// Reads a non-success `response` into a failure, classified with `brand`'s
 /// error codes (`catalog::error_code_brand`).
 pub async fn read_failure(brand: &str, response: reqwest::Response) -> ProviderFailure {
-    let url = response.url().to_string();
     let status = response.status().as_u16();
     let retry_after = retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
     let failure = classify_http(brand, status, retry_after, &body);
-    tracing::warn!(%url, brand, ?failure, "Provider returned an error");
+    tracing::warn!(brand, status, kind = ?failure.kind, "Provider returned an error");
     failure
 }
 
@@ -165,7 +164,6 @@ pub fn classify_http(
 /// body would (OpenRouter's chunk, Anthropic's `error` event). The stream
 /// opened with HTTP 200, so a status the error names only helps classify it.
 pub fn classify_stream_error(brand: &str, envelope: &Value) -> ProviderFailure {
-    tracing::warn!(brand, %envelope, "Provider reported an error inside the stream");
     let (provider_code, message) = error_fields(envelope);
     let message = message
         .filter(|message| !message.is_empty())
@@ -173,6 +171,7 @@ pub fn classify_stream_error(brand: &str, envelope: &Value) -> ProviderFailure {
         .to_string();
     let status = stream_error_status(&envelope["error"]);
     let kind = classify(brand, status, false, provider_code.as_deref(), &message);
+    tracing::warn!(brand, ?kind, "Provider reported an error inside the stream");
     ProviderFailure {
         provider_code,
         ..ProviderFailure::in_stream(kind, message)

@@ -589,7 +589,7 @@ protocolId: string,
  * Drives the logo, display grouping, and per-provider quirk data. For a
  * vanilla OpenAI/Anthropic or CLI connection, brand == protocol value.
  */
-providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, credentialStorage: CredentialStorage, sessionCredentialMissing?: boolean, pendingCredentialCleanup?: boolean, modelId: string, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
+providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, credentialStorage?: CredentialStorage, sessionCredentialMissing?: boolean, pendingCredentialCleanup?: boolean, modelId: string, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
 /**
  * Environment variables for a CLI-backed connection's process (e.g.
  * `CLAUDE_CONFIG_DIR` to pick an account). Secret entries carry only a

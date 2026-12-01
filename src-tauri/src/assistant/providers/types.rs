@@ -51,6 +51,15 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    pub(crate) fn log_class(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::NotImplemented => "not_implemented",
+            Self::RequestFailed(_) => "request_failed",
+            Self::Failed(_) => "provider_response_error",
+        }
+    }
+
     pub fn kind(&self) -> Option<FailureKind> {
         match self {
             Self::Failed(failure) => Some(failure.kind),
@@ -66,6 +75,27 @@ impl ProviderError {
             other => is_context_limit_error(&other.to_string()),
         }
     }
+}
+
+/// Avoid putting user-supplied URLs or reqwest's URL-bearing diagnostics in logs or UI errors.
+pub(crate) fn http_error_class(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        "invalid request URL or headers"
+    } else if error.is_timeout() {
+        "HTTP request timed out"
+    } else if error.is_connect() {
+        "HTTP connection failed"
+    } else if error.is_decode() {
+        "HTTP response could not be decoded"
+    } else if error.is_body() {
+        "HTTP response body failed"
+    } else {
+        "HTTP request failed"
+    }
+}
+
+pub(crate) fn http_request_error(error: reqwest::Error) -> ProviderError {
+    ProviderError::RequestFailed(http_error_class(&error).to_string())
 }
 
 #[async_trait]
