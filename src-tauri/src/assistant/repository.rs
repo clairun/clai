@@ -10,7 +10,7 @@ use crate::assistant::types::{
     CompactionStrategy, CompactionTrigger, ContentPart, MessageOrigin, MessageRole, RunStatus,
     RunTrigger, SessionContext, ToolCallStatus, ToolInvocation,
 };
-use crate::db::retry::{retry_busy, TxError};
+use crate::db::retry::{retry_busy, retry_busy_with, Patience, TxError};
 use crate::db::{enum_text, parse_enum_text, DbPool};
 
 pub struct CreateMessageParams {
@@ -1064,11 +1064,12 @@ pub async fn close_run_if_active(
     run_id: &str,
     status: RunStatus,
     error: Option<&str>,
+    patience: Patience,
 ) -> Result<Option<AssistantRun>, String> {
     let completed_at = now_ms();
     let status = enum_text(&status)?;
     let status = status.as_str();
-    let row = retry_busy(move || async move {
+    let row = retry_busy_with(patience, move || async move {
         let mut tx = pool.begin().await?;
         let closed = sqlx::query(&format!(
             "UPDATE assistant_runs SET status = ?, error = ?, completed_at = ?
@@ -1433,9 +1434,10 @@ pub async fn fail_running_tool_calls_for_run(
     pool: &DbPool,
     run_id: &str,
     error: &str,
+    patience: Patience,
 ) -> Result<Vec<ToolInvocation>, String> {
     let completed_at = now_ms();
-    let rows = retry_busy(move || async move {
+    let rows = retry_busy_with(patience, move || async move {
         let rows = sqlx::query(&format!(
             "UPDATE assistant_tool_calls
              SET status = 'failed', result_json = NULL, error = ?, completed_at = ?

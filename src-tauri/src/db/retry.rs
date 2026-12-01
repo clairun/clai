@@ -1,4 +1,4 @@
-//! Bounded retry for state transitions that must not be lost to a transient
+//! Retry for state transitions that must not be lost to a transient
 //! `SQLITE_BUSY` / `SQLITE_LOCKED`.
 //!
 //! A run, tool call or task left active because its terminal write lost a
@@ -69,51 +69,115 @@ fn is_busy_code(code: i32) -> bool {
     matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED)
 }
 
+/// How long a state transition waits out BUSY/LOCKED.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Patience {
+    /// About 30 s; then the error surfaces and fails the run it belongs to.
+    Bounded,
+    /// Until the write goes through: for the last writes of a turn, which
+    /// nothing retries later. Startup recovery covers an app that quits first.
+    UntilDone,
+}
+
 struct RetryPolicy {
     first_delay: Duration,
     max_delay: Duration,
     /// No new attempt starts once it would begin after this much time.
-    budget: Duration,
+    /// `None` retries until the lock is released.
+    budget: Option<Duration>,
+    /// At most one warning per this interval.
+    report_every: Duration,
 }
 
-const STATE_TRANSITION: RetryPolicy = RetryPolicy {
-    first_delay: Duration::from_millis(100),
-    max_delay: Duration::from_secs(2),
-    budget: Duration::from_secs(30),
-};
+impl Patience {
+    #[cfg(not(test))]
+    fn policy(self) -> RetryPolicy {
+        match self {
+            Patience::Bounded => RetryPolicy {
+                first_delay: Duration::from_millis(100),
+                max_delay: Duration::from_secs(2),
+                budget: Some(Duration::from_secs(30)),
+                report_every: Duration::ZERO,
+            },
+            Patience::UntilDone => RetryPolicy {
+                first_delay: Duration::from_millis(100),
+                max_delay: Duration::from_secs(5),
+                budget: None,
+                report_every: Duration::from_secs(30),
+            },
+        }
+    }
 
-/// Runs `op` until it succeeds, fails with anything but BUSY/LOCKED, or the
-/// ~30 s budget runs out. A transition of several statements must open and
-/// commit its transaction inside `op`, so each attempt is all or nothing,
-/// and must compute its timestamps before calling this.
+    /// The same shapes, scaled down so a test can hold a lock past them.
+    #[cfg(test)]
+    fn policy(self) -> RetryPolicy {
+        match self {
+            Patience::Bounded => RetryPolicy {
+                first_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(40),
+                budget: Some(Duration::from_millis(500)),
+                report_every: Duration::ZERO,
+            },
+            Patience::UntilDone => RetryPolicy {
+                first_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(100),
+                budget: None,
+                report_every: Duration::from_millis(500),
+            },
+        }
+    }
+}
+
+/// [`retry_busy_with`] [`Patience::Bounded`].
 pub(crate) async fn retry_busy<T, F, Fut>(op: F) -> Result<T, TxError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, TxError>>,
 {
-    retry_busy_with(&STATE_TRANSITION, op).await
+    retry_busy_with(Patience::Bounded, op).await
 }
 
-async fn retry_busy_with<T, F, Fut>(policy: &RetryPolicy, mut op: F) -> Result<T, TxError>
+/// Runs `op` until it succeeds, fails with anything but BUSY/LOCKED, or
+/// `patience` runs out. A transition of several statements must open and
+/// commit its transaction inside `op`, so each attempt is all or nothing and
+/// nothing is held between attempts, and must compute its timestamps before
+/// calling this.
+pub(crate) async fn retry_busy_with<T, F, Fut>(patience: Patience, op: F) -> Result<T, TxError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, TxError>>,
+{
+    retry(&patience.policy(), op).await
+}
+
+async fn retry<T, F, Fut>(policy: &RetryPolicy, mut op: F) -> Result<T, TxError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, TxError>>,
 {
     let started = Instant::now();
     let mut delay = policy.first_delay;
+    let mut reported: Option<Instant> = None;
     loop {
-        match op().await {
-            Err(error) if error.is_busy() && started.elapsed() + delay <= policy.budget => {
-                tracing::warn!(
-                    %error,
-                    retry_in_ms = delay.as_millis() as u64,
-                    "Database busy during a state transition; retrying"
-                );
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(policy.max_delay);
-            }
+        let error = match op().await {
+            Err(error) if error.is_busy() => error,
             result => return result,
+        };
+        let elapsed = started.elapsed();
+        if policy.budget.is_some_and(|budget| elapsed + delay > budget) {
+            return Err(error);
         }
+        if reported.is_none_or(|at| at.elapsed() >= policy.report_every) {
+            reported = Some(Instant::now());
+            tracing::warn!(
+                %error,
+                elapsed_ms = elapsed.as_millis() as u64,
+                retry_in_ms = delay.as_millis() as u64,
+                "Database busy during a state transition; retrying"
+            );
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(policy.max_delay);
     }
 }
 
@@ -122,12 +186,6 @@ mod tests {
     use super::*;
     use crate::db::test_support::{hold_write_lock, short_busy_pool, workspace_pool};
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const FAST: RetryPolicy = RetryPolicy {
-        first_delay: Duration::from_millis(10),
-        max_delay: Duration::from_millis(40),
-        budget: Duration::from_millis(300),
-    };
 
     #[test]
     fn busy_and_locked_are_recognised_by_their_primary_code() {
@@ -147,15 +205,18 @@ mod tests {
             || TxError::Db(sqlx::Error::RowNotFound),
             || TxError::Other("database is locked".into()),
         ];
-        for error in errors {
+        for (patience, error) in [Patience::Bounded, Patience::UntilDone]
+            .into_iter()
+            .flat_map(|patience| errors.map(|error| (patience, error)))
+        {
             let attempts = AtomicUsize::new(0);
-            let result: Result<(), TxError> = retry_busy_with(&FAST, || async {
+            let result: Result<(), TxError> = retry_busy_with(patience, || async {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 Err(error())
             })
             .await;
             assert!(result.is_err());
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{patience:?}");
         }
     }
 
@@ -167,7 +228,7 @@ mod tests {
 
         let attempts = AtomicUsize::new(0);
         let started = Instant::now();
-        let result = retry_busy_with(&FAST, || async {
+        let result = retry_busy(|| async {
             attempts.fetch_add(1, Ordering::SeqCst);
             pool.begin_with("BEGIN IMMEDIATE").await?;
             Ok::<_, TxError>(())

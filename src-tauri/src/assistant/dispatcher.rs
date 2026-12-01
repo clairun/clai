@@ -9,6 +9,7 @@ use std::future::Future;
 use tauri::Manager;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::assistant::engine::{self, AssistantDeps, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
@@ -16,11 +17,13 @@ use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_lifecycle::{self, RunEnd};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
-use crate::assistant::tools::workspace_tasks;
+use crate::assistant::tools::workspace_tasks::{self, FinishedCycle};
 use crate::assistant::types::{
     AssistantRun, MessageId, ProviderConnection, RunId, RunStatus, RunTrigger,
 };
+use crate::assistant::workspace_agents::{load_workspace_agent_rows, WorkspaceAgentRow};
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskRow};
+use crate::db::retry::Patience;
 use crate::db::DbPool;
 use crate::AppState;
 
@@ -253,15 +256,15 @@ fn spawn_run(
     };
     tauri::async_runtime::spawn(async move {
         let _run_registration = run_registration;
-        let _budget = budget;
         let session_id = input.session_id.clone();
         let run_id = input.run_id.clone().unwrap_or_default();
-        match start_cycle(&deps.pool, task_id.as_deref(), &run_id).await {
+        let cancel_token = input.cancel_token.clone();
+        let turn_error = match start_cycle(&deps.pool, task_id.as_deref(), &run_id).await {
             Ok(CycleStart::Run(task)) => {
                 if let Some(task) = task {
                     workspace_tasks::emit_task_updated(&deps, *task).await;
                 }
-                run_turn(&deps, input).await;
+                run_turn(&deps, input).await
             }
             Ok(CycleStart::Cancelled(run)) => {
                 if let Ok(Some(session)) = repository::get_session(&deps.pool, &session_id).await {
@@ -271,46 +274,88 @@ fn spawn_run(
                         AssistantUiEvent::RunCancelled { run },
                     );
                 }
+                None
             }
             Err(error) => {
                 tracing::error!(run_id, error, "Failed to start task cycle");
-                run_turn(&deps, input).await;
+                run_turn(&deps, input).await
             }
-        }
-        if let Some(task_id) = &task_id {
-            workspace_tasks::finalize_task_cycle(&deps, task_id, &run_id).await;
+        };
+        // The turn's work is done; what is left may wait on the database for
+        // as long as another writer holds it, so it holds no resume permit.
+        drop(budget);
+
+        let session = repository::get_session(&deps.pool, &session_id)
+            .await
+            .ok()
+            .flatten();
+        let roster = match &task_id {
+            Some(_) => {
+                load_workspace_agent_rows(deps.app.state::<AppState>().inner(), &deps.workspace_id)
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let finished = end_turn(
+            &deps.pool,
+            &run_id,
+            turn_error.as_deref(),
+            &cancel_token,
+            task_id
+                .as_deref()
+                .map(|task_id| (task_id, roster.as_slice())),
+            |event| {
+                if let Some(session) = &session {
+                    let _ = deps.emit(session, Some(&run_id), event);
+                }
+            },
+        )
+        .instrument(tracing::info_span!(
+            "end_turn",
+            run_id = run_id.as_str(),
+            task_id = task_id.as_deref()
+        ))
+        .await;
+        if let Some(finished) = finished {
+            workspace_tasks::announce_finished(&deps, finished).await;
         }
         kick_logged(&deps, &session_id).await;
     });
 }
 
-async fn run_turn(deps: &AssistantDeps, input: RunTurnInput) {
+/// Runs the turn; its error, if it returned one.
+async fn run_turn(deps: &AssistantDeps, input: RunTurnInput) -> Option<String> {
     let run_id = input.run_id.clone().unwrap_or_default();
-    let session_id = input.session_id.clone();
-    let cancel_token = input.cancel_token.clone();
-    let Err(e) = engine::run_session_turn(deps, input).await else {
-        return;
-    };
-    tracing::error!("Assistant engine error for run {}: {}", run_id, e);
-    let session = repository::get_session(&deps.pool, &session_id)
-        .await
-        .ok()
-        .flatten();
-    let closed = close_failed_turn(
-        &deps.pool,
-        &run_id,
-        &e.to_string(),
-        &cancel_token,
-        |event| {
-            if let Some(session) = &session {
-                let _ = deps.emit(session, Some(&run_id), event);
-            }
-        },
-    )
-    .await;
-    if let Err(error) = closed {
-        tracing::error!(run_id, error, "Failed to close run after engine error");
+    let error = engine::run_session_turn(deps, input).await.err()?;
+    tracing::error!("Assistant engine error for run {}: {}", run_id, error);
+    Some(error.to_string())
+}
+
+/// The last writes of a turn: close the run a failed turn left active, then
+/// end the task cycle, if the run is one. Nothing retries them later, and an
+/// active run blocks its session, so they wait out a busy database for as
+/// long as it takes.
+pub(crate) async fn end_turn(
+    pool: &DbPool,
+    run_id: &str,
+    turn_error: Option<&str>,
+    cancel_token: &CancellationToken,
+    task: Option<(&str, &[WorkspaceAgentRow])>,
+    emit: impl FnMut(AssistantUiEvent),
+) -> Option<FinishedCycle> {
+    if let Some(error) = turn_error {
+        if let Err(error) = close_failed_turn(pool, run_id, error, cancel_token, emit).await {
+            tracing::error!(run_id, error, "Failed to close run after engine error");
+        }
     }
+    let (task_id, roster) = task?;
+    workspace_tasks::finish_task_cycle(pool, task_id, Some(run_id), roster, Patience::UntilDone)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(task_id, run_id, error, "Failed to finalize task cycle");
+        })
+        .ok()
+        .flatten()
 }
 
 /// A turn that returned an error may have left its run active (its own
@@ -329,7 +374,7 @@ pub(crate) async fn close_failed_turn(
     } else {
         RunEnd::Failed(error)
     };
-    run_lifecycle::close_if_active_with_sink(pool, run_id, end, emit).await
+    run_lifecycle::close_if_active_with_sink(pool, run_id, end, Patience::UntilDone, emit).await
 }
 
 #[derive(Debug)]
