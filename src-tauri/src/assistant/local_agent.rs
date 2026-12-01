@@ -588,25 +588,139 @@ pub async fn run_session_turn(
     }
 }
 
-/// Reserve the summary position with the initial input snapshot. The reply
-/// position is reserved after compaction and the final prompt input snapshot.
+/// Reserve the summary position and read the run's starting state as of that
+/// reservation. The reply position is reserved after compaction and the final
+/// prompt input snapshot.
 async fn prepare_cli_input(
     pool: &crate::db::DbPool,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
 ) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
-    let mut tx = pool.begin().await.map_err(|e| {
-        AssistantEngineError::Persistence(format!("Failed to start CLI request boundary: {e}"))
+    prepare_cli_input_with(
+        pool,
+        session,
+        run_id,
+        is_automation_trigger,
+        CliInputHooks::default(),
+    )
+    .await
+}
+
+/// Pause points inside [`prepare_cli_input`] for tests; empty otherwise.
+#[derive(Default)]
+struct CliInputHooks<'a> {
+    /// Right after the reservation commits, where a concurrent writer can
+    /// first commit.
+    #[cfg(test)]
+    lock_released: Option<futures::future::BoxFuture<'a, ()>>,
+    /// After the history reads and before the run input read.
+    #[cfg(test)]
+    loading: Option<futures::future::BoxFuture<'a, ()>>,
+    /// With both connections taken, before the reservation.
+    #[cfg(test)]
+    connections_taken: Option<futures::future::BoxFuture<'a, ()>>,
+    #[cfg(not(test))]
+    _hooks: std::marker::PhantomData<&'a ()>,
+}
+
+// Outside tests the hooks are empty and nothing is awaited.
+#[cfg_attr(not(test), allow(clippy::unused_async))]
+impl CliInputHooks<'_> {
+    async fn lock_released(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = self.lock_released.take() {
+            hook.await;
+        }
+    }
+
+    async fn loading(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = self.loading.take() {
+            hook.await;
+        }
+    }
+
+    async fn connections_taken(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = self.connections_taken.take() {
+            hook.await;
+        }
+    }
+}
+
+async fn prepare_cli_input_with(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    is_automation_trigger: bool,
+    mut hooks: CliInputHooks<'_>,
+) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
+    use sqlx::Connection;
+
+    let (mut history, mut writer) = crate::db::LongReads::connections(pool).await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to acquire CLI input connections: {e}"))
     })?;
-    let summary_order_key = repository::reserve_message_order_on(&mut tx, &session.id).await?;
-    let conversation = compaction_service::load_with_pending(pool, &session.id).await?;
-    let run_input =
-        run_input_messages(pool, session, run_id, is_automation_trigger, &conversation).await?;
-    tx.commit().await.map_err(|e| {
-        AssistantEngineError::Persistence(format!("Failed to commit CLI request boundary: {e}"))
+    // Deferred until the pinning read inside the reservation.
+    let mut snapshot = history.conn.begin().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to start CLI input snapshot: {e}"))
+    })?;
+    let summary_order_key =
+        pin_cli_input_snapshot(&mut snapshot, &mut writer.conn, &session.id, &mut hooks).await?;
+    drop(writer);
+    hooks.lock_released().await;
+    let conversation = compaction_service::load_with_pending_on(&mut snapshot, &session.id).await?;
+    hooks.loading().await;
+    let run_input = run_input_messages(
+        &mut snapshot,
+        session,
+        run_id,
+        is_automation_trigger,
+        &conversation,
+    )
+    .await?;
+    snapshot.commit().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to end CLI input snapshot: {e}"))
     })?;
     Ok((conversation, run_input, summary_order_key))
+}
+
+/// Pin the read transaction before committing the reserved summary key.
+async fn pin_cli_input_snapshot(
+    snapshot: &mut sqlx::SqliteConnection,
+    writer: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    hooks: &mut CliInputHooks<'_>,
+) -> Result<i64, AssistantEngineError> {
+    use sqlx::Connection;
+
+    let failed = |step: &'static str| {
+        move |e: sqlx::Error| AssistantEngineError::Persistence(format!("Failed to {step}: {e}"))
+    };
+    let mut reservation = writer
+        .begin()
+        .await
+        .map_err(failed("start CLI request boundary"))?;
+    hooks.connections_taken().await;
+    let summary_order_key =
+        repository::reserve_message_order_on(&mut reservation, session_id).await?;
+    // The reservation is uncommitted and holds the write lock, so no one can
+    // commit before this read: the snapshot is exactly the state before it.
+    let pinned_next_order: i64 =
+        sqlx::query_scalar("SELECT next_message_order FROM assistant_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_one(&mut *snapshot)
+            .await
+            .map_err(failed("pin CLI input snapshot"))?;
+    debug_assert_eq!(
+        pinned_next_order, summary_order_key,
+        "the CLI input snapshot must reflect the state immediately before the reservation"
+    );
+    reservation
+        .commit()
+        .await
+        .map_err(failed("commit CLI request boundary"))?;
+    Ok(summary_order_key)
 }
 
 /// The input this run answers, resolved once at run start: the queued batch
@@ -615,7 +729,7 @@ async fn prepare_cli_input(
 /// `prepare_prompt` writes. Kept apart from the conversation so a compaction
 /// between attempts cannot summarize away the prompt or its images.
 async fn run_input_messages(
-    pool: &crate::db::DbPool,
+    conn: &mut sqlx::SqliteConnection,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
@@ -624,7 +738,7 @@ async fn run_input_messages(
     if is_automation_trigger {
         return Ok(Vec::new());
     }
-    let queued = signals::list_content_for_run(pool, &session.id, run_id).await?;
+    let queued = signals::list_content_for_run_on(conn, &session.id, run_id).await?;
     if !queued.is_empty() {
         return Ok(queued.into_iter().map(|queued| queued.message).collect());
     }
@@ -6992,6 +7106,759 @@ mod tests {
                 queued.id.as_str(),
                 reply.id.as_str()
             ]
+        );
+    }
+
+    async fn running_run(pool: &crate::db::DbPool, session_id: &str) -> String {
+        repository::create_run(
+            pool,
+            repository::CreateRunParams {
+                session_id: session_id.to_string(),
+                status: RunStatus::Running,
+                trigger: crate::assistant::types::RunTrigger::UserMessage,
+                connection_id: "connection".into(),
+                protocol_id: "codex".into(),
+                model_id: "model".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn claim_for_run(pool: &crate::db::DbPool, session_id: &str, run_id: &str) {
+        let mut tx = pool.begin().await.unwrap();
+        signals::claim_batch(&mut tx, session_id, run_id, "connection")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn message_ids(messages: &[AssistantMessage]) -> Vec<&str> {
+        messages.iter().map(|message| message.id.as_str()).collect()
+    }
+
+    /// Writes a compaction of `from..=to` and its summary message, not yet
+    /// completed, the way `compaction_service` commits one.
+    async fn stage_test_compaction(
+        pool: &crate::db::DbPool,
+        session_id: &str,
+        from: &AssistantMessage,
+        to: &AssistantMessage,
+        text: &str,
+    ) -> (String, AssistantMessage) {
+        let compaction = repository::create_compaction(
+            pool,
+            repository::CreateCompactionParams {
+                session_id: session_id.to_string(),
+                trigger: CompactionTrigger::Manual,
+                strategy: crate::assistant::types::CompactionStrategy::LocalSummary,
+                source_from_message_id: Some(from.id.clone()),
+                source_to_message_id: Some(to.id.clone()),
+                created_run_id: None,
+                protocol_id: "codex".into(),
+                model_id: "model".into(),
+                input_message_count: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let summary = repository::create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session_id.to_string(),
+                role: MessageRole::System,
+                content: vec![ContentPart::Text { text: text.into() }],
+                provider_metadata: Some(serde_json::json!({
+                    "source": crate::assistant::conversation::COMPACTION_METADATA_SOURCE,
+                    "compactionId": compaction.id,
+                })),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        (compaction.id, summary)
+    }
+
+    async fn commit_test_compaction(
+        pool: &crate::db::DbPool,
+        session_id: &str,
+        from: &AssistantMessage,
+        to: &AssistantMessage,
+        text: &str,
+    ) {
+        let (compaction_id, summary) =
+            stage_test_compaction(pool, session_id, from, to, text).await;
+        repository::complete_compaction(pool, &compaction_id, &summary.id)
+            .await
+            .unwrap();
+    }
+
+    fn after_lock_released<'a>(
+        hook: impl std::future::Future<Output = ()> + Send + 'a,
+    ) -> CliInputHooks<'a> {
+        CliInputHooks {
+            connections_taken: None,
+            lock_released: Some(Box::pin(hook)),
+            loading: None,
+        }
+    }
+
+    /// Everything a CLI run reads at its start, comparable across loads.
+    fn cli_input_view(
+        conversation: &RunConversation,
+        run_input: &[AssistantMessage],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "messages": conversation.messages(),
+            "pending": conversation.pending_ids(),
+            "runInput": run_input,
+        })
+    }
+
+    /// [`cli_input_view`] of the committed state, read through the pool.
+    async fn committed_cli_input(
+        pool: &crate::db::DbPool,
+        session: &AssistantSession,
+        run_id: &str,
+    ) -> serde_json::Value {
+        let conversation = compaction_service::load_with_pending(pool, &session.id)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let run_input = run_input_messages(&mut conn, session, run_id, false, &conversation)
+            .await
+            .unwrap();
+        cli_input_view(&conversation, &run_input)
+    }
+
+    /// A session whose running run has `delivered` claimed, with `pending`
+    /// and `queued` still waiting.
+    async fn session_with_queued_input(
+        pool: &crate::db::DbPool,
+    ) -> (AssistantSession, String, [AssistantMessage; 3]) {
+        let session = repository::create_session(pool, SessionContext::default())
+            .await
+            .unwrap();
+        let run_id = running_run(pool, &session.id).await;
+        let user_message = |text: &str, connection: &'static str| {
+            repository::create_user_message(pool, session.id.clone(), text.into(), Some(connection))
+        };
+        let delivered = user_message("delivered", "connection").await.unwrap();
+        claim_for_run(pool, &session.id, &run_id).await;
+        let pending = user_message("pending", "other-connection").await.unwrap();
+        let queued = user_message("queued", "other-connection").await.unwrap();
+        (session, run_id, [delivered, pending, queued])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cli_input_load_does_not_hold_the_write_lock() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        let mut other_runs = Vec::new();
+        for _ in 0..2 {
+            let other = repository::create_session(&pool, SessionContext::default())
+                .await
+                .unwrap();
+            other_runs.push(running_run(&pool, &other.id).await);
+        }
+        let [after_reservation, during_load] = <[String; 2]>::try_from(other_runs).unwrap();
+        let complete =
+            |run_id| repository::complete_run(&pool, run_id, RunStatus::Completed, None, None);
+
+        let (mut completed_after_reservation, mut completed_during_load) = (None, None);
+        let hooks = CliInputHooks {
+            connections_taken: None,
+            lock_released: Some(Box::pin(async {
+                completed_after_reservation = Some(complete(&after_reservation).await);
+            })),
+            loading: Some(Box::pin(async {
+                completed_during_load = Some(complete(&during_load).await);
+            })),
+        };
+        let (conversation, _, _) = prepare_cli_input_with(&pool, &session, "run", false, hooks)
+            .await
+            .unwrap();
+        // Holding the write lock at either point makes `complete_run` fail
+        // with `database is locked` once `busy_timeout` runs out.
+        for completed in [completed_after_reservation, completed_during_load] {
+            assert_eq!(completed.unwrap().unwrap().status, RunStatus::Completed);
+        }
+        assert_eq!(conversation.messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cli_input_is_the_state_at_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let (session, run_id, [delivered, pending, queued]) =
+            session_with_queued_input(&pool).await;
+        let at_reservation = committed_cli_input(&pool, &session, &run_id).await;
+
+        let (conversation, run_input, _) = prepare_cli_input_with(
+            &pool,
+            &session,
+            &run_id,
+            false,
+            after_lock_released(async {
+                for (connection, text) in [(None, "history"), (Some("connection"), "new input")] {
+                    repository::create_user_message(
+                        &pool,
+                        session.id.clone(),
+                        text.into(),
+                        connection,
+                    )
+                    .await
+                    .unwrap();
+                }
+                for (message, text) in [
+                    (&delivered, "delivered, edited"),
+                    (&pending, "pending, edited"),
+                ] {
+                    repository::update_message_content(
+                        &pool,
+                        &message.id,
+                        &[ContentPart::Text { text: text.into() }],
+                    )
+                    .await
+                    .unwrap();
+                }
+                repository::delete_message(&pool, &queued.id).await.unwrap();
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cli_input_view(&conversation, &run_input), at_reservation);
+        assert_ne!(
+            committed_cli_input(&pool, &session, &run_id).await,
+            at_reservation
+        );
+        assert_eq!(
+            message_ids(conversation.messages()),
+            [
+                delivered.id.as_str(),
+                pending.id.as_str(),
+                queued.id.as_str()
+            ]
+        );
+        assert_eq!(
+            crate::assistant::conversation::content_text(&run_input[0].content),
+            "delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_request_sends_the_input_pending_at_the_reply_boundary() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let (session, run_id, [_, pending, queued]) = session_with_queued_input(&pool).await;
+        let mut added = None;
+        let (mut conversation, _, _) = prepare_cli_input_with(
+            &pool,
+            &session,
+            &run_id,
+            false,
+            after_lock_released(async {
+                repository::update_message_content(
+                    &pool,
+                    &pending.id,
+                    &[ContentPart::Text {
+                        text: "pending, edited".into(),
+                    }],
+                )
+                .await
+                .unwrap();
+                repository::delete_message(&pool, &queued.id).await.unwrap();
+                added = Some(
+                    repository::create_user_message(
+                        &pool,
+                        session.id.clone(),
+                        "added".into(),
+                        Some("other-connection"),
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }),
+        )
+        .await
+        .unwrap();
+        let added = added.unwrap();
+        assert_eq!(
+            conversation.pending_ids(),
+            [pending.id.clone(), queued.id.clone()]
+        );
+
+        let reply_key = snapshot_cli_pending_for_reply(&pool, &session.id, &mut conversation)
+            .await
+            .unwrap();
+        let open = signals::list_open_content(&pool, &session.id)
+            .await
+            .unwrap();
+        let open_ids: Vec<&str> = open
+            .iter()
+            .map(|queued| queued.message.id.as_str())
+            .collect();
+        assert_eq!(open_ids, [pending.id.as_str(), added.id.as_str()]);
+        assert_eq!(conversation.pending_ids(), open_ids);
+        let sent = conversation
+            .messages()
+            .iter()
+            .find(|message| message.id == pending.id)
+            .unwrap();
+        assert_eq!(
+            crate::assistant::conversation::content_text(&sent.content),
+            "pending, edited"
+        );
+        assert!(added.order_key < reply_key);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cli_input_loads_do_not_exhaust_the_pool() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        // More loads than pool connections, each needing two at once.
+        let loads = (0..8).map(|_| {
+            let pool = pool.clone();
+            let session = session.clone();
+            tokio::spawn(async move {
+                prepare_cli_input(&pool, &session, "run", false)
+                    .await
+                    .map(|_| ())
+            })
+        });
+        // Below the pool's acquire timeout, which would end a deadlock.
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures::future::join_all(loads),
+        )
+        .await
+        .expect("CLI input loads waited on each other for pool connections");
+        for result in results {
+            result.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn held_cli_input_loads_leave_connections_for_the_app() {
+        use crate::db::test_support::workspace_pool;
+        use std::time::Duration;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        let other = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let other_run = running_run(&pool, &other.id).await;
+        // Below the pool's 30 s acquire timeout.
+        let promptly = Duration::from_secs(10);
+
+        let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let mut releases = Vec::new();
+        let mut loads = Vec::new();
+        for index in 0..crate::db::LONG_READS + 2 {
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            releases.push(Some(release));
+            let (pool, session, arrived_tx) = (pool.clone(), session.clone(), arrived_tx.clone());
+            loads.push(tokio::spawn(async move {
+                let hooks = CliInputHooks {
+                    connections_taken: None,
+                    lock_released: None,
+                    loading: Some(Box::pin(async move {
+                        arrived_tx.send(index).unwrap();
+                        let _ = released.await;
+                    })),
+                };
+                prepare_cli_input_with(&pool, &session, "run", false, hooks)
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        async fn next_arrival(arrived: &mut tokio::sync::mpsc::UnboundedReceiver<usize>) -> usize {
+            tokio::time::timeout(Duration::from_secs(10), arrived.recv())
+                .await
+                .expect("no load reached its pause point")
+                .unwrap()
+        }
+        let mut held = Vec::new();
+        for _ in 0..crate::db::LONG_READS {
+            held.push(next_arrival(&mut arrived).await);
+        }
+
+        // A reader and a writer at once: the waiting loads hold no connection.
+        let mut reader = tokio::time::timeout(promptly, pool.acquire())
+            .await
+            .expect("no connection left for a reader")
+            .unwrap();
+        let completed = tokio::time::timeout(
+            promptly,
+            repository::complete_run(&pool, &other_run, RunStatus::Completed, None, None),
+        )
+        .await
+        .expect("no connection left for a writer")
+        .unwrap();
+        assert_eq!(completed.status, RunStatus::Completed);
+        repository::list_messages_on(&mut *reader, &session.id)
+            .await
+            .unwrap();
+        drop(reader);
+        assert!(arrived.try_recv().is_err(), "a load beyond the limit began");
+
+        // Dropping a held load mid-read, or letting one finish, lets a
+        // waiting load begin.
+        loads[held[0]].abort();
+        held.push(next_arrival(&mut arrived).await);
+        releases[held[1]].take().unwrap().send(()).unwrap();
+        held.push(next_arrival(&mut arrived).await);
+
+        releases.clear();
+        for (index, load) in loads.into_iter().enumerate() {
+            if index != held[0] {
+                tokio::time::timeout(promptly, load)
+                    .await
+                    .expect("a load did not finish")
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cli_input_loads_behind_a_writer_leave_a_connection_free() {
+        use crate::db::test_support::workspace_pool;
+        use std::time::Duration;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        // No load can reserve its key while another writer holds the lock.
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+        let started = Arc::new(tokio::sync::Barrier::new(crate::db::LONG_READS));
+        let (taken_tx, mut taken) = tokio::sync::mpsc::unbounded_channel();
+        let loads: Vec<_> = (0..crate::db::LONG_READS)
+            .map(|_| {
+                let (pool, session) = (pool.clone(), session.clone());
+                let (started, taken_tx) = (started.clone(), taken_tx.clone());
+                tokio::spawn(async move {
+                    started.wait().await;
+                    let hooks = CliInputHooks {
+                        lock_released: None,
+                        loading: None,
+                        connections_taken: Some(Box::pin(async move {
+                            let _ = taken_tx.send(());
+                        })),
+                    };
+                    prepare_cli_input_with(&pool, &session, "run", false, hooks).await
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(10), taken.recv())
+            .await
+            .expect("no load took its connections")
+            .unwrap();
+
+        // Well below `busy_timeout`, after which a waiting reservation fails
+        // and gives its connections back.
+        let mut reader = tokio::time::timeout(Duration::from_secs(2), pool.acquire())
+            .await
+            .expect("loads waiting for the write lock took every connection")
+            .unwrap();
+        repository::list_messages_on(&mut *reader, &session.id)
+            .await
+            .unwrap();
+        drop(reader);
+        writer.commit().await.unwrap();
+
+        let mut summary_keys = Vec::new();
+        for load in loads {
+            let (conversation, _, summary_key) =
+                tokio::time::timeout(Duration::from_secs(10), load)
+                    .await
+                    .expect("a load did not finish")
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(conversation.messages().len(), 1);
+            summary_keys.push(summary_key);
+        }
+        summary_keys.sort_unstable();
+        summary_keys.dedup();
+        assert_eq!(summary_keys.len(), crate::db::LONG_READS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_cli_reservation_leaves_capacity_for_a_reader() {
+        reader_during_cancelled_cli_reservations(2, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repeated_cli_cancellations_leave_capacity_for_a_reader() {
+        reader_during_cancelled_cli_reservations(0, 3).await;
+    }
+
+    async fn reader_during_cancelled_cli_reservations(held_reads: usize, cancellations: usize) {
+        use crate::db::test_support::workspace_pool;
+        use sqlx::Connection;
+        use std::time::Duration;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "prompt".into(), None)
+            .await
+            .unwrap();
+        let load = |hooks| {
+            let (pool, session) = (pool.clone(), session.clone());
+            tokio::spawn(async move {
+                prepare_cli_input_with(&pool, &session, "run", false, hooks).await
+            })
+        };
+        let mut holders = Vec::new();
+        for _ in 0..held_reads {
+            let (ready, pinned) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let holder = load(CliInputHooks {
+                loading: Some(Box::pin(async move {
+                    ready.send(()).unwrap();
+                    let _ = released.await;
+                })),
+                ..Default::default()
+            });
+            tokio::time::timeout(Duration::from_secs(5), pinned)
+                .await
+                .unwrap()
+                .unwrap();
+            holders.push((release, holder));
+        }
+        // Keep SQLite busy without occupying the fifth pool slot.
+        let mut writer = sqlx::SqliteConnection::connect_with(&pool.connect_options())
+            .await
+            .unwrap();
+        let writer = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let blocked_load = || {
+            let (taken, ready) = tokio::sync::oneshot::channel();
+            let task = load(CliInputHooks {
+                connections_taken: Some(Box::pin(async move {
+                    let _ = taken.send(());
+                })),
+                ..Default::default()
+            });
+            (task, ready)
+        };
+        for attempt in 0..cancellations {
+            let (blocked, ready) = blocked_load();
+            if attempt == 0 {
+                tokio::time::timeout(Duration::from_secs(5), ready)
+                    .await
+                    .expect("first reservation did not take its connections")
+                    .unwrap();
+            } else {
+                // A replacement may be waiting for the busy connection to return.
+                let _ = tokio::time::timeout(Duration::from_millis(200), ready).await;
+            }
+            // Allow an admitted reservation to reach SQLite's busy handler.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            blocked.abort();
+            assert!(matches!(blocked.await, Err(error) if error.is_cancelled()));
+        }
+        let (replacement, ready) = blocked_load();
+        let _ = tokio::time::timeout(Duration::from_millis(400), ready).await;
+        let rows = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut reader = pool.acquire().await.unwrap();
+            repository::list_messages_on(&mut *reader, &session.id)
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("cancelled reservation and replacement exhausted the pool");
+        assert_eq!(rows.len(), 1);
+        writer.commit().await.unwrap();
+        for (release, holder) in holders {
+            release.send(()).unwrap();
+            holder.await.unwrap().unwrap();
+        }
+        replacement.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_cli_input_loads_give_back_their_turn() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let mut missing = session.clone();
+        missing.id = "missing".into();
+        for _ in 0..=crate::db::LONG_READS {
+            assert!(prepare_cli_input(&pool, &missing, "run", true)
+                .await
+                .is_err());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            prepare_cli_input(&pool, &session, "run", true),
+        )
+        .await
+        .expect("failed loads kept their turns")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_input_sees_writes_committed_before_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let (session, run_id, [delivered, pending, queued]) =
+            session_with_queued_input(&pool).await;
+        let before = committed_cli_input(&pool, &session, &run_id).await;
+        repository::update_message_content(
+            &pool,
+            &pending.id,
+            &[ContentPart::Text {
+                text: "pending, edited".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        repository::delete_message(&pool, &queued.id).await.unwrap();
+        commit_test_compaction(&pool, &session.id, &delivered, &pending, "summary").await;
+        let committed = committed_cli_input(&pool, &session, &run_id).await;
+        assert_ne!(committed, before);
+
+        let (conversation, run_input, _) = prepare_cli_input(&pool, &session, &run_id, false)
+            .await
+            .unwrap();
+        assert_eq!(cli_input_view(&conversation, &run_input), committed);
+        assert!(conversation.summary().is_some());
+    }
+
+    /// A first exchange and a second user message, so a compaction of the
+    /// first exchange leaves a tail.
+    async fn session_for_compaction(
+        pool: &crate::db::DbPool,
+    ) -> (AssistantSession, [AssistantMessage; 3]) {
+        let session = repository::create_session(pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first = repository::create_user_message(pool, session.id.clone(), "first".into(), None)
+            .await
+            .unwrap();
+        let answer = repository::create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session.id.clone(),
+                role: MessageRole::Assistant,
+                content: vec![ContentPart::Text {
+                    text: "answer".into(),
+                }],
+                provider_metadata: None,
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let second =
+            repository::create_user_message(pool, session.id.clone(), "second".into(), None)
+                .await
+                .unwrap();
+        (session, [first, answer, second])
+    }
+
+    #[tokio::test]
+    async fn cli_input_ignores_a_compaction_completed_after_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let (session, [first, answer, _]) = session_for_compaction(&pool).await;
+        // The summary message is ordered before the reservation; only the
+        // completion is written after it.
+        let (compaction_id, summary) =
+            stage_test_compaction(&pool, &session.id, &first, &answer, "summary").await;
+        let at_reservation = committed_cli_input(&pool, &session, "run").await;
+
+        let (conversation, run_input, _) = prepare_cli_input_with(
+            &pool,
+            &session,
+            "run",
+            false,
+            after_lock_released(async {
+                repository::complete_compaction(&pool, &compaction_id, &summary.id)
+                    .await
+                    .unwrap();
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cli_input_view(&conversation, &run_input), at_reservation);
+        assert_ne!(
+            committed_cli_input(&pool, &session, "run").await,
+            at_reservation
+        );
+        assert!(conversation.summary().is_none());
+    }
+
+    #[tokio::test]
+    async fn cli_input_ignores_a_compaction_committed_after_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let (session, [first, answer, second]) = session_for_compaction(&pool).await;
+        commit_test_compaction(&pool, &session.id, &first, &answer, "early").await;
+        let at_reservation = committed_cli_input(&pool, &session, "run").await;
+
+        let (conversation, run_input, _) = prepare_cli_input_with(
+            &pool,
+            &session,
+            "run",
+            false,
+            after_lock_released(async {
+                commit_test_compaction(&pool, &session.id, &first, &second, "late").await;
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cli_input_view(&conversation, &run_input), at_reservation);
+        assert_ne!(
+            committed_cli_input(&pool, &session, "run").await,
+            at_reservation
+        );
+        assert_eq!(
+            conversation
+                .summary()
+                .map(|summary| crate::assistant::conversation::content_text(&summary.content)),
+            Some("early".to_string())
         );
     }
 }

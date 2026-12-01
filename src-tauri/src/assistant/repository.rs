@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 
 use crate::assistant::providers::failure::FailureKind;
@@ -355,6 +355,14 @@ pub async fn list_messages(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Vec<AssistantMessage>, String> {
+    list_messages_on(pool, session_id).await
+}
+
+/// [`list_messages`] on any executor, such as a connection in a transaction.
+pub async fn list_messages_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<Vec<AssistantMessage>, String> {
     let rows = sqlx::query(
         r#"
         SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
@@ -364,7 +372,7 @@ pub async fn list_messages(
         "#,
     )
     .bind(session_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to load assistant messages: {}", e))?;
 
@@ -1207,6 +1215,14 @@ pub async fn latest_completed_compaction(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Option<AssistantCompaction>, String> {
+    latest_completed_compaction_on(pool, session_id).await
+}
+
+/// [`latest_completed_compaction`] on any executor.
+pub async fn latest_completed_compaction_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<Option<AssistantCompaction>, String> {
     let row = sqlx::query(
         r#"
         SELECT id, session_id, trigger, strategy, status, source_from_message_id,
@@ -1222,7 +1238,7 @@ pub async fn latest_completed_compaction(
         "#,
     )
     .bind(session_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|e| format!("Failed to load latest assistant compaction: {}", e))?;
 

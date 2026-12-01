@@ -5,6 +5,7 @@ use crate::assistant::repository::{self, CreateMessageParams};
 use crate::assistant::token_estimate::message_tokens;
 use crate::assistant::types::{AssistantCompaction, AssistantMessage, ContentPart, MessageRole};
 use crate::db::DbPool;
+use sqlx::SqliteConnection;
 
 pub const COMPACTION_METADATA_SOURCE: &str = "clai-compaction";
 
@@ -42,6 +43,14 @@ impl RunConversation {
     pub async fn load(pool: &DbPool, session_id: &str) -> Result<Self, String> {
         let messages = repository::list_messages(pool, session_id).await?;
         let latest = repository::latest_completed_compaction(pool, session_id).await?;
+        Ok(Self::from_history(&messages, latest.as_ref()))
+    }
+
+    /// [`Self::load`] on `conn`; inside a transaction both reads see one
+    /// snapshot.
+    pub async fn load_on(conn: &mut SqliteConnection, session_id: &str) -> Result<Self, String> {
+        let messages = repository::list_messages_on(&mut *conn, session_id).await?;
+        let latest = repository::latest_completed_compaction_on(&mut *conn, session_id).await?;
         Ok(Self::from_history(&messages, latest.as_ref()))
     }
 

@@ -6,7 +6,7 @@
 //! starts for it, or `pending` → `consumed` when a live run takes it mid-run.
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 
 use crate::assistant::repository::{map_message_row, now_ms, reserve_message_order_on};
@@ -215,6 +215,14 @@ pub async fn list_open_content(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Vec<SignalContent>, String> {
+    list_open_content_on(pool, session_id).await
+}
+
+/// [`list_open_content`] on any executor.
+pub async fn list_open_content_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<Vec<SignalContent>, String> {
     let rows = sqlx::query(&format!(
         r#"
         SELECT {CONTENT_COLUMNS}
@@ -225,7 +233,7 @@ pub async fn list_open_content(
         "#
     ))
     .bind(session_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to list pending session signals: {}", e))?;
 
@@ -302,6 +310,15 @@ pub async fn list_content_for_run(
     session_id: &str,
     run_id: &str,
 ) -> Result<Vec<SignalContent>, String> {
+    list_content_for_run_on(pool, session_id, run_id).await
+}
+
+/// [`list_content_for_run`] on any executor.
+pub async fn list_content_for_run_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    run_id: &str,
+) -> Result<Vec<SignalContent>, String> {
     let rows = sqlx::query(&format!(
         r#"
         SELECT {CONTENT_COLUMNS}
@@ -315,7 +332,7 @@ pub async fn list_content_for_run(
     .bind(session_id)
     .bind(run_id)
     .bind(run_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to list session signals for run: {}", e))?;
 

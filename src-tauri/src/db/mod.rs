@@ -27,10 +27,95 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// SQLite connection pool, the only persistent storage handle outside
 /// the OS keyring and `.clai/config.json` files.
+///
+/// Never use the pool while a transaction that has written is still open:
+/// that transaction holds the database write lock, so every other writer
+/// waits on it (and fails after `busy_timeout`), and the extra connection it
+/// asks for can wait on those writers in the pool. Nor ask the pool for a
+/// connection while holding one: long reads (`LongReads`) may leave only
+/// one connection free, so two callers doing that could take the rest and
+/// leave everyone waiting. The one exception to both rules pins a read
+/// snapshot at a write (`pin_cli_input_snapshot`): it takes both connections
+/// before writing, under `LongReads::connections`, and runs only
+/// one trivial read under the lock.
 pub type DbPool = Pool<Sqlite>;
+
+/// Connections in each workspace pool.
+const POOL_MAX_CONNECTIONS: u32 = 5;
+
+/// Long reads that may each hold a pooled connection at once. One of them at
+/// a time may briefly hold a second, so one connection is always free for the
+/// rest of the app, and two while no long read is taking its second.
+pub(crate) const LONG_READS: usize = POOL_MAX_CONNECTIONS as usize - 2;
+
+#[derive(Clone)]
+pub(crate) struct LongReads {
+    turns: Arc<Semaphore>,
+    second_connection: Arc<Semaphore>,
+}
+
+/// Per database file, so pools of different workspaces (and tests) do not
+/// share turns.
+static LONG_READS_BY_FILE: OnceLock<Mutex<HashMap<PathBuf, LongReads>>> = OnceLock::new();
+
+/// Keep the admission permit until SQLx has finished any queued SQLite work
+/// and actually returned the connection, even if the caller was cancelled.
+pub(crate) struct LongReadConnection {
+    pub(crate) conn: sqlx::pool::PoolConnection<Sqlite>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for LongReadConnection {
+    fn drop(&mut self) {
+        let returned = self.conn.return_to_pool();
+        let permit = self.permit.take();
+        tokio::spawn(async move {
+            returned.await;
+            drop(permit);
+        });
+    }
+}
+
+impl LongReads {
+    /// Acquire both permits before checking out either connection.
+    pub(crate) async fn connections(
+        pool: &DbPool,
+    ) -> Result<(LongReadConnection, LongReadConnection), sqlx::Error> {
+        let long_reads = LONG_READS_BY_FILE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(pool.connect_options().get_filename().to_path_buf())
+            .or_insert_with(|| LongReads {
+                turns: Arc::new(Semaphore::new(LONG_READS)),
+                second_connection: Arc::new(Semaphore::new(1)),
+            })
+            .clone();
+        let turn = long_reads
+            .turns
+            .acquire_owned()
+            .await
+            .expect("long read turns are never closed");
+        let second = long_reads
+            .second_connection
+            .acquire_owned()
+            .await
+            .expect("the second connection semaphore is never closed");
+        let snapshot = LongReadConnection {
+            conn: pool.acquire().await?,
+            permit: Some(turn),
+        };
+        let reservation = LongReadConnection {
+            conn: pool.acquire().await?,
+            permit: Some(second),
+        };
+        Ok((snapshot, reservation))
+    }
+}
 
 /// Per database file: serializes opens and records whether this process
 /// already ran recovery on it.
@@ -94,10 +179,13 @@ pub(crate) async fn init_workspace_db(
         // happens to default it on, but the schema's ON DELETE CASCADEs are
         // load-bearing (`delete_session` relies on them), so say so rather
         // than inherit a dependency default that could change.
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Without a limit the WAL file stays at its high-water mark forever:
+        // one 28 s migration left a 532 MB WAL behind.
+        .pragma("journal_size_limit", "67108864");
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(POOL_MAX_CONNECTIONS)
         .connect_with(connect_options)
         .await
         .map_err(|e| format!("Failed to connect to workspace SQLite database: {}", e))?;
