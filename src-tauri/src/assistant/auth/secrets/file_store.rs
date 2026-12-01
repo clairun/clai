@@ -397,8 +397,11 @@ mod platform {
     impl OwnerOnly {
         fn new(directory: bool) -> io::Result<Self> {
             let inherit = if directory { "OICI" } else { "" };
-            let sddl = format!("D:P(A;{inherit};FA;;;{})", current_user_sid()?);
-            let sddl = wide(std::ffi::OsStr::new(&sddl));
+            Self::from_sddl(&format!("D:P(A;{inherit};FA;;;{})", current_user_sid()?))
+        }
+
+        fn from_sddl(sddl: &str) -> io::Result<Self> {
+            let sddl = wide(std::ffi::OsStr::new(sddl));
             let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             // SAFETY: `sddl` is NUL-terminated; the descriptor is freed on drop.
             let ok = unsafe {
@@ -549,14 +552,12 @@ mod platform {
     /// The DACL of `path` in SDDL, for tests.
     #[cfg(test)]
     pub(super) fn dacl_sddl(path: &Path) -> io::Result<String> {
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-        };
+        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
         let path = wide(path.as_os_str());
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: valid out-pointers; both allocations are freed below.
-        unsafe {
-            let status = GetNamedSecurityInfoW(
+        // SAFETY: valid out-pointers; the descriptor is freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
                 path.as_ptr(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
@@ -565,11 +566,32 @@ mod platform {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut descriptor,
-            );
-            if status != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(status as i32));
-            }
-            let mut text: *mut u16 = std::ptr::null_mut();
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let sddl = dacl_to_sddl(descriptor);
+        // SAFETY: allocated by GetNamedSecurityInfoW.
+        unsafe { LocalFree(descriptor) };
+        sddl
+    }
+
+    /// `sddl` as Windows writes it back (well-known SIDs abbreviated, such
+    /// as `LA` for the built-in Administrator), for comparing with
+    /// [`dacl_sddl`].
+    #[cfg(test)]
+    pub(super) fn normalized_sddl(sddl: &str) -> io::Result<String> {
+        let descriptor = OwnerOnly::from_sddl(sddl)?;
+        dacl_to_sddl(descriptor.0)
+    }
+
+    #[cfg(test)]
+    fn dacl_to_sddl(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<String> {
+        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `descriptor` is valid; the string is freed below.
+        unsafe {
             let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 descriptor,
                 SDDL_REVISION_1,
@@ -577,7 +599,6 @@ mod platform {
                 &mut text,
                 std::ptr::null_mut(),
             );
-            LocalFree(descriptor);
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -719,13 +740,17 @@ mod tests {
         let (home, store) = fixture();
         store.put("svc", "a", Some("secret-a")).unwrap();
         let sid = platform::current_user_sid().unwrap();
-        let dir = platform::dacl_sddl(&home.path().join("credentials")).unwrap();
-        let file = platform::dacl_sddl(&store.path()).unwrap();
-        let (flags, aces) = dir.strip_prefix("D:").unwrap().split_once('(').unwrap();
-        assert!(flags.contains('P'), "{dir}");
-        assert_eq!(format!("({aces}"), format!("(A;OICI;FA;;;{sid})"), "{dir}");
-        let (flags, aces) = file.strip_prefix("D:").unwrap().split_once('(').unwrap();
-        assert!(flags.contains('P'), "{file}");
-        assert_eq!(format!("({aces}"), format!("(A;;FA;;;{sid})"), "{file}");
+        for (path, inherit) in [
+            (home.path().join("credentials"), "OICI"),
+            (store.path(), ""),
+        ] {
+            let actual = platform::dacl_sddl(&path).unwrap();
+            let expected =
+                platform::normalized_sddl(&format!("D:P(A;{inherit};FA;;;{sid})")).unwrap();
+            let (flags, aces) = actual.strip_prefix("D:").unwrap().split_once('(').unwrap();
+            assert!(flags.contains('P'), "{actual}");
+            let expected_aces = &expected[expected.find('(').unwrap()..];
+            assert_eq!(format!("({aces}"), expected_aces, "{actual} vs {expected}");
+        }
     }
 }
