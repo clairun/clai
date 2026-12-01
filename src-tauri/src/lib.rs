@@ -394,6 +394,9 @@ pub fn run() {
             if let Err(e) = std::fs::create_dir_all(&agents_root) {
                 tracing::warn!(path = %agents_root.display(), "Failed to create agents directory: {}", e);
             }
+            // Likewise the credentials directory, which no shell may reach.
+            #[cfg(unix)]
+            assistant::sandbox::filesystem::ensure_credentials_dir(&paths::clai_home());
 
             use tauri_plugin_notification::NotificationExt;
             let click_app = app.handle().clone();

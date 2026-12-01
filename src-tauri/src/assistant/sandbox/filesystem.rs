@@ -17,6 +17,9 @@ const MEMORY_DIR: &str = "memory";
 /// The app directory's entry holding each shared agent definition's craft.
 /// Only a member's own craft is reachable, by that member alone.
 const AGENTS_DIR: &str = "agents";
+/// The app directory's entry holding the credentials file, used when no
+/// system keyring is available. No shell reaches it, whatever the grants.
+pub(crate) const CREDENTIALS_DIR: &str = "credentials";
 /// Project configuration the provider CLIs (Claude Code, Codex, OpenCode)
 /// read from their working directory, the workspace root. They run outside
 /// the sandbox, so the shell may only read these, like [`STATE_DIR`]:
@@ -66,13 +69,17 @@ pub struct EffectiveFilesystemPolicy {
     /// The memory the agent writes: the Main's inside its read-only `.clai`,
     /// or a member's craft inside the read-only app directory.
     pub memory: Option<PathBuf>,
-    /// The agents' craft folders, hidden when a root exposes them, as the
-    /// workspace directory is by [`Self::mask`]. A member's own craft is
-    /// re-exposed inside.
-    pub hidden: Option<PathBuf>,
+    /// What no shell reaches, hidden when a root exposes it, as the
+    /// workspace directory is by [`Self::mask`]: the agents' craft folders,
+    /// where a member's own craft is re-exposed, and the credentials
+    /// directory.
+    pub hidden: Vec<PathBuf>,
     /// The agents' craft folders, resolved, whether or not a root exposes
     /// them.
     agents: Option<PathBuf>,
+    /// The credentials directory, resolved, whether or not it exists or a
+    /// root exposes it.
+    credentials: Option<PathBuf>,
 }
 
 impl EffectiveFilesystemPolicy {
@@ -123,6 +130,10 @@ impl EffectiveFilesystemPolicy {
             .filter(|path| path.is_absolute())
             .and_then(|path| resolve(path).ok());
         let agents = app.as_deref().and_then(|app| target(app.join(AGENTS_DIR)));
+        // Also known while missing, so a grant on it is dropped before the
+        // app creates it.
+        let credentials = app.as_deref().map(|app| app.join(CREDENTIALS_DIR));
+        let credentials = credentials.map(|dir| target(dir.clone()).unwrap_or(dir));
         let mut path_grants = Vec::new();
         for grant in grants {
             // Optional grants may go stale (including dangling symlinks). Never
@@ -136,9 +147,10 @@ impl EffectiveFilesystemPolicy {
                 }
             };
             // No grant reaches into the agents' craft folders, not even the
-            // member's own, which is exposed below.
+            // member's own, which is exposed below, nor into the credentials.
+            let unreachable = agents.iter().chain(&credentials);
             if host_path == workspace_root
-                || agents.as_ref().is_some_and(|a| host_path.starts_with(a))
+                || unreachable.into_iter().any(|d| host_path.starts_with(d))
             {
                 continue;
             }
@@ -163,22 +175,7 @@ impl EffectiveFilesystemPolicy {
             .chain(state_entries(&workspace_root))
             .collect();
         let member = craft.is_some();
-        let memory = match craft {
-            // Created by the app before each command; a symlink in its place
-            // would expose wherever it leads.
-            Some(dir) => fs::symlink_metadata(dir)
-                .is_ok_and(|m| m.is_dir())
-                .then(|| resolve(dir).ok())
-                .flatten()
-                .filter(|dir| {
-                    agents
-                        .as_ref()
-                        .is_some_and(|a| dir.starts_with(a) && dir != a)
-                }),
-            None => own_state
-                .map(|state| state.join(MEMORY_DIR))
-                .filter(|memory| fs::symlink_metadata(memory).is_ok_and(|m| m.is_dir())),
-        };
+        let memory = memory_dir(craft, agents.as_deref(), own_state);
         let containers = containers(&workspace_root, mask.as_deref());
         // A grant inside the state must not make it writable again.
         for grant in &mut path_grants {
@@ -202,16 +199,20 @@ impl EffectiveFilesystemPolicy {
         let (mut read_only_state, pinned) = protect(&state, &writes, &containers, mask.as_deref());
         let memory =
             memory.filter(|memory| member || read_only_state.iter().any(|s| memory.starts_with(s)));
-        let hidden = agents.clone().filter(|agents| {
-            std::iter::once(&workspace_root)
-                .chain(path_grants.iter().map(|g| &g.host_path))
-                .any(|root| authorizes(root, agents, mask.as_deref()))
-        });
+        // Only an existing directory can be masked; the app creates the
+        // credentials directory before each command.
+        let roots: Vec<&PathBuf> = std::iter::once(&workspace_root)
+            .chain(path_grants.iter().map(|g| &g.host_path))
+            .collect();
+        let hidden: Vec<PathBuf> = agents
+            .iter()
+            .chain(credentials.iter().filter(|dir| dir.is_dir()))
+            .filter(|dir| roots.iter().any(|r| authorizes(r, dir, mask.as_deref())))
+            .cloned()
+            .collect();
         // The mask already refuses writes there; a read-only bind over it
         // would expose it again.
-        if let Some(hidden) = &hidden {
-            read_only_state.retain(|path| !path.starts_with(hidden));
-        }
+        read_only_state.retain(|path| !hidden.iter().any(|h| path.starts_with(h)));
         Ok(Self {
             workspace_root,
             path_grants,
@@ -223,6 +224,7 @@ impl EffectiveFilesystemPolicy {
             memory,
             hidden,
             agents,
+            credentials,
         })
     }
 
@@ -271,12 +273,20 @@ impl EffectiveFilesystemPolicy {
         self.agents.as_deref().is_some_and(|a| path.starts_with(a))
     }
 
+    /// Whether `path` lies in the credentials directory, which no grant
+    /// reaches.
+    pub fn is_credentials(&self, path: &Path) -> bool {
+        self.credentials
+            .as_deref()
+            .is_some_and(|c| path.starts_with(c))
+    }
+
     /// Query an absolute, resolved path (the form returned by grant requests).
     pub fn covers(&self, path: &Path, access: FilesystemPathAccess) -> bool {
         if self.memory.as_deref().is_some_and(|m| path.starts_with(m)) {
             return true;
         }
-        if self.hidden.as_deref().is_some_and(|h| path.starts_with(h)) {
+        if self.hidden.iter().any(|h| path.starts_with(h)) || self.is_credentials(path) {
             return false;
         }
         authorizes(&self.workspace_root, path, self.mask.as_deref())
@@ -460,6 +470,27 @@ pub(crate) fn grant_masked_for_candidate(
     mask.is_some_and(|m| candidate.starts_with(m) && m.starts_with(root) && m != root)
 }
 
+/// The memory the agent writes: a member's `craft`, or the Main's memory in
+/// the workspace's `state`.
+fn memory_dir(
+    craft: Option<&Path>,
+    agents: Option<&Path>,
+    state: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match craft {
+        // Created by the app before each command; a symlink in its place
+        // would expose wherever it leads.
+        Some(dir) => fs::symlink_metadata(dir)
+            .is_ok_and(|m| m.is_dir())
+            .then(|| resolve(dir).ok())
+            .flatten()
+            .filter(|dir| agents.is_some_and(|a| dir.starts_with(a) && dir != a)),
+        None => state
+            .map(|state| state.join(MEMORY_DIR))
+            .filter(|memory| fs::symlink_metadata(memory).is_ok_and(|m| m.is_dir())),
+    }
+}
+
 /// The directories that hold workspaces: the workspace's parent and the
 /// masked container, usually the same one.
 fn containers(workspace_root: &Path, mask: Option<&Path>) -> Vec<PathBuf> {
@@ -571,6 +602,20 @@ fn state_entries(workspace: &Path) -> Vec<PathBuf> {
         .chain(CLI_PROJECT_CONFIG.iter().copied())
         .filter_map(|name| target(workspace.join(name)))
         .collect()
+}
+
+/// Creates the credentials directory, owner-only, when it is missing, so the
+/// sandbox can hide it before the app first writes there.
+#[cfg(unix)]
+pub(crate) fn ensure_credentials_dir(clai_home: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = clai_home.join(CREDENTIALS_DIR);
+    if fs::symlink_metadata(&dir).is_ok() {
+        return;
+    }
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+        tracing::warn!(path = %dir.display(), %error, "Could not create the credentials directory");
+    }
 }
 
 /// Creates the missing [`CLI_PROJECT_CONFIG_DIRS`] of the workspace, so the
@@ -1165,7 +1210,8 @@ mod tests {
                     .path_grants
                     .iter()
                     .all(|g| !g.host_path.starts_with(&agents)));
-                assert_eq!(policy.hidden.is_some(), reaches_agents, "{grants:?}");
+                let hides_agents = policy.hidden.contains(&agents);
+                assert_eq!(hides_agents, reaches_agents, "{grants:?}");
                 let ops = policy.operations();
                 let position =
                     |wanted: &dyn Fn(&FilesystemOperation) -> bool| ops.iter().position(wanted);
@@ -1222,6 +1268,87 @@ mod tests {
         assert!(member.is_read_only_state(&workspace_memory));
     }
 
+    /// No shell reaches the credentials directory, the Main's or a member's,
+    /// whatever the grants: a grant on it or inside it is dropped, and one
+    /// above it masks it. While it is missing nothing is masked, and a grant
+    /// on it is still dropped.
+    #[test]
+    fn credentials_are_reached_by_no_grant() {
+        use FilesystemPathAccess::{ReadOnly, ReadWrite};
+        use SandboxPathAccess as Access;
+        let layout = ClaiLayout::new();
+        let ClaiLayout {
+            home,
+            app,
+            workspace,
+            ..
+        } = &layout;
+        let credentials = app.join("credentials");
+        let file = credentials.join("credentials.json");
+        let own = app.join("agents/me/craft");
+        fs::create_dir_all(&own).unwrap();
+        for exists in [false, true] {
+            if exists {
+                fs::create_dir(&credentials).unwrap();
+                fs::write(&file, "{}").unwrap();
+            }
+            for grants in [
+                vec![],
+                vec![grant(home, Access::ReadOnly)],
+                vec![grant(home, Access::ReadWrite)],
+                vec![grant(app, Access::ReadOnly)],
+                vec![grant(app, Access::ReadWrite)],
+                vec![grant(&credentials, Access::ReadOnly)],
+                vec![
+                    grant(home, Access::ReadOnly),
+                    grant(&credentials, Access::ReadWrite),
+                    grant(&file, Access::ReadWrite),
+                ],
+            ] {
+                let reaches = grants
+                    .iter()
+                    .any(|g| credentials.starts_with(&g.host_path) && g.host_path != credentials);
+                let member = EffectiveFilesystemPolicy::compile_with(
+                    workspace,
+                    &grants,
+                    Some(home),
+                    Some(app),
+                    Some(&own),
+                )
+                .unwrap();
+                for policy in [&layout.compile(&grants), &member] {
+                    for path in [&credentials, &file] {
+                        for access in [ReadOnly, ReadWrite] {
+                            assert!(!policy.covers(path, access), "{grants:?}");
+                        }
+                        assert!(policy.is_credentials(path));
+                    }
+                    assert!(policy
+                        .path_grants
+                        .iter()
+                        .all(|g| !g.host_path.starts_with(&credentials)));
+                    assert_eq!(
+                        policy.hidden.contains(&credentials),
+                        exists && reaches,
+                        "{grants:?}"
+                    );
+                    let ops = policy.operations();
+                    let mask = ops.iter().position(
+                        |op| matches!(op, FilesystemOperation::Mask(p) if *p == credentials),
+                    );
+                    assert_eq!(mask.is_some(), exists && reaches, "{ops:?}");
+                    assert!(
+                        !ops.iter().any(|op| matches!(op,
+                            FilesystemOperation::Expose { path, .. }
+                            | FilesystemOperation::Protect(path)
+                            if path.starts_with(&credentials))),
+                        "{ops:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// When the agents directory is a symlink, its target is what is hidden,
     /// and no read-only bind of CLAI's state exposes it again.
     #[cfg(unix)]
@@ -1255,7 +1382,7 @@ mod tests {
                     craft.as_deref(),
                 )
                 .unwrap();
-                assert_eq!(policy.hidden.as_ref(), Some(&agents));
+                assert_eq!(policy.hidden, vec![agents.clone()]);
                 assert!(policy.is_agents_craft(&other));
                 assert!(!policy.covers(&other.join("x.md"), FilesystemPathAccess::ReadOnly));
                 let ops = policy.operations();

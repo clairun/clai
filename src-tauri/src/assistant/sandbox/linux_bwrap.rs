@@ -3745,6 +3745,83 @@ else:
         );
     }
 
+    /// The credentials file cannot be found, listed or read from a shell,
+    /// with a grant over its directory or on the directory itself, and a
+    /// write there lands in the private mask, never on the host.
+    #[tokio::test]
+    async fn credentials_are_unreachable_inside_the_sandbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces").join("ws");
+        let credentials = app.join("credentials");
+        std::fs::create_dir_all(workspace.join(".clai/memory")).unwrap();
+        super::super::filesystem::ensure_credentials_dir(&app);
+        let file = credentials.join("credentials.json");
+        std::fs::write(&file, "secret").unwrap();
+        let script = format!(
+            "if stat '{file}' >/dev/null 2>&1; then echo \"stat {file}\"; fi; \\
+             if cat '{file}' >/dev/null 2>&1; then echo \"read {file}\"; fi; \\
+             ls -A '{dir}' 2>/dev/null | sed 's/^/listed /'; \\
+             (echo pwned > '{file}'; echo planted > '{dir}/planted') 2>/dev/null; \\
+             echo done",
+            file = file.display(),
+            dir = credentials.display(),
+        );
+        let grant = |path: &Path, access| SandboxPathGrant {
+            host_path: path.to_path_buf(),
+            access,
+        };
+        for grants in [
+            vec![grant(&home, SandboxPathAccess::ReadOnly)],
+            vec![grant(&home, SandboxPathAccess::ReadWrite)],
+            vec![grant(&credentials, SandboxPathAccess::ReadWrite)],
+            vec![
+                grant(&home, SandboxPathAccess::ReadOnly),
+                grant(&credentials, SandboxPathAccess::ReadOnly),
+                grant(&file, SandboxPathAccess::ReadOnly),
+            ],
+        ] {
+            let mut command = SandboxCommand {
+                argv: vec![os("/bin/sh"), os("-c"), os(&script)],
+                cwd: workspace.clone(),
+                timeout_ms: 10_000,
+                max_output_chars: 2_000,
+                profile: SandboxProfile::for_test(
+                    workspace.clone(),
+                    vec![],
+                    SandboxNetworkMode::Disabled,
+                    SandboxSessionBusMode::Deny,
+                    SandboxEnv::filtered_from_iter(
+                        [("PATH", "/usr/bin:/bin")],
+                        &home,
+                        SandboxSessionBusMode::Deny,
+                    ),
+                    None,
+                ),
+            };
+            command.profile.filesystem =
+                super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                    &workspace,
+                    &grants,
+                    Some(&home),
+                    Some(&app),
+                )
+                .unwrap();
+            let output = match run(command).await {
+                Ok(output) => output,
+                Err(e) if e.contains("Sandboxed shell is unavailable") => {
+                    crate::assistant::sandbox::skip_without_bwrap(&e);
+                    return;
+                }
+                Err(e) => panic!("sandbox command failed unexpectedly: {e}"),
+            };
+            assert_eq!(output.stdout.trim_end(), "done", "grants: {grants:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret");
+            assert!(!credentials.join("planted").exists(), "grants: {grants:?}");
+        }
+    }
+
     /// E1: a command cannot plant project configuration for the provider
     /// CLIs, which run on the host in the workspace, nor move it aside.
     #[tokio::test]
