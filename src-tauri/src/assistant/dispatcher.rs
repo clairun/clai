@@ -8,17 +8,22 @@ use std::future::Future;
 
 use tauri::Manager;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::assistant::engine::{self, AssistantDeps, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::repository::{self, CreateRunParams};
+use crate::assistant::run_lifecycle::{self, RunEnd};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
-use crate::assistant::tools::workspace_tasks;
+use crate::assistant::tools::workspace_tasks::{self, FinishedCycle};
 use crate::assistant::types::{
     AssistantRun, MessageId, ProviderConnection, RunId, RunStatus, RunTrigger,
 };
+use crate::assistant::workspace_agents::{load_workspace_agent_rows, WorkspaceAgentRow};
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskRow};
+use crate::db::retry::Patience;
 use crate::db::DbPool;
 use crate::AppState;
 
@@ -251,42 +256,162 @@ fn spawn_run(
     };
     tauri::async_runtime::spawn(async move {
         let _run_registration = run_registration;
-        let _budget = budget;
-        let session_id = input.session_id.clone();
-        let run_id = input.run_id.clone().unwrap_or_default();
-        match start_cycle(&deps.pool, task_id.as_deref(), &run_id).await {
-            Ok(CycleStart::Run(task)) => {
-                if let Some(task) = task {
-                    workspace_tasks::emit_task_updated(&deps, *task).await;
-                }
-                run_turn(&deps, input).await;
-            }
-            Ok(CycleStart::Cancelled(run)) => {
-                if let Ok(Some(session)) = repository::get_session(&deps.pool, &session_id).await {
-                    let _ = deps.emit(
-                        &session,
-                        Some(&run_id),
-                        AssistantUiEvent::RunCancelled { run },
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::error!(run_id, error, "Failed to start task cycle");
-                run_turn(&deps, input).await;
-            }
-        }
-        if let Some(task_id) = &task_id {
-            workspace_tasks::finalize_task_cycle(&deps, task_id, &run_id).await;
-        }
-        kick_logged(&deps, &session_id).await;
+        run_to_end(&deps, input, task_id.as_deref(), budget).await;
     });
 }
 
-async fn run_turn(deps: &AssistantDeps, input: RunTurnInput) {
+/// Every turn runs through here, so none skips its last writes: the task
+/// cycle's start, the turn, [`end_turn`], then the session's next pending
+/// input. Call it while the run is registered and keep the registration
+/// until it returns. The turn's error, if it returned one.
+pub(crate) async fn run_to_end(
+    deps: &AssistantDeps,
+    input: RunTurnInput,
+    task_id: Option<&str>,
+    budget: Option<SemaphorePermit<'static>>,
+) -> Option<String> {
+    let session_id = input.session_id.clone();
     let run_id = input.run_id.clone().unwrap_or_default();
-    if let Err(e) = engine::run_session_turn(deps, input).await {
-        tracing::error!("Assistant engine error for run {}: {}", run_id, e);
+    let cancel_token = input.cancel_token.clone();
+    let turn_error = start_and_run_turn(deps, input, task_id).await;
+    // The turn's work is done; what is left may wait on the database for
+    // as long as another writer holds it, so it holds no resume permit.
+    drop(budget);
+
+    let session = repository::get_session(&deps.pool, &session_id)
+        .await
+        .ok()
+        .flatten();
+    let roster = match task_id {
+        Some(_) => {
+            load_workspace_agent_rows(deps.app.state::<AppState>().inner(), &deps.workspace_id)
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    let finished = end_turn(
+        &deps.pool,
+        &run_id,
+        turn_error.as_deref(),
+        &cancel_token,
+        task_id.map(|task_id| (task_id, roster.as_slice())),
+        |event| {
+            if let Some(session) = &session {
+                let _ = deps.emit(session, Some(&run_id), event);
+            }
+        },
+    )
+    .instrument(tracing::info_span!(
+        "end_turn",
+        run_id = run_id.as_str(),
+        task_id
+    ))
+    .await;
+    if let Some(finished) = finished {
+        workspace_tasks::announce_finished(deps, finished).await;
     }
+    kick_logged(deps, &session_id).await;
+    turn_error
+}
+
+/// Starts the task cycle, if the run is one, then runs the turn unless a
+/// stop cancelled it first; the turn's error, if it returned one.
+async fn start_and_run_turn(
+    deps: &AssistantDeps,
+    input: RunTurnInput,
+    task_id: Option<&str>,
+) -> Option<String> {
+    let run_id = input.run_id.clone().unwrap_or_default();
+    match start_cycle(&deps.pool, task_id, &run_id).await {
+        Ok(CycleStart::Run(task)) => {
+            if let Some(task) = task {
+                workspace_tasks::emit_task_updated(deps, *task).await;
+            }
+            run_turn(deps, input).await
+        }
+        Ok(CycleStart::Cancelled(run)) => {
+            if let Ok(Some(session)) = repository::get_session(&deps.pool, &input.session_id).await
+            {
+                let _ = deps.emit(
+                    &session,
+                    Some(&run_id),
+                    AssistantUiEvent::RunCancelled { run },
+                );
+            }
+            None
+        }
+        Err(error) => {
+            tracing::error!(run_id, error, "Failed to start task cycle");
+            run_turn(deps, input).await
+        }
+    }
+}
+
+/// Runs the turn; its error, if it returned one.
+async fn run_turn(deps: &AssistantDeps, input: RunTurnInput) -> Option<String> {
+    let run_id = input.run_id.clone().unwrap_or_default();
+    let error = engine::run_session_turn(deps, input).await.err()?;
+    tracing::error!("Assistant engine error for run {}: {}", run_id, error);
+    Some(error.to_string())
+}
+
+/// The last writes of a turn: close the run a failed turn left active, then
+/// end the task cycle, if the run is one. Nothing retries them later, and an
+/// active run blocks its session, so they wait out a busy database for as
+/// long as it takes. A cycle is not ended while its run could not be closed:
+/// it would read the run as still active. Startup recovery ends both.
+pub(crate) async fn end_turn(
+    pool: &DbPool,
+    run_id: &str,
+    turn_error: Option<&str>,
+    cancel_token: &CancellationToken,
+    task: Option<(&str, &[WorkspaceAgentRow])>,
+    emit: impl FnMut(AssistantUiEvent),
+) -> Option<FinishedCycle> {
+    if let Some(error) = turn_error {
+        if let Err(error) = close_failed_turn(pool, run_id, error, cancel_token, emit).await {
+            tracing::error!(
+                run_id,
+                error,
+                "Failed to close run after engine error with a non-transient error; \
+                 it and its task cycle stay open until startup recovery"
+            );
+            return None;
+        }
+    }
+    let (task_id, roster) = task?;
+    workspace_tasks::finish_task_cycle(pool, task_id, Some(run_id), roster, Patience::UntilDone)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(
+                task_id,
+                run_id,
+                error,
+                "Failed to finalize task cycle with a non-transient error; \
+                 it stays open until startup recovery"
+            );
+        })
+        .ok()
+        .flatten()
+}
+
+/// A turn that returned an error may have left its run active (its own
+/// terminal write failed, or it returned before reaching one), and an active
+/// run blocks its session. Close it before the task cycle is finalized:
+/// `cancelled` when a stop was requested, otherwise `failed` with `error`.
+pub(crate) async fn close_failed_turn(
+    pool: &DbPool,
+    run_id: &str,
+    error: &str,
+    cancel_token: &CancellationToken,
+    emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
+    let end = if cancel_token.is_cancelled() {
+        RunEnd::Cancelled
+    } else {
+        RunEnd::Failed(error)
+    };
+    run_lifecycle::close_if_active_with_sink(pool, run_id, end, Patience::UntilDone, emit).await
 }
 
 #[derive(Debug)]

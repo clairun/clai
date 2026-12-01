@@ -26,7 +26,7 @@
 //! │      get definition + instance                                   │
 //! │           │                                                      │
 //! │           ▼                                                      │
-//! │      engine::run_session_turn(...)                               │
+//! │      dispatcher::run_to_end(...)                                 │
 //! │           │                                                      │
 //! │           ▼                                                      │
 //! │      scheduler.complete_agent(success)                           │
@@ -40,7 +40,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::agents::{SchedulerState, SharedScheduler};
 use crate::assistant::dispatcher;
-use crate::assistant::engine::{self, AssistantDeps, RunTurnInput};
+use crate::assistant::engine::{AssistantDeps, RunTurnInput};
 use crate::assistant::events::{emit_event, AssistantUiEvent, RunSkipReason};
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::runtime;
@@ -619,20 +619,21 @@ async fn run_scheduled_agent(
         connection_id: connection.id.clone(),
         cancel_token,
     };
-    let result = engine::run_session_turn(&deps, input).await;
+    let turn_error = dispatcher::run_to_end(&deps, input, None, None).await;
     drop(run_registration);
 
-    dispatcher::kick_logged(&deps, &session.id).await;
-
-    result.map_err(|error| {
-        tracing::warn!(
-            run_id = %run.id,
-            connection_id = %connection.id,
-            error = %error,
-            "Scheduled assistant run failed"
-        );
-        RunnerError::AssistantSession(error.to_string())
-    })
+    match turn_error {
+        None => Ok(()),
+        Some(error) => {
+            tracing::warn!(
+                run_id = %run.id,
+                connection_id = %connection.id,
+                error = %error,
+                "Scheduled assistant run failed"
+            );
+            Err(RunnerError::AssistantSession(error))
+        }
+    }
 }
 
 // =============================================================================
@@ -769,7 +770,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::Mutex;
 
-        fn connection() -> ProviderConnection {
+        pub(super) fn connection() -> ProviderConnection {
             ProviderConnection {
                 id: "conn".into(),
                 name: "conn".into(),
@@ -929,6 +930,87 @@ mod tests {
                     .unwrap()
                     .manual_run_pending
             );
+        }
+    }
+
+    mod scheduled_turn_end {
+        use super::busy_tick::connection;
+        use super::*;
+        use crate::assistant::dispatcher::{claim, end_turn, Kick};
+        use crate::assistant::types::{ContentPart, SessionContext};
+        use crate::db::test_support::{
+            short_busy_pool, under_a_lock_past_every_budget, workspace_pool,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        const ENGINE_ERROR: &str =
+            "persistence error: Failed to complete run: (code: 5) database is locked";
+
+        #[tokio::test]
+        async fn the_end_of_a_failed_scheduled_turn_outlasts_every_retry_budget() {
+            let (tmp, pool) = workspace_pool().await;
+            let session = repository::create_session(&pool, SessionContext::default())
+                .await
+                .unwrap();
+            let run = start_tick_run(
+                &pool,
+                &session,
+                &connection(),
+                TickContext {
+                    instance_id: "instance",
+                    agent_id: "agent",
+                    manual: false,
+                },
+                |event| panic!("an idle session does not skip: {event:?}"),
+            )
+            .await
+            .unwrap()
+            .expect("the session is idle");
+            repository::update_run_status(&pool, &run.id, RunStatus::Running, None)
+                .await
+                .unwrap();
+            let busy_pool = short_busy_pool(tmp.path()).await;
+
+            let mut emitted = Vec::new();
+            let finished = under_a_lock_past_every_budget(
+                tmp.path(),
+                &busy_pool,
+                end_turn(
+                    &busy_pool,
+                    &run.id,
+                    Some(ENGINE_ERROR),
+                    &CancellationToken::new(),
+                    None,
+                    |event| emitted.push(event),
+                ),
+            )
+            .await;
+
+            assert!(finished.is_none(), "a scheduled run has no task cycle");
+            assert!(matches!(
+                emitted.as_slice(),
+                [AssistantUiEvent::RunFailed { .. }]
+            ));
+            let stored = repository::get_run(&pool, &run.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, RunStatus::Failed);
+            assert_eq!(stored.error.as_deref(), Some(ENGINE_ERROR));
+
+            repository::create_user_message_with_content(
+                &pool,
+                session.id.clone(),
+                vec![ContentPart::Text {
+                    text: "next".into(),
+                }],
+                Some("conn"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                claim(&pool, "ws", &session.id, |_| Some(connection()))
+                    .await
+                    .unwrap(),
+                Kick::Started { .. }
+            ));
         }
     }
 }

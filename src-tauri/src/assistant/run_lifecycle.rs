@@ -28,6 +28,7 @@ use crate::assistant::types::{
     AssistantSession, ContentPart, MessageRole, ProviderConnection, RunStatus, ToolCallStatus,
     ToolInvocation,
 };
+use crate::db::retry::Patience;
 use crate::db::DbPool;
 use serde_json::Value;
 
@@ -131,6 +132,42 @@ pub(crate) async fn cancel_run(
         Some(run_id),
         AssistantUiEvent::RunCancelled { run },
     );
+    Ok(())
+}
+
+/// How [`close_if_active_with_sink`] ends a run.
+pub(crate) enum RunEnd<'a> {
+    Cancelled,
+    Failed(&'a str),
+}
+
+/// Close a run that is still active after its turn returned, as
+/// [`fail_run_with_sink`] or [`cancel_run`] would, emitting the same events.
+/// A run that already reached a terminal state is left untouched.
+pub(crate) async fn close_if_active_with_sink(
+    pool: &DbPool,
+    run_id: &str,
+    end: RunEnd<'_>,
+    patience: Patience,
+    mut emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
+    let (status, error, tool_call_error) = match end {
+        RunEnd::Cancelled => (RunStatus::Cancelled, None, "Run cancelled"),
+        RunEnd::Failed(error) => (RunStatus::Failed, Some(error), error),
+    };
+    let Some((run, tool_calls)) =
+        repository::close_run_if_active(pool, run_id, status, error, tool_call_error, patience)
+            .await?
+    else {
+        return Ok(());
+    };
+    for tool_call in tool_calls {
+        emit(AssistantUiEvent::ToolCallFailed { tool_call });
+    }
+    emit(match end {
+        RunEnd::Cancelled => AssistantUiEvent::RunCancelled { run },
+        RunEnd::Failed(_) => AssistantUiEvent::RunFailed { run },
+    });
     Ok(())
 }
 

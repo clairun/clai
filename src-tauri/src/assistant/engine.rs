@@ -67,7 +67,9 @@ impl From<String> for AssistantEngineError {
     }
 }
 
-pub async fn run_session_turn(
+/// Only [`dispatcher::run_to_end`](super::dispatcher::run_to_end) calls
+/// this, so every turn ends with its last writes.
+pub(super) async fn run_session_turn(
     deps: &AssistantDeps,
     input: RunTurnInput,
 ) -> Result<(), AssistantEngineError> {

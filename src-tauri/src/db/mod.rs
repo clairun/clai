@@ -237,6 +237,7 @@ pub(crate) fn parse_enum_text<T: DeserializeOwned>(
         .map_err(|e| format!("Failed to parse {context}: {e}"))
 }
 
+pub(crate) mod retry;
 #[cfg(test)]
 pub(crate) mod test_support;
 
