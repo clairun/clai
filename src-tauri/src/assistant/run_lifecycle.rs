@@ -97,10 +97,7 @@ pub(crate) async fn fail_run_with_sink(
     error_kind: Option<FailureKind>,
     mut emit: impl FnMut(AssistantUiEvent),
 ) -> Result<(), AssistantEngineError> {
-    for tool_call in
-        repository::fail_running_tool_calls_for_run(pool, run_id, error_msg, Patience::Bounded)
-            .await?
-    {
+    for tool_call in repository::fail_running_tool_calls_for_run(pool, run_id, error_msg).await? {
         emit(AssistantUiEvent::ToolCallFailed { tool_call });
     }
     let run =
@@ -119,13 +116,8 @@ pub(crate) async fn cancel_run(
     session: &AssistantSession,
     run_id: &str,
 ) -> Result<(), AssistantEngineError> {
-    for tool_call in repository::fail_running_tool_calls_for_run(
-        &deps.pool,
-        run_id,
-        "Run cancelled",
-        Patience::Bounded,
-    )
-    .await?
+    for tool_call in
+        repository::fail_running_tool_calls_for_run(&deps.pool, run_id, "Run cancelled").await?
     {
         let _ = deps.emit(
             session,
@@ -159,29 +151,23 @@ pub(crate) async fn close_if_active_with_sink(
     patience: Patience,
     mut emit: impl FnMut(AssistantUiEvent),
 ) -> Result<(), String> {
-    let Some(run) = repository::get_run(pool, run_id).await? else {
-        return Ok(());
-    };
-    if run.status.is_terminal() {
-        return Ok(());
-    }
     let (status, error, tool_call_error) = match end {
         RunEnd::Cancelled => (RunStatus::Cancelled, None, "Run cancelled"),
         RunEnd::Failed(error) => (RunStatus::Failed, Some(error), error),
     };
-    for tool_call in
-        repository::fail_running_tool_calls_for_run(pool, run_id, tool_call_error, patience).await?
-    {
+    let Some((run, tool_calls)) =
+        repository::close_run_if_active(pool, run_id, status, error, tool_call_error, patience)
+            .await?
+    else {
+        return Ok(());
+    };
+    for tool_call in tool_calls {
         emit(AssistantUiEvent::ToolCallFailed { tool_call });
     }
-    if let Some(run) =
-        repository::close_run_if_active(pool, run_id, status, error, patience).await?
-    {
-        emit(match end {
-            RunEnd::Cancelled => AssistantUiEvent::RunCancelled { run },
-            RunEnd::Failed(_) => AssistantUiEvent::RunFailed { run },
-        });
-    }
+    emit(match end {
+        RunEnd::Cancelled => AssistantUiEvent::RunCancelled { run },
+        RunEnd::Failed(_) => AssistantUiEvent::RunFailed { run },
+    });
     Ok(())
 }
 

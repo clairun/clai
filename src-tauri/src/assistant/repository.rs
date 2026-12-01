@@ -376,7 +376,7 @@ pub async fn list_messages(
 /// a run id have none; for a run with no attributed rows, those unattributed
 /// rows inside the run's time window stand in.
 pub async fn list_messages_for_run(
-    pool: &DbPool,
+    conn: &mut SqliteConnection,
     run: &AssistantRun,
 ) -> Result<Vec<AssistantMessage>, String> {
     let rows = sqlx::query(
@@ -389,7 +389,7 @@ pub async fn list_messages_for_run(
     )
     .bind(&run.session_id)
     .bind(&run.id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| format!("Failed to load run messages: {}", e))?;
     if !rows.is_empty() {
@@ -407,7 +407,7 @@ pub async fn list_messages_for_run(
     .bind(&run.session_id)
     .bind(run.started_at)
     .bind(run.completed_at.unwrap_or_else(now_ms))
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| format!("Failed to load run messages: {}", e))?;
     rows.iter().map(map_message_row).collect()
@@ -970,6 +970,18 @@ pub async fn latest_run_connection_id(
 }
 
 pub async fn get_run(pool: &DbPool, run_id: &str) -> Result<Option<AssistantRun>, String> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| format!("Failed to load assistant run: {}", e))?;
+    get_run_on(&mut conn, run_id).await
+}
+
+/// [`get_run`] on a connection, such as one in a transaction.
+pub async fn get_run_on(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<Option<AssistantRun>, String> {
     let row = sqlx::query(
         r#"
         SELECT id, session_id, status, trigger, connection_id, protocol_id, model_id, error, error_kind, started_at, completed_at
@@ -978,7 +990,7 @@ pub async fn get_run(pool: &DbPool, run_id: &str) -> Result<Option<AssistantRun>
         "#,
     )
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await
     .map_err(|e| format!("Failed to load assistant run: {}", e))?;
 
@@ -1056,20 +1068,23 @@ pub async fn complete_run(
     map_run_row(&row)
 }
 
-/// Ends a run that is still active as `status` (`failed` or `cancelled`),
-/// leaving a run that already reached a terminal state as it is. `None`
+/// Ends a run that is still active as `status` (`failed` or `cancelled`)
+/// and fails its unfinished tool calls with `tool_call_error`, in one
+/// transaction. A run that already reached a terminal state is left as it
+/// is, tool calls included. The run and the tool calls it failed; `None`
 /// when the run is not active.
 pub async fn close_run_if_active(
     pool: &DbPool,
     run_id: &str,
     status: RunStatus,
     error: Option<&str>,
+    tool_call_error: &str,
     patience: Patience,
-) -> Result<Option<AssistantRun>, String> {
+) -> Result<Option<(AssistantRun, Vec<ToolInvocation>)>, String> {
     let completed_at = now_ms();
     let status = enum_text(&status)?;
     let status = status.as_str();
-    let row = retry_busy_with(patience, move || async move {
+    let closed = retry_busy_with(patience, move || async move {
         let mut tx = pool.begin().await?;
         let closed = sqlx::query(&format!(
             "UPDATE assistant_runs SET status = ?, error = ?, completed_at = ?
@@ -1081,16 +1096,24 @@ pub async fn close_run_if_active(
         .bind(run_id)
         .execute(&mut *tx)
         .await?;
-        let row = match closed.rows_affected() {
-            0 => None,
-            _ => Some(select_run_and_touch_session(&mut tx, run_id, completed_at).await?),
-        };
+        if closed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let tool_calls =
+            fail_unfinished_tool_calls(&mut tx, run_id, tool_call_error, completed_at).await?;
+        let run = select_run_and_touch_session(&mut tx, run_id, completed_at).await?;
         tx.commit().await?;
-        Ok::<_, TxError>(row)
+        Ok::<_, TxError>(Some((run, tool_calls)))
     })
     .await
     .map_err(|e| format!("Failed to close active run: {}", e))?;
-    row.as_ref().map(map_run_row).transpose()
+    let Some((run, tool_calls)) = closed else {
+        return Ok(None);
+    };
+    Ok(Some((
+        map_run_row(&run)?,
+        map_failed_tool_calls(&tool_calls)?,
+    )))
 }
 
 /// The run as just written, after bumping its session's `updated_at`, inside
@@ -1434,26 +1457,39 @@ pub async fn fail_running_tool_calls_for_run(
     pool: &DbPool,
     run_id: &str,
     error: &str,
-    patience: Patience,
 ) -> Result<Vec<ToolInvocation>, String> {
     let completed_at = now_ms();
-    let rows = retry_busy_with(patience, move || async move {
-        let rows = sqlx::query(&format!(
-            "UPDATE assistant_tool_calls
-             SET status = 'failed', result_json = NULL, error = ?, completed_at = ?
-             WHERE run_id = ? AND status IN ('pending', 'running')
-             RETURNING {TOOL_CALL_COLUMNS}"
-        ))
-        .bind(error)
-        .bind(completed_at)
-        .bind(run_id)
-        .fetch_all(pool)
-        .await?;
-        Ok::<_, TxError>(rows)
+    let rows = retry_busy(move || async move {
+        let mut conn = pool.acquire().await?;
+        Ok::<_, TxError>(fail_unfinished_tool_calls(&mut conn, run_id, error, completed_at).await?)
     })
     .await
     .map_err(|e| format!("Failed to fail running tool calls: {}", e))?;
+    map_failed_tool_calls(&rows)
+}
 
+/// Fails the run's pending and running tool calls; the rows it changed.
+async fn fail_unfinished_tool_calls(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    error: &str,
+    completed_at: i64,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE assistant_tool_calls
+         SET status = 'failed', result_json = NULL, error = ?, completed_at = ?
+         WHERE run_id = ? AND status IN ('pending', 'running')
+         RETURNING {TOOL_CALL_COLUMNS}"
+    ))
+    .bind(error)
+    .bind(completed_at)
+    .bind(run_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// Failed tool calls in the order they started.
+fn map_failed_tool_calls(rows: &[sqlx::sqlite::SqliteRow]) -> Result<Vec<ToolInvocation>, String> {
     let mut failed = rows
         .iter()
         .map(map_tool_call_row)

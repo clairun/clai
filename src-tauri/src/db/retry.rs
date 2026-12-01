@@ -1,5 +1,6 @@
 //! Retry for state transitions that must not be lost to a transient
-//! `SQLITE_BUSY` / `SQLITE_LOCKED`.
+//! `SQLITE_BUSY` / `SQLITE_LOCKED`, or, for the last writes of a turn, to a
+//! pool with no free connection.
 //!
 //! A run, tool call or task left active because its terminal write lost a
 //! lock race blocks its session until the app restarts, so those writes wait
@@ -29,6 +30,10 @@ impl TxError {
             TxError::Db(error) => is_busy(error),
             TxError::Other(_) => false,
         }
+    }
+
+    fn is_pool_timeout(&self) -> bool {
+        matches!(self, TxError::Db(sqlx::Error::PoolTimedOut))
     }
 }
 
@@ -75,7 +80,9 @@ pub(crate) enum Patience {
     /// About 30 s; then the error surfaces and fails the run it belongs to.
     Bounded,
     /// Until the write goes through: for the last writes of a turn, which
-    /// nothing retries later. Startup recovery covers an app that quits first.
+    /// nothing retries later. Also waits out a pool whose connections are all
+    /// busy, since those connections are themselves waiting on the lock.
+    /// Startup recovery covers an app that quits first.
     UntilDone,
 }
 
@@ -85,6 +92,9 @@ struct RetryPolicy {
     /// No new attempt starts once it would begin after this much time.
     /// `None` retries until the lock is released.
     budget: Option<Duration>,
+    /// Whether no free pool connection within the pool's acquire timeout is
+    /// retried like BUSY.
+    retries_pool_timeout: bool,
     /// At most one warning per this interval.
     report_every: Duration,
 }
@@ -97,12 +107,14 @@ impl Patience {
                 first_delay: Duration::from_millis(100),
                 max_delay: Duration::from_secs(2),
                 budget: Some(Duration::from_secs(30)),
+                retries_pool_timeout: false,
                 report_every: Duration::ZERO,
             },
             Patience::UntilDone => RetryPolicy {
                 first_delay: Duration::from_millis(100),
                 max_delay: Duration::from_secs(5),
                 budget: None,
+                retries_pool_timeout: true,
                 report_every: Duration::from_secs(30),
             },
         }
@@ -116,12 +128,14 @@ impl Patience {
                 first_delay: Duration::from_millis(10),
                 max_delay: Duration::from_millis(40),
                 budget: Some(Duration::from_millis(500)),
+                retries_pool_timeout: false,
                 report_every: Duration::ZERO,
             },
             Patience::UntilDone => RetryPolicy {
                 first_delay: Duration::from_millis(10),
                 max_delay: Duration::from_millis(100),
                 budget: None,
+                retries_pool_timeout: true,
                 report_every: Duration::from_millis(500),
             },
         }
@@ -137,11 +151,11 @@ where
     retry_busy_with(Patience::Bounded, op).await
 }
 
-/// Runs `op` until it succeeds, fails with anything but BUSY/LOCKED, or
-/// `patience` runs out. A transition of several statements must open and
-/// commit its transaction inside `op`, so each attempt is all or nothing and
-/// nothing is held between attempts, and must compute its timestamps before
-/// calling this.
+/// Runs `op` until it succeeds, fails with an error `patience` does not
+/// retry, or `patience` runs out. Nothing a failed attempt did may be
+/// observable: a transition of several statements opens and commits its
+/// transaction inside `op`, so each attempt is all or nothing and nothing is
+/// held between attempts.
 pub(crate) async fn retry_busy_with<T, F, Fut>(patience: Patience, op: F) -> Result<T, TxError>
 where
     F: FnMut() -> Fut,
@@ -161,6 +175,7 @@ where
     loop {
         let error = match op().await {
             Err(error) if error.is_busy() => error,
+            Err(error) if policy.retries_pool_timeout && error.is_pool_timeout() => error,
             result => return result,
         };
         let elapsed = started.elapsed();
@@ -228,6 +243,7 @@ mod tests {
 
         let attempts = AtomicUsize::new(0);
         let started = Instant::now();
+        let policy = Patience::Bounded.policy();
         let result = retry_busy(|| async {
             attempts.fetch_add(1, Ordering::SeqCst);
             pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -240,6 +256,31 @@ mod tests {
         };
         assert!(error.is_busy(), "gave up with {error}");
         assert!(attempts.load(Ordering::SeqCst) > 2);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let budget = policy.budget.unwrap();
+        assert!(
+            started.elapsed() > budget - policy.max_delay,
+            "gave up before the budget ran out"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_until_done_waits_for_a_free_connection() {
+        for (patience, attempts_wanted) in [(Patience::Bounded, 1), (Patience::UntilDone, 3)] {
+            let attempts = AtomicUsize::new(0);
+            let result = retry_busy_with(patience, || async {
+                if attempts.fetch_add(1, Ordering::SeqCst) + 1 < 3 {
+                    Err(TxError::Db(sqlx::Error::PoolTimedOut))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+            assert_eq!(result.is_ok(), attempts_wanted == 3, "{patience:?}");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                attempts_wanted,
+                "{patience:?}"
+            );
+        }
     }
 }

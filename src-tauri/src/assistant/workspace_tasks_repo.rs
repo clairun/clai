@@ -564,18 +564,22 @@ pub(crate) async fn mark_stopping(
     task_id: &str,
 ) -> Result<Option<(WorkspaceTaskRow, bool)>, String> {
     let now = now_ms();
-    let row = sqlx::query(&format!(
-        r#"
-        UPDATE workspace_tasks
-        SET status = 'stopping', stop_requested_at = ?, updated_at = ?
-        WHERE id = ? AND status IN ('queued', 'running')
-        RETURNING {TASK_COLUMNS}
-        "#
-    ))
-    .bind(now)
-    .bind(now)
-    .bind(task_id)
-    .fetch_optional(pool)
+    let row = retry_busy(move || async move {
+        let row = sqlx::query(&format!(
+            r#"
+            UPDATE workspace_tasks
+            SET status = 'stopping', stop_requested_at = ?, updated_at = ?
+            WHERE id = ? AND status IN ('queued', 'running')
+            RETURNING {TASK_COLUMNS}
+            "#
+        ))
+        .bind(now)
+        .bind(now)
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok::<_, TxError>(row)
+    })
     .await
     .map_err(|e| format!("Failed to request task stop: {}", e))?;
     match row {
