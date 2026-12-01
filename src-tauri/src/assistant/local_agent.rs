@@ -714,7 +714,7 @@ async fn pin_cli_input_snapshot(
             .map_err(failed("pin CLI input snapshot"))?;
     debug_assert_eq!(
         pinned_next_order, summary_order_key,
-        "the CLI input snapshot includes its own reservation"
+        "the CLI input snapshot must reflect the state immediately before the reservation"
     );
     reservation
         .commit()
