@@ -378,7 +378,7 @@ pub async fn list_messages(
 pub async fn list_messages_for_run(
     conn: &mut SqliteConnection,
     run: &AssistantRun,
-) -> Result<Vec<AssistantMessage>, String> {
+) -> Result<Vec<AssistantMessage>, TxError> {
     let rows = sqlx::query(
         r#"
         SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
@@ -390,10 +390,9 @@ pub async fn list_messages_for_run(
     .bind(&run.session_id)
     .bind(&run.id)
     .fetch_all(&mut *conn)
-    .await
-    .map_err(|e| format!("Failed to load run messages: {}", e))?;
+    .await?;
     if !rows.is_empty() {
-        return rows.iter().map(map_message_row).collect();
+        return Ok(rows.iter().map(map_message_row).collect::<Result<_, _>>()?);
     }
 
     let rows = sqlx::query(
@@ -408,9 +407,8 @@ pub async fn list_messages_for_run(
     .bind(run.started_at)
     .bind(run.completed_at.unwrap_or_else(now_ms))
     .fetch_all(&mut *conn)
-    .await
-    .map_err(|e| format!("Failed to load run messages: {}", e))?;
-    rows.iter().map(map_message_row).collect()
+    .await?;
+    Ok(rows.iter().map(map_message_row).collect::<Result<_, _>>()?)
 }
 
 pub async fn list_messages_before(
@@ -974,14 +972,17 @@ pub async fn get_run(pool: &DbPool, run_id: &str) -> Result<Option<AssistantRun>
         .acquire()
         .await
         .map_err(|e| format!("Failed to load assistant run: {}", e))?;
-    get_run_on(&mut conn, run_id).await
+    get_run_on(&mut conn, run_id)
+        .await
+        .map_err(|e| format!("Failed to load assistant run: {}", e))
 }
 
-/// [`get_run`] on a connection, such as one in a transaction.
+/// [`get_run`] on a connection, with its database errors unflattened so a
+/// caller can retry them.
 pub async fn get_run_on(
     conn: &mut SqliteConnection,
     run_id: &str,
-) -> Result<Option<AssistantRun>, String> {
+) -> Result<Option<AssistantRun>, TxError> {
     let row = sqlx::query(
         r#"
         SELECT id, session_id, status, trigger, connection_id, protocol_id, model_id, error, error_kind, started_at, completed_at
@@ -991,10 +992,9 @@ pub async fn get_run_on(
     )
     .bind(run_id)
     .fetch_optional(conn)
-    .await
-    .map_err(|e| format!("Failed to load assistant run: {}", e))?;
+    .await?;
 
-    row.as_ref().map(map_run_row).transpose()
+    Ok(row.as_ref().map(map_run_row).transpose()?)
 }
 
 pub async fn update_run_status(
