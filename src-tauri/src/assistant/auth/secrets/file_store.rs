@@ -325,14 +325,16 @@ mod platform {
     //! control to the current user only. Failing to build or apply it
     //! fails the write; nothing is written without it.
 
-    use std::fs::{self, OpenOptions};
+    use std::fs;
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::FromRawHandle;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -342,6 +344,7 @@ mod platform {
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         TOKEN_QUERY, TOKEN_USER,
     };
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{refuse, FILE_NAME};
@@ -496,17 +499,31 @@ mod platform {
         }
         OwnerOnly::new(true)?.apply(dir)?;
         let file_security = OwnerOnly::new(false)?;
-        let mut attributes = file_security.attributes();
+        let attributes = file_security.attributes();
         let temp = dir.join(format!(
             ".{FILE_NAME}.{}-{}.tmp",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .security_attributes(std::ptr::from_mut(&mut attributes).cast())
-            .open(&temp)?;
+        let temp_wide = wide(temp.as_os_str());
+        // SAFETY: the path is NUL-terminated and `attributes` points to a
+        // descriptor `file_security` keeps alive across the call.
+        let handle = unsafe {
+            CreateFileW(
+                temp_wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid handle this function owns from here on.
+        let mut file = unsafe { fs::File::from_raw_handle(handle) };
         let written = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;
