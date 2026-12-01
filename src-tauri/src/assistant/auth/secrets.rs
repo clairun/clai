@@ -7,10 +7,6 @@
 //! the mode ([`Store::set`]). Nothing moves between stores except through
 //! [`move_credentials`].
 
-// The mode, status and move API is consumed by the credential storage
-// commands, which land in a later commit together with this allow's removal.
-#![allow(dead_code)]
-
 mod file_store;
 mod system_keyring;
 
@@ -29,10 +25,10 @@ use system_keyring::{KeyringBackend, KeyringFailure};
 const SERVICE_NAME: &str = "run.clai.providers";
 const MCP_SERVICE_NAME: &str = "run.clai.mcp";
 
-/// Where new secrets are saved. Global, set by the app from its config at
-/// startup and on change; this module never reads the config.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where new credentials are saved: one global setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "bindings.ts")]
 pub enum CredentialStorageMode {
     /// The keyring; the file only when no keyring is available.
     #[default]
@@ -79,14 +75,16 @@ pub fn resolve(
     override_mode.unwrap_or(configured)
 }
 
-/// Sets the mode for every later save.
+/// Sets the mode for every later save. The app calls this from its config
+/// at startup and on change; this module never reads the config.
 pub fn set_mode(mode: CredentialStorageMode) {
     store().set_mode(mode);
 }
 
 /// Where one secret is stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "bindings.ts")]
 pub enum Location {
     Keyring,
     File,
@@ -132,7 +130,9 @@ impl From<KeyringFailure> for SecretError {
 }
 
 /// Whether a keyring can be used, for the status shown in Settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(tag = "state", rename_all = "camelCase")]
+#[ts(export, export_to = "bindings.ts")]
 pub enum KeyringState {
     Available,
     /// No keyring on this machine: saves in Automatic go to the file.
@@ -146,7 +146,9 @@ pub enum KeyringState {
 }
 
 /// What a move did to one credential.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+#[ts(export, export_to = "bindings.ts")]
 pub enum MoveOutcome {
     /// Written to the target, read back equal, removed from the source.
     Moved,
@@ -374,6 +376,23 @@ impl Vault {
     pub fn location(self, secret_ref: &str) -> Result<Option<Location>, SecretError> {
         store().location(self.0, secret_ref)
     }
+
+    fn from_service(service: &str) -> Option<Self> {
+        [Self::PROVIDERS, Self::MCP]
+            .into_iter()
+            .find(|vault| vault.0 == service)
+    }
+}
+
+/// The refs the credentials file holds, live or deleted, including refs
+/// the app config no longer names.
+pub fn file_refs() -> Result<Vec<(Vault, String)>, SecretError> {
+    Ok(store()
+        .file
+        .refs()?
+        .into_iter()
+        .filter_map(|(service, secret_ref)| Some((Vault::from_service(&service)?, secret_ref)))
+        .collect())
 }
 
 /// The current mode, the keyring's state and the file's path.
