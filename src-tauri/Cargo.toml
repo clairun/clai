@@ -193,11 +193,19 @@ ts-rs = { version = "12.0.1", features = ["serde-compat", "serde-json-impl"] }
 # path for the special `default` target only re-reads the alias.
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service = "4.1"
+# The D-Bus library `dbus-secret-service` is built on (already in the
+# tree), used directly to ask the session bus whether a Secret Service
+# provider exists before falling back to the credentials file.
+dbus = "0.9"
 zbus = { version = "5.14", features = ["blocking"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    # Owner-only DACL on the credentials file (auth/secrets/file_store.rs).
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     # CREATE_NO_WINDOW for windows_console.rs (hide spawned-console flashes).
     "Win32_System_Threading",

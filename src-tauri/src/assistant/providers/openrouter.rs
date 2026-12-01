@@ -42,6 +42,16 @@ impl ProviderAdapter for OpenRouterAdapter {
         OpenAiAdapter.list_models(connection).await
     }
 
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        OpenAiAdapter
+            .list_models_with_key(connection, typed_key)
+            .await
+    }
+
     async fn stream_completion(
         &self,
         connection: &ProviderConnection,

@@ -166,6 +166,39 @@ providerId: string | null, apiKey: string | null, authMode: AuthMode | null, bas
  */
 env?: Array<McpEnvVar>, };
 
+export type CredentialCounts = { keyring: number, file: number, unreadable: number, };
+
+export type CredentialMoveReport = { target: Location, 
+/**
+ * Credentials now in the target, old copy removed or not.
+ */
+moved: number, 
+/**
+ * Credentials left where they were.
+ */
+failed: number, 
+/**
+ * Every credential the move changed or could not move.
+ */
+results: Array<CredentialMoveResult>, };
+
+export type CredentialMoveResult = { owner: string, label: string, } & ({ "outcome": "moved" } | { "outcome": "movedOldCopyKept", reason: string, } | { "outcome": "cleared" } | { "outcome": "unchanged" } | { "outcome": "failed", reason: string, });
+
+/**
+ * Where new credentials are saved: one global setting.
+ */
+export type CredentialStorageMode = "auto" | "keyring" | "file";
+
+export type CredentialStorageStatus = { mode: CredentialStorageMode, 
+/**
+ * The store the mode saves to: the target of a move.
+ */
+target: Location, keyring: KeyringState, filePath: string, 
+/**
+ * Stored credentials and those that could not be looked up.
+ */
+credentials: Array<StoredCredential>, counts: CredentialCounts, };
+
 export type ExecutionCapabilityConfig = { sandbox: ExecutionSandboxConfig, filesystem: FilesystemCapabilityConfig, shell: ShellCapabilityConfig, web: WebCapabilityConfig, };
 
 export type ExecutionSandboxConfig = { networkAccess: NetworkPolicy, sessionBusMode: SandboxSessionBusConfig, };
@@ -272,6 +305,11 @@ export type GrantOrigin = { "kind": "manual" } | { "kind": "credentialsPreset" }
 export type HostLogEntry = { host: string, port: number | null, allowed: boolean, };
 
 /**
+ * Whether a keyring can be used, for the status shown in Settings.
+ */
+export type KeyringState = { "state": "available" } | { "state": "unavailable", reason: string, } | { "state": "error", message: string, };
+
+/**
  * A process holding a socket of a run-only listener.
  */
 export type LocalHolderView = { pid: number, exe: string, commandLine: string, };
@@ -307,6 +345,11 @@ export type LocalRunOnlyReason = "unseen" | "otherNamespace" | "severalPrograms"
  * what an answer binds to.
  */
 export type LocalStartedBy = { "kind": "terminal" } | { "kind": "app", name: string, } | { "kind": "agent", name?: string, } | { "kind": "mcpServer", name: string, };
+
+/**
+ * Where one secret is stored.
+ */
+export type Location = "keyring" | "file";
 
 export type McpCatalogEntry = { id: string, displayName: string, description: string, category: string, endpointUrl: string, authMode: string, logoAsset: string, suggestedScopes: Array<string>, notes: string | null, };
 
@@ -395,6 +438,11 @@ supportsImages: boolean, };
  * How to list models for the provider (quirk-as-data).
  */
 export type ModelsEndpointStyle = "standard" | "none" | { "open_ai_compatible": { url: string, } };
+
+/**
+ * What a move did to one credential.
+ */
+export type MoveOutcome = { "outcome": "moved" } | { "outcome": "movedOldCopyKept", reason: string, } | { "outcome": "cleared" } | { "outcome": "unchanged" } | { "outcome": "failed", reason: string, };
 
 /**
  * The user's answer to a [`NetworkAccessRequest`].
@@ -723,6 +771,27 @@ export type SkillSourceKind = { "kind": "local", path: string, } | { "kind": "gi
 export type SkillSourceResponse = { managedKind: string | null, readOnly: boolean, id: string, name: string, enabled: boolean, source: SkillSourceKind, createdAt: string, updatedAt: string, };
 
 export type StartMcpOAuthLoginRequest = { serverId: string | null, name: string, enabled: boolean, url: string, scopes: Array<string>, clientId: string | null, clientSecret: string | null, clientMetadataUrl: string | null, };
+
+/**
+ * One stored credential, named for the user; never its value.
+ */
+export type StoredCredential = { 
+/**
+ * What it belongs to, e.g. `Provider "OpenAI"`.
+ */
+owner: string, 
+/**
+ * Which of the owner's credentials, e.g. `API key`.
+ */
+label: string, 
+/**
+ * Where it is stored; absent when it could not be looked up.
+ */
+location: Location | null, 
+/**
+ * Why it could not be looked up.
+ */
+error: string | null, };
 
 /**
  * A probe-table entry the UI can offer in a dropdown.

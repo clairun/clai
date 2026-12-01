@@ -265,7 +265,7 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
     append_rule(&mut profile, "file-read*", &read_filters);
     append_rule(&mut profile, "file-write*", &write_filters);
     append_workspace_mask(&mut profile, command)?;
-    append_agents_mask(&mut profile, command)?;
+    append_hidden(&mut profile, command)?;
     append_read_only_state(&mut profile, command, private_tmp)?;
     Ok(profile)
 }
@@ -332,23 +332,21 @@ fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Resu
     Ok(())
 }
 
-/// The agents' craft folders, denied like the workspace container, with a
-/// member's own craft allowed again after the deny.
-fn append_agents_mask(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
+/// The agents' craft folders and the credentials directory, denied like the
+/// workspace container, with a member's own craft allowed again after the
+/// deny.
+fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
     let filesystem = &command.profile.filesystem;
-    let Some(hidden) = filesystem.hidden.as_deref() else {
-        return Ok(());
-    };
-    append_path_rule(
-        profile,
-        "deny file-read* file-write*",
-        "subpath",
-        &[path_literal(hidden)?],
-    );
+    let hidden = filesystem
+        .hidden
+        .iter()
+        .map(|path| path_literal(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    append_path_rule(profile, "deny file-read* file-write*", "subpath", &hidden);
     if let Some(memory) = filesystem
         .memory
         .as_deref()
-        .filter(|m| m.starts_with(hidden))
+        .filter(|m| filesystem.hidden.iter().any(|h| m.starts_with(h)))
     {
         let memory = [path_literal(memory)?];
         append_path_rule(profile, "allow file-read*", "subpath", &memory);
@@ -853,6 +851,67 @@ mod tests {
                     !path.starts_with(&agents) || path == own,
                     "{quoted}; profile:\n{profile}"
                 );
+            }
+        }
+    }
+
+    /// The credentials directory is denied after every allow that covers it,
+    /// whatever the grants, and nothing inside it is allowed again.
+    #[test]
+    fn profile_hides_the_credentials_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces").join("ws");
+        let credentials = app.join("credentials");
+        fs::create_dir_all(workspace.join(".clai").join("tmp")).unwrap();
+        fs::create_dir_all(&credentials).unwrap();
+        let private_tmp = tempfile::tempdir_in(workspace.join(".clai").join("tmp")).unwrap();
+        let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
+        let grant = |path: &Path, access| SandboxPathGrant {
+            host_path: path.to_path_buf(),
+            access,
+        };
+        for grants in [
+            vec![grant(&home, SandboxPathAccess::ReadOnly)],
+            vec![grant(&home, SandboxPathAccess::ReadWrite)],
+            vec![grant(&app, SandboxPathAccess::ReadWrite)],
+            vec![
+                grant(&home, SandboxPathAccess::ReadOnly),
+                grant(&credentials, SandboxPathAccess::ReadWrite),
+            ],
+        ] {
+            let mut command = sample_command(&workspace);
+            command.profile.filesystem =
+                super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                    &workspace,
+                    &grants,
+                    Some(&home),
+                    Some(&app),
+                )
+                .unwrap();
+            let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
+            let deny = format!(
+                "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
+                literal(&credentials)
+            );
+            let denied = profile
+                .find(&deny)
+                .unwrap_or_else(|| panic!("credentials should be denied; profile:\n{profile}"));
+            let grant_allow = profile
+                .find("(allow file-read*\n")
+                .unwrap_or_else(|| panic!("the grant should be allowed; profile:\n{profile}"));
+            assert!(grant_allow < denied, "{grants:?}; profile:\n{profile}");
+            for (at, _) in profile[denied..].match_indices("(allow ") {
+                let rule = &profile[denied + at..];
+                let rule = &rule[..rule.find("\n)").unwrap()];
+                for quoted in rule.split('"').skip(1).step_by(2) {
+                    let path = Path::new(quoted);
+                    assert!(
+                        !path.starts_with(&credentials) && !credentials.starts_with(path),
+                        "{quoted}; profile:\n{profile}"
+                    );
+                }
             }
         }
     }

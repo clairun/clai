@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::assistant::auth::secrets::CredentialStorageMode;
 use crate::assistant::network::default_lists::DEFAULT_ALLOW_DOMAINS;
 use crate::assistant::network::matcher::parse_entry;
 use crate::assistant::types::ProviderConnection;
@@ -972,6 +973,15 @@ pub struct AppConfig {
     /// survives app restarts. In-flight runs are not interrupted.
     #[serde(default)]
     pub scheduler_paused: bool,
+
+    /// Where new credentials are saved (Settings). Omitted while it is the
+    /// default, so existing config files serialise unchanged.
+    #[serde(default, skip_serializing_if = "is_default_credential_storage")]
+    pub credential_storage: CredentialStorageMode,
+}
+
+fn is_default_credential_storage(mode: &CredentialStorageMode) -> bool {
+    *mode == CredentialStorageMode::default()
 }
 
 impl Default for AppConfig {
@@ -985,6 +995,7 @@ impl Default for AppConfig {
             provider_connections: Vec::new(),
             system_apps: crate::system_apps::SystemAppsConfig::default(),
             scheduler_paused: false,
+            credential_storage: CredentialStorageMode::default(),
         }
     }
 }
@@ -1162,6 +1173,41 @@ mod tests {
         let json = serde_json::to_string_pretty(&config).unwrap();
         let parsed: ClaiConfig = serde_json::from_str(&json).unwrap();
         assert!(parsed.scheduler_paused);
+    }
+
+    /// A config written before the storage mode existed loads as Automatic
+    /// and is written back byte for byte; a chosen mode round-trips.
+    #[test]
+    fn the_credential_storage_mode_is_omitted_while_default() {
+        let before = serde_json::to_string_pretty(&ClaiConfig {
+            scheduler_paused: true,
+            ..ClaiConfig::default()
+        })
+        .unwrap();
+        assert!(!before.contains("credentialStorage"), "{before}");
+        let loaded: ClaiConfig = serde_json::from_str(&before).unwrap();
+        assert_eq!(loaded.credential_storage, CredentialStorageMode::Auto);
+        assert_eq!(serde_json::to_string_pretty(&loaded).unwrap(), before);
+
+        for (mode, text) in [
+            (
+                CredentialStorageMode::Keyring,
+                "\"credentialStorage\": \"keyring\"",
+            ),
+            (
+                CredentialStorageMode::File,
+                "\"credentialStorage\": \"file\"",
+            ),
+        ] {
+            let json = serde_json::to_string_pretty(&ClaiConfig {
+                credential_storage: mode,
+                ..ClaiConfig::default()
+            })
+            .unwrap();
+            assert!(json.contains(text), "{json}");
+            let loaded: ClaiConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.credential_storage, mode);
+        }
     }
 
     #[test]

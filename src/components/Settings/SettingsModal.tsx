@@ -6,6 +6,7 @@
 
 import React, { useState, useCallback } from 'react';
 import ReactDOM from 'react-dom';
+import CredentialStorageSettings from './CredentialStorageSettings';
 import AgentLibrarySettings from './AgentLibrarySettings';
 import AssistantProviderSettings from './AssistantProviderSettings';
 import McpServersSettings from './McpServersSettings';
@@ -25,6 +26,12 @@ const ProviderIcon = () => (
     <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a2 2 0 1 1 0 4h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a2 2 0 1 1 0-4h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
     <circle cx="8" cy="16" r="1" fill="currentColor" />
     <circle cx="16" cy="16" r="1" fill="currentColor" />
+  </svg>
+);
+
+const KeyIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+    <circle cx="8" cy="9" r="5" /><path d="m12 12 8 8 2-2-2-2 1-1-2-2-1 1" />
   </svg>
 );
 
@@ -83,6 +90,7 @@ const AboutIcon = () => (
 // workspace's own Main agent is edited in that workspace's settings.
 const TABS = {
   PROVIDER: 'provider',
+  CREDENTIALS: 'credentials',
   AGENTS: 'agents',
   SKILLS: 'skills',
   MCP_SERVERS: 'mcp_servers',
@@ -95,6 +103,7 @@ type TabValue = (typeof TABS)[keyof typeof TABS];
 
 const NAV: { tab: TabValue; label: string; Icon: () => React.JSX.Element }[] = [
   { tab: TABS.PROVIDER, label: 'AI Provider', Icon: ProviderIcon },
+  { tab: TABS.CREDENTIALS, label: 'Credential storage', Icon: KeyIcon },
   { tab: TABS.AGENTS, label: 'Agents', Icon: AgentsIcon },
   { tab: TABS.SKILLS, label: 'Skills', Icon: SkillsIcon },
   { tab: TABS.MCP_SERVERS, label: 'MCP Servers', Icon: PlugIcon },
@@ -153,6 +162,8 @@ const SettingsWindow = ({
     switch (activeTab) {
       case TABS.PROVIDER:
         return <AssistantProviderSettings initialAction={initialProviderAction} />;
+      case TABS.CREDENTIALS:
+        return <CredentialStorageSettings />;
       case TABS.AGENTS:
         return <AgentLibrarySettings initialAgentDefinitionId={deepLinkAgentId} />;
       case TABS.SKILLS:

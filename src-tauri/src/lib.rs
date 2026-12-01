@@ -318,6 +318,11 @@ pub fn run() {
     });
 
     let initial_config = config_manager.get();
+    // Before anything saves a secret.
+    assistant::auth::secrets::set_mode(assistant::auth::secrets::resolve(
+        initial_config.credential_storage,
+        None,
+    ));
     let workspace_index = WorkspaceIndex::scan(&initial_config);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch_request = cli::argv_request(&args, &initial_config, &workspace_index)
@@ -394,6 +399,9 @@ pub fn run() {
             if let Err(e) = std::fs::create_dir_all(&agents_root) {
                 tracing::warn!(path = %agents_root.display(), "Failed to create agents directory: {}", e);
             }
+            // Likewise the credentials directory, which no shell may reach.
+            #[cfg(unix)]
+            assistant::sandbox::filesystem::ensure_credentials_dir(&paths::clai_home());
 
             use tauri_plugin_notification::NotificationExt;
             let click_app = app.handle().clone();
@@ -554,6 +562,9 @@ pub fn run() {
             commands::mcp_servers::disconnect_mcp_oauth,
             // Provider commands
             // Provider connection commands for app-owned assistant runtime
+            commands::credential_storage::credential_storage_status,
+            commands::credential_storage::credential_storage_set_mode,
+            commands::credential_storage::credential_storage_move,
             commands::provider_connections::provider_connection_list_available,
             commands::provider_connections::provider_catalog_list,
             commands::provider_connections::provider_catalog_probe_models,

@@ -666,6 +666,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cron",
+ "dbus",
  "dbus-secret-service",
  "dirs 5.0.1",
  "futures",
