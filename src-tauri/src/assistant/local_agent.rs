@@ -657,11 +657,16 @@ async fn pin_cli_input_snapshot(
         repository::reserve_message_order_on(&mut reservation, session_id).await?;
     // The reservation is uncommitted and holds the write lock, so no one can
     // commit before this read: the snapshot is exactly the state before it.
-    sqlx::query("SELECT 1 FROM assistant_sessions WHERE id = ?")
-        .bind(session_id)
-        .fetch_optional(&mut *snapshot)
-        .await
-        .map_err(failed("pin CLI input snapshot"))?;
+    let pinned_next_order: i64 =
+        sqlx::query_scalar("SELECT next_message_order FROM assistant_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_one(&mut *snapshot)
+            .await
+            .map_err(failed("pin CLI input snapshot"))?;
+    debug_assert_eq!(
+        pinned_next_order, summary_order_key,
+        "the CLI input snapshot includes its own reservation"
+    );
     reservation
         .commit()
         .await
