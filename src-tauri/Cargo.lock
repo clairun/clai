@@ -685,6 +685,7 @@ dependencies = [
  "rustls",
  "schemars 1.2.1",
  "scraper",
+ "semver",
  "serde",
  "serde_json",
  "sqlx",
