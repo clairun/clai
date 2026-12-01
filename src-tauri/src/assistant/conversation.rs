@@ -46,18 +46,11 @@ impl RunConversation {
         Ok(Self::from_history(&messages, latest.as_ref()))
     }
 
-    /// [`Self::load`] as of order key `before`: later rows and compactions
-    /// whose summary is ordered later are left out.
-    pub async fn load_before(
-        conn: &mut SqliteConnection,
-        session_id: &str,
-        before: i64,
-    ) -> Result<Self, String> {
-        let messages =
-            repository::list_messages_ordered_before(&mut *conn, session_id, before).await?;
-        let latest =
-            repository::latest_completed_compaction_ordered_before(&mut *conn, session_id, before)
-                .await?;
+    /// [`Self::load`] on `conn`; inside a transaction both reads see one
+    /// snapshot.
+    pub async fn load_on(conn: &mut SqliteConnection, session_id: &str) -> Result<Self, String> {
+        let messages = repository::list_messages_on(&mut *conn, session_id).await?;
+        let latest = repository::latest_completed_compaction_on(&mut *conn, session_id).await?;
         Ok(Self::from_history(&messages, latest.as_ref()))
     }
 

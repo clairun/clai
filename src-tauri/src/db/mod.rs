@@ -34,7 +34,10 @@ use std::time::Duration;
 /// Never use the pool while a transaction that has written is still open:
 /// that transaction holds the database write lock, so every other writer
 /// waits on it (and fails after `busy_timeout`), and the extra connection it
-/// asks for can wait on those writers in the 5-connection pool.
+/// asks for can wait on those writers in the 5-connection pool. The one
+/// exception pins a read snapshot at a write (`pin_cli_input_snapshot`): it
+/// takes both connections before writing and runs only one trivial read
+/// under the lock.
 pub type DbPool = Pool<Sqlite>;
 
 /// Per database file: serializes opens and records whether this process
