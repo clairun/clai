@@ -150,3 +150,51 @@ jobs:
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test
+
+  macos-check:
+    name: macOS check
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # generate_context! (src-tauri/src/lib.rs) embeds frontendDist (../dist)
+      # into the binary at compile time, so the Rust steps below need dist/ to
+      # exist. As in the Windows job, the platform-independent frontend checks
+      # and fmt stay in the Linux `check` job; this job exists to compile-check
+      # and test the macOS-only (`#[cfg(target_os = "macos")]`) Rust paths,
+      # such as the Seatbelt sandbox, which otherwise only build at release.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Rust check
+        working-directory: src-tauri
+        run: cargo check
+
+      - name: Rust clippy
+        working-directory: src-tauri
+        # --all-targets brings tests, benches and examples under the lint
+        # policy; a plain `cargo clippy` lints only the lib, the bin and
+        # build.rs. README already tells contributors to run it this way.
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test
