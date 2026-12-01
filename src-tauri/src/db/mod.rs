@@ -34,11 +34,39 @@ use std::time::Duration;
 /// Never use the pool while a transaction that has written is still open:
 /// that transaction holds the database write lock, so every other writer
 /// waits on it (and fails after `busy_timeout`), and the extra connection it
-/// asks for can wait on those writers in the 5-connection pool. The one
-/// exception pins a read snapshot at a write (`pin_cli_input_snapshot`): it
-/// takes both connections before writing and runs only one trivial read
-/// under the lock.
+/// asks for can wait on those writers in the pool. The one exception pins a
+/// read snapshot at a write (`pin_cli_input_snapshot`): it takes both
+/// connections before writing and runs only one trivial read under the lock.
 pub type DbPool = Pool<Sqlite>;
+
+/// Connections in each workspace pool.
+const POOL_MAX_CONNECTIONS: u32 = 5;
+
+/// Long reads that may each hold a pooled connection at once, leaving one
+/// connection for a writer and one for a reader.
+pub(crate) const LONG_READS: usize = POOL_MAX_CONNECTIONS as usize - 2;
+
+/// Per database file, so pools of different workspaces (and tests) do not
+/// share turns.
+static LONG_READ_TURNS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>> =
+    OnceLock::new();
+
+/// Wait, holding no connection, for a turn to keep one of `pool`'s
+/// connections for a long read. Hold the permit until that connection is
+/// released.
+pub(crate) async fn long_read_turn(pool: &DbPool) -> tokio::sync::OwnedSemaphorePermit {
+    let turns = LONG_READ_TURNS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(pool.connect_options().get_filename().to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(LONG_READS)))
+        .clone();
+    turns
+        .acquire_owned()
+        .await
+        .expect("long read turns are never closed")
+}
 
 /// Per database file: serializes opens and records whether this process
 /// already ran recovery on it.
@@ -108,7 +136,7 @@ pub(crate) async fn init_workspace_db(
         .pragma("journal_size_limit", "67108864");
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(POOL_MAX_CONNECTIONS)
         .connect_with(connect_options)
         .await
         .map_err(|e| format!("Failed to connect to workspace SQLite database: {}", e))?;
