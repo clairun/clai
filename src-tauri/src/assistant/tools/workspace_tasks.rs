@@ -18,9 +18,11 @@ use crate::assistant::workspace_tasks_repo::{
     WorkspaceTaskSendResponse,
 };
 use crate::config::first_enabled_connection;
+use crate::db::retry::{retry_busy, TxError};
 use crate::db::{enum_text, DbPool};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
+use sqlx::SqliteConnection;
 use std::collections::HashMap;
 use tauri::Manager;
 
@@ -406,34 +408,42 @@ pub(crate) async fn finish_task_cycle(
         _ => None,
     };
     let outcome = cycle_outcome(run, summary);
+    let outcome = &outcome;
 
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| format!("Failed to start task finalize transaction: {}", e))?;
+    // IMMEDIATE takes the write lock at BEGIN, the only statement here that
+    // can then wait on it, so a busy database is retried as a whole cycle end.
+    retry_busy(move || async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let finished = end_cycle(&mut tx, task_id, run_id, outcome, roster).await?;
+        tx.commit().await?;
+        Ok::<_, TxError>(finished)
+    })
+    .await
+    .map_err(|e| format!("Failed to finalize task cycle: {}", e))
+}
+
+async fn end_cycle(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    run_id: Option<&str>,
+    outcome: &CycleOutcome,
+    roster: &[WorkspaceAgentRow],
+) -> Result<Option<FinishedCycle>, String> {
     if let (Some(run_id), TaskStatus::Completed) = (run_id, outcome.status) {
-        if let Some(task) =
-            workspace_tasks_repo::park_for_subtasks(&mut tx, task_id, run_id).await?
-        {
-            tx.commit()
-                .await
-                .map_err(|e| format!("Failed to commit task park: {}", e))?;
+        if let Some(task) = workspace_tasks_repo::park_for_subtasks(conn, task_id, run_id).await? {
             return Ok(Some(FinishedCycle { task, result: None }));
         }
     }
-    let Some(task) = workspace_tasks_repo::finish_cycle(&mut tx, task_id, run_id, &outcome).await?
+    let Some(task) = workspace_tasks_repo::finish_cycle(conn, task_id, run_id, outcome).await?
     else {
         return Ok(None);
     };
     let result = match &task.parent_session_id {
         Some(parent_session_id) => {
-            signals::insert_event(&mut tx, result_event(&task, parent_session_id, roster)?).await?
+            signals::insert_event(conn, result_event(&task, parent_session_id, roster)?).await?
         }
         None => None,
     };
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit task finalize transaction: {}", e))?;
     Ok(Some(FinishedCycle { task, result }))
 }
 
@@ -2707,5 +2717,212 @@ mod tests {
         // Human sends are never counted.
         send(&pool, "task-1", "from the human", MessageOrigin::User).await;
         assert_eq!(message_count(&pool).await, (before.0 + 1, before.1 + 1));
+    }
+
+    // -----------------------------------------------------------------
+    // a busy database, and turns that end in an error
+    // -----------------------------------------------------------------
+
+    use crate::assistant::dispatcher::close_failed_turn;
+    use crate::assistant::run_lifecycle::fail_run_with_sink;
+    use crate::assistant::types::ToolCallStatus;
+    use crate::db::test_support::{hold_write_lock, short_busy_pool};
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    /// A started task cycle whose run has a tool call in flight.
+    async fn running_cycle(pool: &DbPool, parent: &str) -> (AssistantRun, String) {
+        let session = assign(pool, parent, "task-1").await;
+        let (run, _) = open(pool, &session).await;
+        start_cycle(pool, Some("task-1"), &run.id).await.unwrap();
+        set_run_status(pool, &run, RunStatus::Running).await;
+        repository::create_tool_call(
+            pool,
+            repository::CreateToolCallParams {
+                id: "call-1".into(),
+                run_id: run.id.clone(),
+                session_id: session.clone(),
+                tool_name: "bash_exec".into(),
+                params: serde_json::json!({}),
+                status: ToolCallStatus::Running,
+            },
+        )
+        .await
+        .unwrap();
+        (run, session)
+    }
+
+    async fn tool_call(pool: &DbPool, session_id: &str) -> crate::assistant::types::ToolInvocation {
+        repository::get_tool_call_for_session(pool, session_id, "call-1")
+            .await
+            .unwrap()
+            .expect("tool call exists")
+    }
+
+    async fn stored_run(pool: &DbPool, run: &AssistantRun) -> AssistantRun {
+        repository::get_run(pool, &run.id).await.unwrap().unwrap()
+    }
+
+    const ENGINE_ERROR: &str =
+        "persistence error: Failed to complete run: (code: 5) database is locked";
+
+    #[tokio::test]
+    async fn a_lock_held_past_busy_timeout_delays_but_does_not_lose_the_run_end() {
+        let (tmp, pool) = workspace_pool().await;
+        let parent = parent_session(&pool).await;
+        let (run, session) = running_cycle(&pool, &parent).await;
+        let busy_pool = short_busy_pool(tmp.path()).await;
+        let hold = Duration::from_millis(400);
+
+        let released = hold_write_lock(tmp.path()).await.release_after(hold);
+        let started = Instant::now();
+        let mut emitted = Vec::new();
+        fail_run_with_sink(&busy_pool, &run.id, ENGINE_ERROR, None, |event| {
+            emitted.push(event);
+        })
+        .await
+        .expect("the run end waits for the lock instead of failing");
+        assert!(started.elapsed() >= hold, "it cannot write under the lock");
+        released.await.unwrap();
+        assert!(matches!(
+            emitted.as_slice(),
+            [
+                AssistantUiEvent::ToolCallFailed { .. },
+                AssistantUiEvent::RunFailed { .. }
+            ]
+        ));
+        assert_eq!(stored_run(&pool, &run).await.status, RunStatus::Failed);
+        assert_eq!(
+            tool_call(&pool, &session).await.status,
+            ToolCallStatus::Failed
+        );
+
+        let released = hold_write_lock(tmp.path()).await.release_after(hold);
+        let finished = finish_task_cycle(&busy_pool, "task-1", Some(&run.id), &[])
+            .await
+            .expect("the cycle end waits for the lock instead of failing")
+            .expect("the cycle was open");
+        released.await.unwrap();
+        assert_eq!(finished.task.status, TaskStatus::Failed);
+        assert_eq!(finished.task.failure_reason, Some(FailureReason::Error));
+        assert_eq!(finished.task.error.as_deref(), Some(ENGINE_ERROR));
+
+        repository::create_user_message_with_content(
+            &pool,
+            session.clone(),
+            vec![text("try again")],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            claim(&pool, WS, &session, |id| Some(connection(id)))
+                .await
+                .unwrap(),
+            Kick::Started { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_engine_error_fails_the_run_it_left_active() {
+        let (_tmp, pool) = workspace_pool().await;
+        let parent = parent_session(&pool).await;
+        let (run, session) = running_cycle(&pool, &parent).await;
+
+        let mut emitted = Vec::new();
+        close_failed_turn(
+            &pool,
+            &run.id,
+            ENGINE_ERROR,
+            &CancellationToken::new(),
+            |event| emitted.push(event),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            emitted.as_slice(),
+            [
+                AssistantUiEvent::ToolCallFailed { .. },
+                AssistantUiEvent::RunFailed { .. }
+            ]
+        ));
+        let stored = stored_run(&pool, &run).await;
+        assert_eq!(stored.status, RunStatus::Failed);
+        assert_eq!(stored.error.as_deref(), Some(ENGINE_ERROR));
+        let call = tool_call(&pool, &session).await;
+        assert_eq!(call.status, ToolCallStatus::Failed);
+        assert_eq!(call.error.as_deref(), Some(ENGINE_ERROR));
+
+        let finished = finish(&pool, "task-1", &run).await.unwrap();
+        assert_eq!(finished.task.status, TaskStatus::Failed);
+        assert_eq!(finished.task.failure_reason, Some(FailureReason::Error));
+        assert_eq!(finished.task.error.as_deref(), Some(ENGINE_ERROR));
+        assert!(finish(&pool, "task-1", &run).await.is_none());
+        assert_eq!(
+            signals_of(&pool, &parent).await,
+            [signal("task_failed", "pending")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_that_left_its_run_active_ends_cancelled() {
+        let (_tmp, pool) = workspace_pool().await;
+        let parent = parent_session(&pool).await;
+        let (run, session) = running_cycle(&pool, &parent).await;
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let mut emitted = Vec::new();
+        close_failed_turn(&pool, &run.id, ENGINE_ERROR, &token, |event| {
+            emitted.push(event);
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            emitted.as_slice(),
+            [
+                AssistantUiEvent::ToolCallFailed { .. },
+                AssistantUiEvent::RunCancelled { .. }
+            ]
+        ));
+        let stored = stored_run(&pool, &run).await;
+        assert_eq!(stored.status, RunStatus::Cancelled);
+        assert_eq!(stored.error, None);
+        assert_eq!(
+            tool_call(&pool, &session).await.status,
+            ToolCallStatus::Failed
+        );
+        let finished = finish(&pool, "task-1", &run).await.unwrap();
+        assert_eq!(finished.task.status, TaskStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn an_engine_error_after_the_run_ended_changes_nothing() {
+        let (_tmp, pool) = workspace_pool().await;
+        let parent = parent_session(&pool).await;
+        let (run, session) = running_cycle(&pool, &parent).await;
+        end_run(&pool, &run, "All good.", RunStatus::Completed).await;
+
+        let mut emitted = Vec::new();
+        close_failed_turn(
+            &pool,
+            &run.id,
+            ENGINE_ERROR,
+            &CancellationToken::new(),
+            |event| emitted.push(event),
+        )
+        .await
+        .unwrap();
+
+        assert!(emitted.is_empty(), "{emitted:?}");
+        let stored = stored_run(&pool, &run).await;
+        assert_eq!(stored.status, RunStatus::Completed);
+        assert_eq!(stored.error, None);
+        assert_eq!(
+            tool_call(&pool, &session).await.status,
+            ToolCallStatus::Running
+        );
     }
 }

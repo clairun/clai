@@ -4,6 +4,7 @@
 use crate::assistant::repository::now_ms;
 use crate::assistant::signals;
 use crate::assistant::types::{AssistantMessage, AssistantRun};
+use crate::db::retry::{retry_busy, TxError};
 use crate::db::{enum_text, parse_enum_text, DbPool};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
@@ -480,23 +481,29 @@ pub(crate) async fn park_for_subtasks(
     row.as_ref().map(WorkspaceTaskRow::from_sql).transpose()
 }
 
-/// `queued → running` for the cycle of `run_id`.
+/// `queued → running` for the cycle of `run_id`. `None` when the cycle is
+/// no longer `queued` for this run: a stop moved it.
 pub(crate) async fn mark_running(
     pool: &DbPool,
     task_id: &str,
     run_id: &str,
 ) -> Result<Option<WorkspaceTaskRow>, String> {
-    let row = sqlx::query(&format!(
-        r#"
-        UPDATE workspace_tasks SET status = 'running', updated_at = ?
-        WHERE id = ? AND run_id = ? AND status = 'queued'
-        RETURNING {TASK_COLUMNS}
-        "#
-    ))
-    .bind(now_ms())
-    .bind(task_id)
-    .bind(run_id)
-    .fetch_optional(pool)
+    let now = now_ms();
+    let row = retry_busy(move || async move {
+        let row = sqlx::query(&format!(
+            r#"
+            UPDATE workspace_tasks SET status = 'running', updated_at = ?
+            WHERE id = ? AND run_id = ? AND status = 'queued'
+            RETURNING {TASK_COLUMNS}
+            "#
+        ))
+        .bind(now)
+        .bind(task_id)
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok::<_, TxError>(row)
+    })
     .await
     .map_err(|e| format!("Failed to mark workspace task running: {}", e))?;
     row.as_ref().map(WorkspaceTaskRow::from_sql).transpose()

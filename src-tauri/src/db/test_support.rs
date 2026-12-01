@@ -9,7 +9,10 @@
 //! against a database production never had.
 
 use crate::db::{init_workspace_db, DbPool};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::Path;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// Opens a fresh workspace database in a tempdir and returns it with the
@@ -40,6 +43,60 @@ pub(crate) async fn restart(root: &Path) -> DbPool {
     init_workspace_db(root, &[])
         .await
         .expect("failed to reopen test workspace DB")
+}
+
+/// A second pool on the workspace at `root` whose `busy_timeout` is 50 ms,
+/// so a held write lock surfaces as `SQLITE_BUSY` in milliseconds, not the
+/// production 5 s.
+pub(crate) async fn short_busy_pool(root: &Path) -> DbPool {
+    let options = SqliteConnectOptions::new()
+        .filename(crate::config::workspace_config::data_path(root))
+        .busy_timeout(Duration::from_millis(50))
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("failed to open short-busy test pool")
+}
+
+/// Another process's writer: holds the write lock of the workspace at
+/// `root` until [`WriteLock::release`] or drop.
+pub(crate) struct WriteLock(Option<SqliteConnection>);
+
+pub(crate) async fn hold_write_lock(root: &Path) -> WriteLock {
+    let mut connection = SqliteConnectOptions::new()
+        .filename(crate::config::workspace_config::data_path(root))
+        .connect()
+        .await
+        .expect("failed to open lock-holder connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut connection)
+        .await
+        .expect("failed to take the write lock");
+    WriteLock(Some(connection))
+}
+
+impl WriteLock {
+    pub(crate) async fn release(mut self) {
+        let mut connection = self.0.take().expect("lock held");
+        sqlx::query("COMMIT")
+            .execute(&mut connection)
+            .await
+            .expect("failed to release the write lock");
+        connection
+            .close()
+            .await
+            .expect("failed to close lock holder");
+    }
+
+    /// Releases the lock `after` from now, in the background.
+    pub(crate) fn release_after(self, after: Duration) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            self.release().await;
+        })
+    }
 }
 
 /// Inserts a `workspace_tasks` row, filling every NOT NULL column the real

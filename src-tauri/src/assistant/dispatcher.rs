@@ -8,10 +8,12 @@ use std::future::Future;
 
 use tauri::Manager;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 
 use crate::assistant::engine::{self, AssistantDeps, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::repository::{self, CreateRunParams};
+use crate::assistant::run_lifecycle::{self, RunEnd};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
 use crate::assistant::tools::workspace_tasks;
@@ -284,9 +286,50 @@ fn spawn_run(
 
 async fn run_turn(deps: &AssistantDeps, input: RunTurnInput) {
     let run_id = input.run_id.clone().unwrap_or_default();
-    if let Err(e) = engine::run_session_turn(deps, input).await {
-        tracing::error!("Assistant engine error for run {}: {}", run_id, e);
+    let session_id = input.session_id.clone();
+    let cancel_token = input.cancel_token.clone();
+    let Err(e) = engine::run_session_turn(deps, input).await else {
+        return;
+    };
+    tracing::error!("Assistant engine error for run {}: {}", run_id, e);
+    let session = repository::get_session(&deps.pool, &session_id)
+        .await
+        .ok()
+        .flatten();
+    let closed = close_failed_turn(
+        &deps.pool,
+        &run_id,
+        &e.to_string(),
+        &cancel_token,
+        |event| {
+            if let Some(session) = &session {
+                let _ = deps.emit(session, Some(&run_id), event);
+            }
+        },
+    )
+    .await;
+    if let Err(error) = closed {
+        tracing::error!(run_id, error, "Failed to close run after engine error");
     }
+}
+
+/// A turn that returned an error may have left its run active (its own
+/// terminal write failed, or it returned before reaching one), and an active
+/// run blocks its session. Close it before the task cycle is finalized:
+/// `cancelled` when a stop was requested, otherwise `failed` with `error`.
+pub(crate) async fn close_failed_turn(
+    pool: &DbPool,
+    run_id: &str,
+    error: &str,
+    cancel_token: &CancellationToken,
+    emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
+    let end = if cancel_token.is_cancelled() {
+        RunEnd::Cancelled
+    } else {
+        RunEnd::Failed(error)
+    };
+    run_lifecycle::close_if_active_with_sink(pool, run_id, end, emit).await
 }
 
 #[derive(Debug)]

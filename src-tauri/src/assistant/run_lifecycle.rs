@@ -134,6 +134,45 @@ pub(crate) async fn cancel_run(
     Ok(())
 }
 
+/// How [`close_if_active_with_sink`] ends a run.
+pub(crate) enum RunEnd<'a> {
+    Cancelled,
+    Failed(&'a str),
+}
+
+/// Close a run that is still active after its turn returned, as
+/// [`fail_run_with_sink`] or [`cancel_run`] would, emitting the same events.
+/// A run that already reached a terminal state is left untouched.
+pub(crate) async fn close_if_active_with_sink(
+    pool: &DbPool,
+    run_id: &str,
+    end: RunEnd<'_>,
+    mut emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
+    let Some(run) = repository::get_run(pool, run_id).await? else {
+        return Ok(());
+    };
+    if run.status.is_terminal() {
+        return Ok(());
+    }
+    let (status, error, tool_call_error) = match end {
+        RunEnd::Cancelled => (RunStatus::Cancelled, None, "Run cancelled"),
+        RunEnd::Failed(error) => (RunStatus::Failed, Some(error), error),
+    };
+    for tool_call in
+        repository::fail_running_tool_calls_for_run(pool, run_id, tool_call_error).await?
+    {
+        emit(AssistantUiEvent::ToolCallFailed { tool_call });
+    }
+    if let Some(run) = repository::close_run_if_active(pool, run_id, status, error).await? {
+        emit(match end {
+            RunEnd::Cancelled => AssistantUiEvent::RunCancelled { run },
+            RunEnd::Failed(_) => AssistantUiEvent::RunFailed { run },
+        });
+    }
+    Ok(())
+}
+
 /// A run that raised a warning (see `ToolExecutionContext::had_warnings`)
 /// completes *with warnings*.
 pub(crate) fn final_status(had_warnings: bool) -> RunStatus {

@@ -10,6 +10,7 @@ use crate::assistant::types::{
     CompactionStrategy, CompactionTrigger, ContentPart, MessageOrigin, MessageRole, RunStatus,
     RunTrigger, SessionContext, ToolCallStatus, ToolInvocation,
 };
+use crate::db::retry::{retry_busy, TxError};
 use crate::db::{enum_text, parse_enum_text, DbPool};
 
 pub struct CreateMessageParams {
@@ -991,37 +992,31 @@ pub async fn update_run_status(
     error: Option<&str>,
 ) -> Result<AssistantRun, String> {
     let completed_at = status.is_terminal().then(now_ms);
-
-    sqlx::query(
-        r#"
-        UPDATE assistant_runs
-        SET status = ?, error = ?, completed_at = COALESCE(?, completed_at)
-        WHERE id = ?
-        "#,
-    )
-    .bind(enum_text(&status)?)
-    .bind(error)
-    .bind(completed_at)
-    .bind(run_id)
-    .execute(pool)
+    let touched_at = completed_at.unwrap_or_else(now_ms);
+    let status = enum_text(&status)?;
+    let status = status.as_str();
+    let row = retry_busy(move || async move {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"
+            UPDATE assistant_runs
+            SET status = ?, error = ?, completed_at = COALESCE(?, completed_at)
+            WHERE id = ?
+            "#,
+        )
+        .bind(status)
+        .bind(error)
+        .bind(completed_at)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        let row = select_run_and_touch_session(&mut tx, run_id, touched_at).await?;
+        tx.commit().await?;
+        Ok::<_, TxError>(row)
+    })
     .await
     .map_err(|e| format!("Failed to update run status: {}", e))?;
-
-    let row = sqlx::query(
-        r#"
-        SELECT id, session_id, status, trigger, connection_id, protocol_id, model_id, error, error_kind, started_at, completed_at
-        FROM assistant_runs
-        WHERE id = ?
-        "#,
-    )
-    .bind(run_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Failed to load updated run: {}", e))?;
-
-    let run = map_run_row(&row)?;
-    touch_session(pool, &run.session_id).await?;
-    Ok(run)
+    map_run_row(&row)
 }
 
 pub async fn complete_run(
@@ -1032,23 +1027,78 @@ pub async fn complete_run(
     error_kind: Option<FailureKind>,
 ) -> Result<AssistantRun, String> {
     let completed_at = now_ms();
-
-    sqlx::query(
-        r#"
-        UPDATE assistant_runs
-        SET status = ?, error = ?, error_kind = ?, completed_at = ?
-        WHERE id = ?
-        "#,
-    )
-    .bind(enum_text(&status)?)
-    .bind(error)
-    .bind(error_kind.as_ref().map(enum_text).transpose()?)
-    .bind(completed_at)
-    .bind(run_id)
-    .execute(pool)
+    let status = enum_text(&status)?;
+    let status = status.as_str();
+    let error_kind = error_kind.as_ref().map(enum_text).transpose()?;
+    let error_kind = error_kind.as_deref();
+    let row = retry_busy(move || async move {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"
+            UPDATE assistant_runs
+            SET status = ?, error = ?, error_kind = ?, completed_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(status)
+        .bind(error)
+        .bind(error_kind)
+        .bind(completed_at)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        let row = select_run_and_touch_session(&mut tx, run_id, completed_at).await?;
+        tx.commit().await?;
+        Ok::<_, TxError>(row)
+    })
     .await
     .map_err(|e| format!("Failed to complete run: {}", e))?;
+    map_run_row(&row)
+}
 
+/// Ends a run that is still active as `status` (`failed` or `cancelled`),
+/// leaving a run that already reached a terminal state as it is. `None`
+/// when the run is not active.
+pub async fn close_run_if_active(
+    pool: &DbPool,
+    run_id: &str,
+    status: RunStatus,
+    error: Option<&str>,
+) -> Result<Option<AssistantRun>, String> {
+    let completed_at = now_ms();
+    let status = enum_text(&status)?;
+    let status = status.as_str();
+    let row = retry_busy(move || async move {
+        let mut tx = pool.begin().await?;
+        let closed = sqlx::query(&format!(
+            "UPDATE assistant_runs SET status = ?, error = ?, completed_at = ?
+             WHERE id = ? AND status IN {ACTIVE_RUN_STATUSES}"
+        ))
+        .bind(status)
+        .bind(error)
+        .bind(completed_at)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        let row = match closed.rows_affected() {
+            0 => None,
+            _ => Some(select_run_and_touch_session(&mut tx, run_id, completed_at).await?),
+        };
+        tx.commit().await?;
+        Ok::<_, TxError>(row)
+    })
+    .await
+    .map_err(|e| format!("Failed to close active run: {}", e))?;
+    row.as_ref().map(map_run_row).transpose()
+}
+
+/// The run as just written, after bumping its session's `updated_at`, inside
+/// the transition's transaction.
+async fn select_run_and_touch_session(
+    tx: &mut SqliteConnection,
+    run_id: &str,
+    now: i64,
+) -> Result<sqlx::sqlite::SqliteRow, sqlx::Error> {
     let row = sqlx::query(
         r#"
         SELECT id, session_id, status, trigger, connection_id, protocol_id, model_id, error, error_kind, started_at, completed_at
@@ -1057,13 +1107,14 @@ pub async fn complete_run(
         "#,
     )
     .bind(run_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Failed to load completed run: {}", e))?;
-
-    let run = map_run_row(&row)?;
-    touch_session(pool, &run.session_id).await?;
-    Ok(run)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE assistant_sessions SET updated_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(row.get::<String, _>("session_id"))
+        .execute(&mut *tx)
+        .await?;
+    Ok(row)
 }
 
 pub async fn update_message_content(
@@ -1303,37 +1354,34 @@ pub async fn update_tool_call(
 ) -> Result<ToolInvocation, String> {
     let is_terminal = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
     let completed_at = if is_terminal { Some(now_ms()) } else { None };
+    let status = enum_text(&status)?;
+    let status = status.as_str();
+    let result = result.map(to_json_string).transpose()?;
+    let result = result.as_deref();
 
-    sqlx::query(
-        r#"
-        UPDATE assistant_tool_calls
-        SET status = ?, result_json = ?, error = ?, completed_at = COALESCE(?, completed_at)
-        WHERE id = ?
-        "#,
-    )
-    .bind(enum_text(&status)?)
-    .bind(result.map(to_json_string).transpose()?)
-    .bind(error)
-    .bind(completed_at)
-    .bind(id)
-    .execute(pool)
+    let row = retry_busy(move || async move {
+        let row = sqlx::query(&format!(
+            "UPDATE assistant_tool_calls
+             SET status = ?, result_json = ?, error = ?, completed_at = COALESCE(?, completed_at)
+             WHERE id = ?
+             RETURNING {TOOL_CALL_COLUMNS}"
+        ))
+        .bind(status)
+        .bind(result)
+        .bind(error)
+        .bind(completed_at)
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        Ok::<_, TxError>(row)
+    })
     .await
     .map_err(|e| format!("Failed to update tool call: {}", e))?;
 
-    let row = sqlx::query(
-        r#"
-        SELECT id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at
-        FROM assistant_tool_calls
-        WHERE id = ?
-        "#,
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Failed to load updated tool call: {}", e))?;
-
     map_tool_call_row(&row)
 }
+
+const TOOL_CALL_COLUMNS: &str = "id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at";
 
 pub async fn get_tool_call_for_session(
     pool: &DbPool,
@@ -1386,25 +1434,30 @@ pub async fn fail_running_tool_calls_for_run(
     run_id: &str,
     error: &str,
 ) -> Result<Vec<ToolInvocation>, String> {
-    let rows = sqlx::query(
-        r#"
-        SELECT id
-        FROM assistant_tool_calls
-        WHERE run_id = ? AND status IN ('pending', 'running')
-        ORDER BY started_at ASC
-        "#,
-    )
-    .bind(run_id)
-    .fetch_all(pool)
+    let completed_at = now_ms();
+    let rows = retry_busy(move || async move {
+        let rows = sqlx::query(&format!(
+            "UPDATE assistant_tool_calls
+             SET status = 'failed', result_json = NULL, error = ?, completed_at = ?
+             WHERE run_id = ? AND status IN ('pending', 'running')
+             RETURNING {TOOL_CALL_COLUMNS}"
+        ))
+        .bind(error)
+        .bind(completed_at)
+        .bind(run_id)
+        .fetch_all(pool)
+        .await?;
+        Ok::<_, TxError>(rows)
+    })
     .await
-    .map_err(|e| format!("Failed to list running tool calls: {}", e))?;
+    .map_err(|e| format!("Failed to fail running tool calls: {}", e))?;
 
-    let mut updated = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id: String = row.get("id");
-        updated.push(update_tool_call(pool, &id, ToolCallStatus::Failed, None, Some(error)).await?);
-    }
-    Ok(updated)
+    let mut failed = rows
+        .iter()
+        .map(map_tool_call_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    failed.sort_by_key(|tool_call| tool_call.started_at);
+    Ok(failed)
 }
 
 async fn touch_session(pool: &DbPool, session_id: &str) -> Result<(), String> {
