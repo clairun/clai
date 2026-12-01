@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 
 use crate::assistant::providers::failure::FailureKind;
@@ -355,16 +355,26 @@ pub async fn list_messages(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Vec<AssistantMessage>, String> {
+    list_messages_ordered_before(pool, session_id, i64::MAX).await
+}
+
+/// [`list_messages`] restricted to rows ordered before `before`.
+pub async fn list_messages_ordered_before<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    before: i64,
+) -> Result<Vec<AssistantMessage>, String> {
     let rows = sqlx::query(
         r#"
         SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
         FROM assistant_messages
-        WHERE session_id = ?
+        WHERE session_id = ? AND order_key < ?
         ORDER BY order_key ASC
         "#,
     )
     .bind(session_id)
-    .fetch_all(pool)
+    .bind(before)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to load assistant messages: {}", e))?;
 
@@ -1207,22 +1217,37 @@ pub async fn latest_completed_compaction(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Option<AssistantCompaction>, String> {
+    latest_completed_compaction_ordered_before(pool, session_id, i64::MAX).await
+}
+
+/// [`latest_completed_compaction`], skipping compactions whose summary
+/// message is ordered at or after `before`.
+pub async fn latest_completed_compaction_ordered_before<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    before: i64,
+) -> Result<Option<AssistantCompaction>, String> {
     let row = sqlx::query(
         r#"
-        SELECT id, session_id, trigger, strategy, status, source_from_message_id,
-               source_to_message_id, summary_message_id, created_run_id, protocol_id,
-               model_id, input_message_count, created_at, completed_at, error
-        FROM assistant_compactions
-        WHERE session_id = ?
-          AND status = 'completed'
-          AND summary_message_id IS NOT NULL
-          AND source_to_message_id IS NOT NULL
-        ORDER BY completed_at DESC, created_at DESC
+        SELECT c.id, c.session_id, c.trigger, c.strategy, c.status, c.source_from_message_id,
+               c.source_to_message_id, c.summary_message_id, c.created_run_id, c.protocol_id,
+               c.model_id, c.input_message_count, c.created_at, c.completed_at, c.error
+        FROM assistant_compactions c
+        WHERE c.session_id = ?
+          AND c.status = 'completed'
+          AND c.summary_message_id IS NOT NULL
+          AND c.source_to_message_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM assistant_messages m
+              WHERE m.id = c.summary_message_id AND m.order_key >= ?
+          )
+        ORDER BY c.completed_at DESC, c.created_at DESC
         LIMIT 1
         "#,
     )
     .bind(session_id)
-    .fetch_optional(pool)
+    .bind(before)
+    .fetch_optional(executor)
     .await
     .map_err(|e| format!("Failed to load latest assistant compaction: {}", e))?;
 

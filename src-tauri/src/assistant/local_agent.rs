@@ -622,25 +622,69 @@ pub async fn run_session_turn(
     }
 }
 
-/// Reserve the summary position with the initial input snapshot. The reply
-/// position is reserved after compaction and the final prompt input snapshot.
+/// Reserve the summary position, then read the run's starting state as of
+/// that reservation. The reply position is reserved after compaction and the
+/// final prompt input snapshot.
 async fn prepare_cli_input(
     pool: &crate::db::DbPool,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
 ) -> Result<(RunConversation, Vec<AssistantMessage>, i64), AssistantEngineError> {
-    let mut tx = pool.begin().await.map_err(|e| {
-        AssistantEngineError::Persistence(format!("Failed to start CLI request boundary: {e}"))
-    })?;
-    let summary_order_key = repository::reserve_message_order_on(&mut tx, &session.id).await?;
-    let conversation = compaction_service::load_with_pending(pool, &session.id).await?;
-    let run_input =
-        run_input_messages(pool, session, run_id, is_automation_trigger, &conversation).await?;
-    tx.commit().await.map_err(|e| {
-        AssistantEngineError::Persistence(format!("Failed to commit CLI request boundary: {e}"))
-    })?;
+    let summary_order_key = reserve_cli_summary_order(pool, &session.id).await?;
+    let (conversation, run_input) = load_cli_input_before(
+        pool,
+        session,
+        run_id,
+        is_automation_trigger,
+        summary_order_key,
+    )
+    .await?;
     Ok((conversation, run_input, summary_order_key))
+}
+
+/// Autocommitted on its own, so the write lock is released before the
+/// history load instead of being held across it.
+async fn reserve_cli_summary_order(
+    pool: &crate::db::DbPool,
+    session_id: &str,
+) -> Result<i64, AssistantEngineError> {
+    let mut conn = pool.acquire().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to reserve CLI summary order: {e}"))
+    })?;
+    Ok(repository::reserve_message_order_on(&mut conn, session_id).await?)
+}
+
+/// The conversation, its pending rows and the run input as they stood when
+/// `summary_order_key` was reserved: rows ordered at or after it were written
+/// later. One read transaction gives every read the same snapshot, so a
+/// pending row edited or deleted meanwhile is seen the same way by all.
+async fn load_cli_input_before(
+    pool: &crate::db::DbPool,
+    session: &AssistantSession,
+    run_id: &str,
+    is_automation_trigger: bool,
+    summary_order_key: i64,
+) -> Result<(RunConversation, Vec<AssistantMessage>), AssistantEngineError> {
+    let mut tx = pool.begin().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to start CLI input snapshot: {e}"))
+    })?;
+    let conversation =
+        compaction_service::load_with_pending_before(&mut tx, &session.id, summary_order_key)
+            .await?;
+    let run_input = run_input_messages(
+        &mut tx,
+        session,
+        run_id,
+        is_automation_trigger,
+        &conversation,
+        summary_order_key,
+    )
+    .await?;
+    tx.commit().await.map_err(|e| {
+        AssistantEngineError::Persistence(format!("Failed to end CLI input snapshot: {e}"))
+    })?;
+    Ok((conversation, run_input))
 }
 
 /// The input this run answers, resolved once at run start: the queued batch
@@ -649,16 +693,18 @@ async fn prepare_cli_input(
 /// `prepare_prompt` writes. Kept apart from the conversation so a compaction
 /// between attempts cannot summarize away the prompt or its images.
 async fn run_input_messages(
-    pool: &crate::db::DbPool,
+    conn: &mut sqlx::SqliteConnection,
     session: &AssistantSession,
     run_id: &str,
     is_automation_trigger: bool,
     conversation: &RunConversation,
+    before: i64,
 ) -> Result<Vec<AssistantMessage>, AssistantEngineError> {
     if is_automation_trigger {
         return Ok(Vec::new());
     }
-    let queued = signals::list_content_for_run(pool, &session.id, run_id).await?;
+    let queued =
+        signals::list_content_for_run_ordered_before(conn, &session.id, run_id, before).await?;
     if !queued.is_empty() {
         return Ok(queued.into_iter().map(|queued| queued.message).collect());
     }
@@ -7164,5 +7210,315 @@ mod tests {
                 reply.id.as_str()
             ]
         );
+    }
+
+    async fn running_run(pool: &crate::db::DbPool, session_id: &str) -> String {
+        repository::create_run(
+            pool,
+            repository::CreateRunParams {
+                session_id: session_id.to_string(),
+                status: RunStatus::Running,
+                trigger: crate::assistant::types::RunTrigger::UserMessage,
+                connection_id: "connection".into(),
+                protocol_id: "codex".into(),
+                model_id: "model".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn claim_for_run(pool: &crate::db::DbPool, session_id: &str, run_id: &str) {
+        let mut tx = pool.begin().await.unwrap();
+        signals::claim_batch(&mut tx, session_id, run_id, "connection")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn message_ids(messages: &[AssistantMessage]) -> Vec<&str> {
+        messages.iter().map(|message| message.id.as_str()).collect()
+    }
+
+    /// Summarizes `from..=to` as a completed compaction, the way
+    /// `compaction_service` commits one.
+    async fn commit_test_compaction(
+        pool: &crate::db::DbPool,
+        session_id: &str,
+        from: &AssistantMessage,
+        to: &AssistantMessage,
+        text: &str,
+    ) -> AssistantMessage {
+        let compaction = repository::create_compaction(
+            pool,
+            repository::CreateCompactionParams {
+                session_id: session_id.to_string(),
+                trigger: CompactionTrigger::Manual,
+                strategy: crate::assistant::types::CompactionStrategy::LocalSummary,
+                source_from_message_id: Some(from.id.clone()),
+                source_to_message_id: Some(to.id.clone()),
+                created_run_id: None,
+                protocol_id: "codex".into(),
+                model_id: "model".into(),
+                input_message_count: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let summary = repository::create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session_id.to_string(),
+                role: MessageRole::System,
+                content: vec![ContentPart::Text { text: text.into() }],
+                provider_metadata: Some(serde_json::json!({
+                    "source": crate::assistant::conversation::COMPACTION_METADATA_SOURCE,
+                    "compactionId": compaction.id,
+                })),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        repository::complete_compaction(pool, &compaction.id, &summary.id)
+            .await
+            .unwrap();
+        summary
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cli_input_load_does_not_block_other_writers() {
+        use crate::db::test_support::workspace_pool;
+        use std::time::{Duration, Instant};
+
+        let (_tmp, pool) = workspace_pool().await;
+        let large = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        // Large enough that loading it takes far longer than the waits below.
+        let content = serde_json::to_string(&vec![ContentPart::Text {
+            text: "x".repeat(2 * 1024),
+        }])
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let count = 1_000;
+        for order_key in 1..=count {
+            sqlx::query(
+                "INSERT INTO assistant_messages \
+                 (id, session_id, role, content_json, created_at, order_key) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&large.id)
+            .bind(if order_key % 2 == 1 {
+                "user"
+            } else {
+                "assistant"
+            })
+            .bind(&content)
+            .bind(order_key)
+            .bind(order_key)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE assistant_sessions SET next_message_order = ? WHERE id = ?")
+            .bind(count + 1)
+            .bind(&large.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let other = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let other_run = running_run(&pool, &other.id).await;
+
+        let loading = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                prepare_cli_input(&pool, &large, "run", false)
+                    .await
+                    .map(|(conversation, _, _)| conversation.messages().len())
+            }
+        });
+        // The reservation is the load's first statement.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!loading.is_finished(), "the load ended before the write");
+        let started = Instant::now();
+        let completed =
+            repository::complete_run(&pool, &other_run, RunStatus::Completed, None, None).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "complete_run waited {elapsed:?} for the CLI input load: {completed:?}"
+        );
+        assert_eq!(completed.unwrap().status, RunStatus::Completed);
+        assert!(!loading.is_finished(), "the write did not overlap the load");
+        assert_eq!(loading.await.unwrap().unwrap(), count as usize);
+    }
+
+    #[tokio::test]
+    async fn cli_input_excludes_rows_written_after_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let run_id = running_run(&pool, &session.id).await;
+        let delivered = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "delivered".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        claim_for_run(&pool, &session.id, &run_id).await;
+        // Another connection's input, so the claim below leaves it pending.
+        let pending = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "pending".into(),
+            Some("other-connection"),
+        )
+        .await
+        .unwrap();
+
+        let summary_key = reserve_cli_summary_order(&pool, &session.id).await.unwrap();
+        repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "claimed after the reservation".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        claim_for_run(&pool, &session.id, &run_id).await;
+        repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "queued after the reservation".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        repository::create_user_message(&pool, session.id.clone(), "history".into(), None)
+            .await
+            .unwrap();
+
+        let (conversation, run_input) =
+            load_cli_input_before(&pool, &session, &run_id, false, summary_key)
+                .await
+                .unwrap();
+        assert_eq!(
+            message_ids(conversation.messages()),
+            [delivered.id.as_str(), pending.id.as_str()]
+        );
+        assert_eq!(
+            conversation.pending_ids(),
+            std::slice::from_ref(&pending.id)
+        );
+        assert_eq!(message_ids(&run_input), [delivered.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn cli_input_sees_pending_edits_and_deletions_consistently() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let edited = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "before edit".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+        let deleted = repository::create_user_message(
+            &pool,
+            session.id.clone(),
+            "deleted".into(),
+            Some("connection"),
+        )
+        .await
+        .unwrap();
+
+        let summary_key = reserve_cli_summary_order(&pool, &session.id).await.unwrap();
+        repository::update_message_content(
+            &pool,
+            &edited.id,
+            &[ContentPart::Text {
+                text: "after edit".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        repository::delete_message(&pool, &deleted.id)
+            .await
+            .unwrap();
+
+        let (conversation, _) = load_cli_input_before(&pool, &session, "run", false, summary_key)
+            .await
+            .unwrap();
+        assert_eq!(message_ids(conversation.messages()), [edited.id.as_str()]);
+        assert_eq!(
+            crate::assistant::conversation::content_text(&conversation.messages()[0].content),
+            "after edit"
+        );
+        assert_eq!(conversation.pending_ids(), std::slice::from_ref(&edited.id));
+    }
+
+    #[tokio::test]
+    async fn cli_input_ignores_compaction_committed_after_the_reservation() {
+        use crate::db::test_support::workspace_pool;
+
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        let first =
+            repository::create_user_message(&pool, session.id.clone(), "first".into(), None)
+                .await
+                .unwrap();
+        let answer = repository::create_message(
+            &pool,
+            CreateMessageParams {
+                session_id: session.id.clone(),
+                role: MessageRole::Assistant,
+                content: vec![ContentPart::Text {
+                    text: "answer".into(),
+                }],
+                provider_metadata: None,
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let early = commit_test_compaction(&pool, &session.id, &first, &answer, "early").await;
+        let second =
+            repository::create_user_message(&pool, session.id.clone(), "second".into(), None)
+                .await
+                .unwrap();
+
+        let summary_key = reserve_cli_summary_order(&pool, &session.id).await.unwrap();
+        commit_test_compaction(&pool, &session.id, &first, &second, "late").await;
+
+        let (conversation, run_input) =
+            load_cli_input_before(&pool, &session, "run", false, summary_key)
+                .await
+                .unwrap();
+        assert_eq!(
+            conversation.summary().map(|summary| summary.id.as_str()),
+            Some(early.id.as_str())
+        );
+        assert_eq!(message_ids(conversation.tail()), [second.id.as_str()]);
+        assert_eq!(message_ids(&run_input), [second.id.as_str()]);
     }
 }

@@ -30,6 +30,11 @@ use std::time::Duration;
 
 /// SQLite connection pool, the only persistent storage handle outside
 /// the OS keyring and `.clai/config.json` files.
+///
+/// Never use the pool while a transaction that has written is still open:
+/// that transaction holds the database write lock, so every other writer
+/// waits on it (and fails after `busy_timeout`), and the extra connection it
+/// asks for can wait on those writers in the 5-connection pool.
 pub type DbPool = Pool<Sqlite>;
 
 /// Per database file: serializes opens and records whether this process

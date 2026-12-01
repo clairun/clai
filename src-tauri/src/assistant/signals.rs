@@ -6,7 +6,7 @@
 //! starts for it, or `pending` → `consumed` when a live run takes it mid-run.
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 
 use crate::assistant::repository::{map_message_row, now_ms, reserve_message_order_on};
@@ -215,17 +215,27 @@ pub async fn list_open_content(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Vec<SignalContent>, String> {
+    list_open_content_ordered_before(pool, session_id, i64::MAX).await
+}
+
+/// [`list_open_content`] restricted to messages ordered before `before`.
+pub async fn list_open_content_ordered_before<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    before: i64,
+) -> Result<Vec<SignalContent>, String> {
     let rows = sqlx::query(&format!(
         r#"
         SELECT {CONTENT_COLUMNS}
         FROM session_signals s
         JOIN assistant_messages m ON m.id = s.message_id
-        WHERE s.target_session_id = ? AND s.status = 'pending'
+        WHERE s.target_session_id = ? AND s.status = 'pending' AND m.order_key < ?
         ORDER BY m.order_key ASC
         "#
     ))
     .bind(session_id)
-    .fetch_all(pool)
+    .bind(before)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to list pending session signals: {}", e))?;
 
@@ -302,6 +312,16 @@ pub async fn list_content_for_run(
     session_id: &str,
     run_id: &str,
 ) -> Result<Vec<SignalContent>, String> {
+    list_content_for_run_ordered_before(pool, session_id, run_id, i64::MAX).await
+}
+
+/// [`list_content_for_run`] restricted to messages ordered before `before`.
+pub async fn list_content_for_run_ordered_before<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    run_id: &str,
+    before: i64,
+) -> Result<Vec<SignalContent>, String> {
     let rows = sqlx::query(&format!(
         r#"
         SELECT {CONTENT_COLUMNS}
@@ -309,13 +329,15 @@ pub async fn list_content_for_run(
         JOIN assistant_messages m ON m.id = s.message_id
         WHERE s.target_session_id = ?
           AND (s.claimed_run_id = ? OR s.consumed_run_id = ?)
+          AND m.order_key < ?
         ORDER BY m.order_key ASC
         "#
     ))
     .bind(session_id)
     .bind(run_id)
     .bind(run_id)
-    .fetch_all(pool)
+    .bind(before)
+    .fetch_all(executor)
     .await
     .map_err(|e| format!("Failed to list session signals for run: {}", e))?;
 
