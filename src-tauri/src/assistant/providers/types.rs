@@ -87,6 +87,17 @@ pub trait ProviderAdapter: Send + Sync {
         Err(ProviderError::NotImplemented)
     }
 
+    /// Lists models with `typed_key` when given, instead of the stored
+    /// secret: a key typed into a form is passed to this one request and
+    /// never stored.
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        _typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models(connection).await
+    }
+
     async fn stream_completion(
         &self,
         _connection: &ProviderConnection,

@@ -57,10 +57,22 @@ impl ProviderAdapter for AnthropicAdapter {
         &self,
         connection: &ProviderConnection,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_key(connection, None).await
+    }
+
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        let api_key = || match typed_key {
+            Some(key) => Ok(key.to_string()),
+            None => get_api_key(connection),
+        };
         let url = match super::models_source(connection, endpoint_url) {
             ModelsSource::Curated(models) => return Ok(models),
             ModelsSource::OpenAiCompatible { url, capabilities } => {
-                let api_key = get_api_key(connection)?;
+                let api_key = api_key()?;
                 return super::fetch_models_openai_compatible(
                     &catalog::error_code_brand(connection),
                     &url,
@@ -71,7 +83,7 @@ impl ProviderAdapter for AnthropicAdapter {
             }
             ModelsSource::Endpoint(url) => url,
         };
-        let api_key = get_api_key(connection)?;
+        let api_key = api_key()?;
 
         tracing::info!(
             url = %url,

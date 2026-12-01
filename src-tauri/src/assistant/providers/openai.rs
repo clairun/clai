@@ -51,7 +51,18 @@ impl ProviderAdapter for OpenAiAdapter {
         &self,
         connection: &ProviderConnection,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
-        let api_key = get_api_key_opt(connection);
+        self.list_models_with_key(connection, None).await
+    }
+
+    async fn list_models_with_key(
+        &self,
+        connection: &ProviderConnection,
+        typed_key: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        let api_key = match typed_key {
+            Some(key) => Some(key.to_string()),
+            None => get_api_key_opt(connection),
+        };
         let models_url = match super::models_source(connection, endpoint_url) {
             ModelsSource::Curated(models) => return Ok(models),
             ModelsSource::OpenAiCompatible { url, capabilities } => {

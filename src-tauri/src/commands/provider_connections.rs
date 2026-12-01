@@ -105,9 +105,9 @@ pub async fn provider_catalog_list() -> Result<Vec<ProviderCatalogEntry>, String
 }
 
 /// Probe a provider's live model list at creation time — before a connection
-/// is saved. Builds an ephemeral connection (transient secret, cleared after
-/// the call) and reuses the adapter's `list_models`. On failure the caller
-/// falls back to the catalog entry's `curated_models`.
+/// is saved. Builds an ephemeral connection and passes a typed key to the
+/// adapter's one models request; the key is never stored. On failure the
+/// caller falls back to the catalog entry's `curated_models`.
 #[tauri::command]
 pub async fn provider_catalog_probe_models(
     request: ProbeModelsRequest,
@@ -128,25 +128,11 @@ async fn probe_models(
     }
 
     let connection = probe_connection(config_manager, &request, probe_id)?;
-    let typed_key = request.typed_key();
-    if let Some(key) = typed_key {
-        ProviderSecretStorage::set_secret(&connection.secret_ref, key)
-            .map_err(|e| format!("Failed to store probe credential: {}", e))?;
-    }
-
-    let adapter = providers::resolve_connection_adapter(&connection).map_err(|e| e.to_string());
-    let result = match adapter {
-        Ok(adapter) => adapter
-            .list_models(&connection)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e),
-    };
-
-    if typed_key.is_some() {
-        let _ = ProviderSecretStorage::clear_secret(&connection.secret_ref);
-    }
-    result
+    let adapter = providers::resolve_connection_adapter(&connection).map_err(|e| e.to_string())?;
+    adapter
+        .list_models_with_key(&connection, request.typed_key())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 impl ProbeModelsRequest {
@@ -1411,9 +1397,9 @@ mod tests {
         assert_eq!(updated.provider_id, "minimax");
     }
 
-    /// A typed key lives only for the probe, failed or not.
+    /// A typed key is never stored, failed probe or not.
     #[tokio::test]
-    async fn probe_clears_the_typed_key_after_a_failure() {
+    async fn probe_does_not_store_the_typed_key_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let config = empty_config(&dir);
         let request = ProbeModelsRequest {
@@ -1428,6 +1414,70 @@ mod tests {
             .await
             .expect_err("no adapter for the protocol");
         assert_eq!(stored("provider-probe::unresolved-probe"), None);
+    }
+
+    /// The typed key reaches the models request and is in no store while
+    /// that request runs, for both protocols' adapters.
+    #[tokio::test]
+    async fn probe_sends_the_typed_key_without_storing_it() {
+        for (protocol, brand) in [
+            ("openai", "custom-openai"),
+            ("anthropic", "custom-anthropic"),
+        ] {
+            let probe_id = format!("live-probe-{protocol}");
+            let probe_ref = format!("provider-probe::{probe_id}");
+            let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+            let record = seen.clone();
+            let watched_ref = probe_ref.clone();
+            let router = Router::new().fallback(move |headers: HeaderMap| {
+                let record = record.clone();
+                let watched_ref = watched_ref.clone();
+                async move {
+                    let header = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    let credential = header("x-api-key")
+                        .or_else(|| header("authorization"))
+                        .unwrap_or_default();
+                    record
+                        .lock()
+                        .unwrap()
+                        .push((credential, stored(&watched_ref)));
+                    axum::Json(serde_json::json!({"data": [{"id": "model-1"}]}))
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let dir = tempfile::tempdir().unwrap();
+            let request = ProbeModelsRequest {
+                protocol_id: protocol.into(),
+                connection_id: None,
+                provider_id: Some(brand.into()),
+                base_url: Some(format!("http://{addr}/v1")),
+                api_key: Some("  sk-typed-probe  ".into()),
+            };
+            let models = probe_models(&empty_config(&dir), request, probe_id)
+                .await
+                .expect("models listed");
+            assert_eq!(
+                models.first().map(|model| model.id.as_str()),
+                Some("model-1")
+            );
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{protocol}");
+            assert!(
+                seen[0].0.ends_with("sk-typed-probe"),
+                "{protocol}: {}",
+                seen[0].0
+            );
+            assert_eq!(seen[0].1, None, "{protocol}: stored during the request");
+            assert_eq!(stored(&probe_ref), None);
+        }
     }
 
     /// Delete clears the connection's secrets only once config no longer
