@@ -154,10 +154,11 @@ fn cc_debug_logging_enabled() -> bool {
     })
 }
 
-/// Mid-run user input for Claude Code runs (Mechanism B: interrupt the
-/// in-flight turn, re-inject the queued message into the same process and
-/// session). On by default; set `CLAI_DISABLE_MIDRUN_INPUT` to a truthy value
-/// to revert to the legacy queue-until-run-ends behavior. The queue remains
+/// Mid-run user input for Claude Code runs (Mechanism B: write the queued
+/// message to the live process's stdin, where Claude Code reads it at the
+/// next tool boundary or as a new turn). On by default; set
+/// `CLAI_DISABLE_MIDRUN_INPUT` to a truthy value to revert to the legacy
+/// queue-until-run-ends behavior. The queue remains
 /// the fallback either way: any delivery failure leaves messages pending and
 /// the existing queued-followup run picks them up after this run finishes.
 fn claude_midrun_input_enabled() -> bool {
@@ -197,41 +198,6 @@ fn claude_stream_json_user_message(text: &str, images: &[(String, String)]) -> S
     .to_string();
     line.push('\n');
     line
-}
-
-/// One NDJSON line carrying the stream-json interrupt control request
-/// (trailing newline included). Claude Code acknowledges it with a
-/// `control_response` and winds the in-flight turn down with a `result`
-/// of subtype `error_during_execution`; sent while no turn is active it
-/// is a harmless success no-op (verified against Claude Code 2.1.170).
-fn claude_interrupt_line(request_id: &str) -> String {
-    let mut line = serde_json::json!({
-        "type": "control_request",
-        "request_id": request_id,
-        "request": { "subtype": "interrupt" },
-    })
-    .to_string();
-    line.push('\n');
-    line
-}
-
-/// True when this `result` event is the wind-down of a turn we interrupted
-/// on purpose to deliver a mid-run message — it must not fail the run.
-///
-/// Claude Code 2.1.170 reports an interrupted turn as `is_error` with
-/// subtype `error_during_execution`, but that exact subtype is observed,
-/// not documented. Callers only consult this between sending an interrupt
-/// and the next `result`, so we deliberately accept ANY error result in
-/// that window rather than pin an undocumented string a future CLI version
-/// could rename. A genuine provider failure caught in this window isn't
-/// silently lost: the injected turn that follows will hit the same
-/// condition and fail the run visibly.
-fn is_interrupted_turn_result(value: &Value) -> bool {
-    value.get("type").and_then(Value::as_str) == Some("result")
-        && value
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
 }
 
 fn log_cli_stream_line(provider: &str, run_id: &str, line: &str) {
@@ -973,40 +939,9 @@ async fn rotate_assistant_bubble(
     .await?;
     let mut next = ClaudeStreamState::new();
     next.persisted_tool_use_ids = std::mem::take(&mut state.persisted_tool_use_ids);
-    next.unresolved_tool_use_ids = std::mem::take(&mut state.unresolved_tool_use_ids);
     next.pending_tool_results = std::mem::take(&mut state.pending_tool_results);
     *state = next;
     Ok(())
-}
-
-/// Outcome of one attempt to hand queued user messages to the live Claude
-/// process.
-///
-/// `MidRunDelivery::NONE` is returned when nothing was written AND nothing
-/// was consumed (no matching pending messages, the session is blocked on
-/// `ask_user`, or the write failed) — in every such case the messages stay
-/// `pending` and the existing queued-followup run remains their guaranteed
-/// delivery path. Note that an all-empty batch returns the same shape but
-/// HAS marked its messages delivered, so they will not be retried.
-///
-/// Invariant: `interrupted` implies `owes_turn`. There is no reason to cut
-/// a live turn for a delivery that says nothing.
-struct MidRunDelivery {
-    /// An interrupt control line was written to cut the in-flight turn, so
-    /// its wind-down `result` is ours and not a failure.
-    interrupted: bool,
-    /// At least one stream-json user line actually reached the process, so
-    /// the CLI will echo and answer it. False when every matching message
-    /// was empty (no text, no images): those are marked delivered so they
-    /// stop retrying, but they say nothing, so no turn will answer them.
-    owes_turn: bool,
-}
-
-impl MidRunDelivery {
-    const NONE: Self = Self {
-        interrupted: false,
-        owes_turn: false,
-    };
 }
 
 /// Stdin arguments for a live Claude process. `--replay-user-messages`
@@ -1018,25 +953,22 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 /// Mid-run input state for a live Claude process, driven by the stream.
 ///
 /// The echo is the reply boundary: one echo may carry several delivered
-/// lines, and it may open a new turn or join the running one (input absorbed
-/// at a tool boundary gets no turn and no `result` of its own), so counting
-/// writes, turns, or results cannot find it.
+/// lines, and it may open a new turn or join the running one (input taken
+/// in at a tool boundary gets no turn and no `result` of its own), so
+/// counting writes, turns, or results cannot find it.
 ///
-/// Closing stdin does not depend on the echo. The CLI still answers input
-/// already written when stdin closes, so every `result` may close it except
-/// our own interrupt's wind-down of a turn whose input is unechoed — the
-/// turn answering that input follows. As long as every written line gets a
-/// later `result`, a missing echo costs a row split, never a hung run.
+/// Every `result` may close stdin. Claude Code starts a new turn for a line
+/// still queued when a turn ends, and acts on stdin EOF only once its queue
+/// is empty, so a line written before the close is still echoed and
+/// answered. Closing never waits for the echo: a missing echo costs a row
+/// split, never a hung run.
 #[derive(Default)]
 struct ClaudeLiveInput {
-    /// A turn is in flight (first streamed event to its `result`), so a
-    /// delivery must interrupt it.
-    turn_active: bool,
-    /// The next error `result` is our interrupt winding the turn down.
-    awaiting_interrupt_result: bool,
     /// The prompt has been echoed. Delivering earlier would let the
     /// prompt's echo claim the injected input's boundary.
     prompt_echoed: bool,
+    /// The dispatcher signalled pending input that is not written yet.
+    wake_pending: bool,
     /// Delivered input the CLI has not echoed yet.
     unechoed: bool,
 }
@@ -1045,77 +977,72 @@ struct ClaudeLiveInput {
 struct StreamStep {
     /// Injected input was echoed: its reply starts here, in a new row.
     rotate: bool,
-    /// This `result` is our interrupt's wind-down, not a failure.
-    interrupted_result: bool,
     /// A turn ended: recheck the queue, then close stdin if nothing new.
     may_close: bool,
 }
 
 impl ClaudeLiveInput {
-    fn ready_for_input(&self) -> bool {
-        self.prompt_echoed
+    fn wake(&mut self) {
+        self.wake_pending = true;
     }
 
-    fn delivered(&mut self, delivery: &MidRunDelivery) {
-        self.awaiting_interrupt_result |= delivery.interrupted;
-        self.unechoed |= delivery.owes_turn;
+    /// Consume a pending wake once input may be written. Tool calls do not
+    /// hold it back: Claude Code reads a line written during a tool call
+    /// when that call finishes, while a line written after its
+    /// `tool_result` misses that boundary (the next model request is
+    /// already on its way).
+    fn take_wake(&mut self, ask_pending: bool) -> bool {
+        self.prompt_echoed && !ask_pending && std::mem::take(&mut self.wake_pending)
+    }
+
+    fn delivered(&mut self, owes_turn: bool) {
+        self.unechoed |= owes_turn;
     }
 
     fn on_event(&mut self, value: &Value) -> StreamStep {
-        let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
-            Some("result") => {
-                self.turn_active = false;
-                step.interrupted_result = std::mem::take(&mut self.awaiting_interrupt_result)
-                    && is_interrupted_turn_result(value);
-                step.may_close = !(step.interrupted_result && self.unechoed);
-            }
-            Some("system") | Some("assistant") | Some("stream_event") | Some("user") => {
-                self.turn_active = true;
-                if value.get("isReplay").and_then(Value::as_bool) == Some(true) {
-                    step.rotate = std::mem::take(&mut self.unechoed);
-                    self.prompt_echoed = true;
+            Some("result") => StreamStep {
+                may_close: true,
+                ..StreamStep::default()
+            },
+            Some("user") if value.get("isReplay").and_then(Value::as_bool) == Some(true) => {
+                self.prompt_echoed = true;
+                StreamStep {
+                    rotate: std::mem::take(&mut self.unechoed),
+                    ..StreamStep::default()
                 }
             }
-            _ => {}
+            _ => StreamStep::default(),
         }
-        step
     }
 }
 
-struct MidRunPayload {
-    payload: String,
-    interrupted: bool,
-    owes_turn: bool,
+/// The stdin bytes for one mid-run delivery: one stream-json user line per
+/// `(text, images)` message that says something. Plain user lines with no
+/// `priority` are Claude Code's steer, so nothing cuts the running turn.
+/// Messages with no text and no images write nothing; the caller still
+/// marks them delivered so they are not redelivered on every wake.
+fn build_midrun_payload(messages: &[(String, Vec<(String, String)>)]) -> String {
+    messages
+        .iter()
+        .filter(|(text, images)| !text.trim().is_empty() || !images.is_empty())
+        .map(|(text, images)| claude_stream_json_user_message(text, images))
+        .collect()
 }
 
-/// Assemble the stream-json bytes for one mid-run delivery.
-///
-/// Nothing to say means nothing to interrupt for: cutting the in-flight turn
-/// to deliver silence would waste the turn and wait for an echo that is
-/// never coming. `user_lines` is empty exactly when every
-/// matching queued message had no text and no images — those are still marked
-/// delivered by the caller so they are not redelivered on every wake.
-fn build_midrun_payload(user_lines: String, turn_active: bool) -> MidRunPayload {
-    let owes_turn = !user_lines.is_empty();
-    let interrupted = turn_active && owes_turn;
-    let mut payload = String::new();
-    if interrupted {
-        payload.push_str(&claude_interrupt_line(&uuid::Uuid::new_v4().to_string()));
-    }
-    payload.push_str(&user_lines);
-    MidRunPayload {
-        payload,
-        interrupted,
-        owes_turn,
-    }
+#[derive(PartialEq, Eq)]
+enum ClaudeDelivery {
+    DeferredByAsk,
+    NoTurn,
+    TurnWritten,
 }
 
 /// Best-effort delivery of pending queued messages into a live Claude Code
-/// process (Mechanism B). When a turn is in flight, an interrupt control
-/// request is written first so the agent winds down and re-plans with the
-/// new input immediately; the messages themselves follow as stream-json
-/// user lines and run as fresh turns in the same process and CLI session.
+/// process (Mechanism B), as stream-json user lines on its stdin.
+///
+/// `TurnWritten` means the CLI owes an echo and a reply. `DeferredByAsk`
+/// retains the wake for delivery after the question resolves. `NoTurn`
+/// covers no matching messages, read/write failure, or an empty batch.
 ///
 /// Ordering: stdin write happens BEFORE marking delivered. If the mark
 /// fails (rare DB error) the followup path may re-deliver the same text —
@@ -1133,20 +1060,18 @@ async fn try_deliver_queued_to_claude(
     run_id: &str,
     connection_id: &str,
     stdin: &mut tokio::process::ChildStdin,
-    turn_active: bool,
     conversation: &mut RunConversation,
-) -> MidRunDelivery {
-    // Interrupting while the user is being asked a question would tear the
-    // question down; leave messages queued until it resolves.
+) -> ClaudeDelivery {
+    // Leave messages queued while the user is being asked a question.
     if crate::assistant::tools::ask_user::session_has_pending_ask(&session.id) {
-        return MidRunDelivery::NONE;
+        return ClaudeDelivery::DeferredByAsk;
     }
 
     let pending = match signals::list_open_content(&deps.pool, &session.id).await {
         Ok(pending) => pending,
         Err(error) => {
             tracing::warn!(run_id, %error, "Mid-run delivery: queue read failed");
-            return MidRunDelivery::NONE;
+            return ClaudeDelivery::NoTurn;
         }
     };
     // Only deliver messages aimed at this run's connection — a message the
@@ -1162,37 +1087,28 @@ async fn try_deliver_queued_to_claude(
         })
         .collect();
     if matching.is_empty() {
-        return MidRunDelivery::NONE;
+        return ClaudeDelivery::NoTurn;
     }
 
     // Mid-run messages can carry images just like the initial turn, so they
     // must ride a stream-json content-block array, not the text-only line
     // (otherwise the image is silently dropped while the queue is marked
     // delivered).
-    let mut user_lines = String::new();
+    let mut messages = Vec::with_capacity(matching.len());
     let mut message_ids = Vec::with_capacity(matching.len());
     for queued in &matching {
-        let text = message_text(&queued.message);
         let images = resolve_cli_image_parts(workspace_root, &queued.message.content).await;
-        if !text.trim().is_empty() || !images.is_empty() {
-            user_lines.push_str(&claude_stream_json_user_message(&text, &images));
-        }
-        // Empty messages are still marked delivered below — leaving them
-        // pending would redeliver them on every wake.
+        messages.push((message_text(&queued.message), images));
         message_ids.push(queued.message.id.clone());
     }
-
-    let MidRunPayload {
-        payload,
-        interrupted,
-        owes_turn,
-    } = build_midrun_payload(user_lines, turn_active);
+    let payload = build_midrun_payload(&messages);
+    let owes_turn = !payload.is_empty();
 
     use tokio::io::AsyncWriteExt;
-    if !payload.is_empty() {
+    if owes_turn {
         if let Err(error) = stdin.write_all(payload.as_bytes()).await {
             tracing::warn!(run_id, %error, "Mid-run delivery: stdin write failed; leaving messages queued");
-            return MidRunDelivery::NONE;
+            return ClaudeDelivery::NoTurn;
         }
         let _ = stdin.flush().await;
     }
@@ -1219,7 +1135,6 @@ async fn try_deliver_queued_to_claude(
         tracing::info!(
             run_id,
             count = message_ids.len(),
-            interrupted,
             "Delivered queued user message(s) to the live Claude run"
         );
     } else {
@@ -1232,9 +1147,10 @@ async fn try_deliver_queued_to_claude(
              marked delivered without reaching the CLI"
         );
     }
-    MidRunDelivery {
-        interrupted,
-        owes_turn,
+    if owes_turn {
+        ClaudeDelivery::TurnWritten
+    } else {
+        ClaudeDelivery::NoTurn
     }
 }
 
@@ -1272,8 +1188,8 @@ impl ClaudeTurnCommand<'_> {
             .arg("--verbose");
         if self.midrun_input {
             // stream-json input keeps stdin usable for the lifetime of the run,
-            // so queued user messages can be interrupted-in mid-task (Mechanism
-            // B) instead of waiting for a followup run.
+            // so queued user messages reach the running task (Mechanism B)
+            // instead of waiting for a followup run.
             command.args(CLAUDE_LIVE_INPUT_ARGS);
         }
         if self.is_new_session {
@@ -1438,33 +1354,32 @@ async fn run_claude_turn(
     let mut result_error: Option<String> = None;
     let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.
-    // A wake that lands during a tool call waits in `midrun_pending` for the
-    // tool's result: cutting a build, test run, or git operation half-way can
-    // corrupt work-in-progress, and the signal table keeps the input safe
-    // meanwhile.
     let midrun = crate::assistant::runtime::midrun(
         &crate::assistant::runtime::LiveRunKey::new(&deps.workspace_id, &session.id),
         run_id,
     )
     .unwrap_or_default();
-    let mut midrun_pending = false;
 
     loop {
-        if midrun_pending && live.ready_for_input() && !state.has_tool_call_in_flight() {
+        if live.take_wake(crate::assistant::tools::ask_user::session_has_pending_ask(
+            &session.id,
+        )) {
             if let Some(stdin) = live_stdin.as_mut() {
-                midrun_pending = false;
-                let outcome = try_deliver_queued_to_claude(
+                let delivery = try_deliver_queued_to_claude(
                     deps,
                     workspace_root,
                     session,
                     run_id,
                     &connection.id,
                     stdin,
-                    live.turn_active,
                     conversation,
                 )
                 .await;
-                live.delivered(&outcome);
+                live.delivered(delivery == ClaudeDelivery::TurnWritten);
+                if delivery == ClaudeDelivery::DeferredByAsk {
+                    // The ask registered after take_wake checked it.
+                    live.wake();
+                }
             }
         }
         let update_due = state.update_throttle.due();
@@ -1484,7 +1399,7 @@ async fn run_claude_turn(
                 return Err(LocalAgentRunError::Cancelled);
             }
             _ = midrun.notified(), if live_stdin.is_some() => {
-                midrun_pending = true;
+                live.wake();
                 continue;
             }
             _ = sleep_until_due(update_due) => {
@@ -1537,36 +1452,23 @@ async fn run_claude_turn(
         .await;
         emit_pending_on_err(handled, deps, session, run_id, &mut state.update_throttle)?;
 
-        if step.interrupted_result && result_error.take().is_some() {
-            let subtype = value
-                .get("subtype")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            tracing::info!(
-                run_id,
-                subtype,
-                "Interrupted the in-flight turn to deliver a mid-run user message"
-            );
-        }
-
         if step.may_close {
             if let Some(stdin) = live_stdin.as_mut() {
                 // End-of-turn race: a message may have been queued since the
                 // last delivery. Fold it in now instead of closing; if
                 // delivery declines, the followup run has it.
-                let outcome = try_deliver_queued_to_claude(
+                let delivery = try_deliver_queued_to_claude(
                     deps,
                     workspace_root,
                     session,
                     run_id,
                     &connection.id,
                     stdin,
-                    false,
                     conversation,
                 )
                 .await;
-                live.delivered(&outcome);
-                if !outcome.owes_turn {
+                live.delivered(delivery == ClaudeDelivery::TurnWritten);
+                if delivery != ClaudeDelivery::TurnWritten {
                     // Dropping stdin tells Claude no more input is coming; it
                     // still answers anything already written, then exits,
                     // ending the loop at EOF like the legacy path.
@@ -3409,12 +3311,6 @@ fn system_prompt_text(
 /// before their `tool_use` (rare, but possible when Claude Code emits
 /// tool_use only in the complete assistant message): we replay the
 /// buffer as soon as the matching tool_use is registered.
-/// `unresolved_tool_use_ids` is the subset of persisted tool_use ids whose
-/// `tool_result` has not arrived yet — i.e. tools executing *right now*.
-/// Mid-run input delivery consults it to defer the interrupt while a tool
-/// runs: cutting a build or git operation half-way can corrupt
-/// work-in-progress, so the message waits for the next clean point (the
-/// tool's result, when the model is back to streaming thought).
 /// `update_throttle` coalesces `AssistantMessageUpdated` emissions
 /// — without it a tool-heavy turn fires one full message-replacement
 /// event per tool_use and React re-renders the entire chat tree each
@@ -3423,7 +3319,6 @@ struct ClaudeStreamState {
     parts: Vec<ContentPart>,
     open_blocks: HashMap<u64, OpenBlock>,
     persisted_tool_use_ids: std::collections::HashSet<String>,
-    unresolved_tool_use_ids: std::collections::HashSet<String>,
     pending_tool_results: HashMap<String, Value>,
     update_throttle: UpdateThrottle<AssistantMessage>,
 }
@@ -3596,17 +3491,9 @@ impl ClaudeStreamState {
             parts: Vec::new(),
             open_blocks: HashMap::new(),
             persisted_tool_use_ids: std::collections::HashSet::new(),
-            unresolved_tool_use_ids: std::collections::HashSet::new(),
             pending_tool_results: HashMap::new(),
             update_throttle: UpdateThrottle::default(),
         }
-    }
-
-    /// True while at least one tool call is executing (tool_use seen, its
-    /// tool_result not yet). Mid-run input delivery defers the interrupt
-    /// while this holds so a long-running tool is never cut half-way.
-    fn has_tool_call_in_flight(&self) -> bool {
-        !self.unresolved_tool_use_ids.is_empty()
     }
 
     /// True iff the message accumulated any prose (non-empty Text part).
@@ -4681,10 +4568,6 @@ async fn handle_tool_result(
             .insert(tool_use_id, block.clone());
         return Ok(());
     }
-    // The tool finished executing — from here it is safe to interrupt the
-    // turn again. Cleared before applying so a persistence error can't
-    // leave the in-flight flag stuck and starve mid-run delivery.
-    state.unresolved_tool_use_ids.remove(&tool_use_id);
     apply_tool_result(deps, session, run_id, &tool_use_id, block, conversation).await
 }
 
@@ -4739,12 +4622,6 @@ async fn persist_tool_use(
     state
         .persisted_tool_use_ids
         .insert(tool_call_id.to_string());
-    // Executing from this moment until its tool_result lands (the
-    // pending-result replay below clears it immediately for the
-    // result-arrived-first ordering).
-    state
-        .unresolved_tool_use_ids
-        .insert(tool_call_id.to_string());
 
     // Flush the running parts vec into the assistant message so the
     // chat UI's tool_use renderer can pick it up immediately. The DB
@@ -4765,7 +4642,6 @@ async fn persist_tool_use(
     // tool_use only present in the complete assistant message), flush it
     // now.
     if let Some(pending) = state.pending_tool_results.remove(tool_call_id) {
-        state.unresolved_tool_use_ids.remove(tool_call_id);
         apply_tool_result(deps, session, run_id, tool_call_id, &pending, conversation).await?;
     }
 
@@ -5619,46 +5495,6 @@ mod tests {
         assert_eq!(resolved[0].1, "QUJD", "base64 of \"ABC\"");
     }
 
-    #[test]
-    fn claude_interrupt_line_matches_wire_format() {
-        let line = claude_interrupt_line("req-42");
-        assert!(line.ends_with('\n'), "must be one NDJSON line");
-        let value: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(value["type"], "control_request");
-        assert_eq!(value["request_id"], "req-42");
-        assert_eq!(value["request"]["subtype"], "interrupt");
-    }
-
-    #[test]
-    fn interrupted_turn_result_is_classified() {
-        // The wind-down of a turn we interrupted (observed shape).
-        let interrupted = serde_json::json!({
-            "type": "result", "subtype": "error_during_execution",
-            "is_error": true, "result": null,
-        });
-        assert!(is_interrupted_turn_result(&interrupted));
-
-        // A normal success result must not be suppressed.
-        let success = serde_json::json!({
-            "type": "result", "subtype": "success",
-            "is_error": false, "result": "done",
-        });
-        assert!(!is_interrupted_turn_result(&success));
-
-        // Any error subtype matches — the exact interrupted-turn subtype is
-        // undocumented, and callers only consult this in the brief window
-        // after sending an interrupt, where an error result is ours.
-        let other_subtype = serde_json::json!({
-            "type": "result", "subtype": "error_max_turns",
-            "is_error": true,
-        });
-        assert!(is_interrupted_turn_result(&other_subtype));
-
-        // Non-result events never match.
-        let other = serde_json::json!({ "type": "assistant" });
-        assert!(!is_interrupted_turn_result(&other));
-    }
-
     fn summary_message(id: &str, body: &str) -> AssistantMessage {
         let mut message = test_message(id, MessageRole::System, vec![text_part(body)]);
         message.provider_metadata = Some(serde_json::json!({
@@ -6036,26 +5872,6 @@ mod tests {
             Some("turn input is invalid")
         );
         assert!(app_server_turn_start_error(&accepted).is_none());
-    }
-
-    #[test]
-    fn tool_in_flight_tracking_follows_tool_use_lifecycle() {
-        let mut state = ClaudeStreamState::new();
-        assert!(!state.has_tool_call_in_flight());
-
-        // tool_use persisted → executing.
-        state.persisted_tool_use_ids.insert("tc-1".to_string());
-        state.unresolved_tool_use_ids.insert("tc-1".to_string());
-        assert!(state.has_tool_call_in_flight());
-
-        // Two tools in flight: one finishing doesn't clear the flag.
-        state.persisted_tool_use_ids.insert("tc-2".to_string());
-        state.unresolved_tool_use_ids.insert("tc-2".to_string());
-        state.unresolved_tool_use_ids.remove("tc-1");
-        assert!(state.has_tool_call_in_flight());
-
-        state.unresolved_tool_use_ids.remove("tc-2");
-        assert!(!state.has_tool_call_in_flight());
     }
 
     #[test]
@@ -6505,7 +6321,11 @@ mod tests {
 
     // -----------------------------------------------------------------
     // Mid-run input boundaries. Event shapes follow the traces recorded
-    // from Claude Code 2.1.289 in reviews/claude-stream-traces.md.
+    // from Claude Code 2.1.289 in reviews/claude-stream-traces.md. Only
+    // trace TR was recorded without an interrupt; the other scripts follow
+    // the documented steer: a line written during a tool call is read when
+    // the call finishes, and a line still queued when the turn ends starts
+    // a new turn.
     // -----------------------------------------------------------------
 
     enum Step {
@@ -6517,15 +6337,6 @@ mod tests {
 
     fn init() -> Step {
         Step::Cli(serde_json::json!({ "type": "system", "subtype": "init" }))
-    }
-
-    fn system_status(fields: Value) -> Step {
-        let mut value = serde_json::json!({ "type": "system", "subtype": "status" });
-        value
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        Step::Cli(value)
     }
 
     fn echo(texts: &[&str]) -> Step {
@@ -6544,20 +6355,6 @@ mod tests {
         }))
     }
 
-    fn interrupted() -> [Step; 2] {
-        [
-            Step::Cli(serde_json::json!({
-                "type": "user",
-                "message": { "role": "user", "content": [
-                    { "type": "text", "text": "[Request interrupted by user]" }
-                ] },
-            })),
-            Step::Cli(serde_json::json!({
-                "type": "result", "subtype": "error_during_execution", "is_error": true,
-            })),
-        ]
-    }
-
     fn says(text: &str) -> Step {
         Step::Cli(serde_json::json!({
             "type": "assistant",
@@ -6565,16 +6362,33 @@ mod tests {
         }))
     }
 
+    fn tool_use() -> Step {
+        Step::Cli(serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": {} }] },
+        }))
+    }
+
+    fn tool_result() -> Step {
+        Step::Cli(serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": "ok" }
+            ] },
+        }))
+    }
+
     fn success() -> Step {
         Step::Cli(serde_json::json!({ "type": "result", "subtype": "success", "is_error": false }))
     }
 
-    /// Feed a script through `ClaudeLiveInput` with the loop's wiring:
-    /// pending sends are delivered at the top of an iteration once
-    /// `ready_for_input`, through the real `build_midrun_payload`; `rotate`
-    /// opens a new assistant row; `may_close` closes stdin (the queue
-    /// recheck finds nothing). After the close the CLI still drains what it
-    /// was given, so later steps run but a later send stays queued.
+    /// Feed a script through `ClaudeLiveInput` with the loop's wiring: a
+    /// send wakes the run, and at the top of each iteration `take_wake`
+    /// decides whether the queue is written, through the real
+    /// `build_midrun_payload`; `rotate` opens a new assistant row;
+    /// `may_close` closes stdin (the queue recheck finds nothing). After the
+    /// close the CLI still drains what it was given, so later steps run but
+    /// a later send stays queued.
     /// Returns rows in creation order and anything left queued, and panics
     /// if the script ends with stdin open — a hung run.
     fn replay_stream(steps: Vec<Step>) -> (Vec<String>, Vec<&'static str>) {
@@ -6584,21 +6398,20 @@ mod tests {
         let mut rows = vec![String::from("A:")];
         let mut current = 0;
         for step in steps {
-            if stdin_open && live.ready_for_input() && !queued.is_empty() {
-                let lines: String = queued
+            if stdin_open && live.take_wake(false) {
+                let messages: Vec<_> = queued
                     .drain(..)
-                    .map(|text| claude_stream_json_user_message(text, &[]))
+                    .map(|text| (text.to_string(), Vec::new()))
                     .collect();
-                let payload = build_midrun_payload(lines, live.turn_active);
-                live.delivered(&MidRunDelivery {
-                    interrupted: payload.interrupted,
-                    owes_turn: payload.owes_turn,
-                });
+                live.delivered(!build_midrun_payload(&messages).is_empty());
             }
             match step {
                 Step::Send(text) => {
                     rows.push(format!("U:{text}"));
                     queued.push(text);
+                    if stdin_open {
+                        live.wake();
+                    }
                 }
                 Step::Cli(value) => {
                     let step = live.on_event(&value);
@@ -6606,9 +6419,9 @@ mod tests {
                         rows.push(String::from("A:"));
                         current = rows.len() - 1;
                     }
-                    if value["type"] == "assistant" {
-                        rows[current]
-                            .push_str(value["message"]["content"][0]["text"].as_str().unwrap());
+                    let block = &value["message"]["content"][0];
+                    if value["type"] == "assistant" && block["type"] == "text" {
+                        rows[current].push_str(block["text"].as_str().unwrap());
                     }
                     if step.may_close {
                         stdin_open = false;
@@ -6631,96 +6444,139 @@ mod tests {
             .any(|pair| pair == ["--input-format", "stream-json"]));
     }
 
-    /// Recorded with `/compact`: our interrupt aborts the compaction and the
-    /// wind-down is a SUCCESS result, so it is not held; stdin closes there
-    /// and the CLI still echoes and answers the written line.
+    /// A wake while a tool runs is written at once: Claude Code reads it
+    /// when the call finishes, while a write after the `tool_result` would
+    /// miss that boundary.
     #[test]
-    fn input_during_compaction_ends_the_run_and_splits_the_reply() {
+    fn a_wake_during_a_tool_call_is_written_at_once() {
+        let mut live = ClaudeLiveInput::default();
+        for step in [init(), echo(&["prompt"]), tool_use()] {
+            let Step::Cli(value) = step else {
+                unreachable!()
+            };
+            live.on_event(&value);
+        }
+        live.wake();
+        assert!(live.take_wake(false), "must not wait for the tool_result");
+        assert!(!live.take_wake(false), "one wake, one delivery");
+    }
+
+    #[test]
+    fn wake_during_ask_is_delivered_once_after_tool_result() {
+        let mut live = ClaudeLiveInput::default();
+        let Step::Cli(prompt_echo) = echo(&["prompt"]) else {
+            unreachable!()
+        };
+        live.on_event(&prompt_echo);
+        live.wake();
+
+        let mut deliveries = 0;
+        // The outstanding ask blocks the write without consuming the wake.
+        for _ in 0..2 {
+            if live.take_wake(true) {
+                deliveries += 1;
+            }
+        }
+        assert_eq!(deliveries, 0);
+
+        // Answering the ask clears its guard but sends no new wake. The
+        // tool result gives the stream loop another chance to deliver.
+        let Step::Cli(result) = tool_result() else {
+            unreachable!()
+        };
+        live.on_event(&result);
+        if live.take_wake(false) {
+            deliveries += 1;
+            live.delivered(true);
+        }
+        assert!(!live.take_wake(false));
+        assert_eq!(deliveries, 1);
+        let Step::Cli(reply_echo) = echo(&["queued input"]) else {
+            unreachable!()
+        };
+        assert!(live.on_event(&reply_echo).rotate);
+    }
+
+    /// Recorded (trace TR, no interrupt): a line written during a Bash call
+    /// is taken into the running turn after the `tool_result` — no new
+    /// `init`, one `result` for everything — and its reply gets a new row.
+    #[test]
+    fn input_taken_in_at_a_tool_boundary_gets_its_own_row() {
         let (rows, queued) = replay_stream(vec![
             init(),
             echo(&["prompt"]),
-            system_status(serde_json::json!({ "status": "compacting" })),
-            Step::Send("task result"),
-            system_status(serde_json::json!({ "status": null, "compact_result": "failed" })),
-            init(),
-            says("Compaction canceled."),
-            success(),
-            init(),
-            echo(&["task result"]),
-            says("answer"),
-            success(),
-        ]);
-        assert_eq!(
-            rows,
-            ["A:Compaction canceled.", "U:task result", "A:answer"]
-        );
-        assert!(queued.is_empty());
-    }
-
-    /// Recorded (trace TR, written without an interrupt): the CLI absorbs
-    /// the line into the running turn — no new `init`, no wind-down, one
-    /// `result` for everything. Here our interrupt yields no wind-down
-    /// either, as when it lands on a turn that cannot be cut.
-    #[test]
-    fn input_absorbed_into_the_running_turn_gets_its_own_row() {
-        let (rows, _) = replay_stream(vec![
-            init(),
-            echo(&["prompt"]),
             says("running tool"),
+            tool_use(),
             Step::Send("also KIWI"),
+            tool_result(),
             echo(&["also KIWI"]),
             says("FINISHED KIWI"),
             success(),
         ]);
         assert_eq!(rows, ["A:running tool", "U:also KIWI", "A:FINISHED KIWI"]);
-    }
-
-    /// Recorded (trace B2R): two lines in one write echo back as ONE
-    /// message, a third write interrupts the turn that just took them, and
-    /// one reply answers all three.
-    #[test]
-    fn queued_lines_merge_into_one_echo_and_one_reply() {
-        let mut steps = vec![init(), echo(&["prompt"]), says("one two")];
-        steps.extend([Step::Send("APPLE"), Step::Send("BANANA")]);
-        steps.extend(interrupted());
-        steps.extend([init(), Step::Send("CHERRY"), echo(&["APPLE", "BANANA"])]);
-        steps.extend(interrupted());
-        steps.extend([
-            init(),
-            echo(&["CHERRY"]),
-            says("APPLE BANANA CHERRY"),
-            success(),
-        ]);
-        let (rows, queued) = replay_stream(steps);
-        assert_eq!(
-            rows,
-            [
-                "A:one two",
-                "U:APPLE",
-                "U:BANANA",
-                "U:CHERRY",
-                "A:APPLE BANANA CHERRY"
-            ]
-        );
         assert!(queued.is_empty());
     }
 
-    /// Recorded (trace C): a second message interrupts the turn answering
-    /// the first; stdin is held across both wind-downs, so it is delivered
-    /// live and each reply gets its own row.
+    /// A line sent during the final text is still queued in the CLI when
+    /// the turn's `result` arrives. Stdin closes there, the CLI starts a new
+    /// turn for the line anyway, and its echo still splits the reply off.
     #[test]
-    fn input_during_an_injected_turn_gets_its_own_row() {
-        let mut steps = vec![init(), echo(&["prompt"]), says("one"), Step::Send("first")];
-        steps.extend(interrupted());
-        steps.extend([
+    fn input_unconsumed_at_result_is_answered_after_the_close() {
+        let (rows, queued) = replay_stream(vec![
             init(),
+            echo(&["prompt"]),
+            says("final text"),
+            Step::Send("late"),
+            success(),
+            init(),
+            echo(&["late"]),
+            says("answer"),
+            success(),
+        ]);
+        assert_eq!(rows, ["A:final text", "U:late", "A:answer"]);
+        assert!(queued.is_empty());
+    }
+
+    /// Two lines written before the CLI reads them echo back as ONE message
+    /// (echo shape recorded in trace B2R), and one reply answers both.
+    #[test]
+    fn queued_lines_merge_into_one_echo_and_one_reply() {
+        let (rows, queued) = replay_stream(vec![
+            init(),
+            echo(&["prompt"]),
+            says("working"),
+            tool_use(),
+            Step::Send("APPLE"),
+            Step::Send("BANANA"),
+            tool_result(),
+            echo(&["APPLE", "BANANA"]),
+            says("APPLE BANANA"),
+            success(),
+        ]);
+        assert_eq!(rows, ["A:working", "U:APPLE", "U:BANANA", "A:APPLE BANANA"]);
+        assert!(queued.is_empty());
+    }
+
+    /// A second message while the first one's reply runs a tool is
+    /// delivered live, and each reply gets its own row.
+    #[test]
+    fn input_during_an_injected_reply_gets_its_own_row() {
+        let (rows, queued) = replay_stream(vec![
+            init(),
+            echo(&["prompt"]),
+            says("one"),
+            tool_use(),
+            Step::Send("first"),
+            tool_result(),
             echo(&["first"]),
             says("reply 1"),
+            tool_use(),
             Step::Send("second"),
+            tool_result(),
+            echo(&["second"]),
+            says("reply 2"),
+            success(),
         ]);
-        steps.extend(interrupted());
-        steps.extend([init(), echo(&["second"]), says("reply 2"), success()]);
-        let (rows, queued) = replay_stream(steps);
         assert_eq!(
             rows,
             ["A:one", "U:first", "A:reply 1", "U:second", "A:reply 2"]
@@ -6732,10 +6588,16 @@ mod tests {
     /// not echo) the run still ends; only the row split is lost.
     #[test]
     fn a_missing_echo_cannot_hang_the_run() {
-        let mut steps = vec![init(), echo(&["prompt"]), says("one"), Step::Send("first")];
-        steps.extend(interrupted());
-        steps.extend([init(), says(" reply"), success()]);
-        let (rows, _) = replay_stream(steps);
+        let (rows, _) = replay_stream(vec![
+            init(),
+            echo(&["prompt"]),
+            says("one"),
+            Step::Send("first"),
+            success(),
+            init(),
+            says(" reply"),
+            success(),
+        ]);
         assert_eq!(rows, ["A:one reply", "U:first"]);
     }
 
@@ -6743,46 +6605,19 @@ mod tests {
     /// echo cannot claim the injected input's boundary.
     #[test]
     fn delivery_waits_for_the_prompt_echo() {
-        let mut steps = vec![init(), Step::Send("early"), echo(&["prompt"]), says("one")];
-        steps.extend(interrupted());
-        steps.extend([init(), echo(&["early"]), says("reply"), success()]);
-        let (rows, queued) = replay_stream(steps);
+        let (rows, queued) = replay_stream(vec![
+            init(),
+            Step::Send("early"),
+            echo(&["prompt"]),
+            says("one"),
+            success(),
+            init(),
+            echo(&["early"]),
+            says("reply"),
+            success(),
+        ]);
         assert_eq!(rows, ["A:one", "U:early", "A:reply"]);
         assert!(queued.is_empty());
-    }
-
-    /// A genuine error after a completed interrupt wind-down is reported,
-    /// not swallowed as our interrupt.
-    #[test]
-    fn an_error_after_the_interrupt_wind_down_is_not_suppressed() {
-        let mut live = ClaudeLiveInput::default();
-        let mut steps = vec![init(), echo(&["prompt"])];
-        steps.extend(interrupted());
-        steps.extend([init(), echo(&["first"])]);
-        let mut wind_downs = 0;
-        for (index, step) in steps.into_iter().enumerate() {
-            if index == 2 {
-                let payload = build_midrun_payload(
-                    claude_stream_json_user_message("first", &[]),
-                    live.turn_active,
-                );
-                live.delivered(&MidRunDelivery {
-                    interrupted: payload.interrupted,
-                    owes_turn: payload.owes_turn,
-                });
-            }
-            let Step::Cli(value) = step else {
-                unreachable!()
-            };
-            wind_downs += usize::from(live.on_event(&value).interrupted_result);
-        }
-        assert_eq!(wind_downs, 1, "the interrupt's own wind-down is ours");
-
-        let failure = live.on_event(&serde_json::json!({
-            "type": "result", "subtype": "error_during_execution", "is_error": true,
-        }));
-        assert!(!failure.interrupted_result, "a real failure must surface");
-        assert!(failure.may_close);
     }
 
     #[test]
@@ -6795,37 +6630,31 @@ mod tests {
     // Mid-run payload assembly
     // -----------------------------------------------------------------
 
+    /// The payload is plain user lines only: an interrupt control request or
+    /// a `priority` would cut the running turn instead of steering it.
     #[test]
-    fn payload_interrupts_the_live_turn_when_there_is_something_to_say() {
-        let lines = claude_stream_json_user_message("hello", &[]);
-        let out = build_midrun_payload(lines.clone(), true);
-        assert!(out.interrupted);
-        assert!(out.owes_turn);
-        assert!(out.payload.ends_with(&lines));
-        assert!(
-            out.payload.len() > lines.len(),
-            "interrupt line must precede the user line"
-        );
+    fn midrun_payload_is_plain_user_lines() {
+        let image = (String::from("image/png"), String::from("QUJD"));
+        let payload = build_midrun_payload(&[
+            (String::from("hello"), Vec::new()),
+            (String::new(), vec![image]),
+        ]);
+        let lines: Vec<Value> = payload
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per message: {payload}");
+        for line in &lines {
+            assert_eq!(line["type"], "user", "no control_request: {line}");
+            assert!(line.get("priority").is_none(), "default priority: {line}");
+        }
     }
 
+    /// An empty queued message writes nothing, so no turn is owed for it.
     #[test]
-    fn payload_skips_the_interrupt_when_no_turn_is_live() {
-        let lines = claude_stream_json_user_message("hello", &[]);
-        let out = build_midrun_payload(lines.clone(), false);
-        assert!(!out.interrupted);
-        assert!(out.owes_turn);
-        assert_eq!(out.payload, lines);
-    }
-
-    /// An empty queued message writes no user line. Cutting the in-flight
-    /// turn for it would waste the turn, and crediting a slot for it would
-    /// hang the run waiting on a `result` that nothing will produce.
-    #[test]
-    fn empty_messages_owe_no_turn_and_interrupt_nothing() {
-        let out = build_midrun_payload(String::new(), true);
-        assert!(!out.interrupted);
-        assert!(!out.owes_turn);
-        assert!(out.payload.is_empty(), "nothing is written to stdin");
+    fn empty_messages_write_nothing() {
+        let payload = build_midrun_payload(&[(String::from(" \n"), Vec::new())]);
+        assert!(payload.is_empty());
     }
 
     fn window() -> std::time::Duration {
