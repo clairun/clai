@@ -357,13 +357,26 @@ pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCy
 
 /// Shows an automated event in its session and wakes the session.
 async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
-    if let Ok(Some(parent)) = repository::get_session(&deps.pool, &message.session_id).await {
-        let _ = deps.emit(
-            &parent,
-            None,
-            AssistantUiEvent::MessageCreated {
-                message: message.clone(),
-            },
+    let failure = match repository::get_session(&deps.pool, &message.session_id).await {
+        Ok(Some(parent)) => deps
+            .emit(
+                &parent,
+                None,
+                AssistantUiEvent::MessageCreated {
+                    message: message.clone(),
+                },
+            )
+            .err()
+            .map(|_| "message event emit failed"),
+        Ok(None) => Some("parent session missing"),
+        Err(_) => Some("parent session lookup failed"),
+    };
+    if let Some(reason) = failure {
+        tracing::warn!(
+            session_id = %message.session_id,
+            message_id = %message.id,
+            reason,
+            "Failed to announce committed task result"
         );
     }
     dispatcher::kick_logged(deps, &message.session_id).await;
