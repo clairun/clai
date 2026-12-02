@@ -826,6 +826,72 @@ mod tests {
     use futures::StreamExt;
 
     #[test]
+    fn request_offers_the_selected_models_tools_in_both_prompt_and_wire_definitions() {
+        use crate::assistant::api_turn::api_turn_prompt;
+        use crate::assistant::run_context::RunContext;
+        use crate::assistant::types::{RunTrigger, ToolDefinition};
+
+        let tool = ToolDefinition {
+            name: "example_lookup".into(),
+            description: "Look up a value".into(),
+            input_schema: json!({"type": "object"}),
+        };
+        let expected = json!({"type": "function", "function": {
+            "name": "example_lookup", "description": "Look up a value", "parameters": {"type": "object"}
+        }});
+        for (brand, model, base_url, supports_tools) in [
+            ("perplexity", "sonar", None, false),
+            ("perplexity", "sonar-pro", None, false),
+            ("perplexity", "sonar-reasoning-pro", None, false),
+            ("openai", "sonar", Some("https://api.perplexity.ai"), false),
+            ("perplexity", "unlisted", None, true),
+            ("openai", "gpt-5.5", None, true),
+            ("custom", "sonar", None, true),
+        ] {
+            let mut connection = conn_with_brand(brand);
+            connection.model_id = model.into();
+            connection.base_url = base_url.map(String::from);
+            let (prompt, tools) = api_turn_prompt(
+                &RunContext::default(),
+                "workspace",
+                &connection,
+                std::slice::from_ref(&tool),
+                &RunTrigger::UserMessage,
+            );
+            let request = CompletionRequest {
+                run_id: "run".into(),
+                session_id: "session".into(),
+                model_id: model.into(),
+                messages: vec![prompt],
+                tools,
+                temperature: None,
+                max_output_tokens: None,
+                images: HashMap::new(),
+            };
+            let body = build_request_body(&request, false);
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(
+                prompt.contains("You have the following tools available:"),
+                supports_tools,
+                "{brand}/{model}"
+            );
+            assert_eq!(
+                prompt.contains("- `example_lookup`: Look up a value"),
+                supports_tools,
+                "{brand}/{model}"
+            );
+            if supports_tools {
+                assert!(
+                    body["tools"].as_array().unwrap().contains(&expected),
+                    "{brand}/{model}"
+                );
+            } else {
+                assert!(body.get("tools").is_none(), "{brand}/{model}");
+            }
+        }
+    }
+
+    #[test]
     fn build_message_includes_tool_result_timestamps() {
         let msg = ProviderInputMessage {
             role: MessageRole::Tool,
