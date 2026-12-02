@@ -119,16 +119,24 @@ async function refreshTail(workspaceId: string, sessionId: string, callers: Hydr
 export async function hydrateSession(
   workspaceId: string,
   session: AssistantSession,
-  options: Omit<Hydration, 'session'> = {}
+  { requireFreshRead, ...options }: Omit<Hydration, 'session'> & { requireFreshRead?: boolean } = {}
 ): Promise<boolean> {
   const key = JSON.stringify([workspaceId, session.id]);
   let pending = tailReads.get(key);
+  const caller = { ...options, session };
+  if (pending && requireFreshRead) {
+    // Finish reconciling events collected by the older read, then fetch a
+    // page selected after the caller observed the terminal task status.
+    if (pending.callers[0]!.session.updatedAt === session.updatedAt) pending.callers.push(caller);
+    await pending.done.catch(() => false);
+    if (options.isCurrent && !options.isCurrent()) return false;
+    return hydrateSession(workspaceId, session, options);
+  }
   if (pending && pending.callers[0]!.session.updatedAt !== session.updatedAt) {
     await pending.done;
     if (options.isCurrent && !options.isCurrent()) return false;
     return hydrateSession(workspaceId, session, options);
   }
-  const caller = { ...options, session };
   if (pending) pending.callers.push(caller);
   else {
     const callers = [caller];

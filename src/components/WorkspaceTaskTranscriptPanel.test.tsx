@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 const mockInvoke = vi.hoisted(() => vi.fn());
@@ -38,9 +38,11 @@ vi.mock('./Chat/VegaChart', () => ({ default: () => <div data-testid="vega-chart
 
 import WorkspaceTaskTranscriptPanel from './WorkspaceTaskTranscriptPanel';
 import { useAssistantStore } from '../assistant';
+import { CHAT_REFRESH_INTERVAL_MS } from '../assistant/sessionChat';
 import { useTaskStore } from '../workspace/taskStore';
 import type {
   AssistantMessage,
+  AssistantMessagePage,
   WorkspaceTaskResponse,
   WorkspaceTaskSendResponse,
 } from '../generated/bindings';
@@ -86,34 +88,95 @@ const message: AssistantMessage = {
   origin: { kind: 'user' },
 };
 
-// Only the fields the panel reads; `session` and the rest of SessionState are
-// never touched by it, so the fixture stays narrow on purpose.
+const session = { id: SESSION_ID, context: {}, createdAt: 0n, updatedAt: 0n };
+const page = (messages: AssistantMessage[]): AssistantMessagePage => ({
+  messages, toolCalls: [], hasMore: false, nextCursor: null,
+});
 const seedSession = (isStreaming: boolean) => {
-  useAssistantStore.setState({
-    sessions: {
-      [SESSION_ID]: {
-        messages: [message],
-        latestPageOrder: message.orderKey,
-        toolCalls: [],
-        isStreaming,
-        runStartedAt: isStreaming ? Date.now() - 8000 : null,
-        pendingAskUser: null,
-        queuedMessageIds: [],
-        totalMessageCount: null,
-      },
-    },
-  } as never);
+  useAssistantStore.getState().loadSessionData(SESSION_ID, session, [message]);
+  if (isStreaming) useAssistantStore.setState((state) => {
+    state.sessions[SESSION_ID]!.isStreaming = true;
+    state.sessions[SESSION_ID]!.runStartedAt = Date.now() - 8000;
+  });
+};
+
+const finalMessage: AssistantMessage = {
+  ...message, id: 'm2', orderKey: 1n, content: [{ type: 'text', text: 'Finished porting' }],
+};
+const transcriptResponse = (command: string) => {
+  if (command === 'assistant_list_runs') return [];
+  if (command === 'assistant_load_session_messages_page') return page([message]);
+  if (command === 'assistant_get_session') return session;
+  throw new Error(`Unexpected command ${command}`);
 };
 
 describe('WorkspaceTaskTranscriptPanel', () => {
   beforeEach(() => {
-    mockInvoke.mockReset();
+    mockInvoke.mockReset().mockImplementation(transcriptResponse);
     useAssistantStore.setState({
       sessions: {},
       streamingText: {},
       deliveredQueuedMessageIds: {},
     } as never);
     useTaskStore.setState({ tasks: {}, seeded: {} });
+  });
+
+  it('fetches a fresh final page when the task completes during bootstrap', async () => {
+    let release!: (value: AssistantMessagePage) => void;
+    const stale = new Promise<AssistantMessagePage>((resolve) => { release = resolve; });
+    const read = vi.fn().mockReturnValueOnce(stale).mockResolvedValue(page([message, finalMessage]));
+    mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+      ? read() : transcriptResponse(command));
+    const { rerender } = render(
+      <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />
+    );
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    rerender(
+      <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task({ status: 'completed' })} onClose={() => {}} />
+    );
+    await act(async () => { release(page([message])); });
+    expect(await screen.findByText('Finished porting')).toBeInTheDocument();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads past an outstanding poll once when a cached task stops', async () => {
+    vi.useFakeTimers();
+    try {
+      seedSession(false);
+      let release!: (value: AssistantMessagePage) => void;
+      const stale = new Promise<AssistantMessagePage>((resolve) => { release = resolve; });
+      const read = vi.fn().mockReturnValueOnce(stale).mockResolvedValue(page([message, finalMessage]));
+      mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+        ? read() : transcriptResponse(command));
+      const { rerender } = render(
+        <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />
+      );
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(1);
+      rerender(
+        <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task({ status: 'stopped' })} onClose={() => {}} />
+      );
+      await act(async () => { release(page([message])); });
+      expect(screen.getByText('Finished porting')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS * 2); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rereads a cached transcript reopened after completion', async () => {
+    seedSession(false);
+    const { unmount } = render(
+      <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />
+    );
+    unmount();
+    mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+      ? page([message, finalMessage]) : transcriptResponse(command));
+    render(
+      <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task({ status: 'completed' })} onClose={() => {}} />
+    );
+    expect(await screen.findByText('Finished porting')).toBeInTheDocument();
   });
 
   it('never shows a running footer in the transcript, streaming or not', () => {
@@ -134,7 +197,7 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     }
   });
 
-  it('puts the task state on the header face instead', () => {
+  it('puts the task state on the header face instead', async () => {
     seedSession(true);
     const { rerender } = render(
       <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />
@@ -142,22 +205,26 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     const face = () => screen.getByRole('img', { name: 'Rust Architect' });
     expect(face().dataset.activity).toBe('running');
 
-    rerender(
-      <WorkspaceTaskTranscriptPanel
-        workspaceId="ws-1"
-        task={task({ status: 'failed', completedAt: 1n })}
-        onClose={() => {}}
-      />
-    );
+    await act(async () => {
+      rerender(
+        <WorkspaceTaskTranscriptPanel
+          workspaceId="ws-1"
+          task={task({ status: 'failed', completedAt: 1n })}
+          onClose={() => {}}
+        />
+      );
+    });
     expect(face().dataset.activity).toBe('none');
 
-    rerender(
-      <WorkspaceTaskTranscriptPanel
-        workspaceId="ws-1"
-        task={task({ status: 'completed', completedAt: 1n })}
-        onClose={() => {}}
-      />
-    );
+    await act(async () => {
+      rerender(
+        <WorkspaceTaskTranscriptPanel
+          workspaceId="ws-1"
+          task={task({ status: 'completed', completedAt: 1n })}
+          onClose={() => {}}
+        />
+      );
+    });
     expect(face().dataset.activity).toBe('none');
   });
 
@@ -202,7 +269,7 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     expect(screen.queryByText('You')).toBeNull();
   });
 
-  it('stop chip shows Stop requested, then leaves the resume hint to the composer', () => {
+  it('stop chip shows Stop requested, then leaves the resume hint to the composer', async () => {
     seedSession(false);
     const { rerender } = render(
       <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />
@@ -210,23 +277,27 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     expect(screen.getByRole('button', { name: 'Stop task Port the reducer' })).toBeEnabled();
     expect(screen.queryByText(/Stop requested/)).toBeNull();
 
-    rerender(
-      <WorkspaceTaskTranscriptPanel
-        workspaceId="ws-1"
-        task={task({ status: 'stopping' })}
-        onClose={() => {}}
-      />
-    );
+    await act(async () => {
+      rerender(
+        <WorkspaceTaskTranscriptPanel
+          workspaceId="ws-1"
+          task={task({ status: 'stopping' })}
+          onClose={() => {}}
+        />
+      );
+    });
     expect(screen.getByText('Stop requested · waiting for a safe point')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Stop task Port the reducer' })).toBeDisabled();
 
-    rerender(
-      <WorkspaceTaskTranscriptPanel
-        workspaceId="ws-1"
-        task={task({ status: 'stopped' })}
-        onClose={() => {}}
-      />
-    );
+    await act(async () => {
+      rerender(
+        <WorkspaceTaskTranscriptPanel
+          workspaceId="ws-1"
+          task={task({ status: 'stopped' })}
+          onClose={() => {}}
+        />
+      );
+    });
     expect(screen.queryByText(/Stop requested/)).toBeNull();
     expect(screen.queryByText(/resume/)).toBeNull();
     expect(screen.getByPlaceholderText('Message Rust Architect…')).toBeEnabled();
@@ -315,7 +386,8 @@ describe('WorkspaceTaskTranscriptPanel', () => {
 
     it('send from a completed task starts a new cycle', async () => {
       seedSession(false);
-      mockInvoke.mockResolvedValue(sendResponse(false, { status: 'running', cycleNo: 1n }));
+      mockInvoke.mockImplementation((command) => command === 'workspace_send_task_message'
+        ? sendResponse(false, { status: 'running', cycleNo: 1n }) : transcriptResponse(command));
       renderPanel({ status: 'completed' });
       await send();
       expect(mockInvoke).toHaveBeenCalledWith('workspace_send_task_message', {

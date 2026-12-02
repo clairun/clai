@@ -97,10 +97,9 @@ export default function WorkspaceTaskTranscriptPanel({
   const [bootstrapError, setBootstrapError] = useState('');
   const [bootstrapping, setBootstrapping] = useState(false);
 
-  // Bootstrap: if the session isn't already in the store, fetch and load it.
-  // Live updates afterwards arrive through the global `useAssistantEvents`
-  // subscription mounted in MainLayout, so the panel re-renders automatically
-  // as new messages and tool calls stream in.
+  const terminalCycle = task && ['completed', 'failed', 'stopped'].includes(task.status)
+    ? task.cycleNo
+    : null;
   useEffect(() => {
     if (!sessionId) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- async bootstrap: clear UI state on sessionId change; the effect then either resolves synchronously (session is already in the store) or fetches the session and updates bootstrapping/error state on completion. The lint rule cannot model the async load.
@@ -108,7 +107,8 @@ export default function WorkspaceTaskTranscriptPanel({
       setBootstrapError('');
       return undefined;
     }
-    if (useAssistantStore.getState().sessions[sessionId]?.latestPageOrder !== undefined) {
+    const cached = useAssistantStore.getState().sessions[sessionId];
+    if (cached?.latestPageOrder !== undefined && terminalCycle === null) {
       setBootstrapping(false);
       setBootstrapError('');
       return undefined;
@@ -120,13 +120,16 @@ export default function WorkspaceTaskTranscriptPanel({
 
     const load = async () => {
       try {
-        const session = await assistantClient.getSession(workspaceId, sessionId);
+        const session = cached?.session ?? await assistantClient.getSession(workspaceId, sessionId);
         if (cancelled) return;
         if (!session) {
           setBootstrapError('Session not found.');
           return;
         }
-        await hydrateSession(workspaceId, session, { isCurrent: () => !cancelled });
+        await hydrateSession(workspaceId, session, {
+          isCurrent: () => !cancelled,
+          requireFreshRead: terminalCycle !== null,
+        });
       } catch (err) {
         if (cancelled) return;
         setBootstrapError(
@@ -140,7 +143,7 @@ export default function WorkspaceTaskTranscriptPanel({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, workspaceId]);
+  }, [sessionId, terminalCycle, workspaceId]);
 
   const taskActive = task?.status === 'running' || task?.status === 'stopping';
   useEffect(() => {
