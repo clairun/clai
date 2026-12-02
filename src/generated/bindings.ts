@@ -353,6 +353,8 @@ export type Location = "keyring" | "file";
 
 export type McpCatalogEntry = { id: string, displayName: string, description: string, category: string, endpointUrl: string, authMode: string, logoAsset: string, suggestedScopes: Array<string>, notes: string | null, };
 
+export type McpDiscoveryStatus = "connected" | "disconnected" | "needs_login";
+
 /**
  * A single environment variable (stdio MCP server, CLI provider connection)
  * or HTTP header (http MCP server) entry. Secret entries store their value
@@ -399,7 +401,7 @@ export type McpServerResponse = { id: string, name: string, enabled: boolean, tr
 /**
  * Advisory, non-blocking warning (e.g. stdio binary not found on save).
  */
-warning: string | null, };
+warning: string | null, discoveryStatus?: McpDiscoveryStatus, };
 
 /**
  * User-configured MCP server transport.

@@ -27,6 +27,7 @@ use crate::assistant::run_context::RunContext;
 use crate::assistant::tools::{self, ToolExecutionContext};
 use crate::assistant::types::ToolDefinition;
 use crate::db::DbPool;
+use crate::mcp::client::{external_tool_names, STATUS_TOOL};
 use crate::AppState;
 
 static LOCAL_MCP_RUNTIME: OnceLock<tokio::sync::Mutex<Option<Arc<LocalMcpRuntime>>>> =
@@ -205,6 +206,7 @@ pub async fn ensure_started(app: &AppHandle) -> Result<Arc<LocalMcpRuntime>, Str
             move || {
                 Ok(ClaiMcpService {
                     runtime: service_runtime.clone(),
+                    advertised_tools: Default::default(),
                 })
             },
             Default::default(),
@@ -243,9 +245,10 @@ pub async fn ensure_started(app: &AppHandle) -> Result<Arc<LocalMcpRuntime>, Str
     Ok(runtime_with_url)
 }
 
-#[derive(Clone)]
 struct ClaiMcpService {
     runtime: Arc<LocalMcpRuntime>,
+    // Each HTTP session gets its own service. Only compare tools returned to this peer for this run.
+    advertised_tools: Mutex<Option<(String, Vec<String>)>>,
 }
 
 #[allow(clippy::manual_async_fn)]
@@ -260,7 +263,10 @@ impl ServerHandler for ClaiMcpService {
             "Use only these CLAI MCP tools. Do not use CLI-native filesystem or shell tools."
                 .into(),
         );
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .build();
         info
     }
 
@@ -281,6 +287,11 @@ impl ServerHandler for ClaiMcpService {
             let is_task_session = is_task_session(&binding.pool, &binding.session_id)
                 .await
                 .map_err(|error| McpError::internal_error(error, None))?;
+            *self
+                .advertised_tools
+                .lock()
+                .expect("MCP tool list lock poisoned") =
+                Some((binding.run_id.clone(), external_tool_names(&external_tools)));
             let tool_defs =
                 tools::available_tools(&binding.run_context, &external_tools, is_task_session);
             Ok(ListToolsResult {
@@ -330,7 +341,23 @@ impl ServerHandler for ClaiMcpService {
             .await;
 
             match result {
-                Ok(value) => Ok(CallToolResult::structured(value)),
+                Ok(value) => {
+                    if tools::strip_local_mcp_qualifier(&tool_name) == STATUS_TOOL {
+                        let changed = self
+                            .advertised_tools
+                            .lock()
+                            .expect("MCP tool list lock poisoned")
+                            .as_ref()
+                            .is_some_and(|(run_id, names)| {
+                                run_id == &bound.binding.run_id
+                                    && value["tools"] != serde_json::json!(names)
+                            });
+                        if changed {
+                            let _ = context.peer.notify_tool_list_changed().await;
+                        }
+                    }
+                    Ok(CallToolResult::structured(value))
+                }
                 Err(error) => Ok(CallToolResult::structured_error(serde_json::json!({
                     "error": error,
                 }))),

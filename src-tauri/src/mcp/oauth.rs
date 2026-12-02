@@ -264,9 +264,9 @@ pub fn clear_oauth_secrets(server_id: &str, credential_ref: &str) -> Result<(), 
     Ok(())
 }
 
-pub async fn runtime_auth_manager_for_server(
+pub(super) async fn runtime_auth_manager_for_server(
     config: &McpServerConfig,
-) -> Result<AuthorizationManager, String> {
+) -> Result<AuthorizationManager, super::client::DiscoveryError> {
     let McpServerAuth::OAuth {
         credential_ref,
         client_id,
@@ -274,11 +274,13 @@ pub async fn runtime_auth_manager_for_server(
         ..
     } = &config.auth
     else {
-        return Err("MCP server is not configured for OAuth".to_string());
+        return Err("MCP server is not configured for OAuth".to_string().into());
     };
 
     let McpServerTransport::Http { url, .. } = &config.transport else {
-        return Err("OAuth is only supported for HTTP MCP servers".to_string());
+        return Err("OAuth is only supported for HTTP MCP servers"
+            .to_string()
+            .into());
     };
 
     let store = McpOAuthCredentialStore::new(credential_ref.clone());
@@ -286,14 +288,10 @@ pub async fn runtime_auth_manager_for_server(
         .load()
         .await
         .map_err(|error| format!("Failed to read OAuth credentials: {error}"))?;
-    let configured_client_id = client_id
-        .clone()
-        .or_else(|| {
-            stored
-                .as_ref()
-                .map(|credentials| credentials.client_id.clone())
-        })
-        .ok_or_else(|| "OAuth credentials are missing; reconnect this MCP server".to_string())?;
+    let credentials = stored
+        .filter(|c| c.token_response.is_some())
+        .ok_or(super::client::DiscoveryError::NeedsLogin)?;
+    let configured_client_id = client_id.clone().unwrap_or(credentials.client_id);
 
     let mut manager = AuthorizationManager::new(url.clone())
         .await

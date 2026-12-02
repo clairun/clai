@@ -262,11 +262,6 @@
   color: var(--color-text-secondary);
 }
 
-.connected {
-  background: var(--color-primary-alpha-10);
-  color: var(--color-primary);
-}
-
 .needsLogin {
   background: var(--color-warning-bg, rgba(245, 158, 11, 0.12));
   color: var(--color-warning-dark, #92400E);

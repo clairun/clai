@@ -7,6 +7,7 @@ import ContextBadge from '../../components/ContextPanel/ContextBadge';
 import McpServerAvatar from '../../components/ContextPanel/McpServerAvatar';
 import McpServerSelector from '../../components/ContextPanel/McpServerSelector';
 import ProviderSetupBadge from '../../components/ContextPanel/ProviderSetupBadge';
+import { mcpConnectionIssue } from '../../utils/mcpConnectionIssue';
 import { newWorkspaceDraft } from '../../fleet/newWorkspaceDraft';
 import { getWorkspaceDetails, updateWorkspaceSessionMcp, setWorkspaceProvider } from '../client';
 import styles from './WorkspaceContextBar.module.css';
@@ -112,20 +113,22 @@ const WorkspaceContextBar = memo(({ workspaceId }: WorkspaceContextBarProps) => 
   useEffect(() => {
     let cancelled = false;
 
+    let revision = 0;
     const load = async () => {
+      const requestedAt = ++revision;
       try {
         const [servers, connections] = await Promise.all([
           getMcpServers(),
           assistantClient.listProviderConnections().catch(() => [] as ProviderConnection[]),
         ]);
-        lastLists = { servers: servers || [], connections: connections || [] };
-        if (!cancelled) {
+        if (!cancelled && requestedAt === revision) {
+          lastLists = { servers: servers || [], connections: connections || [] };
           setAvailableMcpServers(lastLists.servers);
           setProviderConnections(lastLists.connections);
           setConnectionsLoaded(true);
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && requestedAt === revision) {
           setAvailableMcpServers([]);
           setProviderConnections([]);
           setConnectionsLoaded(true);
@@ -319,20 +322,22 @@ const WorkspaceContextBar = memo(({ workspaceId }: WorkspaceContextBarProps) => 
 
         {displayMcpServers.map((server) => {
           const isDisabled = localDisabledIds.includes(server.id);
+          const issue = isDisabled ? null : mcpConnectionIssue(server);
+          const badgeText = issue ? `${issue} · ${server.name}` : server.name;
           return (
             <ContextBadge
               key={server.id}
               type="mcp"
               label={server.name}
-              value={server.name}
+              value={badgeText}
               variant={isDisabled ? 'disabled' : undefined}
               iconElement={<McpServerAvatar server={server} disabled={isDisabled} />}
               onClick={isAgent ? undefined : () => handleToggleMcp(server.id)}
               clickable={!isAgent}
               titleOverride={
                 isAgent
-                  ? `${server.name}: configured in agent settings`
-                  : `${server.name}: click to ${isDisabled ? 'enable' : 'disable'}`
+                  ? `${badgeText}: configured in agent settings`
+                  : `${badgeText}: click to ${isDisabled ? 'enable' : 'disable'}`
               }
             />
           );

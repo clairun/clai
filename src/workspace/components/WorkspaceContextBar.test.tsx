@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 // vi.mock is hoisted; vi.hoisted lets us share the mock fns with assertions.
@@ -91,6 +91,19 @@ describe('WorkspaceContextBar MCP disable toggle', () => {
     );
     // After the reload the badge stays visible but shows the enable affordance.
     expect(await screen.findByTitle('Alpha: click to enable')).toBeTruthy();
+  });
+
+  it('updates the attached badge after discovery fails and recovers', async () => {
+    const alpha = server('srv-a', 'Alpha');
+    mocks.getWorkspaceDetails.mockResolvedValue(details({ selectedMcpServerIds: ['srv-a'] }));
+    mocks.getMcpServers.mockResolvedValue([{ ...alpha, discoveryStatus: 'disconnected' }]);
+    render(<WorkspaceContextBar workspaceId="ws-1" />);
+    expect(await screen.findByRole('button', { name: /Disconnected at last check · Alpha/ })).toBeVisible();
+
+    mocks.getMcpServers.mockResolvedValue([{ ...alpha, discoveryStatus: 'connected' }]);
+    act(() => window.dispatchEvent(new CustomEvent('mcp-servers-changed')));
+    expect(await screen.findByRole('button', { name: /^Alpha$/ })).toBeVisible();
+    expect(screen.queryByText(/Disconnected/)).toBeNull();
   });
 
   it('restores the persisted disabled state from the workspace details', async () => {
