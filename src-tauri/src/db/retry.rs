@@ -245,6 +245,7 @@ mod tests {
         let busy = || async { pool.begin_with("BEGIN IMMEDIATE").await.unwrap_err() };
         let mut errors = [busy().await, busy().await].into_iter();
         let mut policy = Patience::Bounded.policy();
+        policy.max_delay = policy.first_delay;
         policy.budget = Some(policy.first_delay);
 
         tokio::time::pause();
