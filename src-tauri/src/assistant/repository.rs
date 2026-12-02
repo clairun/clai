@@ -76,13 +76,10 @@ fn parse_optional_json<T: DeserializeOwned>(
     value.map(|json| parse_json(&json, context)).transpose()
 }
 
-fn map_session_row(row: &sqlx::sqlite::SqliteRow) -> Result<AssistantSession, String> {
+fn map_session_row(row: &sqlx::sqlite::SqliteRow) -> Result<AssistantSession, SessionLoadError> {
     Ok(AssistantSession {
         id: row.get("id"),
-        context: parse_json::<SessionContext>(
-            &row.get::<String, _>("context_json"),
-            "session context",
-        )?,
+        context: serde_json::from_str(&row.get::<String, _>("context_json"))?,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     })
@@ -236,6 +233,23 @@ pub async fn get_session(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Option<AssistantSession>, String> {
+    get_session_typed(pool, session_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionLoadError {
+    #[error("Failed to load assistant session: {0}")]
+    Query(#[from] sqlx::Error),
+    #[error("Failed to parse session context: {0}")]
+    Context(#[from] serde_json::Error),
+}
+
+pub(crate) async fn get_session_typed(
+    pool: &DbPool,
+    session_id: &str,
+) -> Result<Option<AssistantSession>, SessionLoadError> {
     let row = sqlx::query(
         r#"
         SELECT id, context_json, created_at, updated_at
@@ -245,8 +259,7 @@ pub async fn get_session(
     )
     .bind(session_id)
     .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Failed to load assistant session: {}", e))?;
+    .await?;
 
     row.as_ref().map(map_session_row).transpose()
 }
@@ -297,7 +310,10 @@ pub(crate) async fn find_manager_session_on_connection(
     .await
     .map_err(|e| format!("Failed to find manager session: {}", e))?;
 
-    row.as_ref().map(map_session_row).transpose()
+    row.as_ref()
+        .map(map_session_row)
+        .transpose()
+        .map_err(|e| e.to_string())
 }
 
 /// The manager's canonical session, created on first use. An existing row is

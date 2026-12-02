@@ -156,6 +156,17 @@ pub fn emit_event(
     run_id: Option<&str>,
     event: AssistantUiEvent,
 ) -> Result<(), String> {
+    emit_event_typed(app, workspace_id, session, run_id, event)
+        .map_err(|e| format!("Failed to emit assistant event: {}", e))
+}
+
+pub(crate) fn emit_event_typed(
+    app: &AppHandle,
+    workspace_id: &str,
+    session: &AssistantSession,
+    run_id: Option<&str>,
+    event: AssistantUiEvent,
+) -> tauri::Result<()> {
     if matches!(
         event,
         AssistantUiEvent::AskUserRequested { .. } | AssistantUiEvent::AskUserResolved { .. }
@@ -171,5 +182,4 @@ pub fn emit_event(
     };
 
     app.emit(ASSISTANT_EVENT_NAME, envelope)
-        .map_err(|e| format!("Failed to emit assistant event: {}", e))
 }

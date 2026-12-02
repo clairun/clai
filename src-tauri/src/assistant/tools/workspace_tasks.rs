@@ -1,7 +1,7 @@
 use crate::assistant::dispatcher::{self, Kick};
 use crate::assistant::engine::AssistantDeps;
-use crate::assistant::events::AssistantUiEvent;
-use crate::assistant::repository;
+use crate::assistant::events::{emit_event_typed, AssistantUiEvent};
+use crate::assistant::repository::{self, SessionLoadError};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::tools::ToolExecutionContext;
@@ -357,25 +357,40 @@ pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCy
 
 /// Shows an automated event in its session and wakes the session.
 async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
-    let failure = match repository::get_session(&deps.pool, &message.session_id).await {
-        Ok(Some(parent)) => deps
-            .emit(
-                &parent,
-                None,
-                AssistantUiEvent::MessageCreated {
-                    message: message.clone(),
-                },
-            )
-            .err()
-            .map(|_| "message event emit failed"),
-        Ok(None) => Some("parent session missing"),
-        Err(_) => Some("parent session lookup failed"),
+    let failure = match repository::get_session_typed(&deps.pool, &message.session_id).await {
+        Ok(Some(parent)) => emit_event_typed(
+            &deps.app,
+            &deps.workspace_id,
+            &parent,
+            None,
+            AssistantUiEvent::MessageCreated {
+                message: message.clone(),
+            },
+        )
+        .err()
+        .map(|error| match error {
+            tauri::Error::Runtime(_) => ("webview runtime", None),
+            tauri::Error::Json(_) => ("event serialization", None),
+            _ => ("event emission", None),
+        }),
+        Ok(None) => Some(("parent session missing", None)),
+        Err(SessionLoadError::Context(_)) => Some(("invalid parent session context", None)),
+        Err(SessionLoadError::Query(error)) => Some(match error {
+            sqlx::Error::Database(db) => (
+                "SQLite query",
+                db.code().and_then(|code| code.parse::<i32>().ok()),
+            ),
+            sqlx::Error::PoolTimedOut => ("database pool timeout", None),
+            sqlx::Error::PoolClosed => ("database pool closed", None),
+            _ => ("parent session query", None),
+        }),
     };
-    if let Some(reason) = failure {
+    if let Some((reason, sqlite_code)) = failure {
         tracing::warn!(
             session_id = %message.session_id,
             message_id = %message.id,
             reason,
+            sqlite_code,
             "Failed to announce committed task result"
         );
     }
