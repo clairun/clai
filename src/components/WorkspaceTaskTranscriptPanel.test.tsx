@@ -39,7 +39,7 @@ vi.mock('./Chat/VegaChart', () => ({ default: () => <div data-testid="vega-chart
 import WorkspaceTaskTranscriptPanel from './WorkspaceTaskTranscriptPanel';
 import { useAssistantStore } from '../assistant';
 import { CHAT_REFRESH_INTERVAL_MS } from '../assistant/sessionChat';
-import { useTaskStore } from '../workspace/taskStore';
+import { useTask, useTaskStore } from '../workspace/taskStore';
 import type {
   AssistantMessage,
   AssistantMessagePage,
@@ -90,7 +90,7 @@ const message: AssistantMessage = {
 
 const session = { id: SESSION_ID, context: {}, createdAt: 0n, updatedAt: 0n };
 const page = (messages: AssistantMessage[]): AssistantMessagePage => ({
-  messages, toolCalls: [], hasMore: false, nextCursor: null,
+  messages, toolCalls: [], hasMore: false, nextCursor: null, totalCount: messages.length,
 });
 const seedSession = (isStreaming: boolean) => {
   useAssistantStore.getState().loadSessionData(SESSION_ID, session, [message]);
@@ -137,6 +137,37 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     await act(async () => { release(page([message])); });
     expect(await screen.findByText('Finished porting')).toBeInTheDocument();
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers a final message committed after the last poll from the terminal task update alone', async () => {
+    vi.useFakeTimers();
+    try {
+      seedSession(false);
+      useTaskStore.getState().upsertTask(task());
+      let persisted = [message];
+      const read = vi.fn(() => page(persisted));
+      mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+        ? read() : transcriptResponse(command));
+      function LivePanel() {
+        const currentTask = useTask('ws-1', 'task-1');
+        return <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={currentTask} onClose={() => {}} />;
+      }
+      render(<LivePanel />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('Finished porting')).toBeNull();
+
+      persisted = [message, finalMessage];
+      await act(async () => {
+        useTaskStore.getState().upsertTask(task({ status: 'completed', completedAt: 21n, updatedAt: 21n }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
+      expect(screen.getByText('Completed')).toBeInTheDocument();
+      expect(screen.getByText('Finished porting')).toBeInTheDocument();
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reads past an outstanding poll once when a cached task stops', async () => {
