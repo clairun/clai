@@ -5,6 +5,7 @@
  * Receives updates from the assistant event reducer (useAssistantEvents).
  */
 
+import { noteMessageChange, noteMessageDeletion } from './messagePageRead';
 import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
@@ -14,7 +15,6 @@ import type {
   AssistantMessageCursor,
   AssistantRun,
   AssistantSession,
-  ContentPart,
   ToolInvocation,
 } from '../generated/bindings';
 
@@ -43,6 +43,8 @@ export interface RunRetry {
 export interface SessionState {
   session: AssistantSession;
   messages: AssistantMessage[];
+  /** Newest durable order seen by the last tail read. Undefined until first hydration. */
+  latestPageOrder?: bigint | null;
   /** Newest + active run from the backend plus runs upserted by live events; not the full history. */
   runs: AssistantRun[];
   toolCalls: ToolInvocation[];
@@ -150,9 +152,14 @@ export interface AssistantStoreState {
     queuedMessageIds?: string[],
     olderMessageCursor?: AssistantMessageCursor | null,
     hasOlderMessages?: boolean,
+    latestPageOrder?: bigint | null,
+    receivedLiveState?: boolean,
   ) => void;
   removeSession: (sessionId: string) => void;
 }
+
+export const compareMessageOrder = (a: AssistantMessage, b: AssistantMessage) =>
+  a.orderKey < b.orderKey ? -1 : a.orderKey > b.orderKey ? 1 : 0;
 
 const createInitialSessionState = (session: AssistantSession): SessionState => ({
   session,
@@ -222,7 +229,9 @@ const useAssistantStore = create<AssistantStoreState>()(
       addMessage: (sessionId, message) =>
         set((state) => {
           const s = state.sessions[sessionId];
-          if (!s || s.messages.some((m) => m.id === message.id)) return;
+          if (s?.messages.some((m) => m.id === message.id)) return;
+          noteMessageChange(sessionId, message.id, message);
+          if (!s) return;
           // Keep the loaded window after its cursor. The count comes from the backend.
           const cursor = s.olderMessageCursor;
           if (cursor && message.orderKey <= cursor.orderKey) return;
@@ -237,21 +246,10 @@ const useAssistantStore = create<AssistantStoreState>()(
       removeMessage: (sessionId, messageId) =>
         set((state) => {
           const s = state.sessions[sessionId];
+          const removed = s?.messages.find((m) => m.id === messageId);
+          const text = noteMessageDeletion(sessionId, messageId, removed);
+          if (text) state.recoverablePrompts[sessionId] = text;
           if (!s) return;
-          // A retracted *user* message means the run failed before producing
-          // anything; stash its typed text so the composer can restore it
-          // instead of forcing the user to retype the prompt.
-          const removed = s.messages.find((m) => m.id === messageId);
-          if (removed && removed.role === 'user') {
-            const text = removed.content
-              .filter((p): p is Extract<ContentPart, { type: 'text' }> => p.type === 'text')
-              .map((p) => p.text)
-              .join('')
-              .trim();
-            if (text) {
-              state.recoverablePrompts[sessionId] = text;
-            }
-          }
           s.messages = s.messages.filter((m) => m.id !== messageId);
           s.queuedMessageIds = s.queuedMessageIds.filter((id) => id !== messageId);
           const acc = state.streamingText[sessionId];
@@ -316,7 +314,7 @@ const useAssistantStore = create<AssistantStoreState>()(
 
           const existingMessageIds = new Set(s.messages.map((message) => message.id));
           const newMessages = messages.filter((message) => !existingMessageIds.has(message.id));
-          s.messages = [...newMessages, ...s.messages];
+          s.messages = [...newMessages, ...s.messages].sort(compareMessageOrder);
 
           const existingToolCallIds = new Set(s.toolCalls.map((toolCall) => toolCall.id));
           for (const toolCall of toolCalls) {
@@ -353,6 +351,7 @@ const useAssistantStore = create<AssistantStoreState>()(
 
       completeMessage: (sessionId, message) =>
         set((state) => {
+          noteMessageChange(sessionId, message.id, message);
           const s = state.sessions[sessionId];
           if (!s) return;
           const idx = s.messages.findIndex((m) => m.id === message.id);
@@ -381,6 +380,7 @@ const useAssistantStore = create<AssistantStoreState>()(
       // text and double the visible content.
       updateMessageContent: (sessionId, message) =>
         set((state) => {
+          noteMessageChange(sessionId, message.id, message);
           const s = state.sessions[sessionId];
           if (!s) return;
           const idx = s.messages.findIndex((m) => m.id === message.id);
@@ -466,6 +466,8 @@ const useAssistantStore = create<AssistantStoreState>()(
         queuedMessageIds,
         olderMessageCursor,
         hasOlderMessages,
+        latestPageOrder = messages.at(-1)?.orderKey ?? null,
+        receivedLiveState = false,
       ) =>
         set((state) => {
           const existing = state.sessions[sessionId];
@@ -481,27 +483,26 @@ const useAssistantStore = create<AssistantStoreState>()(
             );
           const snapshotCoversLive =
             !live || runs.some((r) => r.id === live.id || r.startedAt > live.startedAt);
-          const endLive = snapshotCoversLive && !runs.some(isRunActive);
+          const endLive = !receivedLiveState && snapshotCoversLive && !runs.some(isRunActive);
+          const reconciledRuns = live && !snapshotCoversLive ? [...runs, live] : runs;
+          const activeRuns = new Set(reconciledRuns.filter(isRunActive).map((run) => run.id));
+          const selectedTools = new Set(toolCalls.map((tool) => tool.id));
+          // A started tool can precede the persisted tool_use content that
+          // selects it for this page. Keep it until the page or run catches up.
+          const liveTools = existing?.toolCalls.filter(
+            (tool) => activeRuns.has(tool.runId) && !selectedTools.has(tool.id),
+          ) ?? [];
           state.sessions[sessionId] = {
             ...createInitialSessionState(session),
             messages,
-            runs: live && !snapshotCoversLive ? [...runs, live] : runs,
-            toolCalls,
-            // The live event-driven set wins once the session is hydrated.
-            // A snapshot reflects the queue at fetch time and can be staler
-            // than a queued_messages_delivered event that already cleared a
-            // chip (snapshot fetched pre-delivery, applied post-event) —
-            // re-applying it resurrected the chip for the whole follow-up
-            // run, with no later event to clear it. Events are strictly
-            // ordered and the listener is app-global, so an existing entry
-            // is never behind; snapshot ids only seed the first hydration
-            // (app start / evicted session), minus anything already known
-            // delivered — that first hydration is itself a race the
-            // tombstones settle, since a delivery event that arrived before
-            // the session existed had no chip to clear.
-            queuedMessageIds: existing
+            latestPageOrder,
+            runs: reconciledRuns,
+            toolCalls: [...toolCalls, ...liveTools],
+            // Seed once, including marks received during first hydration. A
+            // delivery can race both the details read and the first page.
+            queuedMessageIds: existing && existing.latestPageOrder !== undefined
               ? existing.queuedMessageIds
-              : (queuedMessageIds ?? []).filter(
+              : [...new Set([...(queuedMessageIds ?? []), ...(existing?.queuedMessageIds ?? [])])].filter(
                   (id) => !state.deliveredQueuedMessageIds[sessionId]?.includes(id),
                 ),
             olderMessageCursor:
@@ -512,7 +513,7 @@ const useAssistantStore = create<AssistantStoreState>()(
               hasOlderMessages !== undefined
                 ? hasOlderMessages
                 : existing?.hasOlderMessages ?? false,
-            isLoadingOlderMessages: false,
+            isLoadingOlderMessages: existing?.isLoadingOlderMessages ?? false,
             // Preserve in-flight streaming state across snapshot refreshes.
             // The DB only persists assistant text at end-of-run, so a poll
             // tick that lands mid-stream would otherwise wipe the deltas the

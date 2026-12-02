@@ -11,6 +11,7 @@ import TerminalEmulator from '../components/TerminalEmulator/TerminalEmulator';
 import styles from './Workspace.module.css';
 import previewStyles from '../components/WorkspaceFilePreviewPanel.module.css';
 import useAssistantStore from '../assistant/sessionStore';
+import { hydrateSession, loadOlderMessages } from '../assistant/sessionChat';
 import { useAssistantEvents } from '../assistant/useAssistantEvents';
 import { useTaskStore } from '../workspace/taskStore';
 import type {
@@ -18,6 +19,7 @@ import type {
   AssistantMessagePage,
   AssistantRun,
   AssistantSession,
+  ToolInvocation,
   WorkspaceDetails,
   WorkspaceAgentResponse,
   WorkspaceDetailsOptions,
@@ -370,7 +372,7 @@ beforeEach(() => {
   // test below leaves deltas keyed by `sess-a`, and every other test here
   // hydrates that same session id — a leftover accumulator would render a
   // phantom assistant turn in an unrelated test.
-  useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, messageCountRefreshBySession: {}, streamingText: {} });
+  useAssistantStore.setState({ sessions: {}, recoverablePrompts: {}, activeSessionByTab: {}, messageCountRefreshBySession: {}, streamingText: {} });
   countSessionMessages.mockReset();
   countSessionMessages.mockResolvedValue(0);
   useTaskStore.setState({ tasks: {}, seeded: {} });
@@ -542,6 +544,18 @@ describe('Workspace details poll', () => {
     expect(listRuns).toHaveBeenCalledTimes(1);
   });
 
+  it('coalesces poll ticks while workspace details are pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const pending = deferred<WorkspaceDetails>();
+    getWorkspaceDetails.mockReturnValueOnce(pending.promise);
+    renderWorkspace();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(getWorkspaceDetails).toHaveBeenCalledTimes(1);
+    await act(async () => { pending.resolve(detailsFor({ includeFiles: true })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(getWorkspaceDetails).toHaveBeenCalledTimes(2);
+  });
+
   it('clears a stale error banner once a poll recovers', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     getWorkspaceDetails.mockRejectedValueOnce(new Error('backend unavailable'));
@@ -639,6 +653,174 @@ describe('Workspace — who asks', () => {
 });
 
 describe('Workspace session hydration', () => {
+  it.each([false, true])('preserves live mutations across a stale page (already hydrated: %s)', async (hydrated) => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const prompt = userMessage(session.id, 'remove', 'restore this prompt');
+    const original = userMessage(session.id, 'edit', 'original');
+    const edited = userMessage(session.id, 'edit', 'corrected');
+    const live = userMessage(session.id, 'create', 'new arrival');
+    if (hydrated) store.loadSessionData(session.id, session, [prompt, original]);
+    const pending = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValue(pending.promise);
+    const first = hydrateSession('a', session, { queuedMessageIds: [original.id] });
+    const joined = hydrateSession('a', session, { queuedMessageIds: [original.id] });
+    store.addMessage(session.id, prompt);
+    store.removeMessage(session.id, prompt.id);
+    store.updateMessageContent(session.id, edited);
+    store.addMessage(session.id, live);
+    pending.resolve(messagePage([original, prompt]));
+    await Promise.all([first, joined]);
+    const state = useAssistantStore.getState();
+    expect(loadSessionMessagesPage).toHaveBeenCalledTimes(1);
+    expect(state.sessions[session.id]!.messages).toEqual([edited, live]);
+    expect(state.recoverablePrompts[session.id]).toBe('restore this prompt');
+    if (!hydrated) expect(state.sessions[session.id]!.queuedMessageIds).toEqual([original.id]);
+  });
+
+  it('recovers a failed prompt selected before its deletion during first hydration', async () => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const prompt = userMessage(session.id, 'failed', 'Please keep my draft');
+    const pending = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValue(pending.promise);
+    const refreshing = hydrateSession('a', session, { queuedMessageIds: [prompt.id] });
+    store.removeMessage(session.id, prompt.id);
+    pending.resolve(messagePage([prompt]));
+    await refreshing;
+    const state = useAssistantStore.getState();
+    expect(state.sessions[session.id]!.messages).toEqual([]);
+    expect(state.sessions[session.id]!.queuedMessageIds).toEqual([]);
+    expect(state.recoverablePrompts[session.id]).toBe('Please keep my draft');
+  });
+
+  it.each([false, true])('ignores a stale recovery after a newer deletion (consumed: %s)', async (consumed) => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const older = userMessage(session.id, 'older', 'Older draft');
+    const newer = userMessage(session.id, 'newer', 'Newer draft');
+    const pending = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValue(pending.promise);
+    const refreshing = hydrateSession('a', session);
+    store.removeMessage(session.id, older.id);
+    store.addMessage(session.id, newer);
+    store.removeMessage(session.id, newer.id);
+    if (consumed) store.clearRecoverablePrompt(session.id);
+    pending.resolve(messagePage([older, newer]));
+    await refreshing;
+    const state = useAssistantStore.getState();
+    expect(state.sessions[session.id]!.messages).toEqual([]);
+    expect(state.recoverablePrompts[session.id]).toBe(consumed ? undefined : 'Newer draft');
+  });
+
+  it.each([false, true])('concurrent reads recover the same deletion once (older first: %s)', async (olderFirst) => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const prompt = { ...userMessage(session.id, 'deleted', 'Recover once'), orderKey: 1n };
+    const cursor = { sessionId: session.id, createdAt: 1n, messageId: 'boundary', orderKey: 2n };
+    store.loadSessionData(session.id, session, [], [], [], [], cursor, true);
+    const tail = deferred<AssistantMessagePage>();
+    const older = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockImplementation(({ before }) => before ? older.promise : tail.promise);
+    const refreshing = hydrateSession('a', session);
+    const paging = loadOlderMessages('a', session.id);
+    store.removeMessage(session.id, prompt.id);
+    (olderFirst ? older : tail).resolve(messagePage([prompt]));
+    await (olderFirst ? paging : refreshing);
+    expect(useAssistantStore.getState().recoverablePrompts[session.id]).toBe('Recover once');
+    store.clearRecoverablePrompt(session.id);
+    (olderFirst ? tail : older).resolve(messagePage([prompt]));
+    await Promise.all([paging, refreshing]);
+    const state = useAssistantStore.getState();
+    expect(state.sessions[session.id]!.messages).toEqual([]);
+    expect(state.recoverablePrompts[session.id]).toBeUndefined();
+  });
+
+  it('preserves an active tool until the page supplies its status or the run ends', async () => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const running = runFor(session.id, 'running');
+    const tool: ToolInvocation = {
+      id: 'tool', runId: running.id, sessionId: session.id, toolName: 'read', params: {},
+      status: 'running', result: null, hasFullResult: false, hasFullInput: false,
+      error: null, startedAt: 1n, completedAt: null,
+    };
+    store.loadSessionData(session.id, session, [], [running]);
+    store.setToolCall(session.id, tool);
+    listRuns.mockResolvedValue([running]);
+    const pending = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValue(pending.promise);
+    const refreshing = hydrateSession('a', session);
+    pending.resolve(messagePage([]));
+    await refreshing;
+    const tools = () => useAssistantStore.getState().sessions[session.id]!.toolCalls;
+    expect(tools()).toEqual([tool]);
+    const completed = { ...tool, status: 'completed' as const, completedAt: 2n };
+    loadSessionMessagesPage.mockResolvedValue({ ...messagePage([]), toolCalls: [completed] });
+    await hydrateSession('a', session);
+    expect(tools()).toEqual([completed]);
+    listRuns.mockResolvedValue([runFor(session.id, 'completed')]);
+    loadSessionMessagesPage.mockResolvedValue(messagePage([]));
+    await hydrateSession('a', session);
+    expect(tools()).toEqual([]);
+  });
+
+  it('keeps a run and tool completion that arrived after their snapshot was read', async () => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const running = runFor(session.id, 'running');
+    const tool: ToolInvocation = {
+      id: 'tool', runId: running.id, sessionId: session.id, toolName: 'read', params: {},
+      status: 'running', result: null, hasFullResult: false, hasFullInput: false,
+      error: null, startedAt: 1n, completedAt: null,
+    };
+    store.loadSessionData(session.id, session, [], [running], [tool]);
+    listRuns.mockResolvedValue([running]);
+    const pending = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValue(pending.promise);
+    const refreshing = hydrateSession('a', session);
+    store.setToolCall(session.id, { ...tool, status: 'completed', completedAt: 2n });
+    store.setRunStatus(session.id, runFor(session.id, 'completed'));
+    pending.resolve({ ...messagePage([]), toolCalls: [tool] });
+    await refreshing;
+    const current = useAssistantStore.getState().sessions[session.id]!;
+    expect(current.runs[0]?.status).toBe('completed');
+    expect(current.toolCalls[0]?.status).toBe('completed');
+    expect(current.isStreaming).toBe(false);
+  });
+
+  it.each([false, true])('retains the paginated window (older page finishes first: %s)', async (olderFirst) => {
+    const session = sessionFor('a', 10n);
+    const store = useAssistantStore.getState();
+    const at = (orderKey: bigint) => ({ ...userMessage(session.id, String(orderKey), 'row'), orderKey });
+    const cursor = { sessionId: session.id, createdAt: 1n, messageId: '4', orderKey: 4n };
+    store.loadSessionData(session.id, session, [at(4n), at(5n)], [], [], [], cursor, true);
+    const tail = deferred<AssistantMessagePage>();
+    const older = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockImplementation(({ before }) => before ? older.promise : tail.promise);
+    const refreshing = hydrateSession('a', session);
+    const paging = loadOlderMessages('a', session.id);
+    store.removeMessage(session.id, '2');
+    const edited = { ...at(3n), content: userMessage(session.id, '3', 'corrected').content };
+    store.updateMessageContent(session.id, edited);
+    const finishOlder = () => older.resolve(messagePage([at(1n), at(2n), at(3n)]));
+    if (olderFirst) {
+      finishOlder();
+      await paging;
+    }
+    tail.resolve({ ...messagePage([at(5n), at(6n)]), nextCursor: { ...cursor, orderKey: 5n, messageId: '5' }, hasMore: true });
+    await refreshing;
+    if (!olderFirst) {
+      expect(useAssistantStore.getState().sessions[session.id]!.isLoadingOlderMessages).toBe(true);
+      finishOlder();
+      await paging;
+    }
+    const current = useAssistantStore.getState().sessions[session.id]!;
+    expect(current.messages).toEqual([at(1n), edited, at(4n), at(5n), at(6n)]);
+    expect(current.olderMessageCursor).toBeNull();
+    expect(current.hasOlderMessages).toBe(false);
+  });
+
   it('seeds the queued chips from the details payload on first hydration', async () => {
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
       detailsFor(options, { queuedMessageIds: ['m-2'] })
@@ -740,12 +922,12 @@ describe('Workspace session hydration', () => {
     expect(await screen.findByText('answer from the background run')).toBeInTheDocument();
   });
 
-  it('leaves a streaming session alone when a poll sees it advance', async () => {
+  it('repairs a missed lower-order message while streaming, even at the same updatedAt', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     loadSessionMessagesPage.mockResolvedValue(
       messagePage([
         userMessage('sess-a', 'm-1', 'first question'),
-        streamingAssistantMessage('sess-a', 'm-2'),
+        { ...streamingAssistantMessage('sess-a', 'm-2'), orderKey: 3n },
       ])
     );
     renderWorkspace();
@@ -758,24 +940,25 @@ describe('Workspace session hydration', () => {
     });
     expect(await screen.findByText('half an answer so far')).toBeInTheDocument();
 
-    // The run writing those deltas also bumps the session row, so a poll
-    // landing mid-stream sees an advanced updatedAt every tick. Re-reading
-    // the page now would swap the live conversation for the persisted one —
-    // which does not yet contain the text being streamed — and hand the chat
-    // fresh message identities while it renders.
-    getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
-      detailsFor(options, { session: sessionFor('a', 20n) })
-    );
-    loadSessionMessagesPage.mockResolvedValue(
-      messagePage([userMessage('sess-a', 'm-1', 'first question')])
-    );
+    loadSessionMessagesPage.mockResolvedValue(messagePage([
+      userMessage('sess-a', 'm-1', 'first question'),
+      { ...userMessage('sess-a', 'late', 'follow-up while busy'), orderKey: 2n },
+      { ...streamingAssistantMessage('sess-a', 'm-2'), orderKey: 3n },
+      { ...userMessage('sess-a', 'result', 'summary'), orderKey: 4n, origin: {
+        kind: 'task', taskId: 'done', title: 'Verify the timeline', cycleNo: 1n, status: 'completed',
+        agent: { workspaceAgentId: 'qa', displayName: 'QA', isDefault: false },
+      } },
+    ]));
     listRuns.mockResolvedValue([runFor('sess-a', 'running')]);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
 
-    expect(loadSessionMessagesPage).toHaveBeenCalledTimes(1);
+    expect(loadSessionMessagesPage).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('follow-up while busy')).toBeInTheDocument();
+    expect(useAssistantStore.getState().sessions['sess-a']!.messages.map(m => m.id)).toEqual(['m-1', 'late', 'm-2', 'result']);
+    expect(screen.getByText('Verify the timeline')).toBeInTheDocument();
     expect(listRuns).toHaveBeenCalledTimes(2);
     expect(screen.getByText('half an answer so far')).toBeInTheDocument();
   });
@@ -1874,7 +2057,7 @@ describe('Workspace nested task logs', () => {
     useAssistantStore.setState((state) => ({
       sessions: {
         ...state.sessions,
-        [sessionId]: { messages, toolCalls: [], isStreaming: false, runStartedAt: null },
+        [sessionId]: { messages, latestPageOrder: messages.at(-1)?.orderKey ?? null, toolCalls: [], isStreaming: false, runStartedAt: null },
       },
     }) as never);
 

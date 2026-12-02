@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { assistantClient, useAssistantStore } from '../assistant';
-import { MESSAGE_PAGE_LIMIT } from '../assistant/sessionChat';
+import { CHAT_REFRESH_INTERVAL_MS, hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import type {
   AssistantMessage,
   ToolInvocation,
@@ -52,6 +52,7 @@ export default function WorkspaceTaskTranscriptPanel({
   onBack,
 }: WorkspaceTaskTranscriptPanelProps) {
   const sessionId = task?.sessionId || null;
+  const { onLoadOlderMessages } = useSessionChatActions(workspaceId, sessionId);
   const sessionState = useAssistantStore((state) =>
     sessionId ? state.sessions[sessionId] : null
   );
@@ -107,7 +108,7 @@ export default function WorkspaceTaskTranscriptPanel({
       setBootstrapError('');
       return undefined;
     }
-    if (useAssistantStore.getState().sessions[sessionId]) {
+    if (useAssistantStore.getState().sessions[sessionId]?.latestPageOrder !== undefined) {
       setBootstrapping(false);
       setBootstrapError('');
       return undefined;
@@ -119,32 +120,13 @@ export default function WorkspaceTaskTranscriptPanel({
 
     const load = async () => {
       try {
-        const [session, messagePage, runs] = await Promise.all([
-          assistantClient.getSession(workspaceId, sessionId),
-          assistantClient.loadSessionMessagesPage({
-            workspaceId,
-            sessionId,
-            limit: MESSAGE_PAGE_LIMIT,
-          }),
-          assistantClient.listRuns(workspaceId, sessionId),
-        ]);
+        const session = await assistantClient.getSession(workspaceId, sessionId);
         if (cancelled) return;
         if (!session) {
           setBootstrapError('Session not found.');
           return;
         }
-        useAssistantStore
-          .getState()
-          .loadSessionData(
-            sessionId,
-            session,
-            messagePage.messages || [],
-            runs || [],
-            messagePage.toolCalls || [],
-            undefined,
-            messagePage.nextCursor ?? null,
-            messagePage.hasMore,
-          );
+        await hydrateSession(workspaceId, session, { isCurrent: () => !cancelled });
       } catch (err) {
         if (cancelled) return;
         setBootstrapError(
@@ -160,6 +142,30 @@ export default function WorkspaceTaskTranscriptPanel({
     };
   }, [sessionId, workspaceId]);
 
+  const taskActive = task?.status === 'running' || task?.status === 'stopping';
+  useEffect(() => {
+    if (!sessionId || !taskActive) return;
+    let cancelled = false;
+    let refreshing = false;
+    const refresh = async () => {
+      const current = useAssistantStore.getState().sessions[sessionId];
+      if (refreshing || current?.latestPageOrder === undefined) return;
+      refreshing = true;
+      try {
+        await hydrateSession(workspaceId, current.session, { isCurrent: () => !cancelled });
+      } catch (err) {
+        console.error('[assistant] Failed to refresh task transcript:', err);
+      } finally {
+        refreshing = false;
+      }
+    };
+    const timer = window.setInterval(refresh, CHAT_REFRESH_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, taskActive, workspaceId]);
+
   if (!task) return null;
 
   const { key: statusKey, label: statusLabel } = taskDisplayStatus(task);
@@ -172,38 +178,6 @@ export default function WorkspaceTaskTranscriptPanel({
   const isStreaming = !!sessionState?.isStreaming;
   const hasOlderMessages = !!sessionState?.hasOlderMessages;
   const isLoadingOlderMessages = !!sessionState?.isLoadingOlderMessages;
-  const handleLoadOlderMessages = () => {
-    if (!sessionId) return;
-    const store = useAssistantStore.getState();
-    const current = store.sessions[sessionId];
-    if (!current?.hasOlderMessages || !current.olderMessageCursor || current.isLoadingOlderMessages) {
-      return;
-    }
-    store.setOlderMessagesLoading(sessionId, true);
-    assistantClient
-      .loadSessionMessagesPage({
-        workspaceId,
-        sessionId,
-        before: current.olderMessageCursor,
-        limit: MESSAGE_PAGE_LIMIT,
-      })
-      .then((page) => {
-        useAssistantStore
-          .getState()
-          .prependMessagePage(
-            sessionId,
-            page.messages,
-            page.toolCalls,
-            page.nextCursor ?? null,
-            page.hasMore
-          );
-      })
-      .catch((err) => {
-        console.error('[WorkspaceTaskTranscriptPanel] Failed to load older messages:', err);
-        useAssistantStore.getState().setOlderMessagesLoading(sessionId, false);
-      });
-  };
-
   return (
     <aside
       className={styles.panel}
@@ -287,7 +261,7 @@ export default function WorkspaceTaskTranscriptPanel({
               // opened mid-run showed nothing at all, which read as a bug.
               hasOlderMessages={hasOlderMessages}
               isLoadingOlderMessages={isLoadingOlderMessages}
-              onLoadOlderMessages={handleLoadOlderMessages}
+              onLoadOlderMessages={onLoadOlderMessages}
               // A sub-agent can delegate further; its task cards get faces
               // from the same crew and open the child's log, with Back.
               taskRoster={roster}

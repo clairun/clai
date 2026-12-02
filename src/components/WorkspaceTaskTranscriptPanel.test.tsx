@@ -93,6 +93,7 @@ const seedSession = (isStreaming: boolean) => {
     sessions: {
       [SESSION_ID]: {
         messages: [message],
+        latestPageOrder: message.orderKey,
         toolCalls: [],
         isStreaming,
         runStartedAt: isStreaming ? Date.now() - 8000 : null,
@@ -186,6 +187,7 @@ describe('WorkspaceTaskTranscriptPanel', () => {
       sessions: {
         [SESSION_ID]: {
           messages: [instruction, message],
+          latestPageOrder: message.orderKey,
           toolCalls: [],
           isStreaming: false,
           runStartedAt: null,

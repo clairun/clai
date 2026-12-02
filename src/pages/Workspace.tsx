@@ -17,7 +17,7 @@ import * as assistantClient from '../assistant/client';
 import useAssistantStore, { isRunActive, type RunRetry } from '../assistant/sessionStore';
 import AskUserPanel from '../components/AskUserPanel/AskUserPanel';
 import { restorePendingAsk } from '../assistant/pendingAsks';
-import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
+import { CHAT_REFRESH_INTERVAL_MS, hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
@@ -71,7 +71,7 @@ import { useWindowUi } from '../windowUi';
 import { useCtrlShiftShortcut } from '../hooks/useCtrlShiftShortcut';
 
 const DEFAULT_WORKSPACE_ID = 'default';
-const REFRESH_INTERVAL_MS = 5000;
+
 // The workspace page is the one caller that wants the filesystem walk: it
 // re-walks on every poll so memories created by a running agent surface
 // without the user having to re-enter the workspace, and so the artifact
@@ -595,7 +595,7 @@ const ARTIFACT_SEARCH_DEBOUNCE_MS = 250;
 // in the size of the tree. Keep it that way: anything recursive on this path
 // is multiplied by the number of visible folders and repeated every few
 // seconds.
-const ARTIFACT_REFRESH_MS = REFRESH_INTERVAL_MS;
+const ARTIFACT_REFRESH_MS = CHAT_REFRESH_INTERVAL_MS;
 
 // Mirror `MAX_CHILD_COUNT` in src-tauri/src/commands/workspace.rs: a folder's
 // `childCount` stops at that cap, so a value reaching it means "at least this
@@ -1835,7 +1835,7 @@ const Workspace = () => {
   );
   const lastLoadedSessionUpdatedAtRef = useRef<NumericTimestamp>(null);
 
-  const loadDetails = useCallback(
+  const fetchDetails = useCallback(
     async (showSpinner = false) => {
       if (showSpinner) {
         setIsLoading(true);
@@ -1854,43 +1854,48 @@ const Workspace = () => {
           store.setActiveSessionForTab(`workspace:${workspaceId}`, nextDetails.session.id);
 
           const existingSession = store.sessions[nextDetails.session.id];
-          const needsInitialHydration = !existingSession;
-          const hasUnloadedUpdate =
-            nextDetails.session.updatedAt &&
-            lastLoadedSessionUpdatedAtRef.current !== nextDetails.session.updatedAt;
-          // Re-reading mid-stream would drop the message being streamed, so a
-          // streaming session only hydrates once the server shows no active
-          // run — which also recovers from a missed terminal run event.
-          const streamingRuns =
-            hasUnloadedUpdate && existingSession?.isStreaming
-              ? await assistantClient.listRuns(workspaceId, nextDetails.session.id)
-              : null;
-          if (currentWorkspaceIdRef.current !== workspaceId) return;
-          const shouldHydrateSession =
-            needsInitialHydration ||
-            (hasUnloadedUpdate && !streamingRuns?.some(isRunActive));
-
-          if (shouldHydrateSession) {
+          const needsInitialHydration = existingSession?.latestPageOrder === undefined;
+          const hasUnloadedUpdate = lastLoadedSessionUpdatedAtRef.current !== nextDetails.session.updatedAt;
+          const active = existingSession?.isStreaming || existingSession?.runs.some(isRunActive) ||
+            nextDetails.runs.some(run => run.sessionId === nextDetails.session?.id && isRunActive(run));
+          if (needsInitialHydration || hasUnloadedUpdate || active) {
             const hydrated = await hydrateSession(workspaceId, nextDetails.session, {
               queuedMessageIds: nextDetails.queuedMessageIds || [],
-              runs: streamingRuns ?? undefined,
               isCurrent: () => currentWorkspaceIdRef.current === workspaceId,
             });
             if (!hydrated) return;
-            lastLoadedSessionUpdatedAtRef.current = nextDetails.session.updatedAt || null;
+            lastLoadedSessionUpdatedAtRef.current = nextDetails.session.updatedAt;
             if (needsInitialHydration) {
               void restorePendingAsk(workspaceId, nextDetails.session.id);
             }
           }
         }
       } catch (err) {
-        setError(errorMessage(err, 'Failed to load workspace.'));
+        if (currentWorkspaceIdRef.current === workspaceId) {
+          setError(errorMessage(err, 'Failed to load workspace.'));
+        }
       } finally {
         if (currentWorkspaceIdRef.current === workspaceId) setIsLoading(false);
       }
     },
     [setError, workspaceId]
   );
+
+  const detailsReads = useRef(new Map<string, Promise<void>>());
+  const loadDetails = useCallback(async (showSpinner = false, poll = false) => {
+    // Poll ticks share a slow read. An explicit refresh after a mutation must
+    // start after that read, so it observes the committed change.
+    let pending = detailsReads.current.get(workspaceId);
+    while (pending) {
+      if (poll) return pending;
+      await pending;
+      if (currentWorkspaceIdRef.current !== workspaceId) return;
+      pending = detailsReads.current.get(workspaceId);
+    }
+    const request = fetchDetails(showSpinner).finally(() => detailsReads.current.delete(workspaceId));
+    detailsReads.current.set(workspaceId, request);
+    return request;
+  }, [fetchDetails, workspaceId]);
 
   // Delete the file currently open in the preview panel (artifacts only —
   // memory files are protected). Confirmation is the armed two-click on the
@@ -2047,9 +2052,8 @@ const Workspace = () => {
 
   useEffect(() => {
     lastLoadedSessionUpdatedAtRef.current = null;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- Interval poll on loadDetails identity: full reload once, then setInterval for the periodic refresh. The pattern cannot be expressed without setState in an effect (refs can't trigger renders).
     loadDetails(true);
-    const interval = window.setInterval(() => loadDetails(false), REFRESH_INTERVAL_MS);
+    const interval = window.setInterval(() => loadDetails(false, true), CHAT_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(interval);
   }, [loadDetails]);
 
