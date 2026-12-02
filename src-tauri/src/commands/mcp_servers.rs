@@ -4,7 +4,7 @@ use tauri::State;
 use crate::assistant::auth::env_vars::EnvSecrets;
 use crate::assistant::auth::{secret_hint, McpSecretStorage, Vault};
 use crate::config::{ConfigManager, McpServerAuth, McpServerConfig, McpServerTransport};
-use crate::mcp::oauth;
+use crate::mcp::{client::McpDiscoveryStatus, oauth};
 use crate::AppState;
 
 fn default_true() -> bool {
@@ -178,6 +178,9 @@ pub struct McpServerResponse {
     /// Advisory, non-blocking warning (e.g. stdio binary not found on save).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub discovery_status: Option<McpDiscoveryStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize, ts_rs::TS)]
@@ -211,7 +214,7 @@ pub struct McpOAuthStartResponse {
 }
 
 impl McpServerResponse {
-    fn from_config(server: McpServerConfig) -> Self {
+    fn from_config(server: McpServerConfig, discovery_status: Option<McpDiscoveryStatus>) -> Self {
         let server_id = server.id.clone();
         Self {
             id: server.id,
@@ -250,6 +253,7 @@ impl McpServerResponse {
             created_at: server.created_at,
             updated_at: server.updated_at,
             warning: None,
+            discovery_status,
         }
     }
 }
@@ -370,15 +374,18 @@ fn stdio_binary_warning(transport: &McpServerTransport) -> Option<String> {
 
 #[tauri::command]
 pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerResponse>, String> {
-    let config_manager = state
+    let servers = state
         .config_manager
         .lock()
-        .map_err(|e| format!("Lock error: {}", e))?;
-
-    Ok(config_manager
-        .get_mcp_servers()
+        .map_err(|e| format!("Lock error: {e}"))?
+        .get_mcp_servers();
+    let statuses = state.mcp_discovery.borrow().clone();
+    Ok(servers
         .into_iter()
-        .map(McpServerResponse::from_config)
+        .map(|server| {
+            let status = statuses.get(&server.id).copied();
+            McpServerResponse::from_config(server, status)
+        })
         .collect())
 }
 
@@ -573,7 +580,7 @@ pub async fn finish_mcp_oauth_login(
     };
 
     sync_mcp_client_manager(&state).await;
-    Ok(McpServerResponse::from_config(server))
+    Ok(McpServerResponse::from_config(server, None))
 }
 
 #[tauri::command]
@@ -613,7 +620,7 @@ pub async fn disconnect_mcp_oauth(
     };
 
     sync_mcp_client_manager(&state).await;
-    Ok(McpServerResponse::from_config(server))
+    Ok(McpServerResponse::from_config(server, None))
 }
 
 #[tauri::command]
@@ -640,7 +647,7 @@ pub async fn create_mcp_server(
     sync_mcp_client_manager(&state).await;
 
     let warning = stdio_binary_warning(&server.transport);
-    let mut response = McpServerResponse::from_config(server);
+    let mut response = McpServerResponse::from_config(server, None);
     response.warning = warning;
     Ok(response)
 }
@@ -664,7 +671,7 @@ pub async fn update_mcp_server(
     sync_mcp_client_manager(&state).await;
 
     let warning = stdio_binary_warning(&server.transport);
-    let mut response = McpServerResponse::from_config(server);
+    let mut response = McpServerResponse::from_config(server, None);
     response.warning = warning;
     Ok(response)
 }

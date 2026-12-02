@@ -9,10 +9,14 @@ use rmcp::{
         CallToolRequestParams, CallToolResult, ClientRequest, ContentBlock,
         ProgressNotificationParam, Request, ResourceContents, ServerResult, Tool as RmcpTool,
     },
-    service::{NotificationContext, PeerRequestOptions, RoleClient, RunningService, ServiceExt},
+    service::{
+        ClientInitializeError, NotificationContext, PeerRequestOptions, RoleClient, RunningService,
+        ServiceError, ServiceExt,
+    },
     transport::{
-        auth::AuthClient, streamable_http_client::StreamableHttpClientTransportConfig,
-        StreamableHttpClientTransport,
+        auth::{AuthClient, AuthError},
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
+        DynamicTransportError, StreamableHttpClientTransport,
     },
     ClientHandler,
 };
@@ -54,10 +58,72 @@ impl ClientHandler for ClaiMcpClientHandler {
 
 type McpRunningService = RunningService<RoleClient, ClaiMcpClientHandler>;
 
-/// MCP tool discovered from an external server.
-///
-/// Discovery and execution will be implemented in a follow-up slice; this
-/// foundation keeps the runtime registry shape stable now.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "bindings.ts")]
+pub enum McpDiscoveryStatus {
+    Connected,
+    Disconnected,
+    NeedsLogin,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DiscoveryError {
+    #[error("{0}")]
+    Disconnected(String),
+    #[error("authorization failed; retry or reconnect in MCP server settings")]
+    NeedsLogin,
+}
+
+impl From<String> for DiscoveryError {
+    fn from(message: String) -> Self {
+        Self::Disconnected(message)
+    }
+}
+
+impl DiscoveryError {
+    fn status(&self) -> McpDiscoveryStatus {
+        match self {
+            Self::Disconnected(_) => McpDiscoveryStatus::Disconnected,
+            Self::NeedsLogin => McpDiscoveryStatus::NeedsLogin,
+        }
+    }
+}
+
+fn oauth_requires_login(error: &DynamicTransportError) -> bool {
+    matches!(
+        error
+            .error
+            .downcast_ref::<StreamableHttpError<rmcp_reqwest::Error>>(),
+        Some(
+            StreamableHttpError::Auth(AuthError::AuthorizationRequired)
+                | StreamableHttpError::AuthRequired(_)
+                | StreamableHttpError::InsufficientScope(_)
+        )
+    )
+}
+
+fn service_failure(error: &ServiceError, auth: &McpServerAuth) -> DiscoveryError {
+    if let (McpServerAuth::OAuth { .. }, ServiceError::TransportSend(transport)) = (auth, error) {
+        if oauth_requires_login(transport) {
+            return DiscoveryError::NeedsLogin;
+        }
+    }
+    DiscoveryError::Disconnected("MCP server unavailable".into())
+}
+
+pub(crate) const STATUS_TOOL: &str = "mcp_connection_status";
+
+pub(crate) fn external_tool_names(tools: &[ToolDefinition]) -> Vec<String> {
+    let mut names: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool.name != STATUS_TOOL)
+        .map(|tool| tool.name.clone())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalMcpToolDefinition {
     pub server_id: String,
@@ -149,18 +215,15 @@ impl ConnectedMcpServer {
         self.service().peer().is_transport_closed()
     }
 
-    async fn list_all_tools(&self) -> Result<Vec<RmcpTool>, String> {
-        self.service()
-            .list_all_tools()
-            .await
-            .map_err(|error| format!("Failed to list MCP tools: {}", error))
+    async fn list_all_tools(&self) -> Result<Vec<RmcpTool>, ServiceError> {
+        self.service().list_all_tools().await
     }
 
     async fn call_tool(
         &self,
         tool_name: &str,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<CallToolResult, String> {
+    ) -> Result<CallToolResult, ServiceError> {
         // CallToolRequestParams is #[non_exhaustive] in rmcp, so build it
         // from Default and set the fields we care about.
         let mut params = CallToolRequestParams::default();
@@ -171,8 +234,7 @@ impl ConnectedMcpServer {
         let handle = self
             .service()
             .send_cancellable_request(request, PeerRequestOptions::no_options())
-            .await
-            .map_err(|error| format!("Failed to call MCP tool `{}`: {}", tool_name, error))?;
+            .await?;
         let mut progress = self
             .service()
             .service()
@@ -197,32 +259,28 @@ impl ConnectedMcpServer {
                     }
                 }
             }
-        }
-        .map_err(|error| format!("Failed to call MCP tool `{}`: {}", tool_name, error));
+        };
 
         match response? {
             ServerResult::CallToolResult(result) => Ok(result),
-            _ => Err(format!(
-                "MCP server returned a non-tool response for `{}`",
-                tool_name
-            )),
+            _ => Err(ServiceError::UnexpectedResponse),
         }
     }
 }
 
 struct ManagedMcpServer {
     config: McpServerConfig,
-    discovered_tools: Vec<ExternalMcpToolDefinition>,
+    discovered_tools: Option<Vec<ExternalMcpToolDefinition>>,
     connection: Option<ConnectedMcpServer>,
 }
 
 /// Central registry for user-configured external MCP servers.
 ///
-/// The manager owns configured servers and, in future slices, will own active
-/// client transports plus cached `tools/list` results.
+/// Owns the client transports and the last discovered tool set for each server.
 #[derive(Default)]
 pub struct McpClientManager {
     servers: HashMap<String, ManagedMcpServer>,
+    discovery: tokio::sync::watch::Sender<HashMap<String, McpDiscoveryStatus>>,
 }
 
 /// MCP env vars and headers keep their secrets in the MCP vault service. One
@@ -263,10 +321,31 @@ impl McpClientManager {
         Self::default()
     }
 
+    pub(crate) fn discovery_status(
+        &self,
+    ) -> tokio::sync::watch::Receiver<HashMap<String, McpDiscoveryStatus>> {
+        self.discovery.subscribe()
+    }
+
+    fn set_status(&self, server_id: &str, status: McpDiscoveryStatus) {
+        self.discovery.send_if_modified(|statuses| {
+            statuses.insert(server_id.to_string(), status) != Some(status)
+        });
+    }
+
     /// Synchronize configured servers from persisted app config.
     pub fn sync_from_config(&mut self, config: &ClaiConfig) {
         let mut next_servers = HashMap::new();
 
+        self.discovery.send_if_modified(|statuses| {
+            let before = statuses.len();
+            statuses.retain(|id, _| {
+                self.servers
+                    .get(id)
+                    .is_some_and(|existing| config.mcp_servers.contains(&existing.config))
+            });
+            statuses.len() != before
+        });
         for server in &config.mcp_servers {
             match self.servers.remove(&server.id) {
                 Some(existing) if existing.config == *server => {
@@ -277,7 +356,7 @@ impl McpClientManager {
                         server.id.clone(),
                         ManagedMcpServer {
                             config: server.clone(),
-                            discovered_tools: Vec::new(),
+                            discovered_tools: None,
                             connection: None,
                         },
                     );
@@ -290,10 +369,14 @@ impl McpClientManager {
 
     /// Returns configured external tools for the selected server IDs.
     pub async fn list_tools_for_servers(&mut self, server_ids: &[String]) -> Vec<ToolDefinition> {
-        let mut tools = Vec::new();
+        self.collect_tools(server_ids, false).await
+    }
 
+    async fn collect_tools(&mut self, server_ids: &[String], refresh: bool) -> Vec<ToolDefinition> {
+        let mut tools = Vec::new();
+        let mut failures = Vec::new();
         for server_id in server_ids {
-            match self.ensure_server_tools_discovered(server_id).await {
+            match self.discover_tools(server_id, refresh).await {
                 Ok(discovered_tools) => {
                     tools.extend(
                         discovered_tools
@@ -302,13 +385,31 @@ impl McpClientManager {
                     );
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        server_id = %server_id,
-                        error = %error,
-                        "Failed to discover MCP server tools"
-                    );
+                    tracing::warn!(%server_id, status = ?error.status(), "MCP tool discovery failed");
+                    if let Some(server) = self.servers.get(server_id).filter(|s| s.config.enabled) {
+                        let action = match error {
+                            DiscoveryError::NeedsLogin => error.to_string(),
+                            DiscoveryError::Disconnected(_) => "disconnected".into(),
+                        };
+                        failures.push(format!("{}: {action}", server.config.name));
+                    }
                 }
             }
+        }
+        if !server_ids.is_empty() {
+            let mut description = "Retry tool discovery for the enabled MCP servers selected for this session and report their current tools.".to_string();
+            if !failures.is_empty() {
+                description.push_str(&format!(" Unavailable servers: {}.", failures.join(", ")));
+            }
+            tools.push(ToolDefinition {
+                name: STATUS_TOOL.into(),
+                description,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false,
+                }),
+            });
         }
 
         tools
@@ -334,6 +435,27 @@ impl McpClientManager {
         tool_name: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        if tool_name == STATUS_TOOL {
+            let tools = self.collect_tools(server_ids, true).await;
+            let statuses = self.discovery.borrow();
+            let servers: Vec<_> = server_ids
+                .iter()
+                .filter_map(|id| {
+                    let server = self.servers.get(id).filter(|s| s.config.enabled)?;
+                    Some(serde_json::json!({
+                        "id": id,
+                        "name": server.config.name,
+                        "status": statuses.get(id),
+                    }))
+                })
+                .collect();
+            let tool_names = external_tool_names(&tools);
+            return Ok(serde_json::json!({
+                "servers": servers,
+                "tools": tool_names,
+                "guidance": "If a tool listed here is missing from this run, send a new message in the same chat to start a turn with a fresh tool list.",
+            }));
+        }
         let (server_id, remote_tool_name, assistant_visible_name) =
             self.resolve_tool_target(server_ids, tool_name).await?;
 
@@ -358,7 +480,15 @@ impl McpClientManager {
                 .as_ref()
                 .ok_or_else(|| format!("MCP server not connected: {}", server.config.name))?;
 
-            connection.call_tool(&remote_tool_name, arguments).await?
+            match connection.call_tool(&remote_tool_name, arguments).await {
+                Ok(result) => result,
+                Err(error @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))) => {
+                    let failure = service_failure(&error, &server.config.auth);
+                    self.record_failure(&server_id, &failure);
+                    return Err(failure.to_string());
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         };
 
         Ok(normalize_call_tool_result(
@@ -369,31 +499,38 @@ impl McpClientManager {
         ))
     }
 
-    async fn ensure_server_tools_discovered(
-        &mut self,
-        server_id: &str,
-    ) -> Result<Vec<ExternalMcpToolDefinition>, String> {
-        let reconnected = self.ensure_connected(server_id).await?;
-        let should_refresh = {
-            let server = self
-                .servers
-                .get(server_id)
-                .ok_or_else(|| format!("MCP server not found: {}", server_id))?;
-            reconnected || server.discovered_tools.is_empty()
-        };
-
-        if should_refresh {
-            self.refresh_server_tools(server_id).await
-        } else {
-            Ok(self
-                .servers
-                .get(server_id)
-                .map(|server| server.discovered_tools.clone())
-                .unwrap_or_default())
+    fn record_failure(&mut self, server_id: &str, error: &DiscoveryError) {
+        if let Some(server) = self.servers.get_mut(server_id).filter(|s| s.config.enabled) {
+            server.connection = None;
+            server.discovered_tools = None;
+            self.set_status(server_id, error.status());
         }
     }
 
-    async fn ensure_connected(&mut self, server_id: &str) -> Result<bool, String> {
+    async fn discover_tools(
+        &mut self,
+        server_id: &str,
+        refresh: bool,
+    ) -> Result<Vec<ExternalMcpToolDefinition>, DiscoveryError> {
+        let result = async {
+            self.ensure_connected(server_id).await?;
+            if !refresh {
+                if let Some(tools) = &self.servers[server_id].discovered_tools {
+                    return Ok(tools.clone());
+                }
+            }
+            let tools = self.refresh_server_tools(server_id).await?;
+            self.set_status(server_id, McpDiscoveryStatus::Connected);
+            Ok(tools)
+        }
+        .await;
+        if let Err(error) = &result {
+            self.record_failure(server_id, error);
+        }
+        result
+    }
+
+    async fn ensure_connected(&mut self, server_id: &str) -> Result<(), DiscoveryError> {
         let (needs_connect, config) = {
             let server = self
                 .servers
@@ -401,7 +538,7 @@ impl McpClientManager {
                 .ok_or_else(|| format!("MCP server not found: {}", server_id))?;
 
             if !server.config.enabled {
-                return Err(format!("MCP server is disabled: {}", server.config.name));
+                return Err(format!("MCP server is disabled: {}", server.config.name).into());
             }
 
             let needs_connect = server
@@ -414,7 +551,7 @@ impl McpClientManager {
         };
 
         if !needs_connect {
-            return Ok(false);
+            return Ok(());
         }
 
         let connection = match tokio::time::timeout(
@@ -429,21 +566,23 @@ impl McpClientManager {
                     "Timed out after {}s connecting to MCP server `{}`",
                     MCP_DISCOVERY_TIMEOUT.as_secs(),
                     config.name
-                ))
+                )
+                .into())
             }
         };
         let server = self
             .servers
             .get_mut(server_id)
             .ok_or_else(|| format!("MCP server not found: {}", server_id))?;
+        server.discovered_tools = None;
         server.connection = Some(connection);
-        Ok(true)
+        Ok(())
     }
 
     async fn refresh_server_tools(
         &mut self,
         server_id: &str,
-    ) -> Result<Vec<ExternalMcpToolDefinition>, String> {
+    ) -> Result<Vec<ExternalMcpToolDefinition>, DiscoveryError> {
         let tools = {
             let server = self
                 .servers
@@ -455,13 +594,16 @@ impl McpClientManager {
                 .ok_or_else(|| format!("MCP server not connected: {}", server.config.name))?;
 
             match tokio::time::timeout(MCP_DISCOVERY_TIMEOUT, connection.list_all_tools()).await {
-                Ok(result) => result?,
+                Ok(result) => {
+                    result.map_err(|error| service_failure(&error, &server.config.auth))?
+                }
                 Err(_) => {
                     return Err(format!(
                         "Timed out after {}s listing tools for MCP server `{}`",
                         MCP_DISCOVERY_TIMEOUT.as_secs(),
                         server.config.name
-                    ))
+                    )
+                    .into())
                 }
             }
         };
@@ -472,7 +614,7 @@ impl McpClientManager {
             .collect::<Vec<_>>();
 
         if let Some(server) = self.servers.get_mut(server_id) {
-            server.discovered_tools = discovered_tools.clone();
+            server.discovered_tools = Some(discovered_tools.clone());
         }
 
         Ok(discovered_tools)
@@ -497,7 +639,10 @@ impl McpClientManager {
                 ));
             };
 
-            let discovered_tools = self.ensure_server_tools_discovered(&server_id).await?;
+            let discovered_tools = self
+                .discover_tools(&server_id, false)
+                .await
+                .map_err(|e| e.to_string())?;
             if !discovered_tools
                 .iter()
                 .any(|tool| tool.tool_name == remote_tool_name)
@@ -513,7 +658,10 @@ impl McpClientManager {
 
         let mut matches = Vec::new();
         for server_id in server_ids {
-            let discovered_tools = self.ensure_server_tools_discovered(server_id).await?;
+            let discovered_tools = self
+                .discover_tools(server_id, false)
+                .await
+                .map_err(|e| e.to_string())?;
             if discovered_tools
                 .iter()
                 .any(|tool| tool.tool_name == tool_name)
@@ -541,7 +689,9 @@ impl McpClientManager {
         clippy::too_many_lines,
         reason = "lint debt: 105 lines against a 100-line budget; split it, do not raise the budget"
     )]
-    async fn connect_server(config: &McpServerConfig) -> Result<ConnectedMcpServer, String> {
+    async fn connect_server(
+        config: &McpServerConfig,
+    ) -> Result<ConnectedMcpServer, DiscoveryError> {
         match &config.transport {
             crate::config::McpServerTransport::Http { url, headers } => {
                 // Build on rmcp's own bundled reqwest client via `from_config`
@@ -596,10 +746,11 @@ impl McpClientManager {
                             ))
                             .await
                             .map_err(|error| {
-                                format!(
-                                    "Failed to connect to OAuth MCP server `{}`: {}",
-                                    config.name, error
-                                )
+                                if matches!(&error, ClientInitializeError::TransportError { error, .. } if oauth_requires_login(error)) {
+                                    DiscoveryError::NeedsLogin
+                                } else {
+                                    DiscoveryError::Disconnected("Could not connect to OAuth MCP server".into())
+                                }
                             })?
                     }
                 };
@@ -735,6 +886,9 @@ fn spawn_stderr_logger(server_id: String, stderr: ChildStderr) {
         }
     });
 }
+
+#[cfg(test)]
+mod discovery_tests;
 
 #[cfg(test)]
 mod tests {

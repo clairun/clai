@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use agents::SharedScheduler;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[doc(hidden)]
@@ -81,6 +81,8 @@ pub struct AppState {
     pub config_manager: Mutex<ConfigManager>,
     /// External MCP client registry.
     pub mcp_client_manager: AsyncMutex<mcp::client::McpClientManager>,
+    mcp_discovery:
+        watch::Receiver<std::collections::HashMap<String, mcp::client::McpDiscoveryStatus>>,
     /// In-memory MCP OAuth login sessions awaiting browser callback/finish.
     pub pending_mcp_oauth: AsyncMutex<mcp::oauth::McpOAuthSessionRegistry>,
     /// Agent scheduler (manages agent instances)
@@ -114,6 +116,7 @@ impl AppState {
 
         Ok(Self {
             config_manager: Mutex::new(config_manager),
+            mcp_discovery: mcp_client_manager.discovery_status(),
             mcp_client_manager: AsyncMutex::new(mcp_client_manager),
             pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
             scheduler: agents::create_shared_scheduler(),
@@ -343,13 +346,12 @@ pub fn run() {
     let post_db_scheduler = scheduler.clone();
 
     // Create the shared application state
+    let mut mcp_client_manager = mcp::client::McpClientManager::new();
+    mcp_client_manager.sync_from_config(&initial_config);
     let state = AppState {
         config_manager: Mutex::new(config_manager),
-        mcp_client_manager: AsyncMutex::new({
-            let mut manager = mcp::client::McpClientManager::new();
-            manager.sync_from_config(&initial_config);
-            manager
-        }),
+        mcp_discovery: mcp_client_manager.discovery_status(),
+        mcp_client_manager: AsyncMutex::new(mcp_client_manager),
         pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
         scheduler,
         pending_approvals: commands::permissions::PendingApprovals::new(),
@@ -392,6 +394,13 @@ pub fn run() {
         .manage(attention_notifications::AttentionNotifications::default())
         // Setup hook - runs after app is built, gives us AppHandle
         .setup(move |app| {
+            let mut statuses = app.state::<AppState>().mcp_discovery.clone();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while statuses.changed().await.is_ok() {
+                    let _ = handle.emit("mcp-servers-changed", ());
+                }
+            });
             // The sandbox hides the agents' craft folders only once their
             // directory exists, so it must exist before any run compiles a
             // grant over it.

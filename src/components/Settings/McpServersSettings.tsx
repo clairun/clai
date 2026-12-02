@@ -17,6 +17,7 @@ import type {
 } from '../../generated/bindings';
 import styles from './McpServersSettings.module.css';
 
+import { mcpConnectionIssue } from '../../utils/mcpConnectionIssue';
 import { notifySettingsChanged } from '../../utils/settingsEvents';
 
 const MCP_SERVERS_CHANGED_EVENT = 'mcp-servers-changed';
@@ -55,10 +56,26 @@ const authSummary = (auth: McpServerAuthResponse | null | undefined): string => 
     return auth.has_secret ? 'Bearer token configured' : 'Bearer token missing';
   }
   if (auth.type === 'oauth') {
-    return auth.connected ? 'OAuth connected' : 'OAuth reconnect required';
+    return 'OAuth';
   }
   return 'Unknown auth';
 };
+
+const ServerStatusBadge = ({ server }: { server: McpServerResponse }) => {
+  const issue = mcpConnectionIssue(server);
+  if (issue) return <span className={`${styles.statusBadge} ${styles.needsLogin}`}>{issue}</span>;
+  if (!server.enabled) return <span className={`${styles.statusBadge} ${styles.disabled}`}>Disabled</span>;
+  return (
+    <span className={`${styles.statusBadge} ${styles.enabled}`}>
+      {server.discoveryStatus === 'connected' ? 'Connected at last check' : 'Enabled'}
+    </span>
+  );
+};
+
+const editLabel = (server: McpServerResponse) =>
+  server.auth?.type === 'oauth' && (server.auth.needs_login || server.discoveryStatus === 'needs_login')
+    ? 'Reconnect'
+    : 'Edit';
 
 const normalizeUrl = (value: string): string => value.replace(/\/+$/, '').toLowerCase();
 
@@ -97,7 +114,6 @@ const McpServersSettings = () => {
     let revision = 0;
     const loadServers = async () => {
       const requestedAt = ++revision;
-      setLoading(true);
       setError(null);
       try {
         const [serverResult, catalogResult] = await Promise.all([
@@ -283,11 +299,7 @@ const McpServersSettings = () => {
               <div className={styles.catalogMain}>
                 <div className={styles.catalogNameRow}>
                   <span className={styles.catalogName}>{entry.displayName}</span>
-                  {configured && (
-                    <span className={`${styles.statusBadge} ${configured.enabled ? styles.enabled : styles.disabled}`}>
-                      {configured.auth?.type === 'oauth' && configured.auth.connected ? 'Connected' : 'Configured'}
-                    </span>
-                  )}
+                  {configured && <ServerStatusBadge server={configured} />}
                 </div>
                 <div className={styles.catalogCategory}>{entry.category}</div>
                 <p className={styles.catalogDescription}>{entry.description}</p>
@@ -298,7 +310,7 @@ const McpServersSettings = () => {
                 onClick={() => handleConnectCatalogEntry(entry)}
               >
                 <LinkIcon />
-                <span>{configured ? 'Edit' : 'Connect'}</span>
+                <span>{configured ? editLabel(configured) : 'Connect'}</span>
               </button>
             </div>
           );
@@ -327,14 +339,7 @@ const McpServersSettings = () => {
               <div className={styles.serverMain}>
                 <div className={styles.serverNameRow}>
                   <span className={styles.serverName}>{server.name}</span>
-                  <span className={`${styles.statusBadge} ${server.enabled ? styles.enabled : styles.disabled}`}>
-                    {server.enabled ? 'Enabled' : 'Disabled'}
-                  </span>
-                  {server.auth?.type === 'oauth' && (
-                    <span className={`${styles.statusBadge} ${server.auth.connected ? styles.connected : styles.needsLogin}`}>
-                      {server.auth.connected ? 'OAuth' : 'Reconnect'}
-                    </span>
-                  )}
+                  <ServerStatusBadge server={server} />
                 </div>
                 <div className={styles.serverMeta}>
                   {/* Auth only applies to HTTP transports; stdio has no auth
@@ -347,7 +352,7 @@ const McpServersSettings = () => {
               </div>
               <div className={styles.serverActions}>
                 <button className={styles.actionButton} onClick={() => handleEdit(server)}>
-                  Edit
+                  {editLabel(server)}
                 </button>
                 {server.auth?.type === 'oauth' && (
                   <button

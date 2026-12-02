@@ -6,6 +6,7 @@ import {
   startMcpOAuthLogin,
 } from '../../api/client';
 import type { McpCatalogEntry, McpServerResponse } from '../../generated/bindings';
+import { mcpConnectionIssue } from '../../utils/mcpConnectionIssue';
 import { openExternal } from '../../utils/openExternal';
 import { useOverlayLayer } from '../../hooks/useOverlayLayer';
 import styles from './McpServerFormModal.module.css';
@@ -80,7 +81,11 @@ const McpServerFormModal = ({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const existingConnectedOAuth = server?.auth?.type === 'oauth' && server.auth.connected;
+  const hasOAuthCredentials = server?.auth?.type === 'oauth' && server.auth.connected;
+  const issue = server && mcpConnectionIssue(server);
+  const oauthStatus = issue && hasOAuthCredentials && server.discoveryStatus === 'needs_login'
+    ? `${issue}. Retry the request or reconnect with OAuth.`
+    : issue || (hasOAuthCredentials ? 'Credentials stored' : 'Sign in required');
   const formDisabled = saving || !!oauthLogin;
 
   // Catalog entries are pre-seeded with everything OAuth needs (name, URL,
@@ -353,7 +358,7 @@ const McpServerFormModal = ({
     if (transportType === 'http' && authType === 'oauth') {
       if (oauthLogin) {
         await finishOAuth();
-      } else if (existingConnectedOAuth) {
+      } else if (hasOAuthCredentials) {
         await saveConfig();
       } else {
         await startOAuth();
@@ -370,7 +375,7 @@ const McpServerFormModal = ({
     if (oauthLogin) {
       return 'Finish Connection';
     }
-    if (transportType === 'http' && authType === 'oauth' && !existingConnectedOAuth) {
+    if (transportType === 'http' && authType === 'oauth' && !hasOAuthCredentials) {
       return 'Connect with OAuth';
     }
     return isEditing ? 'Save Changes' : 'Create Server';
@@ -586,8 +591,8 @@ const McpServerFormModal = ({
                     <div className={styles.section}>
                       <div className={styles.sectionTitle}>OAuth</div>
                       {server?.auth?.type === 'oauth' && (
-                        <div className={`${styles.authStatus} ${server.auth.connected ? styles.authConnected : styles.authDisconnected}`}>
-                          {server.auth.connected ? 'Connected' : 'Reconnect required'}
+                        <div className={`${styles.authStatus} ${hasOAuthCredentials && !issue ? styles.authConnected : styles.authDisconnected}`}>
+                          {oauthStatus}
                         </div>
                       )}
                       <div className={styles.field}>
@@ -641,7 +646,7 @@ const McpServerFormModal = ({
                           disabled={formDisabled || !!clientId.trim()}
                         />
                       </div>
-                      {existingConnectedOAuth && !oauthLogin && (
+                      {hasOAuthCredentials && !oauthLogin && (
                         <div className={styles.oauthActions}>
                           <button
                             type="button"

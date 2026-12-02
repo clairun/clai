@@ -36,6 +36,23 @@ const renderForm = (initial: McpServerResponse) => {
   return { onSubmit };
 };
 
+it.each(['needs_login', 'disconnected'] as const)('saves ordinary OAuth edits after discovery reports %s', async (discoveryStatus) => {
+  const initial = server({ type: 'http', url: 'https://example.com/mcp', headers: [] });
+  const { onSubmit } = renderForm({
+    ...initial,
+    discoveryStatus,
+    auth: {
+      type: 'oauth', connected: true, needs_login: false, last_error: null,
+      scopes: [], client_id_configured: false, client_secret_configured: false,
+      client_metadata_url: null, authorization_server_issuer: null,
+    },
+  });
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('checkbox', { name: 'Enabled' }));
+  await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+  expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+});
+
 describe('McpServerFormModal env and header editors', () => {
   it('saves stdio env with a kept secret and without empty-key rows', async () => {
     const user = userEvent.setup();

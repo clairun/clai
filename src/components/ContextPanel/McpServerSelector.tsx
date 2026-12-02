@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { McpServerResponse } from '../../generated/bindings';
+import { mcpConnectionIssue } from '../../utils/mcpConnectionIssue';
 import McpServerAvatar from './McpServerAvatar';
 import styles from './McpServerSelector.module.css';
 
@@ -103,6 +104,7 @@ const McpServerSelector = ({
             servers.map((server) => {
               const isAttached = attachedIds.includes(server.id);
               const isDisabled = disabledIds.includes(server.id);
+              const issue = isDisabled ? null : mcpConnectionIssue(server);
               const transportLabel = server.transport?.type === 'http'
                 ? 'HTTP'
                 : server.transport?.type === 'stdio'
@@ -121,11 +123,11 @@ const McpServerSelector = ({
                         <div className={styles.itemName}>{server.name}</div>
                         {isAttached && (
                           <span className={`${styles.statusPill} ${isDisabled ? styles.statusDisabled : styles.statusActive}`}>
-                            {isDisabled ? 'Disabled' : 'Active'}
+                            {isDisabled ? 'Disabled' : 'Enabled'}
                           </span>
                         )}
                       </div>
-                      <div className={styles.itemMeta}>{transportLabel}</div>
+                      <div className={styles.itemMeta}>{[transportLabel, issue].filter(Boolean).join(' · ')}</div>
                     </div>
                     <div className={styles.itemActions}>
                       {isAttached ? (
