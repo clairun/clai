@@ -64,8 +64,7 @@ fn credentials(key: &str, access: &str, refresh: &str, expires_in: u64) {
     McpSecretStorage::set_secret(key, &value.to_string()).unwrap();
 }
 
-#[tokio::test]
-async fn oauth_discovery_reports_refresh_failure_and_recovers_with_new_credentials() {
+async fn discovery_fixture(server_id: &str, key: &str) -> (McpClientManager, Arc<AtomicUsize>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -81,10 +80,8 @@ async fn oauth_discovery_reports_refresh_failure_and_recovers_with_new_credentia
         .with_state(lists.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let key = "mcp-server::discovery-test::oauth-credentials";
-    let selected = vec!["aaaaaaaa-selected".to_string()];
     let config = McpServerConfig {
-        id: selected[0].clone(),
+        id: server_id.into(),
         name: "Fixture".into(),
         enabled: true,
         transport: crate::config::McpServerTransport::Http {
@@ -106,6 +103,14 @@ async fn oauth_discovery_reports_refresh_failure_and_recovers_with_new_credentia
         mcp_servers: vec![config],
         ..Default::default()
     });
+    (manager, lists)
+}
+
+#[tokio::test]
+async fn oauth_discovery_reports_refresh_failure_and_recovers_with_new_credentials() {
+    let key = "mcp-server::discovery-test::oauth-credentials";
+    let selected = vec!["aaaaaaaa-selected".to_string()];
+    let (mut manager, lists) = discovery_fixture(&selected[0], key).await;
     let status = manager.discovery_status();
     credentials(key, "expired", "valid", 0);
     let tools = manager.list_tools_for_servers(&selected).await;
