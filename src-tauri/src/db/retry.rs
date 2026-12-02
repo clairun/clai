@@ -241,26 +241,27 @@ mod tests {
         let pool = short_busy_pool(tmp.path()).await;
         let _lock = hold_write_lock(tmp.path()).await;
 
-        let attempts = AtomicUsize::new(0);
-        let started = Instant::now();
         let policy = Patience::Bounded.policy();
-        let result = retry_busy(|| async {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            pool.begin_with("BEGIN IMMEDIATE").await?;
-            Ok::<_, TxError>(())
+        let budget = policy.budget.expect("bounded retries must have a deadline");
+        // The 500 ms policy fits 13 sleeps: 10 ms, 20 ms, then eleven at 40 ms.
+        // Capture each BUSY first so SQLite's real clock cannot consume the budget.
+        let mut errors = Vec::new();
+        for _ in 0..14 {
+            errors.push(pool.begin_with("BEGIN IMMEDIATE").await.unwrap_err());
+        }
+
+        tokio::time::pause();
+        let started = Instant::now();
+        let result = retry_busy(|| {
+            let error = errors.pop().expect("retried after exhausting the budget");
+            std::future::ready(Err::<(), _>(TxError::from(error)))
         })
         .await;
 
-        let Err(error) = result else {
-            panic!("the lock is never released");
-        };
-        assert!(error.is_busy(), "gave up with {error}");
-        assert!(attempts.load(Ordering::SeqCst) > 2);
-        let budget = policy.budget.unwrap();
-        assert!(
-            started.elapsed() > budget - policy.max_delay,
-            "gave up before the budget ran out"
-        );
+        assert!(result.unwrap_err().is_busy());
+        assert!(errors.is_empty(), "gave up with time for a retry");
+        let elapsed = started.elapsed();
+        assert!(elapsed <= budget && elapsed + policy.max_delay > budget);
     }
 
     #[tokio::test]
