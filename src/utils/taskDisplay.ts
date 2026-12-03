@@ -67,6 +67,9 @@ export const isTaskWaiting = (task: { status: string; runId?: string | null }): 
 export const isTaskRunning = (task: { status: string; runId?: string | null }): boolean =>
   task.status === 'queued' || (task.status === 'running' && !isTaskWaiting(task));
 
+export const isTaskTerminal = (task: { status: string }): boolean =>
+  task.status === 'completed' || task.status === 'failed' || task.status === 'stopped';
+
 /** A task with an open cycle: running, queued, or waiting for subtasks. */
 export const isTaskActive = (task: { status: string }): boolean =>
   task.status === 'running' || task.status === 'queued';

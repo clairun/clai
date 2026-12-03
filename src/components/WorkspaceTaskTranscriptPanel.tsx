@@ -16,7 +16,7 @@ import StopChip from './Agents/StopChip';
 import TaskStopButton from './Agents/TaskStopButton';
 import { taskActivity } from './Agents/TaskList';
 import { taskIdentity } from './Agents/agentIdentity';
-import { taskDisplayStatus } from '../utils/taskDisplay';
+import { isTaskTerminal, taskDisplayStatus } from '../utils/taskDisplay';
 import { sendWorkspaceTaskMessage } from '../workspace/client';
 import { useTaskStore } from '../workspace/taskStore';
 import styles from './WorkspaceTaskTranscriptPanel.module.css';
@@ -97,9 +97,8 @@ export default function WorkspaceTaskTranscriptPanel({
   const [bootstrapError, setBootstrapError] = useState('');
   const [bootstrapping, setBootstrapping] = useState(false);
 
-  const terminalCycle = task && ['completed', 'failed', 'stopped'].includes(task.status)
-    ? task.cycleNo
-    : null;
+  const terminal = !!task && isTaskTerminal(task);
+  const cycleNo = task?.cycleNo;
   useEffect(() => {
     if (!sessionId) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- async bootstrap: clear UI state on sessionId change; the effect then either resolves synchronously (session is already in the store) or fetches the session and updates bootstrapping/error state on completion. The lint rule cannot model the async load.
@@ -108,42 +107,50 @@ export default function WorkspaceTaskTranscriptPanel({
       return undefined;
     }
     const cached = useAssistantStore.getState().sessions[sessionId];
-    if (cached?.latestPageOrder !== undefined && terminalCycle === null) {
+    if (cached?.latestPageOrder !== undefined && !terminal) {
       setBootstrapping(false);
       setBootstrapError('');
       return undefined;
     }
 
     let cancelled = false;
+    let retryTimer: number | undefined;
     setBootstrapping(true);
     setBootstrapError('');
 
     const load = async () => {
+      let installed = false;
       try {
-        const session = cached?.session ?? await assistantClient.getSession(workspaceId, sessionId);
+        const current = useAssistantStore.getState().sessions[sessionId];
+        const session = current?.session ?? await assistantClient.getSession(workspaceId, sessionId);
         if (cancelled) return;
         if (!session) {
           setBootstrapError('Session not found.');
           return;
         }
-        await hydrateSession(workspaceId, session, {
+        installed = await hydrateSession(workspaceId, session, {
           isCurrent: () => !cancelled,
-          requireFreshRead: terminalCycle !== null,
+          requireFreshRead: terminal,
         });
+        if (!cancelled && installed) setBootstrapError('');
       } catch (err) {
         if (cancelled) return;
         setBootstrapError(
           typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to load transcript.'
         );
       } finally {
-        if (!cancelled) setBootstrapping(false);
+        if (!cancelled) {
+          setBootstrapping(false);
+          if (!installed) retryTimer = window.setTimeout(load, CHAT_REFRESH_INTERVAL_MS);
+        }
       }
     };
     load();
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
     };
-  }, [sessionId, terminalCycle, workspaceId]);
+  }, [cycleNo, sessionId, taskId, terminal, workspaceId]);
 
   const taskActive = task?.status === 'running' || task?.status === 'stopping';
   useEffect(() => {
@@ -167,7 +174,7 @@ export default function WorkspaceTaskTranscriptPanel({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [sessionId, taskActive, workspaceId]);
+  }, [cycleNo, sessionId, taskActive, taskId, workspaceId]);
 
   if (!task) return null;
 

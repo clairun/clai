@@ -51,6 +51,52 @@ describe('taskStore', () => {
     expect(stored()?.status).toBe('failed');
   });
 
+  it.each(['completed', 'failed', 'stopped'] as const)('accepts a same-ms polled %s and rejects delayed active rows', (status) => {
+    const { upsertTask, seedTasks } = useTaskStore.getState();
+    const active = task();
+    const terminal = task({ status });
+    upsertTask(active);
+    seedTasks('ws-1', [terminal]);
+    expect(stored()).toBe(terminal);
+    upsertTask(active);
+    seedTasks('ws-1', [active]);
+    expect(stored()).toBe(terminal);
+  });
+
+  it.each(['poll', 'event'])('reopens on a higher cycle at the same time via %s', (source) => {
+    const { upsertTask, seedTasks } = useTaskStore.getState();
+    const completed = task({ status: 'completed' });
+    const reopened = task({ status: 'queued', cycleNo: 2n });
+    upsertTask(completed);
+    if (source === 'poll') seedTasks('ws-1', [reopened]);
+    else upsertTask(reopened);
+    expect(stored()).toBe(reopened);
+    upsertTask(completed);
+    seedTasks('ws-1', [completed]);
+    expect(stored()).toBe(reopened);
+  });
+
+  it('keeps an equal-time running-to-queued event through a delayed running poll', () => {
+    const { upsertTask, seedTasks } = useTaskStore.getState();
+    const running = task();
+    const queued = task({ status: 'queued' });
+    upsertTask(running);
+    upsertTask(queued);
+    seedTasks('ws-1', [running]);
+    expect(stored()).toBe(queued);
+  });
+
+  it('preserves task and map identities for identical poll and event copies', () => {
+    const { upsertTask, seedTasks } = useTaskStore.getState();
+    const current = task();
+    seedTasks('ws-1', [current]);
+    const state = useTaskStore.getState();
+    upsertTask({ ...current });
+    seedTasks('ws-1', [{ ...current }]);
+    expect(useTaskStore.getState()).toBe(state);
+    expect(stored()).toBe(current);
+  });
+
   it('seed does not overwrite newer event copy', () => {
     const { upsertTask, seedTasks } = useTaskStore.getState();
     upsertTask(task({ status: 'completed', updatedAt: 5n }));

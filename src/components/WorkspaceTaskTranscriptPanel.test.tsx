@@ -110,6 +110,11 @@ const transcriptResponse = (command: string) => {
   throw new Error(`Unexpected command ${command}`);
 };
 
+function LivePanel() {
+  const currentTask = useTask('ws-1', 'task-1');
+  return <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={currentTask} onClose={() => {}} />;
+}
+
 describe('WorkspaceTaskTranscriptPanel', () => {
   beforeEach(() => {
     mockInvoke.mockReset().mockImplementation(transcriptResponse);
@@ -148,10 +153,6 @@ describe('WorkspaceTaskTranscriptPanel', () => {
       const read = vi.fn(() => page(persisted));
       mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
         ? read() : transcriptResponse(command));
-      function LivePanel() {
-        const currentTask = useTask('ws-1', 'task-1');
-        return <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={currentTask} onClose={() => {}} />;
-      }
       render(<LivePanel />);
       await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
       expect(read).toHaveBeenCalledTimes(1);
@@ -165,6 +166,81 @@ describe('WorkspaceTaskTranscriptPanel', () => {
       expect(screen.getByText('Completed')).toBeInTheDocument();
       expect(screen.getByText('Finished porting')).toBeInTheDocument();
       expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a failed final read after a same-ms terminal poll until a fresh page installs', async () => {
+    vi.useFakeTimers();
+    try {
+      seedSession(false);
+      const store = useTaskStore.getState();
+      store.upsertTask(task());
+      let release!: (value: AssistantMessagePage) => void;
+      const retry = new Promise<AssistantMessagePage>((resolve) => { release = resolve; });
+      const read = vi.fn().mockRejectedValueOnce(new Error('Unavailable')).mockReturnValueOnce(retry);
+      mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+        ? read() : transcriptResponse(command));
+      render(<LivePanel />);
+      await act(async () => { store.seedTasks('ws-1', [task({ status: 'completed' })]); });
+      expect(screen.getByText('Completed')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS - 1); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1 + 2 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => { release(page([message, finalMessage])); });
+      expect(screen.getByText('Finished porting')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['close', 'workspace', 'task', 'session', 'cycle'])('cancels the failed read retry on %s change', async (change) => {
+    vi.useFakeTimers();
+    try {
+      seedSession(false);
+      const read = vi.fn().mockRejectedValueOnce(new Error('Unavailable')).mockResolvedValue(page([]));
+      mockInvoke.mockImplementation((command, args) => {
+        if (command === 'assistant_get_session') return { ...session, id: args.sessionId };
+        return command === 'assistant_load_session_messages_page' ? read() : transcriptResponse(command);
+      });
+      const terminal = task({ status: 'stopped' });
+      const panel = (workspaceId: string, value: WorkspaceTaskResponse) =>
+        <WorkspaceTaskTranscriptPanel workspaceId={workspaceId} task={value} onClose={() => {}} />;
+      const view = render(panel('ws-1', terminal));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(read).toHaveBeenCalledTimes(1);
+      if (change === 'close') view.unmount();
+      else {
+        const next = { ...terminal };
+        if (change === 'task') next.id = 'task-2';
+        if (change === 'session') next.sessionId = 'sess-2';
+        if (change === 'cycle') next.cycleNo++;
+        await act(async () => { view.rerender(panel(change === 'workspace' ? 'ws-2' : 'ws-1', next)); });
+        expect(read).toHaveBeenCalledTimes(2);
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(2 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(change === 'close' ? 1 : 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries the initial session lookup before the first active page can be polled', async () => {
+    vi.useFakeTimers();
+    try {
+      const lookup = vi.fn().mockRejectedValueOnce(new Error('Unavailable')).mockResolvedValue(session);
+      mockInvoke.mockImplementation((command) => command === 'assistant_get_session'
+        ? lookup() : transcriptResponse(command));
+      render(<WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task()} onClose={() => {}} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText('Unavailable')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
+      expect(screen.getByText('porting the reducer')).toBeInTheDocument();
+      expect(lookup).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
