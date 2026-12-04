@@ -516,6 +516,23 @@ describe('Workspace details poll', () => {
     expect(await screen.findByText('knowledge.md')).toBeInTheDocument();
   });
 
+  it('skips detail polls while initial session hydration is pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const history = deferred<AssistantMessagePage>();
+    loadSessionMessagesPage.mockReturnValueOnce(history.promise);
+    renderWorkspace();
+    await waitFor(() => expect(loadSessionMessagesPage).toHaveBeenCalledOnce());
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(getWorkspaceDetails).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Loading conversation…')).toBeInTheDocument();
+
+    await act(async () => { history.resolve(messagePage([])); });
+    expect(getWorkspaceDetails).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(getWorkspaceDetails).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps asking for files on every poll tick', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     renderWorkspace();

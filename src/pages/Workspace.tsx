@@ -53,6 +53,7 @@ import type {
   WorkspaceDetails,
   WorkspaceTaskResponse,
 } from '../generated/bindings';
+import { createSingleFlight, type RefreshSource } from '../utils/singleFlight';
 import { takePendingForkPrompt } from '../utils/workspaceUiEvents';
 import {
   formatRelativeTime,
@@ -1603,7 +1604,7 @@ const Workspace = () => {
   // Whether the crew can be edited here: agent-kind workspaces and the default
   // one have a fixed roster. Drives the drawer's "+ Add" and the list alike.
   const crewManageable = !!details && details.kind !== 'agent' && !isGenericWorkspace;
-  // True only during the initial-entry load (loadDetails(true)); the periodic
+  // True only during the initial-entry load; the periodic
   // poll refreshes without flipping it. Read by the chat panel so the first
   // hydration window renders a loading placeholder instead of the misleading
   // "Start a conversation" empty state (the conversation arrives in a
@@ -1835,12 +1836,9 @@ const Workspace = () => {
   );
   const lastLoadedSessionUpdatedAtRef = useRef<NumericTimestamp>(null);
 
+  const [refreshDetails] = useState(createSingleFlight);
   const loadDetails = useCallback(
-    async (showSpinner = false) => {
-      if (showSpinner) {
-        setIsLoading(true);
-      }
-
+    (source: RefreshSource = 'explicit') => refreshDetails(workspaceId, async () => {
       try {
         const nextDetails = await getWorkspaceDetails(workspaceId, DETAILS_WITH_FILES);
         if (currentWorkspaceIdRef.current !== workspaceId) return;
@@ -1885,11 +1883,9 @@ const Workspace = () => {
         }
       } catch (err) {
         setError(errorMessage(err, 'Failed to load workspace.'));
-      } finally {
-        if (currentWorkspaceIdRef.current === workspaceId) setIsLoading(false);
       }
-    },
-    [setError, workspaceId]
+    }, source),
+    [refreshDetails, setError, workspaceId]
   );
 
   // Delete the file currently open in the preview panel (artifacts only —
@@ -1902,7 +1898,7 @@ const Workspace = () => {
     try {
       await deleteWorkspacePath(workspaceId, entry.path);
       patchWorkspaceUi({ previewEntry: null });
-      await loadDetails(false);
+      await loadDetails();
     } catch (error) {
       console.error(`Failed to delete "${entry.path}":`, error);
       window.alert(`Failed to delete \u201c${entry.name}\u201d: ${String(error)}`);
@@ -1944,7 +1940,7 @@ const Workspace = () => {
   }, []);
 
   const handleSettingsChanged = useCallback(async () => {
-    await loadDetails(false);
+    await loadDetails();
   }, [loadDetails]);
 
   // Schedule controls — Run / Pause / Resume. Mirror Fleet.jsx so the
@@ -1970,7 +1966,7 @@ const Workspace = () => {
     try {
       await runWorkspaceNow(workspaceId);
       setError('');
-      await loadDetails(false);
+      await loadDetails();
     } catch (err) {
       setError(errorMessage(err, 'Failed to start run.'));
     } finally {
@@ -1992,7 +1988,7 @@ const Workspace = () => {
       try {
         await assistantClient.cancelRun(workspaceId, runId);
         setError('');
-        await loadDetails(false);
+        await loadDetails();
       } catch (err) {
         setError(errorMessage(err, 'Failed to stop run.'));
         setCancellingRunId(null);
@@ -2015,7 +2011,7 @@ const Workspace = () => {
       try {
         await setWorkspaceSchedulePaused(workspaceId, nextPaused);
         setError('');
-        await loadDetails(false);
+        await loadDetails();
       } catch (err) {
         setError(errorMessage(err, 'Failed to update pause state.'));
         setDetails((current) =>
@@ -2035,7 +2031,7 @@ const Workspace = () => {
       setAgentError('');
       try {
         await workspaceDeleteAgent(workspaceId, workspaceAgentId);
-        await loadDetails(false);
+        await loadDetails();
       } catch (err) {
         setAgentError(errorMessage(err, 'Failed to remove agent.'));
       } finally {
@@ -2047,10 +2043,17 @@ const Workspace = () => {
 
   useEffect(() => {
     lastLoadedSessionUpdatedAtRef.current = null;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- Interval poll on loadDetails identity: full reload once, then setInterval for the periodic refresh. The pattern cannot be expressed without setState in an effect (refs can't trigger renders).
-    loadDetails(true);
-    const interval = window.setInterval(() => loadDetails(false), REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(interval);
+    let active = true;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Show the placeholder until this workspace entry's refresh settles.
+    setIsLoading(true);
+    void loadDetails().finally(() => {
+      if (active) setIsLoading(false);
+    });
+    const interval = window.setInterval(() => loadDetails('interval'), REFRESH_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [loadDetails]);
 
   const memories = useMemo(() => details?.memories || [], [details?.memories]);
@@ -2165,7 +2168,7 @@ const Workspace = () => {
         if (result.queued) {
           store.markMessageQueued(binding.session.id, result.message.id);
         }
-        await loadDetails(false);
+        await loadDetails();
       } catch (err) {
         if (!cancelled) {
           setError(errorMessage(err, 'Failed to start the fork prompt.'));
@@ -2366,7 +2369,7 @@ const Workspace = () => {
       } finally {
         if (shouldRefresh) {
           try {
-            await loadDetails(false);
+            await loadDetails();
           } catch (err) {
             if (!importErrorMessage) setError(errorMessage(err, 'Failed to refresh workspace.'));
           }
@@ -2686,7 +2689,7 @@ const Workspace = () => {
                   onOpenPicker={openCrewPicker}
                   onOpenEdit={openAgentEdit}
                   onRemove={handleAgentRemove}
-                  onChanged={() => loadDetails(false)}
+                  onChanged={() => loadDetails()}
                 />
               )}
 
