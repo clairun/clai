@@ -276,26 +276,26 @@ pub async fn find_manager_session(
     find_manager_session_on_connection(&mut conn, manager_id).await
 }
 
+const FIND_MANAGER_SESSION_SQL: &str = r#"
+    SELECT s.id, s.context_json, s.created_at, s.updated_at
+    FROM assistant_sessions AS s
+    WHERE json_extract(s.context_json, '$.automationId') = ?
+      AND NOT EXISTS (
+          SELECT 1 FROM workspace_tasks AS t WHERE t.session_id = s.id
+      )
+    ORDER BY s.updated_at DESC, s.id DESC
+    LIMIT 1
+"#;
+
 pub(crate) async fn find_manager_session_on_connection(
     conn: &mut SqliteConnection,
     manager_id: &str,
 ) -> Result<Option<AssistantSession>, String> {
-    let row = sqlx::query(
-        r#"
-        SELECT s.id, s.context_json, s.created_at, s.updated_at
-        FROM assistant_sessions AS s
-        WHERE json_extract(s.context_json, '$.automationId') = ?
-          AND NOT EXISTS (
-              SELECT 1 FROM workspace_tasks AS t WHERE t.session_id = s.id
-          )
-        ORDER BY s.updated_at DESC, s.id DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(manager_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| format!("Failed to find manager session: {}", e))?;
+    let row = sqlx::query(FIND_MANAGER_SESSION_SQL)
+        .bind(manager_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| format!("Failed to find manager session: {}", e))?;
 
     row.as_ref().map(map_session_row).transpose()
 }
@@ -419,45 +419,41 @@ pub async fn list_messages_for_run(
     Ok(rows.iter().map(map_message_row).collect::<Result<_, _>>()?)
 }
 
+const MESSAGES_BEFORE_SQL: &str = r#"
+    SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
+    FROM assistant_messages
+    WHERE session_id = ?
+      AND order_key < ?
+    ORDER BY order_key DESC
+    LIMIT ?
+"#;
+
+const LATEST_MESSAGES_SQL: &str = r#"
+    SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
+    FROM assistant_messages
+    WHERE session_id = ?
+    ORDER BY order_key DESC
+    LIMIT ?
+"#;
+
 pub async fn list_messages_before(
     pool: &DbPool,
     session_id: &str,
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<AssistantMessage>, String> {
-    let rows = if let Some(before_order_key) = before {
-        sqlx::query(
-            r#"
-            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
-            FROM assistant_messages
-            WHERE session_id = ?
-              AND order_key < ?
-            ORDER BY order_key DESC
-            LIMIT ?
-            "#,
-        )
-        .bind(session_id)
-        .bind(before_order_key)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| format!("Failed to load assistant message page: {}", e))?
+    let query = if let Some(before_order_key) = before {
+        sqlx::query(MESSAGES_BEFORE_SQL)
+            .bind(session_id)
+            .bind(before_order_key)
     } else {
-        sqlx::query(
-            r#"
-            SELECT id, session_id, role, content_json, provider_metadata_json, origin_json, created_at, order_key
-            FROM assistant_messages
-            WHERE session_id = ?
-            ORDER BY order_key DESC
-            LIMIT ?
-            "#,
-        )
-        .bind(session_id)
+        sqlx::query(LATEST_MESSAGES_SQL).bind(session_id)
+    };
+    let rows = query
         .bind(limit)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("Failed to load assistant message page: {}", e))?
-    };
+        .map_err(|e| format!("Failed to load assistant message page: {}", e))?;
 
     rows.iter().map(map_message_row).collect()
 }
@@ -480,13 +476,8 @@ fn completed_content_filter() -> String {
     )
 }
 
-/// The session's newest assistant message with non-blank text and the run
-/// that wrote it, skipping rows of a run still in flight.
-pub async fn last_completed_assistant_text(
-    pool: &DbPool,
-    session_id: &str,
-) -> Result<Option<(AssistantMessage, Option<String>)>, String> {
-    let row = sqlx::query(&format!(
+fn last_completed_assistant_text_sql() -> String {
+    format!(
         r#"
         SELECT id, session_id, role, content_json, provider_metadata_json, origin_json,
                created_at, order_key, run_id
@@ -498,11 +489,20 @@ pub async fn last_completed_assistant_text(
         LIMIT 1
         "#,
         completed_content_filter()
-    ))
-    .bind(session_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Failed to load the last assistant message: {}", e))?;
+    )
+}
+
+/// The session's newest assistant message with non-blank text and the run
+/// that wrote it, skipping rows of a run still in flight.
+pub async fn last_completed_assistant_text(
+    pool: &DbPool,
+    session_id: &str,
+) -> Result<Option<(AssistantMessage, Option<String>)>, String> {
+    let row = sqlx::query(&last_completed_assistant_text_sql())
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("Failed to load the last assistant message: {}", e))?;
 
     row.map(|row| Ok((map_message_row(&row)?, row.get("run_id"))))
         .transpose()
@@ -1617,6 +1617,60 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_read_indexes_support_ordered_lookups() {
+        let (_tmp, pool) = workspace_pool().await;
+        let message_index = "idx_assistant_messages_session_order_read";
+        let last_completed = last_completed_assistant_text_sql();
+        let recent_tasks = crate::assistant::workspace_tasks_repo::list_recent_tasks_sql();
+        let queries: &[(&str, &[&str])] = &[
+            (LATEST_MESSAGES_SQL, &[message_index]),
+            (MESSAGES_BEFORE_SQL, &[message_index]),
+            (&last_completed, &[message_index]),
+            (
+                FIND_MANAGER_SESSION_SQL,
+                &[
+                    "idx_assistant_sessions_automation",
+                    "idx_workspace_tasks_session",
+                ],
+            ),
+            (&recent_tasks, &["idx_workspace_tasks_updated"]),
+        ];
+        for &(sql, indexes) in queries {
+            let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .map(|row: sqlx::sqlite::SqliteRow| row.get::<String, _>("detail"))
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .join("\n");
+            println!("{sql}\n{plan}");
+            for index in indexes {
+                assert!(plan.contains(index), "expected {index} in {plan}");
+            }
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_read_indexes_keep_zero_order_messages_in_pages() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_session(&pool, "one").await;
+        insert_snapshot_message(&pool, "legacy-a", "one", "user", 1, 0).await;
+        insert_snapshot_message(&pool, "legacy-b", "one", "user", 2, 0).await;
+        insert_snapshot_message(&pool, "new", "one", "user", 3, 1).await;
+
+        for before in [None, Some(1)] {
+            let page = list_messages_before(&pool, "one", before, 3).await.unwrap();
+            let mut ids = page.iter().map(|message| message.id.as_str());
+            if before.is_none() {
+                assert_eq!(ids.next(), Some("new"));
+            }
+            let mut legacy: Vec<_> = ids.collect();
+            legacy.sort_unstable(); // Equal order keys have no defined relative order.
+            assert_eq!(legacy, ["legacy-a", "legacy-b"]);
+        }
     }
 
     #[tokio::test]
