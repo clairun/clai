@@ -150,7 +150,7 @@ export default function WorkspaceTaskTranscriptPanel({
     };
   }, [cycleNo, sessionId, taskId, terminal, workspaceId]);
 
-  const taskActive = task?.status === 'running' || task?.status === 'stopping';
+  const taskActive = task?.status === 'queued' || task?.status === 'running' || task?.status === 'stopping';
   useEffect(() => {
     if (!sessionId || !taskActive) return;
     let cancelled = false;

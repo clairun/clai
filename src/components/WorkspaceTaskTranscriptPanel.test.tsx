@@ -144,6 +144,35 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  it('recovers a missed message on a queued task without overlapping refreshes', async () => {
+    vi.useFakeTimers();
+    try {
+      seedSession(false);
+      let persisted = [message];
+      let release!: () => void;
+      const slowRead = new Promise<void>((resolve) => { release = resolve; });
+      const read = vi.fn(async () => {
+        const snapshot = page(persisted);
+        await slowRead;
+        return snapshot;
+      });
+      mockInvoke.mockImplementation((command) => command === 'assistant_load_session_messages_page'
+        ? read() : transcriptResponse(command));
+      render(<WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task({ status: 'queued' })} onClose={() => {}} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(read).toHaveBeenCalledTimes(1);
+      persisted = [message, finalMessage];
+      await act(async () => { release(); });
+      expect(screen.queryByText('Finished porting')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHAT_REFRESH_INTERVAL_MS); });
+      expect(screen.getByText('Finished porting')).toBeInTheDocument();
+      expect(screen.getByText('Queued')).toBeInTheDocument();
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('recovers a final message committed after the last poll from the terminal task update alone', async () => {
     vi.useFakeTimers();
     try {
@@ -239,7 +268,7 @@ describe('WorkspaceTaskTranscriptPanel', () => {
         <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={value} onClose={() => {}} />;
       const view = render(panel(task({ status: 'queued', sessionId: null })));
       await act(async () => { await vi.advanceTimersByTimeAsync(2 * CHAT_REFRESH_INTERVAL_MS); });
-      expect(lookup).not.toHaveBeenCalled();
+      expect(mockInvoke).not.toHaveBeenCalled();
       await act(async () => { view.rerender(panel(task())); });
       expect(screen.getByText('Session not found.')).toBeInTheDocument();
       await act(async () => { await vi.advanceTimersByTimeAsync(3 * CHAT_REFRESH_INTERVAL_MS); });
