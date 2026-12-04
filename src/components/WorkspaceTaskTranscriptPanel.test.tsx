@@ -229,6 +229,33 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     }
   });
 
+  it('keeps a confirmed missing session visible until the transcript reopens', async () => {
+    vi.useFakeTimers();
+    try {
+      const lookup = vi.fn().mockResolvedValue(null);
+      mockInvoke.mockImplementation((command) => command === 'assistant_get_session'
+        ? lookup() : transcriptResponse(command));
+      const panel = (value: WorkspaceTaskResponse) =>
+        <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={value} onClose={() => {}} />;
+      const view = render(panel(task({ status: 'queued', sessionId: null })));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(lookup).not.toHaveBeenCalled();
+      await act(async () => { view.rerender(panel(task())); });
+      expect(screen.getByText('Session not found.')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3 * CHAT_REFRESH_INTERVAL_MS); });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Session not found.')).toBeInTheDocument();
+
+      view.unmount();
+      lookup.mockResolvedValue(session);
+      await act(async () => { render(panel(task())); });
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('porting the reducer')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('retries the initial session lookup before the first active page can be polled', async () => {
     vi.useFakeTimers();
     try {

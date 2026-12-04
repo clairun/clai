@@ -139,11 +139,9 @@ export default function WorkspaceTaskTranscriptPanel({
           typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to load transcript.'
         );
       } finally {
-        if (!cancelled) {
-          setBootstrapping(false);
-          if (!installed) retryTimer = window.setTimeout(load, CHAT_REFRESH_INTERVAL_MS);
-        }
+        if (!cancelled) setBootstrapping(false);
       }
+      if (!cancelled && !installed) retryTimer = window.setTimeout(load, CHAT_REFRESH_INTERVAL_MS);
     };
     load();
     return () => {
