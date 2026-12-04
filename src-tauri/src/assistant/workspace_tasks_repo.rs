@@ -270,19 +270,23 @@ pub(crate) async fn load_task_for_session(
     row.as_ref().map(WorkspaceTaskRow::from_sql).transpose()
 }
 
+pub(super) fn list_recent_tasks_sql() -> String {
+    format!(
+        "SELECT {TASK_COLUMNS} FROM workspace_tasks \
+         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+    )
+}
+
 /// The most recently touched tasks, newest first.
 pub(crate) async fn list_recent_tasks(
     pool: &DbPool,
     limit: i64,
 ) -> Result<Vec<WorkspaceTaskRow>, String> {
-    let rows = sqlx::query(&format!(
-        "SELECT {TASK_COLUMNS} FROM workspace_tasks \
-         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
-    ))
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("Failed to load workspace tasks: {}", e))?;
+    let rows = sqlx::query(&list_recent_tasks_sql())
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Failed to load workspace tasks: {}", e))?;
     rows.iter().map(WorkspaceTaskRow::from_sql).collect()
 }
 
