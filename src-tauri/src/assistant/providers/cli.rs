@@ -597,7 +597,6 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
     let mut text = String::new();
     let mut final_result = None;
     let mut error = None;
-    let mut complete = false;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
@@ -628,9 +627,8 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
                             .unwrap_or("Claude Code summarizer failed")
                             .to_string(),
                     );
-                } else {
-                    complete = true;
-                    final_result = value["result"].as_str().map(str::to_owned);
+                } else if let Some(result) = value.get("result").and_then(Value::as_str) {
+                    final_result = Some(result.to_string());
                 }
             }
             Some("error") => {
@@ -645,13 +643,12 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Claude Code", text, final_result, error, complete)
+    parsed_text_or_error("Claude Code", text, final_result, error)
 }
 
 fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
     let mut text = String::new();
     let mut error = None;
-    let mut complete = false;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
             Some("item.completed") => {
@@ -666,8 +663,6 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
                     }
                 }
             }
-            Some("turn.completed") => complete = true,
-            Some("turn.started") => complete = false,
             Some("turn.failed") => {
                 error = Some(
                     value
@@ -690,29 +685,14 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Codex", text, None, error, complete)
+    parsed_text_or_error("Codex", text, None, error)
 }
 
 fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
     let mut text = String::new();
     let mut error = None;
-    let mut complete = false;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
-            Some("step_start") => complete = false,
-            Some("step_finish") => {
-                let reason = value["part"]["reason"].as_str();
-                complete = reason == Some("stop");
-                match reason {
-                    Some("length") => {
-                        error = Some("OpenCode summarizer reached its output-token limit".into())
-                    }
-                    Some(reason @ ("error" | "content-filter")) => {
-                        error = Some(format!("OpenCode summarizer stopped: {reason}"))
-                    }
-                    _ => {}
-                }
-            }
             Some("text") => {
                 if let Some(part_text) = value
                     .get("part")
@@ -734,24 +714,21 @@ fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("OpenCode", text, None, error, complete)
+    parsed_text_or_error("OpenCode", text, None, error)
 }
 
 fn json_lines(stdout: &str) -> Result<Vec<Value>, ProviderError> {
     let mut values = Vec::new();
-    let mut lines = stdout
+    for line in stdout
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .peekable();
-    while let Some(line) = lines.next() {
-        values.push(serde_json::from_str(line).map_err(|e| {
-            if e.is_eof() && lines.peek().is_none() {
-                ProviderError::incomplete_stream()
-            } else {
+    {
+        values.push(
+            serde_json::from_str(line).map_err(|e| {
                 ProviderError::RequestFailed(format!("Invalid CLI JSON event: {}", e))
-            }
-        })?);
+            })?,
+        );
     }
     Ok(values)
 }
@@ -761,14 +738,9 @@ fn parsed_text_or_error(
     text: String,
     final_result: Option<String>,
     error: Option<String>,
-    complete: bool,
 ) -> Result<String, ProviderError> {
     if let Some(error) = error {
         return Err(ProviderError::RequestFailed(error));
-    }
-
-    if !complete {
-        return Err(ProviderError::incomplete_stream());
     }
 
     let summary = if text.trim().is_empty() {
@@ -779,9 +751,9 @@ fn parsed_text_or_error(
     if !summary.trim().is_empty() {
         return Ok(summary.trim().to_string());
     }
-    Err(ProviderError::RequestFailed(format!(
-        "{provider} summarizer produced no text"
-    )))
+    Err(ProviderError::RequestFailed(error.unwrap_or_else(|| {
+        format!("{provider} summarizer produced no text")
+    })))
 }
 
 fn opencode_summary_config_content() -> String {
@@ -1118,7 +1090,6 @@ mod tests {
         let stdout = r#"
 {"type":"item.started","item":{"type":"agent_message","text":"partial"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"final summary"}}
-{"type":"turn.completed"}
 "#;
 
         assert_eq!(parse_codex_summary(stdout).unwrap(), "final summary");
@@ -1129,28 +1100,9 @@ mod tests {
         let stdout = r#"
 {"type":"text","part":{"text":"final "}}
 {"type":"text","part":{"text":"summary"}}
-{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}
 "#;
 
         assert_eq!(parse_opencode_summary(stdout).unwrap(), "final summary");
-    }
-
-    #[test]
-    fn interrupted_sessionless_summaries_discard_partial_text() {
-        let claude = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}"#;
-        let codex = r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#;
-        let opencode = r#"{"type":"text","part":{"text":"partial"}}
-{"type":"step_finish","part":{"reason":"tool-calls"}}"#;
-        for result in [
-            parse_claude_summary(claude),
-            parse_codex_summary(codex),
-            parse_opencode_summary(opencode),
-        ] {
-            assert_eq!(
-                result.unwrap_err().kind(),
-                Some(super::super::failure::FailureKind::Transient)
-            );
-        }
     }
 
     #[test]
