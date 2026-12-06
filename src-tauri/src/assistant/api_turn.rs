@@ -816,6 +816,7 @@ async fn consume_api_stream_with_sink(
 
     let stream_exit = loop {
         match tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             next = stream.next() => next,
         } {
@@ -861,26 +862,37 @@ async fn consume_api_stream_with_sink(
                 }
                 ProviderEvent::StopReason { reason } => stop_reason = Some(reason),
                 ProviderEvent::MessageComplete => {
-                    // Finalization happens once after the stream loop exits
-                    // so we also capture in-memory state (text + tool_calls)
-                    // when the provider hangs up before sending [DONE].
+                    break answerless_truncation(
+                        stop_reason.as_deref(),
+                        &content_parts,
+                        &tool_calls,
+                    )
+                    .map_or(StreamExit::Completed, StreamExit::ProviderReported);
                 }
                 ProviderEvent::ProviderError { failure } => {
                     break StreamExit::ProviderReported(failure);
                 }
             },
+            Some(Err(ProviderError::Failed(failure))) => {
+                break StreamExit::ProviderReported(failure)
+            }
             Some(Err(e)) => {
                 break StreamExit::StreamFailed {
                     message: e.to_string(),
-                };
+                }
             }
             None => {
-                break answerless_truncation(stop_reason.as_deref(), &content_parts, &tool_calls)
-                    .map_or(StreamExit::Completed, StreamExit::ProviderReported);
+                break StreamExit::StreamFailed {
+                    message: ProviderError::incomplete_stream().to_string(),
+                }
             }
         }
     };
 
+    if !matches!(stream_exit, StreamExit::Completed) {
+        content_parts.retain(|part| !matches!(part, ContentPart::ToolUse { .. }));
+        tool_calls.clear();
+    }
     (stream_exit, content_parts, tool_calls)
 }
 
@@ -1192,6 +1204,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncated_parallel_batch_cannot_dispatch_or_enter_saved_history() {
+        use crate::assistant::providers::{anthropic, openai};
+        use axum::body::Bytes;
+
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        let openai_batch = |arguments: &str, id: &str| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{
+                    "delta": { "content": "partial", "tool_calls": [
+                        {"index":0,"id":"first","function":{"name":"test","arguments":"{}"}},
+                        {"index":1,"id":id,"function":{"name":"test","arguments":arguments}}
+                    ]},
+                    "finish_reason":"length"
+                }]})
+            )
+        };
+        let anthropic_batch = concat!(
+            "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            "event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"first\",\"name\":\"test\",\"input\":{}}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"second\",\"name\":\"test\",\"input\":{}}}\n\n",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+            "event: message_stop\ndata: {}\n\n",
+        );
+        let mut streams: Vec<ProviderStream> = Vec::new();
+        for (arguments, id) in [("{", "second"), ("null", "second"), ("{}", "")] {
+            for trailer in ["", "data: [DONE]\n\n"] {
+                let bytes = Bytes::from(openai_batch(arguments, id) + trailer);
+                streams.push(Box::pin(openai::sse_to_provider_events(
+                    futures::stream::iter([Ok(bytes)]),
+                    "openai".into(),
+                )));
+            }
+        }
+        streams.push(Box::pin(anthropic::sse_to_provider_events(
+            futures::stream::iter([Ok(Bytes::from_static(anthropic_batch.as_bytes()))]),
+            "anthropic".into(),
+        )));
+        for stream in streams {
+            let session = repository::create_session(&pool, SessionContext::default())
+                .await
+                .unwrap();
+            let mut conversation = RunConversation::load(&pool, &session.id).await.unwrap();
+            let message = conversation
+                .create_message(
+                    &pool,
+                    CreateMessageParams {
+                        run_id: None,
+                        session_id: session.id.clone(),
+                        role: MessageRole::Assistant,
+                        content: vec![text("")],
+                        provider_metadata: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let (exit, parts, dispatch) = consume_api_stream_with_sink(
+                stream,
+                &tokio_util::sync::CancellationToken::new(),
+                &message.id,
+                |_| {},
+            )
+            .await;
+            assert!(
+                matches!(exit, StreamExit::StreamFailed { ref message } if message.contains("before completing all tool calls"))
+            );
+            assert!(dispatch.is_empty());
+            conversation
+                .update_message_content(&pool, &message.id, &final_content_parts(parts))
+                .await
+                .unwrap();
+            let saved = repository::list_messages(&pool, &session.id).await.unwrap();
+            assert!(
+                matches!(saved[0].content.as_slice(), [ContentPart::Text { text }] if text == "partial")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn streamed_text_and_tool_result_replay_in_order() {
         use crate::db::test_support::workspace_pool;
 
@@ -1224,6 +1316,7 @@ mod tests {
                 text: "answer".into(),
             }),
             Ok(ProviderEvent::ToolCallReady { tool_call: call }),
+            Ok(ProviderEvent::MessageComplete),
         ]));
         let mut deltas = Vec::new();
         let (exit, parts, calls) = consume_api_stream_with_sink(
@@ -1378,6 +1471,17 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn interrupted_turn_keeps_visible_output_and_discards_the_tool() {
+        let (exit, parts, calls) =
+            consume_events(vec![thinking(), tool_call_ready(), text_delta("partial")]).await;
+        assert!(matches!(exit, StreamExit::StreamFailed { .. }));
+        assert!(calls.is_empty());
+        assert!(
+            matches!(parts.as_slice(), [ContentPart::Thinking { .. }, ContentPart::Text { text }] if text == "partial")
+        );
+    }
+
     /// Anthropic's and OpenAI's stop for an exhausted output budget.
     const BUDGET_STOPS: [&str; 2] = ["max_tokens", "length"];
 
@@ -1387,7 +1491,12 @@ mod tests {
     async fn output_budget_stop_without_an_answer_fails_the_turn() {
         for reason in BUDGET_STOPS {
             for answer in [None, Some(text_delta(" \n"))] {
-                let events = [Some(thinking()), answer, Some(stop(reason))];
+                let events = [
+                    Some(thinking()),
+                    answer,
+                    Some(stop(reason)),
+                    Some(ProviderEvent::MessageComplete),
+                ];
                 let (exit, parts, _) = consume_events(events.into_iter().flatten().collect()).await;
                 let StreamExit::ProviderReported(failure) = &exit else {
                     panic!("{reason}: expected a failure, got {exit:?}");
@@ -1408,7 +1517,12 @@ mod tests {
     #[tokio::test]
     async fn answerless_truncation_message_is_not_rewritten() {
         for reason in BUDGET_STOPS {
-            let (exit, _, _) = consume_events(vec![thinking(), stop(reason)]).await;
+            let (exit, _, _) = consume_events(vec![
+                thinking(),
+                stop(reason),
+                ProviderEvent::MessageComplete,
+            ])
+            .await;
             let StreamExit::ProviderReported(failure) = exit else {
                 panic!("{reason}: expected a failure, got {exit:?}");
             };
@@ -1427,8 +1541,13 @@ mod tests {
     #[tokio::test]
     async fn output_budget_stop_with_text_completes() {
         for reason in BUDGET_STOPS {
-            let (exit, _, _) =
-                consume_events(vec![thinking(), text_delta("Partial answer"), stop(reason)]).await;
+            let (exit, _, _) = consume_events(vec![
+                thinking(),
+                text_delta("Partial answer"),
+                stop(reason),
+                ProviderEvent::MessageComplete,
+            ])
+            .await;
             assert!(matches!(exit, StreamExit::Completed), "{reason}: {exit:?}");
         }
     }
@@ -1439,8 +1558,18 @@ mod tests {
     #[tokio::test]
     async fn output_budget_stop_with_a_tool_call_completes() {
         for events in [
-            vec![thinking(), stop("length"), tool_call_ready()],
-            vec![thinking(), tool_call_ready(), stop("max_tokens")],
+            vec![
+                thinking(),
+                stop("length"),
+                tool_call_ready(),
+                ProviderEvent::MessageComplete,
+            ],
+            vec![
+                thinking(),
+                tool_call_ready(),
+                stop("max_tokens"),
+                ProviderEvent::MessageComplete,
+            ],
         ] {
             let (exit, _, calls) = consume_events(events).await;
             assert!(matches!(exit, StreamExit::Completed), "{exit:?}");
@@ -1453,7 +1582,12 @@ mod tests {
     #[tokio::test]
     async fn natural_stop_without_text_completes() {
         for reason in ["end_turn", "stop"] {
-            let (exit, _, _) = consume_events(vec![thinking(), stop(reason)]).await;
+            let (exit, _, _) = consume_events(vec![
+                thinking(),
+                stop(reason),
+                ProviderEvent::MessageComplete,
+            ])
+            .await;
             assert!(matches!(exit, StreamExit::Completed), "{reason}: {exit:?}");
         }
     }
@@ -2897,8 +3031,7 @@ fn append_text_with_separator(target: &mut Vec<ContentPart>, source: &[ContentPa
 /// site and cannot be skipped by a new early return (R3.2).
 #[derive(Debug)]
 enum StreamExit {
-    /// The stream ended normally, or the provider hung up after emitting
-    /// content. The turn continues into tool execution.
+    /// The provider confirmed completion. The turn continues into tool execution.
     Completed,
     /// The user pressed Stop.
     Cancelled,
@@ -2906,7 +3039,7 @@ enum StreamExit {
     /// before output fails the request in `until_first_output`. Also a turn
     /// cut at the output-token limit with no answer (`answerless_truncation`).
     ProviderReported(ProviderFailure),
-    /// The stream itself yielded a transport error.
+    /// The stream ended prematurely or the response could not be decoded.
     StreamFailed { message: String },
 }
 

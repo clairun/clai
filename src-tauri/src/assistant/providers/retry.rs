@@ -115,29 +115,31 @@ fn retry_delay(backoff: Duration, error: ProviderError) -> Result<Duration, Prov
 pub async fn until_first_output(stream: ProviderStream) -> Result<ProviderStream, ProviderError> {
     let mut stream = stream.fuse();
     let mut read = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(ProviderEvent::ProviderError { failure }) => {
-                return Err(ProviderError::Failed(failure));
-            }
-            Ok(event) if !is_output(&event) => read.push(Ok(event)),
-            item => {
-                read.push(item);
+    loop {
+        let event = stream
+            .next()
+            .await
+            .ok_or_else(ProviderError::incomplete_stream)??;
+        if let ProviderEvent::ProviderError { failure } = event {
+            // A non-transient error after a ready call already belongs to this turn.
+            if failure.kind != FailureKind::Transient
+                && read
+                    .iter()
+                    .any(|item| matches!(item, Ok(ProviderEvent::ToolCallReady { .. })))
+            {
+                read.push(Ok(ProviderEvent::ProviderError { failure }));
                 break;
             }
+            return Err(ProviderError::Failed(failure));
+        }
+        let ready = matches!(event, ProviderEvent::MessageComplete)
+            || matches!(&event, ProviderEvent::TextDelta { text } | ProviderEvent::ThinkingDelta { text } if !text.is_empty());
+        read.push(Ok(event));
+        if ready {
+            break;
         }
     }
     Ok(Box::pin(futures::stream::iter(read).chain(stream)))
-}
-
-/// Events the turn shows or keeps: text, thinking and tool calls.
-fn is_output(event: &ProviderEvent) -> bool {
-    matches!(
-        event,
-        ProviderEvent::TextDelta { .. }
-            | ProviderEvent::ThinkingDelta { .. }
-            | ProviderEvent::ToolCallReady { .. }
-    )
 }
 
 /// `5400 s` as "1 h 30 min".
@@ -242,25 +244,15 @@ mod tests {
         }
     }
 
-    /// Text, thinking and a ready tool call each end the read: an error
-    /// after them reaches the caller as an event. Anything else is read past.
+    /// An explicit provider error after visible text or thinking reaches the turn.
     #[tokio::test]
-    async fn until_first_output_stops_at_text_thinking_or_a_tool_call() {
-        use crate::assistant::types::ToolInvocationDraft;
+    async fn explicit_errors_after_visible_output_reach_the_turn() {
         let error = || ProviderEvent::ProviderError {
             failure: ProviderFailure::in_stream(FailureKind::Transient, "overloaded".into()),
         };
         let outputs = [
             ProviderEvent::TextDelta { text: "a".into() },
             ProviderEvent::ThinkingDelta { text: "b".into() },
-            ProviderEvent::ToolCallReady {
-                tool_call: ToolInvocationDraft {
-                    tool_call_id: "call-1".into(),
-                    tool_name: "t".into(),
-                    params: serde_json::json!({}),
-                    thought_signature: None,
-                },
-            },
         ];
         for output in outputs {
             let label = format!("{output:?}");

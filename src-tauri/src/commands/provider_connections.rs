@@ -716,7 +716,7 @@ async fn test_api_provider_connection(
             let mut got_response = false;
             while let Some(event) = stream.next().await {
                 match event {
-                    Ok(ProviderEvent::TextDelta { .. }) | Ok(ProviderEvent::MessageComplete) => {
+                    Ok(ProviderEvent::TextDelta { .. } | ProviderEvent::MessageComplete) => {
                         got_response = true;
                         break;
                     }
@@ -1596,6 +1596,36 @@ mod tests {
         let config_dir = config_dir.to_string_lossy().into_owned();
         let with_env = run(vec![env_var("CLAUDE_CONFIG_DIR", &config_dir, false)]).await;
         assert!(with_env.success, "{:?}", with_env.error);
+    }
+
+    #[tokio::test]
+    async fn connection_fallback_accepts_text_while_the_stream_remains_open() {
+        use futures::StreamExt;
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+                axum::body::Body::from_stream(
+                    futures::stream::iter([Ok::<_, std::io::Error>(frame)])
+                        .chain(futures::stream::pending()),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut connection = openrouter_connection(
+            "interrupted-probe",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        connection.provider_id = "ollama".into();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_connection_test(connection),
+        )
+        .await
+        .expect("probe returned after text");
+        server.abort();
+        assert!(result.success, "{:?}", result.error);
     }
 
     async fn run_connection_test(connection: ProviderConnection) -> TestResult {
