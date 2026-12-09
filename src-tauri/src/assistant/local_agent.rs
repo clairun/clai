@@ -315,8 +315,18 @@ pub async fn run_session_turn(
     let trigger_message = build_trigger_message(&run_context, &input.trigger);
     let (mut conversation, run_input, summary_order_key) =
         prepare_cli_input(&deps.pool, &session, &run_id, trigger_message.is_some()).await?;
-    let system_prompt = system_prompt_text(deps, &run_context, &input.trigger);
-    if compaction::should_auto_compact(&conversation, &system_prompt, &[]) {
+    // The CLI receives these definitions over MCP on top of the prompt, so
+    // the compaction budget has to count them.
+    let tool_defs = crate::assistant::tools::available_tools(
+        &run_context,
+        &[],
+        matches!(
+            input.trigger,
+            crate::assistant::types::RunTrigger::WorkspaceTask
+        ),
+    );
+    let system_prompt = system_prompt_text(deps, &run_context, &tool_defs, &input.trigger);
+    if compaction::should_auto_compact(&conversation, &system_prompt, &tool_defs) {
         match compaction_service::compact_conversation(
             &deps.pool,
             &session,
@@ -324,7 +334,7 @@ pub async fn run_session_turn(
             Some(&run_context.workspace_root),
             CompactionTrigger::Automatic,
             Some(&run_id),
-            compaction::verbatim_tail_tokens(&system_prompt, &[]),
+            compaction::verbatim_tail_tokens(&system_prompt, &tool_defs),
             &mut conversation,
             &RetryHooks::silent(&input.cancel_token),
             Some(summary_order_key),
@@ -3439,17 +3449,13 @@ fn queued_messages_prompt(messages: &[AssistantMessage]) -> String {
 fn system_prompt_text(
     deps: &AssistantDeps,
     run_context: &RunContext,
+    tool_defs: &[crate::assistant::types::ToolDefinition],
     trigger: &crate::assistant::types::RunTrigger,
 ) -> String {
-    let tool_defs = crate::assistant::tools::available_tools(
-        run_context,
-        &[],
-        matches!(trigger, crate::assistant::types::RunTrigger::WorkspaceTask),
-    );
     provider_message_text(&build_system_prompt(
         run_context,
         &deps.workspace_id,
-        &tool_defs,
+        tool_defs,
         trigger,
     ))
 }
