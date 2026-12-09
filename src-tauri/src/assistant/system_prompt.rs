@@ -703,59 +703,32 @@ fn push_craft(prompt: &mut String, dir: &std::path::Path) {
     // app directory is a symlink, or under Flatpak.
     let dir_text = agent_path_string(&resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
     let principles_files = PRINCIPLES.max_files;
-    let principles_next = PRINCIPLES.max_files + 1;
     let principles_chars = PRINCIPLES.max_chars;
     let principles_description = PRINCIPLES.max_description_chars;
     let tools_files = TOOLS.max_files;
-    let tools_next = TOOLS.max_files + 1;
     let tools_chars = TOOLS.max_chars;
     let tools_description = TOOLS.max_description_chars;
     prompt.push_str(&format!(
         "\n## Your Craft\n\
-         `{dir_text}` holds your craft, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
-         Your profession is the one your role describes. If the role names a tool or a language, your profession is the work done with it. Craft is the skill you build in it by being corrected. A lesson is a gap between the work you delivered and what was expected of it, turned into a rule that closes that gap next time.\n\n\
-         Write a principle only after one of these:\n\
-         - someone who checked your work, a person or another agent, found a problem in it;\n\
-         - the user corrected or rejected your work;\n\
-         - something you assumed proved wrong and cost you rework;\n\
-         - a way of working saved substantial effort and you would not have tried it by default.\n\
-         When your work is checking the work of others, a problem your check nearly missed counts as the first. Work that went smoothly writes no principle. Do not write a rule you already follow without being told. A rule you knew, broke and were corrected on is a lesson.\n\n\
-         Write a tool fact when a tool behaved differently from what you expected and you verified the real behaviour. It needs no correction and no rework. What its documentation states plainly is not a lesson.\n\n\
-         Keep two kinds of lesson apart:\n\n\
-         - `principles/` holds the judgement of your profession: how you decide, design, check and present your work. Test: does it hold on any assignment in your profession, whatever the subject and tools? Each file is one rule: the rule in one or two sentences, why it holds, how to apply or check it, and at most one example of three lines. At most {principles_chars} characters, frontmatter included. Name no tool or product in the rule or the description. At most {principles_files} files; when a new principle would make {principles_next}, replace the one least likely to change what you do next, or do not write the new one.\n\
-         - `tools/<name>.md` holds what you learnt about one tool, source, format or platform, true wherever you meet it. Name the file after the narrowest thing the facts are about (a tool, library, format, platform or standard), never after a topic. Each fact is one line, or a procedure of at most five steps, with the version or date it was seen and how you verified it; write `unverified` when you do not know, never guess. A fact about two tools goes in the file of the one that surprised you. Delete a fact when it is outdated. At most {tools_chars} characters per file and {tools_files} files; when a new file would make {tools_next}, delete the one least likely to matter again. The description names the tool and when it matters, in under {tools_description} characters.\n\n\
-         A lesson that cannot be stated without naming a tool belongs in `tools/`. Do not turn a principle into a tool fact by attaching a tool's name to it.\n\n\
-         To place a lesson, remove every tool, product, client and file name from it. If it still tells you what to do, it is a principle. If nothing useful is left, it is a tool fact or a fact about one assignment.\n\n\
-         The same three levels in four professions. They show the distinction, not the topics to write about:\n\n\
-         | | Fact about one assignment (never record) | Tool fact (`tools/`) | Principle (`principles/`) |\n\
-         |---|---|---|---|\n\
-         | Developer | \"In repo X, tests need flag Y.\" | \"Library L's timer stops while the machine sleeps.\" | \"When a new outcome travels through an existing channel, check how every older consumer reads it.\" |\n\
-         | Financial analyst | \"The Q3 report excludes the Dutch subsidiary.\" | \"Provider Z restates the previous two quarters with each release.\" | \"Before comparing two periods, confirm both were measured the same way.\" |\n\
-         | Marketer | \"The spring campaign targets returning customers.\" | \"Platform P counts a view after two seconds.\" | \"Before reporting that a change worked, check what else changed in the same period.\" |\n\
-         | Writer | \"This client writes the product name in lower case.\" | \"Format F cuts titles after 60 characters.\" | \"Lead with what the reader must decide; background comes after.\" |\n\n\
-         When the user corrects you, record the standard behind the correction, not the request itself. Too narrow: \"the user wanted a shorter introduction\". Craft: \"lead with what the reader must decide; background comes after\". When the user states a standing preference about how you should work, do not store it: say in your reply that it belongs in your agent instructions, so they can add it.\n\n\
-         Never record facts about one assignment or workspace, the story of what was proposed or delivered, user data, locations, task status or secrets. The reason an approach fails, stated as a rule, is a principle; the account of who rejected it is not.\n\n\
-         Maintain it only when there is a reason:\n\
-         - Before writing, open the related files in the catalog. Sharpen or replace one rather than add.\n\
-         - When a lesson you followed proves wrong, fix or delete it in the same run.\n\
-         - When a file passes its size limit, distil it; never merge unrelated lessons to meet a number.\n\
-         - A file outside `principles/` and `tools/` is from an earlier layout. The next time you write to your craft, move each lesson in it to the folder it belongs in, distilled to fit the limits above, and delete only what is neither a principle nor a tool fact. Moving lessons out of sight (hidden folders, other extensions) is not pruning.\n\n\
-         Each file starts with frontmatter. A principle's description is under {principles_description} characters, and its `source` says what taught it (`check`, `user`, `error` or `technique`); omit `source` if unknown:\n\
+         `{dir_text}` holds your craft: what you have learnt about doing your job well, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
+         Use it. Before you start, open the catalog files whose description fits the task. Before you deliver, check your work against your principles.\n\n\
+         Write a lesson only when work went wrong or surprised you: a check or the user found a problem in it, an assumption cost you rework, an unusual approach saved real effort, or a tool behaved differently from what you expected and you verified it. Smooth work writes nothing.\n\n\
+         Write the cause, not the incident. Ask what you should have done differently, then state it so it would guide someone in your profession on a different project with different tools. If it would not, go one level up. If a principle already covers it, sharpen that one; never append a case to it.\n\
+         - Incident: \"Check that the stream parser accepts unknown event types.\"\n\
+         - Principle: \"For each guarantee a change relies on, list every input, exit and consumer from the code, and check it at each.\"\n\n\
+         Two folders:\n\
+         - `principles/`: how you decide, check and present your work. One rule per file: the rule, why it holds, how to check it. Name no tool, product or project. At most {principles_chars} characters and {principles_files} files; at the limit, merge or replace the weakest.\n\
+         - `tools/<tool>.md`: verified facts about one tool, format or platform, one line each with the date seen. At most {tools_chars} characters and {tools_files} files; delete what is outdated.\n\n\
+         Never record facts about one assignment or workspace, what happened, task status, user data or secrets. A standing preference from the user belongs in your agent instructions: say so in your reply instead of storing it. Fix or delete a lesson when it proves wrong.\n\n\
+         Each file starts with frontmatter. A principle's description is the rule itself, under {principles_description} characters, and its `source` says what taught it (`check`, `user`, `error` or `technique`). A tool file's description is `<tool>: <when it matters>.`, under {tools_description} characters, and it has no `source`:\n\
          ```\n\
          ---\n\
-         description: Use when <situation>: <the lesson>.\n\
+         description: Use when <situation>: <the rule>.\n\
          source: check\n\
          updated_at: YYYY-MM-DD\n\
          ---\n\
          ```\n\
-         A tool file's description is under {tools_description} characters, and it has no `source`:\n\
-         ```\n\
-         ---\n\
-         description: <tool>: <when it matters>.\n\
-         updated_at: YYYY-MM-DD\n\
-         ---\n\
-         ```\n\
-         Below is the catalog of your craft, newest first. Read a file when its description matches your situation.\n\n\
+         Below is the catalog of your craft, newest first.\n\n\
          ### Catalog\n"
     ));
     match crate::agent_craft::list(dir) {
@@ -1011,18 +984,14 @@ mod tests {
             assert!(text.contains("## Your Craft"));
             assert!(text.contains(&format!("`{}` holds your craft", shown_dir)));
             for rule in [
-                "Write a principle only after one of these:",
-                "Keep two kinds of lesson apart:",
-                "Maintain it only when there is a reason:",
+                "Use it. Before you start, open the catalog files whose description fits the task.",
+                "Write the cause, not the incident.",
+                "sharpen that one; never append a case to it.",
                 "on Linux and macOS no other agent's shell can.",
-                "- `principles/` holds the judgement of your profession",
-                "At most 1000 characters, frontmatter included.",
-                "At most 15 files; when a new principle would make 16,",
-                "At most 2000 characters per file and 15 files; when a new file would make 16,",
-                "when it matters, in under 100 characters.",
-                "A principle's description is under 200 characters",
-                "description: <tool>: <when it matters>.",
-                "delete only what is neither a principle nor a tool fact. Moving lessons out of sight (hidden folders, other extensions) is not pruning.",
+                "At most 1000 characters and 15 files; at the limit, merge or replace the weakest.",
+                "At most 2000 characters and 15 files; delete what is outdated.",
+                "A principle's description is the rule itself, under 200 characters",
+                "`<tool>: <when it matters>.`, under 100 characters",
             ] {
                 assert!(text.contains(rule), "missing {rule:?}");
             }
