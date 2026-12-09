@@ -18,6 +18,7 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{anthropic_refusal, classify_stream_error, read_failure};
+use super::sse::{sse_events, SseEvent};
 use super::types::{ProviderAdapter, ProviderError};
 use super::ModelsSource;
 
@@ -416,13 +417,17 @@ fn user_content_parts(
 ///   event: message_stop
 ///   event: ping
 struct SseState {
-    stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    buf: Vec<u8>,
+    events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     emitted_start: bool,
-    /// Accumulate tool use blocks by index
-    tool_calls: Vec<PartialToolCall>,
+    tool_calls: ToolBatch,
     /// Classifies errors reported inside the stream (`error_code_brand`).
     brand: String,
+}
+
+#[derive(Default)]
+struct ToolBatch {
+    calls: HashMap<usize, PartialToolCall>,
+    reached_limit: bool,
 }
 
 #[derive(Default, Clone)]
@@ -430,103 +435,39 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+    closed: bool,
 }
 
-fn sse_to_provider_events(
+pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
-        stream: byte_stream.boxed(),
-        buf: Vec::new(),
+        events: sse_events(byte_stream).boxed(),
         emitted_start: false,
-        tool_calls: Vec::new(),
+        tool_calls: ToolBatch::default(),
         brand,
     };
 
-    futures::stream::unfold(state, |mut state| async move {
+    let events = futures::stream::unfold(state, |mut state| async move {
         loop {
-            if let Some((pos, delim_len)) = find_sse_frame_delimiter(&state.buf) {
-                let frame_bytes = state.buf[..pos].to_vec();
-                state.buf.drain(..pos + delim_len);
-
-                let frame = match String::from_utf8(frame_bytes) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        return Some((
-                            vec![Err(ProviderError::RequestFailed(format!(
-                                "Invalid UTF-8 in SSE frame: {}",
-                                e
-                            )))],
-                            state,
-                        ));
-                    }
-                };
-
-                let events = parse_sse_frame(
-                    &frame,
+            let events = match state.events.next().await {
+                Some(Ok(event)) => parse_sse_frame(
+                    &event,
                     &state.brand,
                     &mut state.emitted_start,
                     &mut state.tool_calls,
-                );
-                if !events.is_empty() {
-                    return Some((events, state));
-                }
-                continue;
-            }
-
-            match state.stream.next().await {
-                Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
-                Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::RequestFailed(e.to_string()))],
-                        state,
-                    ));
-                }
-                None => {
-                    if !state.buf.is_empty() {
-                        let remaining = std::mem::take(&mut state.buf);
-                        let text = match String::from_utf8(remaining) {
-                            Ok(text) => text,
-                            Err(e) => {
-                                return Some((
-                                    vec![Err(ProviderError::RequestFailed(format!(
-                                        "Invalid UTF-8 in trailing SSE buffer: {}",
-                                        e
-                                    )))],
-                                    state,
-                                ));
-                            }
-                        };
-                        if !text.trim().is_empty() {
-                            let events = parse_sse_frame(
-                                text.trim(),
-                                &state.brand,
-                                &mut state.emitted_start,
-                                &mut state.tool_calls,
-                            );
-                            if !events.is_empty() {
-                                return Some((events, state));
-                            }
-                        }
-                    }
-                    return None;
-                }
+                ),
+                Some(Err(error)) => vec![Err(error)],
+                None => return None,
+            };
+            if !events.is_empty() {
+                return Some((events, state));
             }
         }
     })
-    .flat_map(futures::stream::iter)
-}
-
-fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    buf.windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|pos| (pos, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|pos| (pos, 4))
-        })
+    .flat_map(futures::stream::iter);
+    super::types::terminated_stream(events)
 }
 
 #[allow(
@@ -535,29 +476,28 @@ fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "lint debt: 149 lines against a 100-line budget; split it, do not raise the budget"
+    reason = "lint debt: 147 lines against a 100-line budget; split it, do not raise the budget"
 )]
 fn parse_sse_frame(
-    frame: &str,
+    event: &SseEvent,
     brand: &str,
     emitted_start: &mut bool,
-    tool_calls: &mut Vec<PartialToolCall>,
+    tool_calls: &mut ToolBatch,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
     let mut events = Vec::new();
     let mut event_type = String::new();
-    let mut data_buf = String::new();
-
-    for line in frame.lines() {
+    for line in event.lines() {
         if let Some(ev) = line.strip_prefix("event: ") {
             event_type = ev.trim().to_string();
-        } else if let Some(d) = line.strip_prefix("data: ") {
-            data_buf.push_str(d.trim());
-        } else if let Some(d) = line.strip_prefix("data:") {
-            data_buf.push_str(d.trim());
         }
     }
+    // Each field's value is trimmed, as this parser did before the framer
+    // was shared.
+    let data: Vec<_> = event.data_fields().map(str::trim).collect();
+    let data = data.join("\n");
+    let data = data.trim();
 
-    if data_buf.is_empty() && event_type.is_empty() {
+    if data.is_empty() && event_type.is_empty() {
         return events;
     }
 
@@ -566,15 +506,15 @@ fn parse_sse_frame(
         return events;
     }
 
-    let json: serde_json::Value = match serde_json::from_str(&data_buf) {
+    let json: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => {
-            if !data_buf.is_empty() {
+            if !data.is_empty() {
                 tracing::warn!(
                     "Failed to parse Anthropic SSE JSON: {} (event: {}, data: {})",
                     e,
                     event_type,
-                    data_buf
+                    data
                 );
             }
             return events;
@@ -598,14 +538,12 @@ fn parse_sse_frame(
                     Some("tool_use") => {
                         let index =
                             json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                        while tool_calls.len() <= index {
-                            tool_calls.push(PartialToolCall::default());
-                        }
+                        let call = tool_calls.calls.entry(index).or_default();
                         if let Some(id) = cb.get("id").and_then(|i| i.as_str()) {
-                            tool_calls[index].id = id.to_string();
+                            call.id = id.to_string();
                         }
                         if let Some(name) = cb.get("name").and_then(|n| n.as_str()) {
-                            tool_calls[index].name = name.to_string();
+                            call.name = name.to_string();
                         }
                         // Anthropic itself opens tool_use blocks with
                         // `"input": {}` and streams the real input via
@@ -617,7 +555,7 @@ fn parse_sse_frame(
                             .get("input")
                             .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
                         {
-                            tool_calls[index].arguments = input.to_string();
+                            call.arguments = input.to_string();
                         }
                     }
                     // A thinking block opens empty; its text/signature arrive as
@@ -652,8 +590,8 @@ fn parse_sse_frame(
                         let index =
                             json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
                         if let Some(partial) = delta.get("partial_json").and_then(|p| p.as_str()) {
-                            if index < tool_calls.len() {
-                                tool_calls[index].arguments.push_str(partial);
+                            if let Some(call) = tool_calls.calls.get_mut(&index) {
+                                call.arguments.push_str(partial);
                             }
                         }
                     }
@@ -682,8 +620,11 @@ fn parse_sse_frame(
         "content_block_stop" => {
             // When a tool_use content block stops, emit it as ready
             let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-            if index < tool_calls.len() && !tool_calls[index].id.is_empty() {
-                let tc = &tool_calls[index];
+            if let Some(tc) = tool_calls.calls.get_mut(&index) {
+                tc.closed = true;
+                if tc.id.is_empty() {
+                    return events;
+                }
                 let params = super::parse_tool_arguments(&tc.name, &tc.arguments);
                 events.push(Ok(ProviderEvent::ToolCallReady {
                     tool_call: ToolInvocationDraft {
@@ -702,6 +643,7 @@ fn parse_sse_frame(
             // A refusal fails the turn as OpenAI's `content_filter` does.
             let delta = &json["delta"];
             if let Some(reason) = delta["stop_reason"].as_str() {
+                tool_calls.reached_limit |= reason == "max_tokens";
                 events.push(Ok(match reason {
                     "refusal" => ProviderEvent::ProviderError {
                         failure: anthropic_refusal(delta),
@@ -713,6 +655,17 @@ fn parse_sse_frame(
             }
         }
         "message_stop" => {
+            if tool_calls.reached_limit
+                && tool_calls.calls.values().any(|call| {
+                    !call.closed
+                        || call.id.is_empty()
+                        || call.name.is_empty()
+                        || (!call.arguments.is_empty()
+                            && !super::complete_tool_arguments(&call.arguments))
+                })
+            {
+                return vec![Err(super::truncated_tool_batch())];
+            }
             events.push(Ok(ProviderEvent::MessageComplete));
         }
         "error" => {
@@ -1022,19 +975,191 @@ mod tests {
         )));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_anthropic_tool_block_retries_until_message_stop_or_exhaustion() {
+        use crate::assistant::providers::retry::{retry_transient, RetryHooks, RetryStop};
+        let ready = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"test\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n";
+        let overloaded = "event: error\ndata: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        for (recover, interrupted_end) in [
+            (true, ""),
+            (false, ""),
+            (true, overloaded),
+            (false, overloaded),
+        ] {
+            let mut attempts = 0;
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let notices = std::sync::Mutex::new(Vec::new());
+            let hooks = RetryHooks {
+                cancel: &cancel,
+                on_retry: Box::new(|notice| notices.lock().unwrap().push(notice.attempt)),
+            };
+            let outcome = retry_transient(&hooks, || {
+                attempts += 1;
+                let mut body = ready.to_owned();
+                if recover && attempts == 2 {
+                    body.push_str("event: message_stop\ndata: {}\n\n");
+                } else {
+                    body.push_str(interrupted_end);
+                }
+                let stream = sse_to_provider_events(
+                    futures::stream::iter([Ok(Bytes::from(body))]),
+                    "anthropic".into(),
+                );
+                until_first_output(Box::pin(stream))
+            })
+            .await;
+            assert_eq!(*notices.lock().unwrap(), (2..=attempts).collect::<Vec<_>>());
+            if recover {
+                let events: Vec<_> = outcome.unwrap().collect().await;
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, Ok(ProviderEvent::ToolCallReady { .. })))
+                        .count(),
+                    1
+                );
+                assert!(matches!(
+                    events.last(),
+                    Some(Ok(ProviderEvent::MessageComplete))
+                ));
+                assert_eq!(attempts, 2);
+            } else {
+                assert!(
+                    matches!(outcome, Err(RetryStop::Failed(error)) if error.kind() == Some(FailureKind::Transient))
+                );
+                assert_eq!(attempts, 3);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_validates_tool_blocks_only_at_message_stop() {
+        let start = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"test\",\"input\":{}}}\n\n";
+        let close = "event: content_block_stop\ndata: {\"index\":0}\n\n";
+        let limit = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
+        let stop = "event: message_stop\ndata: {}\n\n";
+        let overloaded = "event: error\ndata: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let open = |block_end: &str, trailer: &str| {
+            let bytes = Bytes::from(format!("{start}{block_end}{limit}{trailer}"));
+            until_first_output(Box::pin(sse_to_provider_events(
+                futures::stream::iter([Ok(bytes)]),
+                "anthropic".into(),
+            )))
+        };
+        assert!(
+            matches!(open("", "").await, Err(error) if error.kind() == Some(FailureKind::Transient))
+        );
+        assert!(
+            matches!(open("", overloaded).await, Err(ProviderError::Failed(failure)) if failure.kind == FailureKind::Transient && failure.message == "Overloaded")
+        );
+        assert!(
+            matches!(open("", stop).await, Err(ProviderError::RequestFailed(message)) if message.contains("output limit"))
+        );
+        let completed: Vec<_> = open(close, stop).await.unwrap().collect().await;
+        assert!(
+            matches!(completed.as_slice(), [Ok(ProviderEvent::MessageStart), Ok(ProviderEvent::ToolCallReady { .. }), Ok(ProviderEvent::StopReason { reason }), Ok(ProviderEvent::MessageComplete)] if reason == "max_tokens")
+        );
+    }
+
+    const HELLO: &str = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n";
+    const MESSAGE_STOP: &str = "event: message_stop\ndata: {}\n\n";
+
+    async fn read(chunks: &[&str]) -> Vec<Result<ProviderEvent, ProviderError>> {
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk.as_bytes())))
+            .collect();
+        sse_to_provider_events(futures::stream::iter(chunks), "anthropic".into())
+            .collect()
+            .await
+    }
+
+    /// A blank line ends an event whatever its line endings, so a CRLF ping
+    /// does not swallow the LF `message_stop` in the same chunk.
+    #[tokio::test]
+    async fn mixed_line_endings_complete_as_separate_chunks_do() {
+        let ping = "event: ping\r\ndata: {}\r\n\r\n";
+        let together = read(&[HELLO, format!("{ping}{MESSAGE_STOP}").as_str()]).await;
+        let apart = read(&[HELLO, ping, MESSAGE_STOP]).await;
+        assert!(
+            matches!(together.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "Hello"),
+            "{together:?}"
+        );
+        assert_eq!(format!("{together:?}"), format!("{apart:?}"));
+    }
+
+    /// The final event at EOF is read without surrounding whitespace, so an
+    /// indented `message_stop` without its blank line still completes.
+    #[tokio::test]
+    async fn indented_message_stop_at_eof_completes() {
+        for stop in [
+            " event: message_stop\ndata: {}",
+            " data: {}\nevent: message_stop",
+        ] {
+            let events = read(&[HELLO, stop]).await;
+            assert!(
+                matches!(events.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "Hello"),
+                "{stop:?}: {events:?}"
+            );
+        }
+    }
+
+    /// The final event is trimmed as a whole, not line by line: an indented
+    /// field inside it is not a field, so this `message_stop` is not read
+    /// and the stream ends incomplete.
+    #[tokio::test]
+    async fn indented_field_inside_the_final_event_is_not_read() {
+        for stop in [
+            "event: message_stop\n data: {}",
+            " data: {}\n event: message_stop",
+        ] {
+            let events = read(&[HELLO, stop]).await;
+            assert!(
+                matches!(events.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Err(error)]
+                    if text == "Hello" && error.kind() == Some(FailureKind::Transient)),
+                "{stop:?}: {events:?}"
+            );
+        }
+    }
+
+    /// An event's `data:` lines join with newlines: a payload split between
+    /// JSON tokens decodes; one split inside a string does not, and is
+    /// skipped like any undecodable event.
+    #[tokio::test]
+    async fn data_lines_join_with_newlines() {
+        let between_tokens = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"hello\"}}\n\n";
+        assert!(matches!(
+            read(&[between_tokens, MESSAGE_STOP]).await.as_slice(),
+            [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "hello"
+        ));
+        let inside_string = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hel\ndata: lo\"}}\n\n";
+        assert!(matches!(
+            read(&[inside_string, MESSAGE_STOP]).await.as_slice(),
+            [Ok(ProviderEvent::MessageComplete)]
+        ));
+    }
+
     /// The documented example of an error inside the stream
     /// (platform.claude.com/docs/en/build-with-claude/streaming#error-events).
     #[test]
     fn overloaded_error_event_is_transient() {
         let frame = "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}";
-        let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
-        assert!(matches!(
-            events.as_slice(),
-            [Ok(ProviderEvent::ProviderError { failure })]
-                if failure.kind == FailureKind::Transient && failure.message == "Overloaded"
-        ));
+        let multiline = "event: error\ndata: {\"type\": \"error\",\ndata:\"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}";
+        for frame in [frame, multiline] {
+            let mut emitted_start = true;
+            let mut tool_calls = ToolBatch::default();
+            let events = parse_sse_frame(
+                &SseEvent::new(frame, false),
+                "anthropic",
+                &mut emitted_start,
+                &mut tool_calls,
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [Ok(ProviderEvent::ProviderError { failure })]
+                    if failure.kind == FailureKind::Transient && failure.message == "Overloaded"
+            ));
+        }
     }
 
     /// A refusal fails the turn as OpenAI's `content_filter` does: after
@@ -1069,8 +1194,13 @@ mod tests {
     fn parse_thinking_delta_emits_thinking() {
         let frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pondering\"}}";
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let mut tool_calls = ToolBatch::default();
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ThinkingDelta { text }) if text == "pondering"
@@ -1081,8 +1211,13 @@ mod tests {
     fn parse_signature_delta_emits_thinking_signature() {
         let frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"abc123\"}}";
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let mut tool_calls = ToolBatch::default();
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ThinkingSignature { signature }) if signature == "abc123"
@@ -1095,11 +1230,21 @@ mod tests {
     #[test]
     fn captures_full_tool_input_from_content_block_start() {
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{\"command\":\"ls\"}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1112,13 +1257,28 @@ mod tests {
     #[test]
     fn streamed_input_deltas_still_accumulate_after_empty_start_input() {
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}";
-        parse_sse_frame(delta, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(delta, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1132,13 +1292,28 @@ mod tests {
     #[test]
     fn malformed_tool_input_is_preserved_in_params() {
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": oops\"}}";
-        parse_sse_frame(delta, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(delta, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1202,9 +1377,14 @@ mod tests {
     #[test]
     fn message_delta_stop_reason_is_surfaced() {
         let mut emitted_start = true;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = ToolBatch::default();
         let frame = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4096}}\n\n";
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(matches!(
             events.as_slice(),
             [Ok(ProviderEvent::StopReason { reason })] if reason == "max_tokens"
@@ -1213,9 +1393,13 @@ mod tests {
         // A null stop_reason (Anthropic sends one in early message_delta
         // frames) must not emit a bogus empty event.
         let frame = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":null}}\n\n";
-        assert!(
-            parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls
+        )
+        .is_empty());
     }
 
     fn input(role: MessageRole, content: Vec<ContentPart>) -> ProviderInputMessage {

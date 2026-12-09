@@ -18,6 +18,7 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
+use super::sse::{sse_events, SseEvent};
 use super::types::{ProviderAdapter, ProviderError};
 use super::ModelsSource;
 
@@ -541,248 +542,213 @@ impl PartialToolCall {
     }
 }
 
+#[derive(Default)]
+struct PendingFinish {
+    calls: Vec<PartialToolCall>,
+    reason: Option<String>,
+}
+
+impl PendingFinish {
+    fn complete(&mut self) -> Vec<Result<ProviderEvent, ProviderError>> {
+        let reason = self.reason.take();
+        if reason.as_deref() == Some("length")
+            && self.calls.iter().any(|call| {
+                call.id.is_empty()
+                    || call.name.is_empty()
+                    || !super::complete_tool_arguments(&call.arguments)
+            })
+        {
+            return vec![Err(super::truncated_tool_batch())];
+        }
+        let mut events = Vec::new();
+        if reason.as_deref() == Some("tool_calls") {
+            flush_announced_tool_calls(&mut self.calls, &mut events);
+        } else {
+            flush_tool_calls(&mut self.calls, &mut events);
+        }
+        if let Some(reason) = reason {
+            events.push(Ok(ProviderEvent::StopReason { reason }));
+        }
+        events.push(Ok(ProviderEvent::MessageComplete));
+        events
+    }
+}
+
 /// Full state carried through the SSE stream unfold.
 struct SseState {
-    stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    buf: Vec<u8>,
+    events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     is_first: bool,
-    tool_calls: Vec<PartialToolCall>,
+    pending: PendingFinish,
     /// Classifies errors reported inside the stream (`error_code_brand`).
     brand: String,
 }
 
-fn sse_to_provider_events(
+pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
-        stream: byte_stream.boxed(),
-        buf: Vec::new(),
+        events: sse_events(byte_stream).boxed(),
         is_first: true,
-        tool_calls: Vec::new(),
+        pending: PendingFinish::default(),
         brand,
     };
 
-    futures::stream::unfold(state, |mut state| async move {
+    let events = futures::stream::unfold(state, |mut state| async move {
         loop {
-            // Check if we have a complete SSE frame in the buffer
-            if let Some((pos, delim_len)) = find_sse_frame_delimiter(&state.buf) {
-                let frame_bytes = state.buf[..pos].to_vec();
-                state.buf.drain(..pos + delim_len);
-
-                let frame = match String::from_utf8(frame_bytes) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        return Some((
-                            vec![Err(ProviderError::RequestFailed(format!(
-                                "Invalid UTF-8 in SSE frame: {}",
-                                e
-                            )))],
-                            state,
-                        ));
-                    }
-                };
-
-                let events = parse_sse_frame(
-                    &frame,
+            let events = match state.events.next().await {
+                Some(Ok(event)) => parse_sse_frame(
+                    &event,
                     &state.brand,
                     &mut state.is_first,
-                    &mut state.tool_calls,
-                );
-                if !events.is_empty() {
-                    return Some((events, state));
-                }
-                continue;
-            }
-
-            // Need more data
-            match state.stream.next().await {
-                Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
-                Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::RequestFailed(e.to_string()))],
-                        state,
-                    ));
-                }
-                None => {
-                    // Stream ended. Parse any remaining buffer.
-                    if !state.buf.is_empty() {
-                        let remaining = std::mem::take(&mut state.buf);
-                        let text = match String::from_utf8(remaining) {
-                            Ok(text) => text,
-                            Err(e) => {
-                                return Some((
-                                    vec![Err(ProviderError::RequestFailed(format!(
-                                        "Invalid UTF-8 in trailing SSE buffer: {}",
-                                        e
-                                    )))],
-                                    state,
-                                ));
-                            }
-                        };
-                        if !text.trim().is_empty() {
-                            let events = parse_sse_frame(
-                                text.trim(),
-                                &state.brand,
-                                &mut state.is_first,
-                                &mut state.tool_calls,
-                            );
-                            if !events.is_empty() {
-                                return Some((events, state));
-                            }
-                        }
-                    }
-                    return None;
-                }
+                    &mut state.pending,
+                ),
+                Some(Err(error)) => vec![Err(error)],
+                None if state.pending.reason.is_some() => state.pending.complete(),
+                None => return None,
+            };
+            if !events.is_empty() {
+                return Some((events, state));
             }
         }
     })
-    .flat_map(futures::stream::iter)
-}
-
-fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    buf.windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|pos| (pos, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|pos| (pos, 4))
-        })
+    .flat_map(futures::stream::iter);
+    super::types::terminated_stream(events)
 }
 
 /// Parse a single SSE frame into ProviderEvent values.
 fn parse_sse_frame(
-    frame: &str,
+    event: &SseEvent,
     brand: &str,
     is_first: &mut bool,
-    tool_calls_buf: &mut Vec<PartialToolCall>,
+    pending: &mut PendingFinish,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
+    // At EOF, a last line that could still have become `data:` was cut.
+    if event
+        .unterminated_line()
+        .is_some_and(|line| !line.is_empty() && "data:".starts_with(line))
+    {
+        return vec![Err(ProviderError::incomplete_stream())];
+    }
+    let Some(data) = event.data() else {
+        return Vec::new();
+    };
+    let data = data.trim();
+    let at_eof = event.at_eof();
+
+    if data.is_empty() && !at_eof {
+        return Vec::new();
+    }
+
+    if data == "[DONE]" {
+        return pending.complete();
+    }
+
     let mut events = Vec::new();
-
-    for line in frame.lines() {
-        let data = if let Some(stripped) = line.strip_prefix("data: ") {
-            stripped.trim()
-        } else if let Some(stripped) = line.strip_prefix("data:") {
-            stripped.trim()
-        } else {
-            continue;
-        };
-
-        if data.is_empty() {
-            continue;
-        }
-
-        if data == "[DONE]" {
-            // Flush any accumulated tool calls before completing
-            flush_tool_calls(tool_calls_buf, &mut events);
-            events.push(Ok(ProviderEvent::MessageComplete));
-            continue;
-        }
-
-        match serde_json::from_str::<serde_json::Value>(data) {
-            Ok(json) => {
-                if *is_first {
-                    *is_first = false;
-                    events.push(Ok(ProviderEvent::MessageStart));
-                }
-
-                let choice = json.get("choices").and_then(|c| c.get(0));
-
-                let delta = choice.and_then(|c| c.get("delta"));
-
-                // Extract text delta
-                if let Some(content) = delta
-                    .and_then(|d| d.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    if !content.is_empty() {
-                        events.push(Ok(ProviderEvent::TextDelta {
-                            text: content.to_string(),
-                        }));
-                    }
-                }
-
-                // Extract reasoning_content delta (o1 / kimi / "thinking"-
-                // enabled models). The provider streams partial thinking
-                // text in `choices[0].delta.reasoning_content`. We capture
-                // it so the engine can attach a `ContentPart::Thinking` to
-                // the assistant message — and so we can echo it back on
-                // the next turn, which strict providers (LiteLLM-fronted
-                // OpenAI) require.
-                if let Some(reasoning) = delta
-                    .and_then(|d| d.get("reasoning_content"))
-                    .and_then(|c| c.as_str())
-                {
-                    if !reasoning.is_empty() {
-                        events.push(Ok(ProviderEvent::ThinkingDelta {
-                            text: reasoning.to_string(),
-                        }));
-                    }
-                }
-
-                // Extract tool_calls deltas
-                if let Some(tool_calls) = delta
-                    .and_then(|d| d.get("tool_calls"))
-                    .and_then(|t| t.as_array())
-                {
-                    for tc in tool_calls {
-                        let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-
-                        // Ensure buffer is large enough
-                        while tool_calls_buf.len() <= index {
-                            tool_calls_buf.push(PartialToolCall::default());
-                        }
-                        tool_calls_buf[index].apply_delta(tc);
-                    }
-                }
-
-                // The terminal chunk may carry its tool-call fragment in
-                // the same delta as the finish reason, so apply the delta
-                // first.
-                let finish_reason = choice
-                    .and_then(|c| c.get("finish_reason"))
-                    .and_then(|r| r.as_str());
-                push_finish(brand, &json, finish_reason, tool_calls_buf, &mut events);
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(json) => {
+            if *is_first {
+                *is_first = false;
+                events.push(Ok(ProviderEvent::MessageStart));
             }
-            Err(e) => {
-                tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
+
+            let choice = json.get("choices").and_then(|c| c.get(0));
+
+            let delta = choice.and_then(|c| c.get("delta"));
+
+            // Extract text delta
+            if let Some(content) = delta
+                .and_then(|d| d.get("content"))
+                .and_then(|c| c.as_str())
+            {
+                if !content.is_empty() {
+                    events.push(Ok(ProviderEvent::TextDelta {
+                        text: content.to_string(),
+                    }));
+                }
             }
+
+            // Extract reasoning_content delta (o1 / kimi / "thinking"-
+            // enabled models). The provider streams partial thinking
+            // text in `choices[0].delta.reasoning_content`. We capture
+            // it so the engine can attach a `ContentPart::Thinking` to
+            // the assistant message — and so we can echo it back on
+            // the next turn, which strict providers (LiteLLM-fronted
+            // OpenAI) require.
+            if let Some(reasoning) = delta
+                .and_then(|d| d.get("reasoning_content"))
+                .and_then(|c| c.as_str())
+            {
+                if !reasoning.is_empty() {
+                    events.push(Ok(ProviderEvent::ThinkingDelta {
+                        text: reasoning.to_string(),
+                    }));
+                }
+            }
+
+            // Extract tool_calls deltas
+            if let Some(tool_calls) = delta
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(|t| t.as_array())
+            {
+                for tc in tool_calls {
+                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+
+                    // Ensure buffer is large enough
+                    while pending.calls.len() <= index {
+                        pending.calls.push(PartialToolCall::default());
+                    }
+                    pending.calls[index].apply_delta(tc);
+                }
+            }
+
+            // The terminal chunk may carry its tool-call fragment in
+            // the same delta as the finish reason, so apply the delta
+            // first.
+            let finish_reason = choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|r| r.as_str());
+            push_finish(brand, &json, finish_reason, pending, &mut events);
+        }
+        Err(_) if at_eof => {
+            events.push(Err(ProviderError::incomplete_stream()));
+        }
+        Err(e) => {
+            tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
         }
     }
 
     events
 }
 
-/// A failure the chunk reports, or else its finish reason (`length` = output
-/// budget exhausted) so consumers can reject truncated output, after the
-/// tool calls a `tool_calls` finish announces.
+/// A recognized finish can be followed by usage or a provider error before `[DONE]` or EOF.
 fn push_finish(
     brand: &str,
     chunk: &serde_json::Value,
     finish_reason: Option<&str>,
-    tool_calls_buf: &mut Vec<PartialToolCall>,
+    pending: &mut PendingFinish,
     events: &mut Vec<Result<ProviderEvent, ProviderError>>,
 ) {
     if let Some(failure) = classify_stream_finish(brand, finish_reason, chunk) {
         events.push(Ok(ProviderEvent::ProviderError { failure }));
         return;
     }
+    if pending.reason.is_some() {
+        return;
+    }
     let Some(reason) = finish_reason else {
         return;
     };
-    if reason == "tool_calls" {
-        flush_announced_tool_calls(tool_calls_buf, events);
+    if matches!(reason, "stop" | "length" | "tool_calls" | "function_call") {
+        pending.reason = Some(reason.to_owned());
+    } else {
+        events.push(Ok(ProviderEvent::StopReason {
+            reason: reason.into(),
+        }));
     }
-    events.push(Ok(ProviderEvent::StopReason {
-        reason: reason.to_string(),
-    }));
 }
 
-/// Flush on the terminal `finish_reason:"tool_calls"` frame. When the
-/// provider announced tool calls but none survived parsing, fail the
-/// turn: completing silently ends the run green with neither visible
-/// text nor tool calls.
+/// If the provider announced tool calls, an empty batch would silently end the run.
 fn flush_announced_tool_calls(
     tool_calls_buf: &mut Vec<PartialToolCall>,
     events: &mut Vec<Result<ProviderEvent, ProviderError>>,
@@ -1174,14 +1140,19 @@ mod tests {
     #[test]
     fn empty_id_fragments_do_not_erase_tool_call_id() {
         let mut is_first = false;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = PendingFinish::default();
         let call_id = "call_c8d731cf5ccd4d88b4c36489";
         let args = r#"{"cmd":"sed -n '35,75p' .github/workflows/ci.yml"}"#.to_string();
 
         let first = format!(
             "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"bash_exec\",\"arguments\":\"\"}}}}]}}}}]}}\n\n"
         );
-        let events = parse_sse_frame(&first, "openai", &mut is_first, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(&first, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls,
+        );
         assert!(events.is_empty());
 
         // 27 fragments with a present-but-empty id, each carrying a slice
@@ -1196,17 +1167,30 @@ mod tests {
                 "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"\",\"function\":{{\"arguments\":\"{}\"}}}}]}}}}]}}\n\n",
                 slice.replace('"', r#"\""#)
             );
-            let events = parse_sse_frame(&frame, "openai", &mut is_first, &mut tool_calls);
+            let events = parse_sse_frame(
+                &SseEvent::new(&frame, false),
+                "openai",
+                &mut is_first,
+                &mut tool_calls,
+            );
             assert!(events.is_empty(), "fragments carry no terminal reason");
         }
 
         let terminal = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
-        let events = parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls);
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
+        let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
             [
                 Ok(ProviderEvent::ToolCallReady { tool_call }),
                 Ok(ProviderEvent::StopReason { reason }),
+                Ok(ProviderEvent::MessageComplete),
             ] if
                 tool_call.tool_call_id == call_id &&
                 tool_call.tool_name == "bash_exec" &&
@@ -1221,18 +1205,32 @@ mod tests {
     #[test]
     fn announced_tool_calls_with_none_parsed_fails_the_turn() {
         let mut is_first = false;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = PendingFinish::default();
         // Fragments that never carried an id: nothing to flush.
         let fragment = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash_exec\",\"arguments\":\"{}\"}}]}}]}\n\n";
-        assert!(parse_sse_frame(fragment, "openai", &mut is_first, &mut tool_calls).is_empty());
+        assert!(parse_sse_frame(
+            &SseEvent::new(fragment, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
 
         let terminal = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
-        let events = parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls);
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
+        let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
             [
                 Err(ProviderError::RequestFailed(message)),
                 Ok(ProviderEvent::StopReason { reason }),
+                Ok(ProviderEvent::MessageComplete),
             ] if message.contains("no tool call could be parsed") && reason == "tool_calls"
         ));
     }
@@ -1244,14 +1242,22 @@ mod tests {
     #[test]
     fn terminal_chunk_with_first_tool_call_fragment_is_flushed() {
         let mut is_first = false;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = PendingFinish::default();
         let terminal = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash_exec","arguments":"{\"cmd\":\"ls\"}"}}]},"finish_reason":"tool_calls"}]}"#;
-        let events = parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls);
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
+        let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
             [
                 Ok(ProviderEvent::ToolCallReady { tool_call }),
                 Ok(ProviderEvent::StopReason { reason }),
+                Ok(ProviderEvent::MessageComplete),
             ] if
                 tool_call.tool_call_id == "call_1" &&
                 tool_call.tool_name == "bash_exec" &&
@@ -1265,17 +1271,31 @@ mod tests {
     #[test]
     fn terminal_chunk_final_argument_fragment_is_not_lost() {
         let mut is_first = false;
-        let mut tool_calls = Vec::new();
+        let mut tool_calls = PendingFinish::default();
         let head = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"bash_exec","arguments":"{\"cmd\":"}}]}}]}"#;
-        assert!(parse_sse_frame(head, "openai", &mut is_first, &mut tool_calls).is_empty());
+        assert!(parse_sse_frame(
+            &SseEvent::new(head, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
 
         let terminal = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":"tool_calls"}]}"#;
-        let events = parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls);
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
+        let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
             [
                 Ok(ProviderEvent::ToolCallReady { tool_call }),
                 Ok(ProviderEvent::StopReason { reason }),
+                Ok(ProviderEvent::MessageComplete),
             ] if
                 tool_call.tool_call_id == "call_2" &&
                 tool_call.params == serde_json::json!({"cmd": "ls"}) &&
@@ -1298,12 +1318,59 @@ mod tests {
         const TOOL_CALLS_FINISH: &str =
             r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#;
 
+        #[tokio::test]
+        async fn gemini_compatible_tools_require_done_or_a_valid_finish() {
+            for (ending, complete) in [
+                ("", false),
+                (r#"data: {"choices":[{"finish_reason":""}]}"#, false),
+                ("data: [DONE]", true),
+                (TOOL_CALLS_FINISH, true),
+            ] {
+                let body = format!("{PARALLEL_CALLS}\n\n{ending}\n\n");
+                let events: Vec<_> = sse_to_provider_events(
+                    futures::stream::iter([Ok(Bytes::from(body))]),
+                    "gemini".into(),
+                )
+                .collect()
+                .await;
+                if complete {
+                    assert!(matches!(
+                        events.last(),
+                        Some(Ok(ProviderEvent::MessageComplete))
+                    ));
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|e| matches!(e, Ok(ProviderEvent::ToolCallReady { .. })))
+                            .count(),
+                        2
+                    );
+                } else {
+                    assert!(
+                        matches!(events.last(), Some(Err(error)) if error.kind() == Some(crate::assistant::providers::failure::FailureKind::Transient))
+                    );
+                    assert!(!events
+                        .iter()
+                        .any(|e| matches!(e, Ok(ProviderEvent::ToolCallReady { .. }))));
+                }
+            }
+        }
+
         fn ready_calls(frames: &[&str]) -> Vec<ToolInvocationDraft> {
             let mut is_first = true;
-            let mut buf = Vec::new();
+            let mut buf = PendingFinish::default();
             frames
                 .iter()
-                .flat_map(|frame| parse_sse_frame(frame, "gemini", &mut is_first, &mut buf))
+                .copied()
+                .chain(["data: [DONE]"])
+                .flat_map(|frame| {
+                    parse_sse_frame(
+                        &SseEvent::new(frame, false),
+                        "gemini",
+                        &mut is_first,
+                        &mut buf,
+                    )
+                })
                 .filter_map(|event| match event {
                     Ok(ProviderEvent::ToolCallReady { tool_call }) => Some(tool_call),
                     _ => None,
@@ -1509,6 +1576,290 @@ mod tests {
 
         fn s(frames: &[&str]) -> Vec<String> {
             frames.iter().map(|frame| frame.to_string()).collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn interrupted_openai_tool_fragment_is_retried_but_visible_deltas_are_kept_once() {
+            let fragment = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{"}}]}}]}"#;
+            let (recovered, attempts) = open(&[&s(&[fragment]), &s(&[TEXT, DONE])]).await;
+            assert_eq!(attempts, 2);
+            let recovered = recovered.unwrap();
+            assert!(
+                matches!(recovered.as_slice(), [ProviderEvent::MessageStart, ProviderEvent::TextDelta { text }, ProviderEvent::MessageComplete] if text == "Hello")
+            );
+            for visible in [TEXT, THINKING] {
+                let mut attempts = 0;
+                let cancel = CancellationToken::new();
+                let stream = retry_transient(&RetryHooks::silent(&cancel), || {
+                    attempts += 1;
+                    until_first_output(sse(&s(&[visible, fragment])))
+                })
+                .await
+                .unwrap();
+                let received: Vec<_> = stream.collect().await;
+                assert_eq!(attempts, 1);
+                assert!(
+                    matches!(received.as_slice(), [Ok(ProviderEvent::MessageStart), Ok(ProviderEvent::TextDelta { .. } | ProviderEvent::ThinkingDelta { .. }), Err(e)] if e.kind() == Some(FailureKind::Transient))
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn recognized_finish_remains_pending_through_the_trailer() {
+            let usage = r#"data: {"choices":[],"usage":{"completion_tokens":1}}"#;
+            for trailer in [vec![], vec![usage], vec![usage, DONE]] {
+                let mut frames = vec![TEXT.into(), finish("stop")];
+                frames.extend(s(&trailer));
+                assert!(matches!(
+                    events(&frames).await.as_slice(),
+                    [
+                        ProviderEvent::MessageStart,
+                        ProviderEvent::TextDelta { .. },
+                        ProviderEvent::StopReason { .. },
+                        ProviderEvent::MessageComplete
+                    ]
+                ));
+            }
+            for reason in ["stop", "tool_calls"] {
+                let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]}}]}"#;
+                let frames = [
+                    call.into(),
+                    finish(reason),
+                    usage.into(),
+                    ERROR_CHUNK.into(),
+                    DONE.into(),
+                ];
+                assert!(
+                    matches!(events(&frames).await.as_slice(), [ProviderEvent::MessageStart, ProviderEvent::ProviderError { failure }] if failure.kind == FailureKind::Transient)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn unterminated_openai_trailer_must_decode_before_tools_are_released() {
+            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let read = |trailer: &str| {
+                let bytes = Bytes::from(format!("{call}\n\n{trailer}"));
+                sse_to_provider_events(futures::stream::iter([Ok(bytes)]), "openrouter".into())
+                    .collect::<Vec<_>>()
+            };
+            for truncated in ["dat", "data:", r#"data: {"error":"#, "data: [DO"] {
+                assert!(matches!(read(truncated).await.as_slice(),
+                    [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)));
+            }
+            for complete in [
+                r#"data: {"choices":[],"usage":{"completion_tokens":1}}"#,
+                DONE,
+            ] {
+                assert!(matches!(
+                    read(complete).await.as_slice(),
+                    [
+                        Ok(ProviderEvent::MessageStart),
+                        Ok(ProviderEvent::ToolCallReady { .. }),
+                        Ok(ProviderEvent::StopReason { .. }),
+                        Ok(ProviderEvent::MessageComplete)
+                    ]
+                ));
+            }
+            assert!(matches!(read(ERROR_CHUNK).await.as_slice(),
+                [Ok(ProviderEvent::MessageStart), Ok(ProviderEvent::ProviderError { failure })] if failure.message == "Provider disconnected unexpectedly"));
+        }
+
+        /// A trailer's `data:` fields decode as one event, whether it is
+        /// delimited or ends the body, and whatever the line endings and
+        /// transport chunks.
+        #[tokio::test]
+        async fn multiline_trailer_decides_whether_buffered_tools_are_released() {
+            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let usage = "data: {\"choices\":[],\ndata: \"usage\":{\"completion_tokens\":1}}";
+            let overloaded = "data: {\"error\":{\"code\":502,\ndata:\"message\":\"Overloaded\"}}";
+            for (trailer, releases) in [(usage, true), (overloaded, false)] {
+                for delimiter in ["\n\n", ""] {
+                    for newline in ["\n", "\r\n"] {
+                        let body =
+                            format!("{TEXT}\n\n{THINKING}\n\n{call}\n\n{trailer}{delimiter}")
+                                .replace('\n', newline);
+                        for chunk_len in [body.len(), 1] {
+                            let chunks: Vec<_> = body
+                                .as_bytes()
+                                .chunks(chunk_len)
+                                .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                                .collect();
+                            let events: Vec<_> = sse_to_provider_events(
+                                futures::stream::iter(chunks),
+                                "openrouter".into(),
+                            )
+                            .collect()
+                            .await;
+                            let (visible, ending) = events.split_at(events.len().min(3));
+                            assert!(
+                                matches!(
+                                    visible,
+                                    [
+                                        Ok(ProviderEvent::MessageStart),
+                                        Ok(ProviderEvent::TextDelta { .. }),
+                                        Ok(ProviderEvent::ThinkingDelta { .. })
+                                    ]
+                                ),
+                                "{body:?} in {chunk_len}-byte chunks: {events:?}"
+                            );
+                            let ended = if releases {
+                                matches!(ending, [Ok(ProviderEvent::ToolCallReady { .. }), Ok(ProviderEvent::StopReason { reason }), Ok(ProviderEvent::MessageComplete)] if reason == "tool_calls")
+                            } else {
+                                matches!(ending, [Ok(ProviderEvent::ProviderError { failure })] if failure.kind == FailureKind::Transient && failure.message == "Overloaded")
+                            };
+                            assert!(ended, "{body:?} in {chunk_len}-byte chunks: {events:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Blank lines that mix `\n` and `\r\n` end each event, so
+        /// neighbouring events are not merged into one undecodable payload.
+        #[tokio::test]
+        async fn mixed_line_endings_still_separate_events() {
+            let usage = "data: {\"choices\":[],\r\ndata: \"usage\":{\"completion_tokens\":1}}";
+            let stop = finish("stop");
+            let body = format!("{TEXT}\n\r\n{THINKING}\r\n\n{stop}\n\r\n{usage}\r\n\n{DONE}\n\r\n");
+            for chunk_len in [body.len(), 1] {
+                let chunks: Vec<_> = body
+                    .as_bytes()
+                    .chunks(chunk_len)
+                    .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let events: Vec<_> =
+                    sse_to_provider_events(futures::stream::iter(chunks), "openrouter".into())
+                        .collect()
+                        .await;
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::TextDelta { .. }),
+                            Ok(ProviderEvent::ThinkingDelta { .. }),
+                            Ok(ProviderEvent::StopReason { reason }),
+                            Ok(ProviderEvent::MessageComplete)
+                        ] if reason == "stop"
+                    ),
+                    "{chunk_len}-byte chunks: {events:?}"
+                );
+            }
+        }
+
+        const TOOL_CALLS: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+
+        /// After a valid finish, only a cut trailer withholds the tools: a
+        /// last line that ends with the body and could still have become
+        /// `data:`, or data that does not decode at EOF. A complete event
+        /// that does not decode is logged and skipped, as before. The
+        /// trailer at EOF is read without surrounding whitespace.
+        #[tokio::test]
+        async fn after_a_valid_finish_only_a_cut_trailer_withholds_the_tools() {
+            let read = |body: String| {
+                sse_to_provider_events(
+                    futures::stream::iter([Ok(Bytes::from(body))]),
+                    "openrouter".into(),
+                )
+                .collect::<Vec<_>>()
+            };
+            for complete in [
+                "",
+                " \r\n",
+                "dat\n",
+                "dat\r\n",
+                " dat\n",
+                "dat \r\n",
+                ": keep-alive",
+                "data: {\n\n",
+            ] {
+                assert!(
+                    matches!(
+                        read(format!("{TOOL_CALLS}\n\n{complete}")).await.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::ToolCallReady { .. }),
+                            Ok(ProviderEvent::StopReason { .. }),
+                            Ok(ProviderEvent::MessageComplete)
+                        ]
+                    ),
+                    "{complete:?}"
+                );
+            }
+            for cut in [
+                "dat",
+                "dat\r",
+                " dat",
+                "dat ",
+                "\r\n dat",
+                "event: x\nda",
+                "data: {",
+                "data: {\n",
+            ] {
+                assert!(
+                    matches!(read(format!("{TOOL_CALLS}\n\n{cut}")).await.as_slice(),
+                        [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)),
+                    "{cut:?}"
+                );
+            }
+            let unfinished = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]}}]}"#;
+            assert!(matches!(read(format!("{unfinished}\n\n")).await.as_slice(),
+                [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)));
+        }
+
+        /// An indented provider error after a valid tool batch, left at EOF,
+        /// still fails the turn, and none of the batch's tools are released.
+        #[tokio::test]
+        async fn indented_error_trailer_at_eof_withholds_the_tools() {
+            let trailer = r#" data: {"error":{"code":502,"message":"Provider disconnected"}}"#;
+            let body = format!("{TOOL_CALLS}\n\n{trailer}");
+            for chunk_len in [body.len(), 1] {
+                let chunks: Vec<_> = body
+                    .as_bytes()
+                    .chunks(chunk_len)
+                    .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let events: Vec<_> =
+                    sse_to_provider_events(futures::stream::iter(chunks), "openrouter".into())
+                        .collect()
+                        .await;
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::ProviderError { failure })
+                        ] if failure.kind == FailureKind::Transient
+                            && failure.message == "Provider disconnected"
+                    ),
+                    "{chunk_len}-byte chunks: {events:?}"
+                );
+            }
+        }
+
+        /// `data:` lines join with newlines, so a payload split inside a
+        /// JSON string does not decode: it is skipped, not shown joined.
+        #[tokio::test]
+        async fn data_split_inside_a_string_is_not_shown() {
+            let split = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\ndata: lo\"}}]}";
+            assert!(matches!(
+                events(&[split.into(), TEXT.into(), finish("stop"), DONE.into()]).await.as_slice(),
+                [
+                    ProviderEvent::MessageStart,
+                    ProviderEvent::TextDelta { text },
+                    ProviderEvent::StopReason { .. },
+                    ProviderEvent::MessageComplete
+                ] if text == "Hello"
+            ));
+        }
+
+        #[tokio::test]
+        async fn budget_finish_with_complete_arguments_can_dispatch_the_batch() {
+            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"length"}]}"#;
+            assert!(
+                matches!(events(&s(&[call])).await.as_slice(), [ProviderEvent::MessageStart, ProviderEvent::ToolCallReady { .. }, ProviderEvent::StopReason { reason }, ProviderEvent::MessageComplete] if reason == "length")
+            );
         }
 
         #[tokio::test]

@@ -5,10 +5,8 @@ use std::path::Path;
 
 use crate::assistant::conversation::{tool_groups, RunConversation};
 use crate::assistant::providers;
-use crate::assistant::providers::retry::{
-    retry_transient, until_first_output, RetryHooks, RetryStop,
-};
-use crate::assistant::providers::types::ProviderError;
+use crate::assistant::providers::retry::{retry_transient, RetryHooks, RetryStop};
+use crate::assistant::providers::types::{ProviderError, ProviderStream};
 use crate::assistant::token_estimate::{json_string, text_tokens, tool_tokens};
 use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantSession, CompactionStrategy, CompactionTrigger,
@@ -388,33 +386,39 @@ async fn summarize_window(
         images: Default::default(),
     };
 
-    let mut stream = retry_transient(retry, || {
+    let (summary, stop_reason) = retry_transient(retry, || {
         adapter
             .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
-            .and_then(until_first_output)
+            .and_then(collect_summary)
     })
     .await
     .map_err(|stop| match stop {
-        RetryStop::Failed(error) => provider_error_message(error),
+        RetryStop::Failed(error) => error.to_string(),
         RetryStop::Cancelled => "Compaction was cancelled".to_string(),
     })?;
+    finish_summary(summary, stop_reason.as_deref())
+}
+
+/// The text stays private to this attempt until the provider confirms completion.
+async fn collect_summary(
+    mut stream: ProviderStream,
+) -> Result<(String, Option<String>), ProviderError> {
     let mut summary = String::new();
-    let mut stop_reason: Option<String> = None;
+    let mut stop_reason = None;
     while let Some(event) = stream.next().await {
-        match event.map_err(provider_error_message)? {
+        match event? {
             ProviderEvent::TextDelta { text } => summary.push_str(&text),
             ProviderEvent::StopReason { reason } => stop_reason = Some(reason),
-            ProviderEvent::ProviderError { failure } => return Err(failure.to_string()),
+            ProviderEvent::ProviderError { failure } => return Err(ProviderError::Failed(failure)),
+            ProviderEvent::MessageComplete => return Ok((summary, stop_reason)),
             ProviderEvent::MessageStart
             | ProviderEvent::ThinkingDelta { .. }
             | ProviderEvent::ThinkingSignature { .. }
             | ProviderEvent::ToolCallDelta { .. }
-            | ProviderEvent::ToolCallReady { .. }
-            | ProviderEvent::MessageComplete => {}
+            | ProviderEvent::ToolCallReady { .. } => {}
         }
     }
-
-    finish_summary(summary, stop_reason.as_deref())
+    Err(ProviderError::incomplete_stream())
 }
 
 /// Stop reasons that mean the provider cut generation at its output-token
@@ -636,10 +640,6 @@ fn safe_suffix(value: &str, max_bytes: usize) -> &str {
     &value[start..]
 }
 
-fn provider_error_message(error: ProviderError) -> String {
-    error.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     #[allow(clippy::too_many_arguments)]
@@ -686,6 +686,86 @@ mod tests {
     use crate::assistant::token_estimate::message_tokens;
     use crate::assistant::types::{ContentPart, MessageRole};
     use crate::db::DbPool;
+
+    #[tokio::test]
+    async fn interrupted_compaction_repeats_the_original_request_and_discards_each_candidate() {
+        use axum::{routing::post, Router};
+        use std::sync::{Arc, Mutex};
+        let (_dir, pool) = crate::db::test_support::workspace_pool().await;
+        let session = crate::assistant::repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        for (recover, explicit_error) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let captured = bodies.clone();
+            let router = Router::new().route("/v1/chat/completions", post(move |body: String| {
+                let captured = captured.clone();
+                async move {
+                    let mut bodies = captured.lock().unwrap();
+                    bodies.push(body);
+                    if recover && bodies.len() == 2 {
+                        r#"data: {"choices":[{"delta":{"content":"complete summary"},"finish_reason":"stop"}]}"#
+                    } else if explicit_error {
+                        concat!(r#"data: {"choices":[{"delta":{"content":"partial draft"}}]}"#, "\n\n", r#"data: {"error":{"code":502,"message":"Overloaded"}}"#)
+                    } else {
+                        r#"data: {"choices":[{"delta":{"content":"partial draft"}}]}"#
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let connection = ProviderConnection {
+                id: "local".into(),
+                name: "local".into(),
+                protocol_id: "openai".into(),
+                provider_id: "ollama".into(),
+                auth_mode: crate::assistant::types::AuthMode::DeveloperApiKey,
+                base_url: Some(base_url),
+                secret_ref: "fixture".into(),
+                model_id: "fixture".into(),
+                account_label: None,
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+                env: vec![],
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let messages = [msg(
+                "original",
+                MessageRole::User,
+                vec![text("original transcript")],
+            )];
+            let notices = Mutex::new(Vec::new());
+            let hooks = RetryHooks {
+                cancel: &cancel,
+                on_retry: Box::new(|notice| notices.lock().unwrap().push(notice.attempt)),
+            };
+            let summary =
+                summarize_window(&session, &connection, None, None, &messages, &hooks).await;
+            server.abort();
+            if recover {
+                assert_eq!(summary.unwrap(), "complete summary");
+            } else {
+                let expected = if explicit_error {
+                    "Overloaded"
+                } else {
+                    "before the response was complete"
+                };
+                assert!(summary.unwrap_err().contains(expected));
+            }
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), if recover { 2 } else { 3 });
+            assert_eq!(
+                *notices.lock().unwrap(),
+                (2..=u32::try_from(bodies.len()).unwrap()).collect::<Vec<_>>()
+            );
+            assert!(bodies[0].contains("original transcript"));
+            assert!(bodies.iter().all(|body| body == &bodies[0]));
+        }
+    }
 
     #[test]
     fn truncated_summary_is_rejected_instead_of_stored() {

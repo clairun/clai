@@ -4,7 +4,7 @@ use std::path::Path;
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use thiserror::Error;
 
 use super::failure::{FailureKind, ProviderFailure};
@@ -13,6 +13,24 @@ use crate::assistant::types::{
 };
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
+
+/// SSE adapters emit one terminal outcome, including when the body ends between frames.
+pub(super) fn terminated_stream(
+    stream: impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
+    futures::stream::unfold(Some(Box::pin(stream)), |state| async move {
+        let mut stream = state?;
+        let item = stream
+            .next()
+            .await
+            .unwrap_or_else(|| Err(ProviderError::incomplete_stream()));
+        let terminal = matches!(
+            item,
+            Err(_) | Ok(ProviderEvent::MessageComplete | ProviderEvent::ProviderError { .. })
+        );
+        Some((item, (!terminal).then_some(stream)))
+    })
+}
 
 pub fn is_context_limit_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
@@ -51,6 +69,16 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    pub fn incomplete_stream() -> Self {
+        Self::stream_interrupted(
+            "The provider stream ended before the response was complete.".into(),
+        )
+    }
+
+    pub(super) fn stream_interrupted(message: String) -> Self {
+        Self::Failed(ProviderFailure::in_stream(FailureKind::Transient, message))
+    }
+
     pub fn kind(&self) -> Option<FailureKind> {
         match self {
             Self::Failed(failure) => Some(failure.kind),

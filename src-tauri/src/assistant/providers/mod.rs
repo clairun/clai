@@ -6,6 +6,7 @@ pub mod openai;
 pub mod openrouter;
 pub mod registry;
 pub mod retry;
+mod sse;
 pub mod types;
 
 use crate::assistant::types::{ModelInfo, ProviderConnection};
@@ -143,6 +144,16 @@ pub(crate) async fn fetch_models_openai_compatible(
         })
         .collect();
     Ok(models)
+}
+
+fn complete_tool_arguments(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|value| value.is_object())
+}
+
+fn truncated_tool_batch() -> types::ProviderError {
+    types::ProviderError::RequestFailed(
+        "The model reached its output limit before completing all tool calls.".into(),
+    )
 }
 
 /// Parse a tool call's accumulated raw `arguments` text into params.
