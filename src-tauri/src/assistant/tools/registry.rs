@@ -250,7 +250,7 @@ fn history_query_def() -> ToolDefinition {
 fn create_vega_chart_def() -> ToolDefinition {
     ToolDefinition {
         name: "create_vega_chart".to_string(),
-        description: "Create a chart. This is the ONLY way to produce a chart: never write a Vega-Lite spec directly with bash_exec or paste one into chat. The spec is validated against the Vega-Lite v6 JSON schema; on failure the error lists the violations with their JSON paths so you can fix the spec and call again. Provide the complete workspace-relative `.vl.json` `path` on every call: with `spec`, the validated chart is saved there; without `spec`, the existing chart there is validated. Choose a path that keeps the chart with its related task or document instead of defaulting to a shared charts directory; avoid cache, dependency, and build-output directories hidden from workspace artifacts. Reuse an existing chart's exact path when updating it instead of creating a near-duplicate. The tool returns `{ok, path, markdown}`. The saved chart is NOT shown in chat by this call: to show it in your reply or in a markdown report, embed the returned `markdown` (`![title](/reports/q3/chart.vl.json)`; leading `/` = workspace root, so it works from a report in any folder) exactly where the chart belongs. It also appears in the artifacts panel when stored in a visible artifact directory. One chart per call. Keep data out of the spec above ~50 rows: write it to a CSV/JSON file in the workspace with bash_exec and reference it with `data.url` (a leading `/` is workspace-root-relative, e.g. `/data/sales.csv`) instead of inlining `data.values`.".to_string(),
+        description: "Create a chart. This is the ONLY way to produce a chart: never write a Vega-Lite spec directly with bash_exec or paste one into chat. The spec is validated against the Vega-Lite v6 JSON schema; on failure the error lists the violations with their JSON paths so you can fix the spec and call again. Provide the complete workspace-relative `.vl.json` `path` on every call: with `spec`, the validated chart is saved there; without `spec`, the existing chart there is validated. Choose a path that keeps the chart with its related task or document instead of defaulting to a shared charts directory; avoid cache, dependency, and build-output directories hidden from workspace artifacts. Reuse an existing chart's exact path when updating it instead of creating a near-duplicate. The tool returns `{ok, path, markdown}`. The saved chart is NOT shown in chat by this call: to show it in your reply or in a markdown report, embed the returned `markdown` (`![title](/reports/q3/chart.vl.json)`; leading `/` = workspace root, so it works from a report in any folder) exactly where the chart belongs. It also appears in the artifacts panel when stored in a visible artifact directory. One chart per call. Keep data out of the spec above ~50 rows: write it to a CSV/JSON file in the workspace with bash_exec and reference it with `data.url` (a leading `/` is workspace-root-relative, e.g. `/data/sales.csv`) instead of inlining `data.values`. Make the chart worth looking at — aim for what an analyst would publish, not the default output. Give it a `title` whose `subtitle` states the finding and the units; sort categorical axes by value, not alphabetically. Numeric categories such as hour, age and rank must remain numeric: for CSV data, declare them in `data.format.parse`; otherwise provide an explicit domain order matching the source values, because nominal/ordinal CSV fields sort as strings by default (0, 1, 10, 11, …). Pick the mark that answers the question — a `rect` heatmap for a value across two keys, layered `rule` + `point` to compare two measures per category, `stack: \"center\"` area for composition over time, log or sqrt scales for values spanning orders of magnitude — and let `transform` (`fold`, `window`, `regression`, `joinaggregate`, `timeUnit`) shape the data instead of pre-chewing it. CLAI supplies the theme, quiet axes and tooltips, plus clickable categorical legends and a pan/zoom button on eligible unit or flat layered charts. Spend your effort on the encoding; add an explicit `tooltip` array only to choose which fields show. Specs with authored parameters keep control of their own interactions; set `usermeta.clai.interactions` to false to disable automatic interactions, or add native Vega-Lite parameters for linked brushing or composed views. One hard rule: declare a selection `param` inside a single unit view — one mark — and read it from the other views with `{\"filter\": {\"param\": …}}`, `scale.domain.param` or `condition.param`. Vega-Lite copies a param down into every unit view in its scope, so a param placed on a `layer` of two or more marks (directly, or above one through a concat/facet/repeat) validates and then fails to render with `Duplicate signal name`.".to_string(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -522,5 +522,26 @@ mod tests {
             "spec": {"mark": "bar"}
         });
         assert!(compiled.validator.is_valid(&with_path));
+    }
+
+    #[test]
+    fn create_vega_chart_description_carries_the_chart_guidance() {
+        // The system prompt only says when a chart helps; how to build one
+        // is stated here, once.
+        let description = create_vega_chart_def().description;
+        for phrase in [
+            "the ONLY way to produce a chart",
+            "workspace-relative `.vl.json` `path`",
+            "Reuse an existing chart's exact path",
+            "The saved chart is NOT shown in chat by this call",
+            "`data.url`",
+            "aim for what an analyst would publish",
+            "nominal/ordinal CSV fields sort as strings by default",
+            "declare a selection `param` inside a single unit view",
+            "through a concat/facet/repeat",
+            "Duplicate signal name",
+        ] {
+            assert!(description.contains(phrase), "missing {phrase:?}");
+        }
     }
 }
