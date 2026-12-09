@@ -32,12 +32,16 @@ impl SseEvent {
         self.text.lines()
     }
 
+    /// The values of the event's `data:` fields, as sent.
+    pub(super) fn data_fields(&self) -> impl Iterator<Item = &str> {
+        self.lines().filter_map(|line| line.strip_prefix("data:"))
+    }
+
     /// The `data:` fields joined by newlines, as the SSE format assembles an
     /// event's payload; `None` when the event has none.
     pub(super) fn data(&self) -> Option<String> {
         let mut fields = self
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
+            .data_fields()
             .map(|field| field.strip_prefix(' ').unwrap_or(field));
         let first = fields.next()?.to_owned();
         Some(fields.fold(first, |mut data, field| {

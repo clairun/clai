@@ -1283,6 +1283,42 @@ mod tests {
         }
     }
 
+    /// Anthropic trims each `data:` field's value as Unicode whitespace, so
+    /// an error event whose second data line starts with a no-break space
+    /// still fails the turn, and the tool closed before it is not dispatched.
+    #[tokio::test]
+    async fn anthropic_error_after_a_closed_tool_withholds_the_tool() {
+        use crate::assistant::providers::anthropic;
+        use axum::body::Bytes;
+
+        let body = concat!(
+            "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"test\",\"input\":{}}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":0}\n\n",
+            "event: error\ndata: {\"error\":\ndata: \u{a0}{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            "event: message_stop\ndata: {}\n\n",
+        );
+        let stream: ProviderStream = Box::pin(anthropic::sse_to_provider_events(
+            futures::stream::iter([Ok(Bytes::from_static(body.as_bytes()))]),
+            "anthropic".into(),
+        ));
+        let (exit, parts, dispatch) = consume_api_stream_with_sink(
+            stream,
+            &tokio_util::sync::CancellationToken::new(),
+            "assistant",
+            |_| {},
+        )
+        .await;
+        assert!(
+            matches!(&exit, StreamExit::ProviderReported(failure)
+                if failure.kind == FailureKind::Transient && failure.message == "Overloaded"),
+            "{exit:?}"
+        );
+        assert!(dispatch.is_empty());
+        assert!(!parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolUse { .. })));
+    }
+
     #[tokio::test]
     async fn streamed_text_and_tool_result_replay_in_order() {
         use crate::db::test_support::workspace_pool;

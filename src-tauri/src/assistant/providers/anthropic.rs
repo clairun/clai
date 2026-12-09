@@ -476,7 +476,7 @@ pub(in crate::assistant) fn sse_to_provider_events(
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "lint debt: 146 lines against a 100-line budget; split it, do not raise the budget"
+    reason = "lint debt: 147 lines against a 100-line budget; split it, do not raise the budget"
 )]
 fn parse_sse_frame(
     event: &SseEvent,
@@ -491,7 +491,10 @@ fn parse_sse_frame(
             event_type = ev.trim().to_string();
         }
     }
-    let data = event.data().unwrap_or_default();
+    // Each field's value is trimmed, as this parser did before the framer
+    // was shared.
+    let data: Vec<_> = event.data_fields().map(str::trim).collect();
+    let data = data.join("\n");
     let data = data.trim();
 
     if data.is_empty() && event_type.is_empty() {
@@ -1096,6 +1099,24 @@ mod tests {
             let events = read(&[HELLO, stop]).await;
             assert!(
                 matches!(events.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "Hello"),
+                "{stop:?}: {events:?}"
+            );
+        }
+    }
+
+    /// The final event is trimmed as a whole, not line by line: an indented
+    /// field inside it is not a field, so this `message_stop` is not read
+    /// and the stream ends incomplete.
+    #[tokio::test]
+    async fn indented_field_inside_the_final_event_is_not_read() {
+        for stop in [
+            "event: message_stop\n data: {}",
+            " data: {}\n event: message_stop",
+        ] {
+            let events = read(&[HELLO, stop]).await;
+            assert!(
+                matches!(events.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Err(error)]
+                    if text == "Hello" && error.kind() == Some(FailureKind::Transient)),
                 "{stop:?}: {events:?}"
             );
         }
