@@ -1142,12 +1142,12 @@ mod tests {
     }
 
     /// The final event's fields are trimmed at both ends too: U+00A0 is
-    /// whitespace to `str::trim` but not to JSON, so one left after the
-    /// first field's comma would drop this error and the stream would end
-    /// incomplete instead.
+    /// whitespace to `str::trim` but not to JSON, so one left at the end of
+    /// the first field or the start of the second would drop this error and
+    /// the stream would end incomplete instead.
     #[tokio::test]
     async fn final_event_fields_are_trimmed_at_both_ends() {
-        let error = "event: error\ndata: {\"type\":\"error\",\u{00A0}\ndata: \"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
+        let error = "event: error\ndata: {\"type\":\"error\",\u{00A0}\ndata:\u{00A0}\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
         let body = Bytes::from(format!("{TOOL_READY}{error}"));
         let stream = sse_to_provider_events(futures::stream::iter([Ok(body)]), "anthropic".into());
         assert!(matches!(
