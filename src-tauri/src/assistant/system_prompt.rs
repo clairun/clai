@@ -712,15 +712,15 @@ fn push_craft(prompt: &mut String, dir: &std::path::Path) {
         "\n## Your Craft\n\
          `{dir_text}` holds your craft: what you have learnt about doing your job well, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
          Use it. Before you start, open the catalog files whose description fits the task. Before you deliver, check your work against your principles.\n\n\
-         Write a lesson only when work went wrong or surprised you: a check or the user found a problem in it, an assumption cost you rework, an unusual approach saved real effort, or a tool behaved differently from what you expected and you verified it. Smooth work writes nothing.\n\n\
-         Write the cause, not the incident. Ask what you should have done differently, then state it so it would guide someone in your profession on a different project with different tools. If it would not, go one level up. If a principle already covers it, sharpen that one; never append a case to it.\n\
+         Write a lesson only when work went wrong or surprised you: a check or the user found a problem in it, your own check nearly missed one, an assumption cost you rework, an unusual approach saved real effort, or a tool behaved differently from what you expected and you verified it. Smooth work writes nothing.\n\n\
+         A principle states the cause, not the incident. Ask what you should have done differently, then state it so it would guide someone in your profession on a different project with different tools. If it would not, go one level up. If a principle already covers it, sharpen that one; never append a case to it.\n\
          - Incident: \"Check that the stream parser accepts unknown event types.\"\n\
          - Principle: \"For each guarantee a change relies on, list every input, exit and consumer from the code, and check it at each.\"\n\n\
          Two folders:\n\
-         - `principles/`: how you decide, check and present your work. One rule per file: the rule, why it holds, how to check it. Name no tool, product or project. At most {principles_chars} characters and {principles_files} files; at the limit, merge or replace the weakest.\n\
-         - `tools/<tool>.md`: verified facts about one tool, format or platform, one line each with the date seen. At most {tools_chars} characters and {tools_files} files; delete what is outdated.\n\n\
+         - `principles/`: how you decide, check and present your work. One rule per file: the rule, why it holds, how to check it. Name no tool, product or project. Each file at most {principles_chars} characters, frontmatter included; at most {principles_files} files. At the limit, replace the weakest or do not write the new one.\n\
+         - `tools/<tool>.md`: verified facts about one tool, format or platform, true wherever you meet it, one line each with the date seen. Each file at most {tools_chars} characters; at most {tools_files} files. Delete what is outdated.\n\n\
          Never record facts about one assignment or workspace, what happened, task status, user data or secrets. A standing preference from the user belongs in your agent instructions: say so in your reply instead of storing it. Fix or delete a lesson when it proves wrong.\n\n\
-         Each file starts with frontmatter. A principle's description is the rule itself, under {principles_description} characters, and its `source` says what taught it (`check`, `user`, `error` or `technique`). A tool file's description is `<tool>: <when it matters>.`, under {tools_description} characters, and it has no `source`:\n\
+         Each file starts with frontmatter. A principle's description is the rule itself, under {principles_description} characters, and its `source` says what taught it (`check`, `user`, `error` or `technique`; omit it if unknown). A tool file's description is `<tool>: <when it matters>.`, under {tools_description} characters, and it has no `source`:\n\
          ```\n\
          ---\n\
          description: Use when <situation>: <the rule>.\n\
@@ -985,11 +985,11 @@ mod tests {
             assert!(text.contains(&format!("`{}` holds your craft", shown_dir)));
             for rule in [
                 "Use it. Before you start, open the catalog files whose description fits the task.",
-                "Write the cause, not the incident.",
+                "A principle states the cause, not the incident.",
                 "sharpen that one; never append a case to it.",
                 "on Linux and macOS no other agent's shell can.",
-                "At most 1000 characters and 15 files; at the limit, merge or replace the weakest.",
-                "At most 2000 characters and 15 files; delete what is outdated.",
+                "Each file at most 1000 characters, frontmatter included; at most 15 files. At the limit, replace the weakest or do not write the new one.",
+                "Each file at most 2000 characters; at most 15 files. Delete what is outdated.",
                 "A principle's description is the rule itself, under 200 characters",
                 "`<tool>: <when it matters>.`, under 100 characters",
             ] {
