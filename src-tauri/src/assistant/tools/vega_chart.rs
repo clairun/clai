@@ -38,7 +38,7 @@ const SPEC_EXTENSION: &str = ".vl.json";
 const MAX_SPEC_BYTES: usize = crate::commands::workspace::MAX_FILE_CONTENT_BYTES;
 /// Above this many inline `data.values` rows the result carries a warning
 /// steering the model to `data.url`. Not an error: small tables are fine.
-/// The system prompt and tool description quote the same "~50 rows".
+/// The tool description quotes the same "~50 rows".
 const INLINE_ROWS_WARNING_THRESHOLD: usize = 50;
 /// How many schema violations are reported. The deepest ones are kept; the
 /// rest is noise from the other branches of the top-level `anyOf`.
