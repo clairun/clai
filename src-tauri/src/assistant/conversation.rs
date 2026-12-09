@@ -38,27 +38,97 @@ pub struct RunConversation {
 }
 
 impl RunConversation {
-    /// The one history read of a run: every message plus the latest completed
-    /// compaction, projected onto the provider view.
     pub async fn load(pool: &DbPool, session_id: &str) -> Result<Self, String> {
-        let messages = repository::list_messages(pool, session_id).await?;
-        let latest = repository::latest_completed_compaction(pool, session_id).await?;
-        Ok(Self::from_history(&messages, latest.as_ref()))
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        let conversation = Self::load_on(&mut tx, session_id).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(conversation)
     }
 
-    /// [`Self::load`] on `conn`; inside a transaction both reads see one
-    /// snapshot.
+    /// Load from the caller's read transaction.
     pub async fn load_on(conn: &mut SqliteConnection, session_id: &str) -> Result<Self, String> {
-        let messages = repository::list_messages_on(&mut *conn, session_id).await?;
-        let latest = repository::latest_completed_compaction_on(&mut *conn, session_id).await?;
-        Ok(Self::from_history(&messages, latest.as_ref()))
+        let started = std::time::Instant::now();
+        let (conversation, path, rows_read) = Self::load_history_on(conn, session_id).await?;
+        tracing::debug!(
+            session_id,
+            path,
+            rows_read,
+            elapsed_ms = started.elapsed().as_millis(),
+            "Loaded provider history"
+        );
+        Ok(conversation)
     }
 
+    async fn load_history_on(
+        conn: &mut SqliteConnection,
+        session_id: &str,
+    ) -> Result<(Self, &'static str, usize), String> {
+        let latest = repository::latest_completed_compaction_on(&mut *conn, session_id).await?;
+        let mut rows_read = 0;
+        let path = if let Some(compaction) = &latest {
+            let summary = repository::session_message_on(
+                conn,
+                session_id,
+                compaction.summary_message_id.as_deref(),
+            )
+            .await?;
+            let boundary = repository::session_message_on(
+                conn,
+                session_id,
+                compaction.source_to_message_id.as_deref(),
+            )
+            .await?;
+            rows_read += usize::from(summary.is_some()) + usize::from(boundary.is_some());
+            if let (Some(summary), Some(boundary)) = (summary, boundary) {
+                let mut start = boundary.order_key;
+                if let Some(id) = tool_result_ids(&boundary).first() {
+                    if let Some(order) =
+                        repository::issuer_order_on(conn, session_id, start, id).await?
+                    {
+                        start = order;
+                        rows_read += 1;
+                    }
+                }
+                let window = repository::message_window_on(conn, session_id, start).await?;
+                rows_read += window.len();
+                // With an issuer in the window for every first result id, omitted groups
+                // precede the boundary's group. The probe only reduces guard fallbacks.
+                let (mut joined, missing_issuer) = join_tool_groups_checked(window);
+                if !missing_issuer {
+                    if summary.order_key < start {
+                        joined.insert(0, summary);
+                    }
+                    return Ok((
+                        Self::from_provider_view(provider_view(joined, latest.as_ref())),
+                        "bounded",
+                        rows_read,
+                    ));
+                }
+                "full:guard"
+            } else {
+                "full:missing_ref"
+            }
+        } else {
+            "full:no_compaction"
+        };
+        let messages = repository::list_messages_on(conn, session_id).await?;
+        rows_read += messages.len();
+        Ok((
+            Self::from_provider_view(provider_view(join_tool_groups(messages), latest.as_ref())),
+            path,
+            rows_read,
+        ))
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_history(
         messages: &[AssistantMessage],
         latest: Option<&AssistantCompaction>,
     ) -> Self {
-        let messages = provider_view(join_tool_groups(messages.to_vec()), latest);
+        Self::from_provider_view(provider_view(join_tool_groups(messages.to_vec()), latest))
+    }
+
+    fn from_provider_view(messages: Vec<AssistantMessage>) -> Self {
         Self {
             tokens: messages
                 .iter()
@@ -71,14 +141,7 @@ impl RunConversation {
 
     #[cfg(test)]
     pub(crate) fn from_provider_view_for_test(messages: Vec<AssistantMessage>) -> Self {
-        Self {
-            tokens: messages
-                .iter()
-                .map(|message| (message.id.clone(), message_tokens(message)))
-                .collect(),
-            messages,
-            pending_ids: HashSet::new(),
-        }
+        Self::from_provider_view(messages)
     }
 
     #[cfg(test)]
@@ -284,6 +347,11 @@ fn provider_view(
 /// assistant can appear before a result, so call ownership must survive
 /// intervening messages. Idempotent on an already joined sequence.
 pub(crate) fn join_tool_groups(messages: Vec<AssistantMessage>) -> Vec<AssistantMessage> {
+    join_tool_groups_checked(messages).0
+}
+
+fn join_tool_groups_checked(messages: Vec<AssistantMessage>) -> (Vec<AssistantMessage>, bool) {
+    let mut missing_issuer = false;
     let mut groups: Vec<Vec<AssistantMessage>> = Vec::with_capacity(messages.len());
     let mut issuers: HashMap<String, usize> = HashMap::new();
     for message in messages {
@@ -294,6 +362,8 @@ pub(crate) fn join_tool_groups(messages: Vec<AssistantMessage>) -> Vec<Assistant
                     groups[group].push(message);
                     continue;
                 }
+            } else if !results.is_empty() {
+                missing_issuer = true;
             }
         }
         let group = groups.len();
@@ -302,7 +372,7 @@ pub(crate) fn join_tool_groups(messages: Vec<AssistantMessage>) -> Vec<Assistant
         }
         groups.push(vec![message]);
     }
-    groups.into_iter().flatten().collect()
+    (groups.into_iter().flatten().collect(), missing_issuer)
 }
 
 /// Partition messages into the groups a compaction cut must not split: an
@@ -362,3 +432,6 @@ pub fn content_text(content: &[ContentPart]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests;

@@ -380,6 +380,64 @@ pub async fn list_messages_on<'e>(
     rows.iter().map(map_message_row).collect()
 }
 
+const SESSION_MESSAGE_SQL: &str =
+    "SELECT id, session_id, role, content_json, provider_metadata_json,
+        origin_json, created_at, order_key FROM assistant_messages WHERE session_id = ? AND id = ?";
+
+pub(super) async fn session_message_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    id: Option<&str>,
+) -> Result<Option<AssistantMessage>, String> {
+    let row = sqlx::query(SESSION_MESSAGE_SQL)
+        .bind(session_id)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| format!("Failed to load assistant message: {e}"))?;
+    row.as_ref().map(map_message_row).transpose()
+}
+
+const ISSUER_ORDER_SQL: &str = "SELECT order_key FROM assistant_messages
+    WHERE session_id = ? AND order_key < ? AND EXISTS (
+        SELECT 1 FROM json_each(content_json) AS part
+        WHERE part.value ->> '$.type' = 'tool_use' AND part.value ->> '$.tool_call_id' = ?
+    ) ORDER BY order_key DESC LIMIT 1";
+
+pub(super) async fn issuer_order_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    before: i64,
+    call_id: &str,
+) -> Result<Option<i64>, String> {
+    sqlx::query_scalar(ISSUER_ORDER_SQL)
+        .bind(session_id)
+        .bind(before)
+        .bind(call_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| format!("Failed to find tool issuer: {e}"))
+}
+
+const MESSAGE_WINDOW_SQL: &str =
+    "SELECT id, session_id, role, content_json, provider_metadata_json,
+        origin_json, created_at, order_key FROM assistant_messages
+        WHERE session_id = ? AND order_key >= ? ORDER BY order_key ASC";
+
+pub(super) async fn message_window_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    start: i64,
+) -> Result<Vec<AssistantMessage>, String> {
+    let rows = sqlx::query(MESSAGE_WINDOW_SQL)
+        .bind(session_id)
+        .bind(start)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| format!("Failed to load assistant message window: {e}"))?;
+    rows.iter().map(map_message_row).collect()
+}
+
 /// The rows `run` wrote, oldest first. Rows written before messages carried
 /// a run id have none; for a run with no attributed rows, those unattributed
 /// rows inside the run's time window stand in.
@@ -1286,6 +1344,7 @@ pub async fn get_compaction(
     row.as_ref().map(map_compaction_row).transpose()
 }
 
+#[cfg(test)]
 pub async fn latest_completed_compaction(
     pool: &DbPool,
     session_id: &str,
@@ -1293,7 +1352,7 @@ pub async fn latest_completed_compaction(
     latest_completed_compaction_on(pool, session_id).await
 }
 
-/// [`latest_completed_compaction`] on any executor.
+/// Latest completed compaction with both message references still present.
 pub async fn latest_completed_compaction_on<'e>(
     executor: impl SqliteExecutor<'e>,
     session_id: &str,
@@ -1626,6 +1685,9 @@ mod tests {
         let last_completed = last_completed_assistant_text_sql();
         let recent_tasks = crate::assistant::workspace_tasks_repo::list_recent_tasks_sql();
         let queries: &[(&str, &[&str])] = &[
+            (SESSION_MESSAGE_SQL, &["SEARCH assistant_messages USING INDEX sqlite_autoindex_assistant_messages_1"]),
+            (ISSUER_ORDER_SQL, &["SEARCH assistant_messages USING INDEX idx_assistant_messages_session_order_read"]),
+            (MESSAGE_WINDOW_SQL, &["SEARCH assistant_messages USING INDEX idx_assistant_messages_session_order_read"]),
             (LATEST_MESSAGES_SQL, &[message_index]),
             (MESSAGES_BEFORE_SQL, &[message_index]),
             (&last_completed, &[message_index]),
