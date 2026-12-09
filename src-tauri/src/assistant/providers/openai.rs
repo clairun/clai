@@ -684,15 +684,18 @@ pub(in crate::assistant) fn sse_to_provider_events(
     super::types::terminated_stream(events)
 }
 
+/// The earliest blank line ends the event, whichever line ending it uses.
 fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    buf.windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|pos| (pos, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|pos| (pos, 4))
-        })
+    (0..buf.len()).find_map(|pos| {
+        let rest = &buf[pos..];
+        if rest.starts_with(b"\n\n") {
+            Some((pos, 2))
+        } else if rest.starts_with(b"\r\n\r\n") {
+            Some((pos, 4))
+        } else {
+            None
+        }
+    })
 }
 
 /// Parse a single SSE frame into ProviderEvent values.
@@ -703,99 +706,100 @@ fn parse_sse_frame(
     pending: &mut PendingFinish,
     at_eof: bool,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
-    let mut events = Vec::new();
-
+    // An event's `data:` fields form one payload, joined by newlines.
+    let mut fields = Vec::new();
     for line in frame.lines() {
-        let data = if let Some(stripped) = line.strip_prefix("data:") {
-            stripped.trim()
+        if let Some(field) = line.strip_prefix("data:") {
+            fields.push(field);
         } else if at_eof && !line.is_empty() && "data:".starts_with(line) {
+            return vec![Err(ProviderError::incomplete_stream())];
+        }
+    }
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let data = fields.join("\n");
+    let data = data.trim();
+
+    if data.is_empty() && !at_eof {
+        return Vec::new();
+    }
+
+    if data == "[DONE]" {
+        return pending.complete();
+    }
+
+    let mut events = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(json) => {
+            if *is_first {
+                *is_first = false;
+                events.push(Ok(ProviderEvent::MessageStart));
+            }
+
+            let choice = json.get("choices").and_then(|c| c.get(0));
+
+            let delta = choice.and_then(|c| c.get("delta"));
+
+            // Extract text delta
+            if let Some(content) = delta
+                .and_then(|d| d.get("content"))
+                .and_then(|c| c.as_str())
+            {
+                if !content.is_empty() {
+                    events.push(Ok(ProviderEvent::TextDelta {
+                        text: content.to_string(),
+                    }));
+                }
+            }
+
+            // Extract reasoning_content delta (o1 / kimi / "thinking"-
+            // enabled models). The provider streams partial thinking
+            // text in `choices[0].delta.reasoning_content`. We capture
+            // it so the engine can attach a `ContentPart::Thinking` to
+            // the assistant message — and so we can echo it back on
+            // the next turn, which strict providers (LiteLLM-fronted
+            // OpenAI) require.
+            if let Some(reasoning) = delta
+                .and_then(|d| d.get("reasoning_content"))
+                .and_then(|c| c.as_str())
+            {
+                if !reasoning.is_empty() {
+                    events.push(Ok(ProviderEvent::ThinkingDelta {
+                        text: reasoning.to_string(),
+                    }));
+                }
+            }
+
+            // Extract tool_calls deltas
+            if let Some(tool_calls) = delta
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(|t| t.as_array())
+            {
+                for tc in tool_calls {
+                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+
+                    // Ensure buffer is large enough
+                    while pending.calls.len() <= index {
+                        pending.calls.push(PartialToolCall::default());
+                    }
+                    pending.calls[index].apply_delta(tc);
+                }
+            }
+
+            // The terminal chunk may carry its tool-call fragment in
+            // the same delta as the finish reason, so apply the delta
+            // first.
+            let finish_reason = choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(|r| r.as_str());
+            push_finish(brand, &json, finish_reason, pending, &mut events);
+        }
+        Err(_) if at_eof => {
             events.push(Err(ProviderError::incomplete_stream()));
-            break;
-        } else {
-            continue;
-        };
-
-        if data.is_empty() && !at_eof {
-            continue;
         }
-
-        if data == "[DONE]" {
-            events.extend(pending.complete());
-            continue;
-        }
-
-        match serde_json::from_str::<serde_json::Value>(data) {
-            Ok(json) => {
-                if *is_first {
-                    *is_first = false;
-                    events.push(Ok(ProviderEvent::MessageStart));
-                }
-
-                let choice = json.get("choices").and_then(|c| c.get(0));
-
-                let delta = choice.and_then(|c| c.get("delta"));
-
-                // Extract text delta
-                if let Some(content) = delta
-                    .and_then(|d| d.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    if !content.is_empty() {
-                        events.push(Ok(ProviderEvent::TextDelta {
-                            text: content.to_string(),
-                        }));
-                    }
-                }
-
-                // Extract reasoning_content delta (o1 / kimi / "thinking"-
-                // enabled models). The provider streams partial thinking
-                // text in `choices[0].delta.reasoning_content`. We capture
-                // it so the engine can attach a `ContentPart::Thinking` to
-                // the assistant message — and so we can echo it back on
-                // the next turn, which strict providers (LiteLLM-fronted
-                // OpenAI) require.
-                if let Some(reasoning) = delta
-                    .and_then(|d| d.get("reasoning_content"))
-                    .and_then(|c| c.as_str())
-                {
-                    if !reasoning.is_empty() {
-                        events.push(Ok(ProviderEvent::ThinkingDelta {
-                            text: reasoning.to_string(),
-                        }));
-                    }
-                }
-
-                // Extract tool_calls deltas
-                if let Some(tool_calls) = delta
-                    .and_then(|d| d.get("tool_calls"))
-                    .and_then(|t| t.as_array())
-                {
-                    for tc in tool_calls {
-                        let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-
-                        // Ensure buffer is large enough
-                        while pending.calls.len() <= index {
-                            pending.calls.push(PartialToolCall::default());
-                        }
-                        pending.calls[index].apply_delta(tc);
-                    }
-                }
-
-                // The terminal chunk may carry its tool-call fragment in
-                // the same delta as the finish reason, so apply the delta
-                // first.
-                let finish_reason = choice
-                    .and_then(|c| c.get("finish_reason"))
-                    .and_then(|r| r.as_str());
-                push_finish(brand, &json, finish_reason, pending, &mut events);
-            }
-            Err(_) if at_eof => {
-                events.push(Err(ProviderError::incomplete_stream()));
-                break;
-            }
-            Err(e) => {
-                tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
-            }
+        Err(e) => {
+            tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
         }
     }
 
@@ -954,6 +958,19 @@ mod tests {
         };
         let built = build_message(&msg, &HashMap::new(), false);
         assert_eq!(built["content"], "hi");
+    }
+
+    #[test]
+    fn the_earliest_blank_line_ends_an_event() {
+        assert_eq!(
+            find_sse_frame_delimiter(b"data: 1\r\n\r\ndata: 2\n\n"),
+            Some((7, 4))
+        );
+        assert_eq!(
+            find_sse_frame_delimiter(b"data: 1\n\ndata: 2\r\n\r\n"),
+            Some((7, 2))
+        );
+        assert_eq!(find_sse_frame_delimiter(b"data: 1\r\n\r"), None);
     }
 
     #[tokio::test]
@@ -1701,6 +1718,56 @@ mod tests {
             }
             assert!(matches!(read(ERROR_CHUNK).await.as_slice(),
                 [Ok(ProviderEvent::MessageStart), Ok(ProviderEvent::ProviderError { failure })] if failure.message == "Provider disconnected unexpectedly"));
+        }
+
+        /// A trailer's `data:` fields decode as one event, whether it is
+        /// delimited or ends the body, and whatever the line endings and
+        /// transport chunks.
+        #[tokio::test]
+        async fn multiline_trailer_decides_whether_buffered_tools_are_released() {
+            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let usage = "data: {\"choices\":[],\ndata: \"usage\":{\"completion_tokens\":1}}";
+            let overloaded = "data: {\"error\":{\"code\":502,\ndata:\"message\":\"Overloaded\"}}";
+            for (trailer, releases) in [(usage, true), (overloaded, false)] {
+                for delimiter in ["\n\n", ""] {
+                    for newline in ["\n", "\r\n"] {
+                        let body =
+                            format!("{TEXT}\n\n{THINKING}\n\n{call}\n\n{trailer}{delimiter}")
+                                .replace('\n', newline);
+                        for chunk_len in [body.len(), 1] {
+                            let chunks: Vec<_> = body
+                                .as_bytes()
+                                .chunks(chunk_len)
+                                .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                                .collect();
+                            let events: Vec<_> = sse_to_provider_events(
+                                futures::stream::iter(chunks),
+                                "openrouter".into(),
+                            )
+                            .collect()
+                            .await;
+                            let (visible, ending) = events.split_at(events.len().min(3));
+                            assert!(
+                                matches!(
+                                    visible,
+                                    [
+                                        Ok(ProviderEvent::MessageStart),
+                                        Ok(ProviderEvent::TextDelta { .. }),
+                                        Ok(ProviderEvent::ThinkingDelta { .. })
+                                    ]
+                                ),
+                                "{body:?} in {chunk_len}-byte chunks: {events:?}"
+                            );
+                            let ended = if releases {
+                                matches!(ending, [Ok(ProviderEvent::ToolCallReady { .. }), Ok(ProviderEvent::StopReason { reason }), Ok(ProviderEvent::MessageComplete)] if reason == "tool_calls")
+                            } else {
+                                matches!(ending, [Ok(ProviderEvent::ProviderError { failure })] if failure.kind == FailureKind::Transient && failure.message == "Overloaded")
+                            };
+                            assert!(ended, "{body:?} in {chunk_len}-byte chunks: {events:?}");
+                        }
+                    }
+                }
+            }
         }
 
         #[tokio::test]

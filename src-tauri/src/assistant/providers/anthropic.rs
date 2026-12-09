@@ -1139,14 +1139,17 @@ mod tests {
     #[test]
     fn overloaded_error_event_is_transient() {
         let frame = "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}";
-        let mut emitted_start = true;
-        let mut tool_calls = ToolBatch::default();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
-        assert!(matches!(
-            events.as_slice(),
-            [Ok(ProviderEvent::ProviderError { failure })]
-                if failure.kind == FailureKind::Transient && failure.message == "Overloaded"
-        ));
+        let multiline = "event: error\ndata: {\"type\": \"error\",\ndata:\"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}";
+        for frame in [frame, multiline] {
+            let mut emitted_start = true;
+            let mut tool_calls = ToolBatch::default();
+            let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+            assert!(matches!(
+                events.as_slice(),
+                [Ok(ProviderEvent::ProviderError { failure })]
+                    if failure.kind == FailureKind::Transient && failure.message == "Overloaded"
+            ));
+        }
     }
 
     /// A refusal fails the turn as OpenAI's `content_filter` does: after
