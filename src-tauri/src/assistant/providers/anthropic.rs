@@ -1085,6 +1085,22 @@ mod tests {
         assert_eq!(format!("{together:?}"), format!("{apart:?}"));
     }
 
+    /// The final event at EOF is read without surrounding whitespace, so an
+    /// indented `message_stop` without its blank line still completes.
+    #[tokio::test]
+    async fn indented_message_stop_at_eof_completes() {
+        for stop in [
+            " event: message_stop\ndata: {}",
+            " data: {}\nevent: message_stop",
+        ] {
+            let events = read(&[HELLO, stop]).await;
+            assert!(
+                matches!(events.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "Hello"),
+                "{stop:?}: {events:?}"
+            );
+        }
+    }
+
     /// An event's `data:` lines join with newlines: a payload split between
     /// JSON tokens decodes; one split inside a string does not, and is
     /// skipped like any undecodable event.

@@ -1748,13 +1748,15 @@ mod tests {
             }
         }
 
+        const TOOL_CALLS: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+
         /// After a valid finish, only a cut trailer withholds the tools: a
         /// last line that ends with the body and could still have become
         /// `data:`, or data that does not decode at EOF. A complete event
-        /// that does not decode is logged and skipped, as before.
+        /// that does not decode is logged and skipped, as before. The
+        /// trailer at EOF is read without surrounding whitespace.
         #[tokio::test]
         async fn after_a_valid_finish_only_a_cut_trailer_withholds_the_tools() {
-            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
             let read = |body: String| {
                 sse_to_provider_events(
                     futures::stream::iter([Ok(Bytes::from(body))]),
@@ -1762,10 +1764,19 @@ mod tests {
                 )
                 .collect::<Vec<_>>()
             };
-            for complete in ["", "dat\n", "dat\r\n", ": keep-alive", "data: {\n\n"] {
+            for complete in [
+                "",
+                " \r\n",
+                "dat\n",
+                "dat\r\n",
+                " dat\n",
+                "dat \r\n",
+                ": keep-alive",
+                "data: {\n\n",
+            ] {
                 assert!(
                     matches!(
-                        read(format!("{call}\n\n{complete}")).await.as_slice(),
+                        read(format!("{TOOL_CALLS}\n\n{complete}")).await.as_slice(),
                         [
                             Ok(ProviderEvent::MessageStart),
                             Ok(ProviderEvent::ToolCallReady { .. }),
@@ -1776,9 +1787,18 @@ mod tests {
                     "{complete:?}"
                 );
             }
-            for cut in ["dat", "dat\r", "event: x\nda", "data: {", "data: {\n"] {
+            for cut in [
+                "dat",
+                "dat\r",
+                " dat",
+                "dat ",
+                "\r\n dat",
+                "event: x\nda",
+                "data: {",
+                "data: {\n",
+            ] {
                 assert!(
-                    matches!(read(format!("{call}\n\n{cut}")).await.as_slice(),
+                    matches!(read(format!("{TOOL_CALLS}\n\n{cut}")).await.as_slice(),
                         [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)),
                     "{cut:?}"
                 );
@@ -1786,6 +1806,36 @@ mod tests {
             let unfinished = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]}}]}"#;
             assert!(matches!(read(format!("{unfinished}\n\n")).await.as_slice(),
                 [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)));
+        }
+
+        /// An indented provider error after a valid tool batch, left at EOF,
+        /// still fails the turn, and none of the batch's tools are released.
+        #[tokio::test]
+        async fn indented_error_trailer_at_eof_withholds_the_tools() {
+            let trailer = r#" data: {"error":{"code":502,"message":"Provider disconnected"}}"#;
+            let body = format!("{TOOL_CALLS}\n\n{trailer}");
+            for chunk_len in [body.len(), 1] {
+                let chunks: Vec<_> = body
+                    .as_bytes()
+                    .chunks(chunk_len)
+                    .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let events: Vec<_> =
+                    sse_to_provider_events(futures::stream::iter(chunks), "openrouter".into())
+                        .collect()
+                        .await;
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::ProviderError { failure })
+                        ] if failure.kind == FailureKind::Transient
+                            && failure.message == "Provider disconnected"
+                    ),
+                    "{chunk_len}-byte chunks: {events:?}"
+                );
+            }
         }
 
         /// `data:` lines join with newlines, so a payload split inside a

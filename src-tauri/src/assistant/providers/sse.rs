@@ -7,7 +7,7 @@ use super::types::ProviderError;
 type Bytes = axum::body::Bytes;
 
 /// One event: its lines up to the blank line that ends it, or at EOF the
-/// rest of the body.
+/// rest of the body without surrounding whitespace.
 #[derive(Debug, PartialEq)]
 pub(super) struct SseEvent {
     text: String,
@@ -58,16 +58,14 @@ impl SseEvent {
 }
 
 /// Splits a response body into events at the earliest blank line, before
-/// decoding UTF-8, so a transport chunk may end at any byte. At EOF a
-/// non-empty remainder is the final event.
+/// decoding UTF-8, so a transport chunk may end at any byte. At EOF the
+/// remainder is the final event unless it is only whitespace.
 pub(super) fn sse_events(
     body: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send {
     let state = Some((body.boxed(), Vec::new()));
     futures::stream::unfold(state, |state| async move {
-        let Some((mut body, mut buf)) = state else {
-            return None;
-        };
+        let (mut body, mut buf) = state?;
         loop {
             if let Some((end, blank_line)) = find_blank_line(&buf) {
                 let frame = buf[..end].to_vec();
@@ -88,10 +86,9 @@ pub(super) fn sse_events(
                 Some(Err(e)) => {
                     return Some((Err(ProviderError::stream_interrupted(e.to_string())), None));
                 }
-                None if buf.is_empty() => return None,
                 None => {
                     let event = match String::from_utf8(buf) {
-                        Ok(text) => Ok(SseEvent::new(text, true)),
+                        Ok(rest) => Ok(final_event(&rest)?),
                         Err(e) if e.utf8_error().error_len().is_none() => {
                             Err(ProviderError::incomplete_stream())
                         }
@@ -106,6 +103,19 @@ pub(super) fn sse_events(
         }
     })
     .fuse()
+}
+
+/// The rest of the body at EOF without surrounding whitespace, as both
+/// providers trimmed it, keeping one line ending when its last line had a
+/// `\n`, so a complete last line stays distinct from a cut one.
+fn final_event(rest: &str) -> Option<SseEvent> {
+    let text = rest.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let ended = rest[rest.trim_end().len()..].contains('\n');
+    let ending = if ended { "\n" } else { "" };
+    Some(SseEvent::new(format!("{text}{ending}"), true))
 }
 
 /// The earliest blank line: two line endings in a row, each `\n` or
@@ -189,6 +199,9 @@ mod tests {
     fn data_fields_join_with_newlines() {
         let event = SseEvent::new("data:a\nevent: e\ndata: b\r\ndata:  c\ndata", false);
         assert_eq!(event.data().as_deref(), Some("a\nb\n c"));
+        let empty_fields = SseEvent::new("data:\ndata: a\ndata: \ndata:b", false);
+        assert_eq!(empty_fields.data().as_deref(), Some("\na\n\nb"));
+        assert_eq!(SseEvent::new("data:", false).data().as_deref(), Some(""));
         assert_eq!(SseEvent::new("event: ping\n: comment", false).data(), None);
     }
 
@@ -207,6 +220,35 @@ mod tests {
                 line,
                 "{text:?}"
             );
+        }
+    }
+
+    /// The final event is trimmed, yet a last line that ended with the body
+    /// is still told apart from one that had its line ending.
+    #[tokio::test]
+    async fn the_final_event_is_trimmed_but_keeps_its_last_line_ending() {
+        for (rest, last) in [
+            ("", None),
+            (" \r\n\t", None),
+            (" dat", Some(("dat", Some("dat")))),
+            ("\r\n dat \t", Some(("dat", Some("dat")))),
+            ("dat\r", Some(("dat", Some("dat")))),
+            (" dat\n", Some(("dat\n", None))),
+            ("dat \r\n ", Some(("dat\n", None))),
+            (
+                " event: x\ndata: {} ",
+                Some(("event: x\ndata: {}", Some("data: {}"))),
+            ),
+        ] {
+            let body = format!("data: 1\n\n{rest}");
+            let events = frame(vec![body.as_bytes()]).await;
+            let found: Vec<_> = events
+                .iter()
+                .map(|event| (event.text.as_str(), event.unterminated_line()))
+                .collect();
+            let mut expected = vec![("data: 1", None)];
+            expected.extend(last);
+            assert_eq!(found, expected, "{rest:?}");
         }
     }
 
