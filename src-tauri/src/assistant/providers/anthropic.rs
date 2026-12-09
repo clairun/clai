@@ -975,10 +975,12 @@ mod tests {
         )));
     }
 
+    /// A tool call whose message ends without `message_stop`.
+    const TOOL_READY: &str = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"test\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n";
+
     #[tokio::test(start_paused = true)]
     async fn interrupted_anthropic_tool_block_retries_until_message_stop_or_exhaustion() {
         use crate::assistant::providers::retry::{retry_transient, RetryHooks, RetryStop};
-        let ready = "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"test\",\"input\":{}}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n";
         let overloaded = "event: error\ndata: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
         for (recover, interrupted_end) in [
             (true, ""),
@@ -995,7 +997,7 @@ mod tests {
             };
             let outcome = retry_transient(&hooks, || {
                 attempts += 1;
-                let mut body = ready.to_owned();
+                let mut body = TOOL_READY.to_owned();
                 if recover && attempts == 2 {
                     body.push_str("event: message_stop\ndata: {}\n\n");
                 } else {
@@ -1136,6 +1138,22 @@ mod tests {
         assert!(matches!(
             read(&[inside_string, MESSAGE_STOP]).await.as_slice(),
             [Ok(ProviderEvent::MessageComplete)]
+        ));
+    }
+
+    /// The final event's fields are trimmed at both ends too: U+00A0 is
+    /// whitespace to `str::trim` but not to JSON, so one left after the
+    /// first field's comma would drop this error and the stream would end
+    /// incomplete instead.
+    #[tokio::test]
+    async fn final_event_fields_are_trimmed_at_both_ends() {
+        let error = "event: error\ndata: {\"type\":\"error\",\u{00A0}\ndata: \"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
+        let body = Bytes::from(format!("{TOOL_READY}{error}"));
+        let stream = sse_to_provider_events(futures::stream::iter([Ok(body)]), "anthropic".into());
+        assert!(matches!(
+            until_first_output(Box::pin(stream)).await,
+            Err(ProviderError::Failed(failure))
+                if failure.kind == FailureKind::Transient && failure.message == "Overloaded"
         ));
     }
 
