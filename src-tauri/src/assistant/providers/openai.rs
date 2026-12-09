@@ -684,17 +684,15 @@ pub(in crate::assistant) fn sse_to_provider_events(
     super::types::terminated_stream(events)
 }
 
-/// The earliest blank line ends the event, whichever line ending it uses.
+/// The earliest blank line ends the event: two line endings in a row, each
+/// `\n` or `\r\n`.
 fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    const BLANK_LINES: [&[u8]; 4] = [b"\r\n\r\n", b"\r\n\n", b"\n\r\n", b"\n\n"];
     (0..buf.len()).find_map(|pos| {
-        let rest = &buf[pos..];
-        if rest.starts_with(b"\n\n") {
-            Some((pos, 2))
-        } else if rest.starts_with(b"\r\n\r\n") {
-            Some((pos, 4))
-        } else {
-            None
-        }
+        BLANK_LINES
+            .into_iter()
+            .find(|blank| buf[pos..].starts_with(blank))
+            .map(|blank| (pos, blank.len()))
     })
 }
 
@@ -970,7 +968,17 @@ mod tests {
             find_sse_frame_delimiter(b"data: 1\n\ndata: 2\r\n\r\n"),
             Some((7, 2))
         );
-        assert_eq!(find_sse_frame_delimiter(b"data: 1\r\n\r"), None);
+        assert_eq!(
+            find_sse_frame_delimiter(b"data: 1\n\r\ndata: 2\n\n"),
+            Some((7, 3))
+        );
+        assert_eq!(
+            find_sse_frame_delimiter(b"data: 1\r\n\ndata: 2\r\n\r\n"),
+            Some((7, 3))
+        );
+        for partial in [&b"data: 1\r\n\r"[..], b"data: 1\r\n", b"data: 1\n\r"] {
+            assert_eq!(find_sse_frame_delimiter(partial), None);
+        }
     }
 
     #[tokio::test]
@@ -1767,6 +1775,39 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+
+        /// Blank lines that mix `\n` and `\r\n` end each event, so
+        /// neighbouring events are not merged into one undecodable payload.
+        #[tokio::test]
+        async fn mixed_line_endings_still_separate_events() {
+            let usage = "data: {\"choices\":[],\r\ndata: \"usage\":{\"completion_tokens\":1}}";
+            let stop = finish("stop");
+            let body = format!("{TEXT}\n\r\n{THINKING}\r\n\n{stop}\n\r\n{usage}\r\n\n{DONE}\n\r\n");
+            for chunk_len in [body.len(), 1] {
+                let chunks: Vec<_> = body
+                    .as_bytes()
+                    .chunks(chunk_len)
+                    .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+                    .collect();
+                let events: Vec<_> =
+                    sse_to_provider_events(futures::stream::iter(chunks), "openrouter".into())
+                        .collect()
+                        .await;
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::TextDelta { .. }),
+                            Ok(ProviderEvent::ThinkingDelta { .. }),
+                            Ok(ProviderEvent::StopReason { reason }),
+                            Ok(ProviderEvent::MessageComplete)
+                        ] if reason == "stop"
+                    ),
+                    "{chunk_len}-byte chunks: {events:?}"
+                );
             }
         }
 
