@@ -6,6 +6,7 @@ pub mod openai;
 pub mod openrouter;
 pub mod registry;
 pub mod retry;
+mod sse;
 pub mod types;
 
 use crate::assistant::types::{ModelInfo, ProviderConnection};

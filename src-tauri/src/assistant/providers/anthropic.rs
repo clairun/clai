@@ -18,6 +18,7 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{anthropic_refusal, classify_stream_error, read_failure};
+use super::sse::{sse_events, SseEvent};
 use super::types::{ProviderAdapter, ProviderError};
 use super::ModelsSource;
 
@@ -416,8 +417,7 @@ fn user_content_parts(
 ///   event: message_stop
 ///   event: ping
 struct SseState {
-    stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    buf: Vec<u8>,
+    events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     emitted_start: bool,
     tool_calls: ToolBatch,
     /// Classifies errors reported inside the stream (`error_code_brand`).
@@ -443,8 +443,7 @@ pub(in crate::assistant) fn sse_to_provider_events(
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
-        stream: byte_stream.fuse().boxed(),
-        buf: Vec::new(),
+        events: sse_events(byte_stream).boxed(),
         emitted_start: false,
         tool_calls: ToolBatch::default(),
         brand,
@@ -452,94 +451,23 @@ pub(in crate::assistant) fn sse_to_provider_events(
 
     let events = futures::stream::unfold(state, |mut state| async move {
         loop {
-            if let Some((pos, delim_len)) = find_sse_frame_delimiter(&state.buf) {
-                let frame_bytes = state.buf[..pos].to_vec();
-                state.buf.drain(..pos + delim_len);
-
-                let frame = match String::from_utf8(frame_bytes) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        return Some((
-                            vec![Err(ProviderError::RequestFailed(format!(
-                                "Invalid UTF-8 in SSE frame: {}",
-                                e
-                            )))],
-                            state,
-                        ));
-                    }
-                };
-
-                let events = parse_sse_frame(
-                    &frame,
+            let events = match state.events.next().await {
+                Some(Ok(event)) => parse_sse_frame(
+                    &event,
                     &state.brand,
                     &mut state.emitted_start,
                     &mut state.tool_calls,
-                );
-                if !events.is_empty() {
-                    return Some((events, state));
-                }
-                continue;
-            }
-
-            match state.stream.next().await {
-                Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
-                Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::stream_interrupted(e.to_string()))],
-                        state,
-                    ));
-                }
-                None => {
-                    if !state.buf.is_empty() {
-                        let remaining = std::mem::take(&mut state.buf);
-                        let text = match String::from_utf8(remaining) {
-                            Ok(text) => text,
-                            Err(e) if e.utf8_error().error_len().is_none() => {
-                                return Some((
-                                    vec![Err(ProviderError::incomplete_stream())],
-                                    state,
-                                ));
-                            }
-                            Err(e) => {
-                                return Some((
-                                    vec![Err(ProviderError::RequestFailed(format!(
-                                        "Invalid UTF-8 in trailing SSE buffer: {}",
-                                        e
-                                    )))],
-                                    state,
-                                ));
-                            }
-                        };
-                        if !text.trim().is_empty() {
-                            let events = parse_sse_frame(
-                                text.trim(),
-                                &state.brand,
-                                &mut state.emitted_start,
-                                &mut state.tool_calls,
-                            );
-                            if !events.is_empty() {
-                                return Some((events, state));
-                            }
-                        }
-                    }
-                    return None;
-                }
+                ),
+                Some(Err(error)) => vec![Err(error)],
+                None => return None,
+            };
+            if !events.is_empty() {
+                return Some((events, state));
             }
         }
     })
     .flat_map(futures::stream::iter);
     super::types::terminated_stream(events)
-}
-
-fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    buf.windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|pos| (pos, 2))
-        .or_else(|| {
-            buf.windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|pos| (pos, 4))
-        })
 }
 
 #[allow(
@@ -548,29 +476,25 @@ fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "lint debt: 149 lines against a 100-line budget; split it, do not raise the budget"
+    reason = "lint debt: 146 lines against a 100-line budget; split it, do not raise the budget"
 )]
 fn parse_sse_frame(
-    frame: &str,
+    event: &SseEvent,
     brand: &str,
     emitted_start: &mut bool,
     tool_calls: &mut ToolBatch,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
     let mut events = Vec::new();
     let mut event_type = String::new();
-    let mut data_buf = String::new();
-
-    for line in frame.lines() {
+    for line in event.lines() {
         if let Some(ev) = line.strip_prefix("event: ") {
             event_type = ev.trim().to_string();
-        } else if let Some(d) = line.strip_prefix("data: ") {
-            data_buf.push_str(d.trim());
-        } else if let Some(d) = line.strip_prefix("data:") {
-            data_buf.push_str(d.trim());
         }
     }
+    let data = event.data().unwrap_or_default();
+    let data = data.trim();
 
-    if data_buf.is_empty() && event_type.is_empty() {
+    if data.is_empty() && event_type.is_empty() {
         return events;
     }
 
@@ -579,15 +503,15 @@ fn parse_sse_frame(
         return events;
     }
 
-    let json: serde_json::Value = match serde_json::from_str(&data_buf) {
+    let json: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => {
-            if !data_buf.is_empty() {
+            if !data.is_empty() {
                 tracing::warn!(
                     "Failed to parse Anthropic SSE JSON: {} (event: {}, data: {})",
                     e,
                     event_type,
-                    data_buf
+                    data
                 );
             }
             return events;
@@ -1134,6 +1058,50 @@ mod tests {
         );
     }
 
+    const HELLO: &str = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n";
+    const MESSAGE_STOP: &str = "event: message_stop\ndata: {}\n\n";
+
+    async fn read(chunks: &[&str]) -> Vec<Result<ProviderEvent, ProviderError>> {
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk.as_bytes())))
+            .collect();
+        sse_to_provider_events(futures::stream::iter(chunks), "anthropic".into())
+            .collect()
+            .await
+    }
+
+    /// A blank line ends an event whatever its line endings, so a CRLF ping
+    /// does not swallow the LF `message_stop` in the same chunk.
+    #[tokio::test]
+    async fn mixed_line_endings_complete_as_separate_chunks_do() {
+        let ping = "event: ping\r\ndata: {}\r\n\r\n";
+        let together = read(&[HELLO, format!("{ping}{MESSAGE_STOP}").as_str()]).await;
+        let apart = read(&[HELLO, ping, MESSAGE_STOP]).await;
+        assert!(
+            matches!(together.as_slice(), [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "Hello"),
+            "{together:?}"
+        );
+        assert_eq!(format!("{together:?}"), format!("{apart:?}"));
+    }
+
+    /// An event's `data:` lines join with newlines: a payload split between
+    /// JSON tokens decodes; one split inside a string does not, and is
+    /// skipped like any undecodable event.
+    #[tokio::test]
+    async fn data_lines_join_with_newlines() {
+        let between_tokens = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"hello\"}}\n\n";
+        assert!(matches!(
+            read(&[between_tokens, MESSAGE_STOP]).await.as_slice(),
+            [Ok(ProviderEvent::TextDelta { text }), Ok(ProviderEvent::MessageComplete)] if text == "hello"
+        ));
+        let inside_string = "event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"hel\ndata: lo\"}}\n\n";
+        assert!(matches!(
+            read(&[inside_string, MESSAGE_STOP]).await.as_slice(),
+            [Ok(ProviderEvent::MessageComplete)]
+        ));
+    }
+
     /// The documented example of an error inside the stream
     /// (platform.claude.com/docs/en/build-with-claude/streaming#error-events).
     #[test]
@@ -1143,7 +1111,12 @@ mod tests {
         for frame in [frame, multiline] {
             let mut emitted_start = true;
             let mut tool_calls = ToolBatch::default();
-            let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+            let events = parse_sse_frame(
+                &SseEvent::new(frame, false),
+                "anthropic",
+                &mut emitted_start,
+                &mut tool_calls,
+            );
             assert!(matches!(
                 events.as_slice(),
                 [Ok(ProviderEvent::ProviderError { failure })]
@@ -1185,7 +1158,12 @@ mod tests {
         let frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"pondering\"}}";
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ThinkingDelta { text }) if text == "pondering"
@@ -1197,7 +1175,12 @@ mod tests {
         let frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"abc123\"}}";
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ThinkingSignature { signature }) if signature == "abc123"
@@ -1212,9 +1195,19 @@ mod tests {
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{\"command\":\"ls\"}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1229,11 +1222,26 @@ mod tests {
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}";
-        parse_sse_frame(delta, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(delta, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1249,11 +1257,26 @@ mod tests {
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
         let start = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash_exec\",\"input\":{}}}";
-        parse_sse_frame(start, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(start, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": oops\"}}";
-        parse_sse_frame(delta, "anthropic", &mut emitted_start, &mut tool_calls);
+        parse_sse_frame(
+            &SseEvent::new(delta, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}";
-        let events = parse_sse_frame(stop, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(stop, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(events.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::ToolCallReady { tool_call })
@@ -1319,7 +1342,12 @@ mod tests {
         let mut emitted_start = true;
         let mut tool_calls = ToolBatch::default();
         let frame = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4096}}\n\n";
-        let events = parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls);
+        let events = parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls,
+        );
         assert!(matches!(
             events.as_slice(),
             [Ok(ProviderEvent::StopReason { reason })] if reason == "max_tokens"
@@ -1328,9 +1356,13 @@ mod tests {
         // A null stop_reason (Anthropic sends one in early message_delta
         // frames) must not emit a bogus empty event.
         let frame = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":null}}\n\n";
-        assert!(
-            parse_sse_frame(frame, "anthropic", &mut emitted_start, &mut tool_calls).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(frame, false),
+            "anthropic",
+            &mut emitted_start,
+            &mut tool_calls
+        )
+        .is_empty());
     }
 
     fn input(role: MessageRole, content: Vec<ContentPart>) -> ProviderInputMessage {

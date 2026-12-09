@@ -18,6 +18,7 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
+use super::sse::{sse_events, SseEvent};
 use super::types::{ProviderAdapter, ProviderError};
 use super::ModelsSource;
 
@@ -575,8 +576,7 @@ impl PendingFinish {
 
 /// Full state carried through the SSE stream unfold.
 struct SseState {
-    stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    buf: Vec<u8>,
+    events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     is_first: bool,
     pending: PendingFinish,
     /// Classifies errors reported inside the stream (`error_code_brand`).
@@ -588,8 +588,7 @@ pub(in crate::assistant) fn sse_to_provider_events(
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
-        stream: byte_stream.fuse().boxed(),
-        buf: Vec::new(),
+        events: sse_events(byte_stream).boxed(),
         is_first: true,
         pending: PendingFinish::default(),
         brand,
@@ -597,86 +596,19 @@ pub(in crate::assistant) fn sse_to_provider_events(
 
     let events = futures::stream::unfold(state, |mut state| async move {
         loop {
-            // Check if we have a complete SSE frame in the buffer
-            if let Some((pos, delim_len)) = find_sse_frame_delimiter(&state.buf) {
-                let frame_bytes = state.buf[..pos].to_vec();
-                state.buf.drain(..pos + delim_len);
-
-                let frame = match String::from_utf8(frame_bytes) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        return Some((
-                            vec![Err(ProviderError::RequestFailed(format!(
-                                "Invalid UTF-8 in SSE frame: {}",
-                                e
-                            )))],
-                            state,
-                        ));
-                    }
-                };
-
-                let events = parse_sse_frame(
-                    &frame,
+            let events = match state.events.next().await {
+                Some(Ok(event)) => parse_sse_frame(
+                    &event,
                     &state.brand,
                     &mut state.is_first,
                     &mut state.pending,
-                    false,
-                );
-                if !events.is_empty() {
-                    return Some((events, state));
-                }
-                continue;
-            }
-
-            // Need more data
-            match state.stream.next().await {
-                Some(Ok(bytes)) => state.buf.extend_from_slice(bytes.as_ref()),
-                Some(Err(e)) => {
-                    return Some((
-                        vec![Err(ProviderError::stream_interrupted(e.to_string()))],
-                        state,
-                    ));
-                }
-                None => {
-                    // Stream ended. Parse any remaining buffer.
-                    if !state.buf.is_empty() {
-                        let remaining = std::mem::take(&mut state.buf);
-                        let text = match String::from_utf8(remaining) {
-                            Ok(text) => text,
-                            Err(e) if e.utf8_error().error_len().is_none() => {
-                                return Some((
-                                    vec![Err(ProviderError::incomplete_stream())],
-                                    state,
-                                ));
-                            }
-                            Err(e) => {
-                                return Some((
-                                    vec![Err(ProviderError::RequestFailed(format!(
-                                        "Invalid UTF-8 in trailing SSE buffer: {}",
-                                        e
-                                    )))],
-                                    state,
-                                ));
-                            }
-                        };
-                        if !text.trim().is_empty() {
-                            let events = parse_sse_frame(
-                                text.trim(),
-                                &state.brand,
-                                &mut state.is_first,
-                                &mut state.pending,
-                                true,
-                            );
-                            if !events.is_empty() {
-                                return Some((events, state));
-                            }
-                        }
-                    }
-                    if state.pending.reason.is_some() {
-                        return Some((state.pending.complete(), state));
-                    }
-                    return None;
-                }
+                ),
+                Some(Err(error)) => vec![Err(error)],
+                None if state.pending.reason.is_some() => state.pending.complete(),
+                None => return None,
+            };
+            if !events.is_empty() {
+                return Some((events, state));
             }
         }
     })
@@ -684,40 +616,25 @@ pub(in crate::assistant) fn sse_to_provider_events(
     super::types::terminated_stream(events)
 }
 
-/// The earliest blank line ends the event: two line endings in a row, each
-/// `\n` or `\r\n`.
-fn find_sse_frame_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
-    const BLANK_LINES: [&[u8]; 4] = [b"\r\n\r\n", b"\r\n\n", b"\n\r\n", b"\n\n"];
-    (0..buf.len()).find_map(|pos| {
-        BLANK_LINES
-            .into_iter()
-            .find(|blank| buf[pos..].starts_with(blank))
-            .map(|blank| (pos, blank.len()))
-    })
-}
-
 /// Parse a single SSE frame into ProviderEvent values.
 fn parse_sse_frame(
-    frame: &str,
+    event: &SseEvent,
     brand: &str,
     is_first: &mut bool,
     pending: &mut PendingFinish,
-    at_eof: bool,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
-    // An event's `data:` fields form one payload, joined by newlines.
-    let mut fields = Vec::new();
-    for line in frame.lines() {
-        if let Some(field) = line.strip_prefix("data:") {
-            fields.push(field);
-        } else if at_eof && !line.is_empty() && "data:".starts_with(line) {
-            return vec![Err(ProviderError::incomplete_stream())];
-        }
+    // At EOF, a last line that could still have become `data:` was cut.
+    if event
+        .unterminated_line()
+        .is_some_and(|line| !line.is_empty() && "data:".starts_with(line))
+    {
+        return vec![Err(ProviderError::incomplete_stream())];
     }
-    if fields.is_empty() {
+    let Some(data) = event.data() else {
         return Vec::new();
-    }
-    let data = fields.join("\n");
+    };
     let data = data.trim();
+    let at_eof = event.at_eof();
 
     if data.is_empty() && !at_eof {
         return Vec::new();
@@ -956,29 +873,6 @@ mod tests {
         };
         let built = build_message(&msg, &HashMap::new(), false);
         assert_eq!(built["content"], "hi");
-    }
-
-    #[test]
-    fn the_earliest_blank_line_ends_an_event() {
-        assert_eq!(
-            find_sse_frame_delimiter(b"data: 1\r\n\r\ndata: 2\n\n"),
-            Some((7, 4))
-        );
-        assert_eq!(
-            find_sse_frame_delimiter(b"data: 1\n\ndata: 2\r\n\r\n"),
-            Some((7, 2))
-        );
-        assert_eq!(
-            find_sse_frame_delimiter(b"data: 1\n\r\ndata: 2\n\n"),
-            Some((7, 3))
-        );
-        assert_eq!(
-            find_sse_frame_delimiter(b"data: 1\r\n\ndata: 2\r\n\r\n"),
-            Some((7, 3))
-        );
-        for partial in [&b"data: 1\r\n\r"[..], b"data: 1\r\n", b"data: 1\n\r"] {
-            assert_eq!(find_sse_frame_delimiter(partial), None);
-        }
     }
 
     #[tokio::test]
@@ -1253,7 +1147,12 @@ mod tests {
         let first = format!(
             "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"bash_exec\",\"arguments\":\"\"}}}}]}}}}]}}\n\n"
         );
-        let events = parse_sse_frame(&first, "openai", &mut is_first, &mut tool_calls, false);
+        let events = parse_sse_frame(
+            &SseEvent::new(&first, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls,
+        );
         assert!(events.is_empty());
 
         // 27 fragments with a present-but-empty id, each carrying a slice
@@ -1268,14 +1167,23 @@ mod tests {
                 "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"\",\"function\":{{\"arguments\":\"{}\"}}}}]}}}}]}}\n\n",
                 slice.replace('"', r#"\""#)
             );
-            let events = parse_sse_frame(&frame, "openai", &mut is_first, &mut tool_calls, false);
+            let events = parse_sse_frame(
+                &SseEvent::new(&frame, false),
+                "openai",
+                &mut is_first,
+                &mut tool_calls,
+            );
             assert!(events.is_empty(), "fragments carry no terminal reason");
         }
 
         let terminal = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
-        assert!(
-            parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls, false).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
         let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
@@ -1300,14 +1208,22 @@ mod tests {
         let mut tool_calls = PendingFinish::default();
         // Fragments that never carried an id: nothing to flush.
         let fragment = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash_exec\",\"arguments\":\"{}\"}}]}}]}\n\n";
-        assert!(
-            parse_sse_frame(fragment, "openai", &mut is_first, &mut tool_calls, false).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(fragment, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
 
         let terminal = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
-        assert!(
-            parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls, false).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
         let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
@@ -1328,9 +1244,13 @@ mod tests {
         let mut is_first = false;
         let mut tool_calls = PendingFinish::default();
         let terminal = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash_exec","arguments":"{\"cmd\":\"ls\"}"}}]},"finish_reason":"tool_calls"}]}"#;
-        assert!(
-            parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls, false).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
         let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
@@ -1353,12 +1273,22 @@ mod tests {
         let mut is_first = false;
         let mut tool_calls = PendingFinish::default();
         let head = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"bash_exec","arguments":"{\"cmd\":"}}]}}]}"#;
-        assert!(parse_sse_frame(head, "openai", &mut is_first, &mut tool_calls, false).is_empty());
+        assert!(parse_sse_frame(
+            &SseEvent::new(head, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
 
         let terminal = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":"tool_calls"}]}"#;
-        assert!(
-            parse_sse_frame(terminal, "openai", &mut is_first, &mut tool_calls, false).is_empty()
-        );
+        assert!(parse_sse_frame(
+            &SseEvent::new(terminal, false),
+            "openai",
+            &mut is_first,
+            &mut tool_calls
+        )
+        .is_empty());
         let events = tool_calls.complete();
         assert!(matches!(
             events.as_slice(),
@@ -1433,7 +1363,14 @@ mod tests {
                 .iter()
                 .copied()
                 .chain(["data: [DONE]"])
-                .flat_map(|frame| parse_sse_frame(frame, "gemini", &mut is_first, &mut buf, false))
+                .flat_map(|frame| {
+                    parse_sse_frame(
+                        &SseEvent::new(frame, false),
+                        "gemini",
+                        &mut is_first,
+                        &mut buf,
+                    )
+                })
                 .filter_map(|event| match event {
                     Ok(ProviderEvent::ToolCallReady { tool_call }) => Some(tool_call),
                     _ => None,
@@ -1809,6 +1746,62 @@ mod tests {
                     "{chunk_len}-byte chunks: {events:?}"
                 );
             }
+        }
+
+        /// After a valid finish, only a cut trailer withholds the tools: a
+        /// last line that ends with the body and could still have become
+        /// `data:`, or data that does not decode at EOF. A complete event
+        /// that does not decode is logged and skipped, as before.
+        #[tokio::test]
+        async fn after_a_valid_finish_only_a_cut_trailer_withholds_the_tools() {
+            let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let read = |body: String| {
+                sse_to_provider_events(
+                    futures::stream::iter([Ok(Bytes::from(body))]),
+                    "openrouter".into(),
+                )
+                .collect::<Vec<_>>()
+            };
+            for complete in ["", "dat\n", "dat\r\n", ": keep-alive", "data: {\n\n"] {
+                assert!(
+                    matches!(
+                        read(format!("{call}\n\n{complete}")).await.as_slice(),
+                        [
+                            Ok(ProviderEvent::MessageStart),
+                            Ok(ProviderEvent::ToolCallReady { .. }),
+                            Ok(ProviderEvent::StopReason { .. }),
+                            Ok(ProviderEvent::MessageComplete)
+                        ]
+                    ),
+                    "{complete:?}"
+                );
+            }
+            for cut in ["dat", "dat\r", "event: x\nda", "data: {", "data: {\n"] {
+                assert!(
+                    matches!(read(format!("{call}\n\n{cut}")).await.as_slice(),
+                        [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)),
+                    "{cut:?}"
+                );
+            }
+            let unfinished = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"test","arguments":"{}"}}]}}]}"#;
+            assert!(matches!(read(format!("{unfinished}\n\n")).await.as_slice(),
+                [Ok(ProviderEvent::MessageStart), Err(error)] if error.kind() == Some(FailureKind::Transient)));
+        }
+
+        /// `data:` lines join with newlines, so a payload split inside a
+        /// JSON string does not decode: it is skipped, not shown joined.
+        #[tokio::test]
+        async fn data_split_inside_a_string_is_not_shown() {
+            let split = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\ndata: lo\"}}]}";
+            assert!(matches!(
+                events(&[split.into(), TEXT.into(), finish("stop"), DONE.into()]).await.as_slice(),
+                [
+                    ProviderEvent::MessageStart,
+                    ProviderEvent::TextDelta { text },
+                    ProviderEvent::StopReason { .. },
+                    ProviderEvent::MessageComplete
+                ] if text == "Hello"
+            ));
         }
 
         #[tokio::test]
