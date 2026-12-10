@@ -31,7 +31,7 @@ use crate::assistant::turn_common::{
 };
 use crate::assistant::types::{
     AssistantMessage, AssistantSession, CompactionTrigger, CompletionRequest, ContentPart,
-    MessageRole, ProviderConnection, ProviderEvent, ProviderInputMessage, RunStatus,
+    MessageRole, ProviderConnection, ProviderEvent, ProviderInputMessage, RunStatus, RunTrigger,
     ToolDefinition, ToolInvocationDraft,
 };
 use crate::assistant::{compaction, compaction_service};
@@ -441,13 +441,12 @@ async fn start_api_turn(
             .list_tools_for_servers(&run_context.mcp_server_ids)
             .await
     };
-    let tool_defs = tools::available_tools(
+    let (system_message, tool_defs) = api_turn_prompt(
         run_context,
+        &deps.workspace_id,
+        connection,
         &external_tools,
-        matches!(
-            input.trigger,
-            crate::assistant::types::RunTrigger::WorkspaceTask
-        ),
+        &input.trigger,
     );
 
     // Build execution context for tool calls
@@ -458,11 +457,6 @@ async fn start_api_turn(
     let run_network = Arc::new(RunNetwork::new(
         &run_context.execution.sandbox.network_access,
     ));
-
-    // === Tool execution loop ===
-    // Build system prompt (prepended to every API call, not persisted).
-    let system_message =
-        build_system_prompt(run_context, &deps.workspace_id, &tool_defs, &input.trigger);
 
     let tool_context = ToolExecutionContext {
         session_id: session.id.clone(),
@@ -513,6 +507,26 @@ async fn start_api_turn(
     }
 
     Ok(Some((run_id, system_message, tool_defs, state, adapter)))
+}
+
+pub(super) fn api_turn_prompt(
+    context: &RunContext,
+    workspace_id: &str,
+    connection: &ProviderConnection,
+    external_tools: &[ToolDefinition],
+    trigger: &RunTrigger,
+) -> (ProviderInputMessage, Vec<ToolDefinition>) {
+    let tool_defs = if providers::catalog::model_supports_tools(connection) {
+        tools::available_tools(
+            context,
+            external_tools,
+            matches!(trigger, RunTrigger::WorkspaceTask),
+        )
+    } else {
+        Vec::new()
+    };
+    let prompt = build_system_prompt(context, workspace_id, &tool_defs, trigger);
+    (prompt, tool_defs)
 }
 
 struct ApiTurnState {
@@ -932,7 +946,6 @@ mod tests {
     use super::*;
     use crate::assistant::turn_common::message_contains_image;
     use crate::assistant::types::ContentPart;
-    use crate::assistant::types::RunTrigger;
     use crate::assistant::types::SessionContext;
 
     struct TestHost(crate::db::DbPool);
