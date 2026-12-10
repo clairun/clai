@@ -624,55 +624,52 @@ async fn repeated_block_stop_dispatches_its_call_once() {
     assert_eq!(tool_rows(&pool).await.len(), 2);
 }
 
-/// Of two calls under one provider id, only the second has a result. They
-/// pair by their own ids: history keeps that call with its result, and each
-/// adapter sends only that pair.
-#[tokio::test]
-async fn only_the_answered_call_of_a_shared_provider_id_is_replayed() {
-    let (_tmp, pool) = workspace_pool().await;
-    let session = new_session(&pool).await;
-    let tool_use = |id: &str, sql: &str| ContentPart::ToolUse {
+/// A stored `history_query` use under the provider id `call_0`.
+fn shared_use(id: &str, sql: &str) -> ContentPart {
+    ContentPart::ToolUse {
         tool_call_id: id.to_string(),
         provider_call_id: Some("call_0".into()),
         tool_name: "history_query".into(),
         arguments: json!({ "sql": sql }),
         thought_signature: None,
-    };
-    let answered = new_tool_call_id();
-    let messages = [
-        (
-            MessageRole::Assistant,
-            vec![
-                tool_use(&new_tool_call_id(), "SELECT 'A'"),
-                tool_use(&answered, "SELECT 'B'"),
-            ],
-        ),
-        (
-            MessageRole::Tool,
-            vec![ContentPart::ToolResult {
-                tool_call_id: answered.clone(),
-                provider_call_id: Some("call_0".into()),
-                payload: json!({ "answer": "SELECT 'B'" }),
-                started_at: None,
-                completed_at: None,
-            }],
-        ),
-    ];
+    }
+}
+
+/// The stored result of [`shared_use`] `id`, answering `sql`.
+fn shared_result(id: &str, sql: &str) -> ContentPart {
+    ContentPart::ToolResult {
+        tool_call_id: id.to_string(),
+        provider_call_id: Some("call_0".into()),
+        payload: json!({ "answer": sql }),
+        started_at: None,
+        completed_at: None,
+    }
+}
+
+/// Stores `messages` in `session_id`, in order, and returns the history
+/// normalized for a provider.
+async fn normalized_history(
+    pool: &DbPool,
+    session_id: &str,
+    messages: Vec<(MessageRole, Vec<ContentPart>)>,
+) -> Vec<ProviderInputMessage> {
     for (role, content) in messages {
         let params = CreateMessageParams {
-            session_id: session.id.clone(),
+            session_id: session_id.to_string(),
             role,
             content,
             provider_metadata: None,
             run_id: None,
         };
-        repository::create_message(&pool, params).await.unwrap();
+        repository::create_message(pool, params).await.unwrap();
     }
+    let stored = repository::list_messages(pool, session_id).await.unwrap();
+    normalize_history_for_provider(&stored)
+}
 
-    let stored = repository::list_messages(&pool, &session.id).await.unwrap();
-    let history = normalize_history_for_provider(&stored);
-
-    let kept: Vec<&str> = history
+/// The internal ids of the tool uses and results in `history`, in order.
+fn kept_tool_call_ids(history: &[ProviderInputMessage]) -> Vec<&str> {
+    history
         .iter()
         .flat_map(|message| &message.content)
         .filter_map(|part| match part {
@@ -680,8 +677,37 @@ async fn only_the_answered_call_of_a_shared_provider_id_is_replayed() {
             | ContentPart::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
             _ => None,
         })
-        .collect();
-    assert_eq!(kept, [answered.as_str(), answered.as_str()]);
+        .collect()
+}
+
+/// Of two calls under one provider id, only the second has a result. They
+/// pair by their own ids: history keeps that call with its result, and each
+/// adapter sends only that pair.
+#[tokio::test]
+async fn only_the_answered_call_of_a_shared_provider_id_is_replayed() {
+    let (_tmp, pool) = workspace_pool().await;
+    let session = new_session(&pool).await;
+    let answered = new_tool_call_id();
+    let messages = vec![
+        (
+            MessageRole::Assistant,
+            vec![
+                shared_use(&new_tool_call_id(), "SELECT 'A'"),
+                shared_use(&answered, "SELECT 'B'"),
+            ],
+        ),
+        (
+            MessageRole::Tool,
+            vec![shared_result(&answered, "SELECT 'B'")],
+        ),
+    ];
+
+    let history = normalized_history(&pool, &session.id, messages).await;
+
+    assert_eq!(
+        kept_tool_call_ids(&history),
+        [answered.as_str(), answered.as_str()]
+    );
     let request = CompletionRequest {
         run_id: "r".into(),
         session_id: session.id.clone(),
@@ -699,6 +725,48 @@ async fn only_the_answered_call_of_a_shared_provider_id_is_replayed() {
             "{wire:?}"
         );
     }
+}
+
+/// A call's result stored after the user spoke and a newer call reused its
+/// provider id still answers its own call: it follows that call, ahead of
+/// the user's message, and the unanswered newer call is dropped.
+#[tokio::test]
+async fn a_late_result_follows_its_own_call_past_a_newer_shared_id() {
+    let (_tmp, pool) = workspace_pool().await;
+    let session = new_session(&pool).await;
+    let answered = new_tool_call_id();
+    let messages = vec![
+        (
+            MessageRole::Assistant,
+            vec![shared_use(&answered, "SELECT 'A'")],
+        ),
+        (
+            MessageRole::User,
+            vec![ContentPart::Text {
+                text: "and B?".into(),
+            }],
+        ),
+        (
+            MessageRole::Assistant,
+            vec![shared_use(&new_tool_call_id(), "SELECT 'B'")],
+        ),
+        (
+            MessageRole::Tool,
+            vec![shared_result(&answered, "SELECT 'A'")],
+        ),
+    ];
+
+    let history = normalized_history(&pool, &session.id, messages).await;
+
+    let roles: Vec<MessageRole> = history.iter().map(|m| m.role.clone()).collect();
+    assert_eq!(
+        roles,
+        [MessageRole::Assistant, MessageRole::Tool, MessageRole::User]
+    );
+    assert_eq!(
+        kept_tool_call_ids(&history),
+        [answered.as_str(), answered.as_str()]
+    );
 }
 
 /// Gemini signs only the first of parallel calls; the signature goes back
