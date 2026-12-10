@@ -178,7 +178,7 @@ export function createTokenizer(prism: PrismCore, probes: Probes) {
     rematch?: Rematch
   ) {
     for (const token in grammar) {
-      if (!Object.hasOwn(grammar, token) || !grammar[token]) {
+      if (!Object.prototype.hasOwnProperty.call(grammar, token) || !grammar[token]) {
         continue;
       }
 

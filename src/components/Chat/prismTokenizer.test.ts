@@ -71,6 +71,21 @@ class MatchedChars extends RegExp {
 }
 
 describe('Prism tokenizer with probes', () => {
+  it('tokenizes bold Markdown without Object.hasOwn', () => {
+    const markdown = grammar('markdown');
+    const text = boldRows(3);
+    const expected = JSON.stringify(prismTokenize(text, markdown));
+    const descriptor = Object.getOwnPropertyDescriptor(Object, 'hasOwn');
+    let actual: ReturnType<typeof tokenize>;
+    Reflect.deleteProperty(Object, 'hasOwn');
+    try {
+      actual = tokenize(text, markdown);
+    } finally {
+      if (descriptor) Object.defineProperty(Object, 'hasOwn', descriptor);
+    }
+    expect(JSON.stringify(actual)).toBe(expected);
+  });
+
   it('has a probe for markdown bold and italic', () => {
     const markdown = grammar('markdown');
     expect(probes.has(markdown.bold as object)).toBe(true);
