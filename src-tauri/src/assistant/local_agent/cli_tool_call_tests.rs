@@ -292,13 +292,15 @@ mod claude {
         let mut run = start_run(reporter.pool(), session, "claude-code").await;
         let mut tool_calls = ClaudeToolCalls::default();
         for notifications in processes {
-            let mut state = ClaudeStreamState::resume(
+            let resumed = ClaudeStreamState::resume(
                 reporter.pool(),
                 &run.assistant_message.id,
                 &mut tool_calls,
             )
-            .await
-            .unwrap();
+            .await;
+            let Ok(mut state) = resumed else {
+                panic!("resuming the run's assistant message failed");
+            };
             let mut result_error = None;
             for value in *notifications {
                 let handled = handle_claude_event(
