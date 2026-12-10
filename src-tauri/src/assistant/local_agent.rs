@@ -1398,6 +1398,19 @@ impl ClaudeTurnCommand<'_> {
     }
 }
 
+/// Starts a Claude process writing into `assistant_message_id`, after
+/// loading the state it resumes from. The load comes first: when it fails,
+/// no process has been started that the turn would then stop driving.
+async fn start_claude_process<'run, P>(
+    pool: &crate::db::DbPool,
+    assistant_message_id: &str,
+    tool_calls: &'run mut ClaudeToolCalls,
+    spawn: impl FnOnce() -> Result<P, LocalAgentRunError>,
+) -> Result<(ClaudeStreamState<'run>, P), LocalAgentRunError> {
+    let state = ClaudeStreamState::resume(pool, assistant_message_id, tool_calls).await?;
+    Ok((state, spawn()?))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(
     clippy::cognitive_complexity,
@@ -1451,25 +1464,28 @@ async fn run_claude_turn(
     .await?;
     let midrun_input = claude_midrun_input_enabled();
 
-    let (mut command, binary) = ClaudeTurnCommand {
-        connection,
-        workspace_root,
-        cli_session_id,
-        is_new_session,
-        mcp_url,
-        mcp_token,
-        system_prompt,
-        midrun_input,
-    }
-    .build()
-    .map_err(LocalAgentRunError::failed)?;
-
-    let mut child = command.spawn().map_err(|e| {
-        LocalAgentRunError::failed(format!(
-            "Failed to launch `{}`: {}. Is Claude Code installed and on PATH?",
-            binary, e
-        ))
-    })?;
+    let (mut state, mut child) =
+        start_claude_process(&deps.pool, &assistant_message.id, tool_calls, || {
+            let (mut command, binary) = ClaudeTurnCommand {
+                connection,
+                workspace_root,
+                cli_session_id,
+                is_new_session,
+                mcp_url,
+                mcp_token,
+                system_prompt,
+                midrun_input,
+            }
+            .build()
+            .map_err(LocalAgentRunError::failed)?;
+            command.spawn().map_err(|e| {
+                LocalAgentRunError::failed(format!(
+                    "Failed to launch `{}`: {}. Is Claude Code installed and on PATH?",
+                    binary, e
+                ))
+            })
+        })
+        .await?;
     // With mid-run input the stdin handle stays open for the whole run —
     // it is the channel queued user messages are delivered through. In
     // legacy mode it is closed right after the prompt, as before.
@@ -1518,8 +1534,6 @@ async fn run_claude_turn(
         .take()
         .ok_or_else(|| LocalAgentRunError::failed("Claude stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
-    let mut state =
-        ClaudeStreamState::resume(&deps.pool, &assistant_message.id, tool_calls).await?;
     let mut result_error: Option<String> = None;
     let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.

@@ -280,10 +280,10 @@ mod claude {
         ]}})
     }
 
-    /// One run of `session`. Each process of the run resumes the run's
-    /// assistant message with the run's tool calls, as `run_claude_turn`
-    /// does, and each notification goes through the handler it gives every
-    /// stdout line. Returns the run id.
+    /// One run of `session`. Each process of the run starts as in
+    /// `run_claude_turn`, from the run's assistant message and tool calls,
+    /// and each notification goes through the handler it gives every stdout
+    /// line. Returns the run id.
     async fn run_claude(
         reporter: &RecordingReporter,
         session: &AssistantSession,
@@ -292,14 +292,15 @@ mod claude {
         let mut run = start_run(reporter.pool(), session, "claude-code").await;
         let mut tool_calls = ClaudeToolCalls::default();
         for notifications in processes {
-            let resumed = ClaudeStreamState::resume(
+            let started = start_claude_process(
                 reporter.pool(),
                 &run.assistant_message.id,
                 &mut tool_calls,
+                || Ok(()),
             )
             .await;
-            let Ok(mut state) = resumed else {
-                panic!("resuming the run's assistant message failed");
+            let Ok((mut state, ())) = started else {
+                panic!("starting a process for the run failed");
             };
             let mut result_error = None;
             for value in *notifications {
@@ -367,6 +368,31 @@ mod claude {
             rows.iter().all(|row| !row.0.starts_with("toolu_")),
             "{rows:?}"
         );
+    }
+
+    /// When the state a process resumes from fails to load, the turn fails
+    /// before starting the process, which it would then leave unattended.
+    #[tokio::test]
+    async fn a_failed_resume_starts_no_process() {
+        let (_tmp, reporter, session) = setup().await;
+        let run = start_run(reporter.pool(), &session, "claude-code").await;
+        reporter.pool().close().await;
+        let mut tool_calls = ClaudeToolCalls::default();
+        let mut spawned = false;
+
+        let started = start_claude_process(
+            reporter.pool(),
+            &run.assistant_message.id,
+            &mut tool_calls,
+            || {
+                spawned = true;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(started.is_err(), "the closed database was read");
+        assert!(!spawned, "a process started before its state loaded");
     }
 
     /// A process restarted within the run still reaches the calls the first
