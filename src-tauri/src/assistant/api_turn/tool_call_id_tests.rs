@@ -573,6 +573,26 @@ async fn repeated_wire_id_within_one_response_runs_both_calls() {
     }
 }
 
+/// A repeated stop for an Anthropic tool block runs its call once, while
+/// another block under the same provider id still runs.
+#[tokio::test]
+async fn repeated_block_stop_dispatches_its_call_once() {
+    let (_tmp, pool) = workspace_pool().await;
+    let host = EchoHost::new(pool.clone());
+    let session = new_session(&pool).await;
+    let wire = Wire::Anthropic;
+    let calls = [("call_0", "SELECT 'A'"), ("call_0", "SELECT 'B'")];
+    let stop = "event: content_block_stop\ndata: {\"index\":0}\n\n";
+    let response = wire.tool_calls(&calls).replacen(stop, &stop.repeat(2), 1);
+    assert_eq!(response.matches(stop).count(), 2);
+
+    let requests = run_turn(&host, &session, wire, vec![response, wire.answer()]).await;
+
+    assert_eq!(host.dispatched(), ["SELECT 'A'", "SELECT 'B'"]);
+    assert_eq!(wire.sent_exchange(&requests[1]), expected_exchange(&calls));
+    assert_eq!(tool_rows(&pool).await.len(), 2);
+}
+
 /// Gemini signs only the first of parallel calls; the signature goes back
 /// on that call even when both calls share a provider id.
 #[tokio::test]
