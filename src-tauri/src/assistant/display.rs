@@ -273,6 +273,7 @@ mod tests {
             error: None,
             started_at: 0,
             completed_at: Some(1),
+            provider_call_id: None,
         }
     }
 
@@ -333,6 +334,7 @@ mod tests {
             role: MessageRole::Tool,
             content: vec![ContentPart::ToolResult {
                 tool_call_id: "t".into(),
+                provider_call_id: None,
                 payload: json!({"private": "large result"}),
                 started_at: Some(1),
                 completed_at: Some(2),
@@ -362,6 +364,7 @@ mod tests {
             role: MessageRole::Assistant,
             content: vec![ContentPart::ToolUse {
                 tool_call_id: "t".into(),
+                provider_call_id: None,
                 tool_name: "fs_write".into(),
                 arguments: full.clone(),
                 thought_signature: Some("signature-for-the-provider".into()),
@@ -453,6 +456,7 @@ mod tests {
                 role: MessageRole::Assistant,
                 content: vec![ContentPart::ToolUse {
                     tool_call_id: "missing".into(),
+                    provider_call_id: None,
                     tool_name: "fs_write".into(),
                     arguments: full,
                     thought_signature: None,

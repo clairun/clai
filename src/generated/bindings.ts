@@ -133,13 +133,24 @@ export type CompactionStrategy = "local_summary" | "session_rotation_summary";
 
 export type CompactionTrigger = "manual" | "automatic" | "error_recovery";
 
-export type ContentPart = { "type": "text", text: string, } | { "type": "thinking", text: string, signature?: string | null, } | { "type": "tool_use", tool_call_id: string, tool_name: string, arguments: JsonValue, 
+export type ContentPart = { "type": "text", text: string, } | { "type": "thinking", text: string, signature?: string | null, } | { "type": "tool_use", tool_call_id: string, 
+/**
+ * The id the provider gave this call, which requests to the provider
+ * carry in place of `tool_call_id`. `None` for calls stored before
+ * this field and calls whose CLI does not report the model's id,
+ * such as `codex exec`, which reuses its item ids.
+ */
+provider_call_id?: string | null, tool_name: string, arguments: JsonValue, 
 /**
  * Gemini's opaque `thought_signature` for this call, replayed
  * verbatim on the same call. Gemini 3 and 4 reject a tool-call
  * follow-up without it; of parallel calls only the first has one.
  */
-thought_signature?: string | null, } | { "type": "tool_result", tool_call_id: string, payload: JsonValue, started_at?: bigint | null, completed_at?: bigint | null, } | { "type": "image", 
+thought_signature?: string | null, } | { "type": "tool_result", tool_call_id: string, 
+/**
+ * See `ToolUse::provider_call_id`.
+ */
+provider_call_id?: string | null, payload: JsonValue, started_at?: bigint | null, completed_at?: bigint | null, } | { "type": "image", 
 /**
  * Stable id for this image part (also the on-disk file stem).
  */

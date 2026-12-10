@@ -34,6 +34,7 @@ pub struct CreateRunParams {
 
 pub struct CreateToolCallParams {
     pub id: String,
+    pub provider_call_id: Option<String>,
     pub run_id: String,
     pub session_id: String,
     pub tool_name: String,
@@ -1397,6 +1398,7 @@ fn map_tool_call_row(row: &sqlx::sqlite::SqliteRow) -> Result<ToolInvocation, St
         error: row.get("error"),
         started_at: row.get("started_at"),
         completed_at: row.get("completed_at"),
+        provider_call_id: row.get("provider_call_id"),
     })
 }
 
@@ -1418,13 +1420,14 @@ pub async fn create_tool_call(
         error: None,
         started_at: now_ms(),
         completed_at: None,
+        provider_call_id: params.provider_call_id,
     };
 
     sqlx::query(
         r#"
         INSERT INTO assistant_tool_calls
-            (id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at, provider_call_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&tc.id)
@@ -1437,6 +1440,7 @@ pub async fn create_tool_call(
     .bind::<Option<String>>(None)
     .bind(tc.started_at)
     .bind::<Option<i64>>(None)
+    .bind(&tc.provider_call_id)
     .execute(pool)
     .await
     .map_err(|e| format!("Failed to create tool call: {}", e))?;
@@ -1480,22 +1484,41 @@ pub async fn update_tool_call(
     map_tool_call_row(&row)
 }
 
-const TOOL_CALL_COLUMNS: &str = "id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at";
+const TOOL_CALL_COLUMNS: &str = "id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at, provider_call_id";
 
 pub async fn get_tool_call_for_session(
     pool: &DbPool,
     session_id: &str,
     tool_call_id: &str,
 ) -> Result<Option<ToolInvocation>, String> {
-    let row = sqlx::query(
-        "SELECT id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at FROM assistant_tool_calls WHERE session_id = ? AND id = ?",
-    )
+    let row = sqlx::query(&format!(
+        "SELECT {TOOL_CALL_COLUMNS} FROM assistant_tool_calls WHERE session_id = ? AND id = ?"
+    ))
     .bind(session_id)
     .bind(tool_call_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("Failed to load assistant tool call: {}", e))?;
     row.as_ref().map(map_tool_call_row).transpose()
+}
+
+/// The tool calls `messages` use or answer, in the order they started.
+pub async fn list_tool_calls_for_messages(
+    pool: &DbPool,
+    messages: &[AssistantMessage],
+) -> Result<Vec<ToolInvocation>, String> {
+    let mut tool_call_ids: Vec<String> = Vec::new();
+    for part in messages.iter().flat_map(|message| &message.content) {
+        let (ContentPart::ToolUse { tool_call_id, .. }
+        | ContentPart::ToolResult { tool_call_id, .. }) = part
+        else {
+            continue;
+        };
+        if !tool_call_ids.contains(tool_call_id) {
+            tool_call_ids.push(tool_call_id.clone());
+        }
+    }
+    list_tool_calls_by_ids(pool, &tool_call_ids).await
 }
 
 pub async fn list_tool_calls_by_ids(
@@ -1506,13 +1529,9 @@ pub async fn list_tool_calls_by_ids(
         return Ok(Vec::new());
     }
 
-    let mut query = QueryBuilder::<Sqlite>::new(
-        r#"
-        SELECT id, run_id, session_id, tool_name, params_json, status, result_json, error, started_at, completed_at
-        FROM assistant_tool_calls
-        WHERE id IN (
-        "#,
-    );
+    let mut query = QueryBuilder::<Sqlite>::new(format!(
+        "SELECT {TOOL_CALL_COLUMNS} FROM assistant_tool_calls WHERE id IN ("
+    ));
     let mut separated = query.separated(", ");
     for tool_call_id in tool_call_ids {
         separated.push_bind(tool_call_id);
@@ -1902,6 +1921,7 @@ mod tests {
             &pool,
             CreateToolCallParams {
                 id: "tc".to_string(),
+                provider_call_id: None,
                 run_id: run.id.clone(),
                 session_id: "s".to_string(),
                 tool_name: "t".to_string(),

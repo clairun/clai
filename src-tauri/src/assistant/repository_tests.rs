@@ -263,6 +263,7 @@ async fn test_update_message_content() {
             },
             ContentPart::ToolUse {
                 tool_call_id: "tc-1".to_string(),
+                provider_call_id: None,
                 tool_name: "fs.read".to_string(),
                 arguments: serde_json::json!({"path": "/tmp"}),
                 thought_signature: None,
@@ -839,6 +840,7 @@ async fn tool_result_lookup_is_session_scoped_and_keeps_full_payload() {
         &pool,
         CreateToolCallParams {
             id: "call-1".into(),
+            provider_call_id: None,
             run_id: run.id,
             session_id: first.id.clone(),
             tool_name: "bash_exec".into(),
@@ -901,6 +903,7 @@ async fn tool_input_lookup_is_session_scoped_and_preserves_stored_copies() {
         &pool,
         CreateToolCallParams {
             id: "large-input".into(),
+            provider_call_id: None,
             run_id: run.id,
             session_id: sessions[0].id.clone(),
             tool_name: "fs_write".into(),
@@ -918,6 +921,7 @@ async fn tool_input_lookup_is_session_scoped_and_preserves_stored_copies() {
             role: MessageRole::Assistant,
             content: vec![ContentPart::ToolUse {
                 tool_call_id: original.id.clone(),
+                provider_call_id: None,
                 tool_name: original.tool_name.clone(),
                 arguments: full.clone(),
                 thought_signature: None,

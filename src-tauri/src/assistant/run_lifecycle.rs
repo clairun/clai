@@ -198,6 +198,33 @@ pub(crate) async fn complete_run(
     Ok(())
 }
 
+/// Where a CLI run records its tool calls and announces them: the workspace
+/// database and the UI event channel.
+pub(crate) trait RunReporter: Sync {
+    fn pool(&self) -> &DbPool;
+    fn emit(
+        &self,
+        session: &AssistantSession,
+        run_id: Option<&str>,
+        event: AssistantUiEvent,
+    ) -> Result<(), String>;
+}
+
+impl RunReporter for AssistantDeps {
+    fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+
+    fn emit(
+        &self,
+        session: &AssistantSession,
+        run_id: Option<&str>,
+        event: AssistantUiEvent,
+    ) -> Result<(), String> {
+        AssistantDeps::emit(self, session, run_id, event)
+    }
+}
+
 /// Persist a tool call as `Running` and announce it to the UI.
 ///
 /// Every provider path reaches this point differently — the API turn has a
@@ -206,34 +233,55 @@ pub(crate) async fn complete_run(
 /// stream envelope — but from here on the record and the event are the same on
 /// all four, so this is where they converge.
 pub(crate) async fn record_tool_call_started(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     tool_call_id: &str,
+    provider_call_id: Option<&str>,
     tool_name: &str,
     params: Value,
 ) -> Result<(), String> {
-    let invocation = repository::create_tool_call(
-        &deps.pool,
+    record_tool_call_started_with_sink(
+        deps.pool(),
+        &session.id,
+        run_id,
+        tool_call_id,
+        provider_call_id,
+        tool_name,
+        params,
+        |event| {
+            let _ = deps.emit(session, Some(run_id), event);
+        },
+    )
+    .await
+}
+
+/// [`record_tool_call_started`], announcing through `emit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_tool_call_started_with_sink(
+    pool: &DbPool,
+    session_id: &str,
+    run_id: &str,
+    tool_call_id: &str,
+    provider_call_id: Option<&str>,
+    tool_name: &str,
+    params: Value,
+    mut emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
+    let tool_call = repository::create_tool_call(
+        pool,
         CreateToolCallParams {
             id: tool_call_id.to_string(),
+            provider_call_id: provider_call_id.map(str::to_string),
             run_id: run_id.to_string(),
-            session_id: session.id.clone(),
+            session_id: session_id.to_string(),
             tool_name: tool_name.to_string(),
             params,
             status: ToolCallStatus::Running,
         },
     )
     .await?;
-
-    let _ = deps.emit(
-        session,
-        Some(run_id),
-        AssistantUiEvent::ToolCallStarted {
-            tool_call: invocation,
-        },
-    );
-
+    emit(AssistantUiEvent::ToolCallStarted { tool_call });
     Ok(())
 }
 
@@ -314,7 +362,7 @@ fn tool_result_metadata(metadata_source: Option<&str>) -> Option<Value> {
 /// be updated under `MissingToolCall::SkipQuietly`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_tool_call_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     tool_call_id: &str,
@@ -323,10 +371,38 @@ pub(crate) async fn record_tool_call_result(
     on_missing: MissingToolCall,
     conversation: &mut RunConversation,
 ) -> Result<(), String> {
+    record_tool_call_result_with_sink(
+        deps.pool(),
+        &session.id,
+        run_id,
+        tool_call_id,
+        outcome,
+        metadata_source,
+        on_missing,
+        conversation,
+        |event| {
+            let _ = deps.emit(session, Some(run_id), event);
+        },
+    )
+    .await
+}
+
+/// [`record_tool_call_result`], announcing through `emit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_tool_call_result_with_sink(
+    pool: &DbPool,
+    session_id: &str,
+    run_id: &str,
+    tool_call_id: &str,
+    outcome: ToolCallOutcome<'_>,
+    metadata_source: Option<&str>,
+    on_missing: MissingToolCall,
+    conversation: &mut RunConversation,
+    mut emit: impl FnMut(AssistantUiEvent),
+) -> Result<(), String> {
     let (status, result, error) = tool_call_update(&outcome);
     let updated =
-        match repository::update_tool_call(&deps.pool, tool_call_id, status.clone(), result, error)
-            .await
+        match repository::update_tool_call(pool, tool_call_id, status.clone(), result, error).await
         {
             Ok(tool_call) => tool_call,
             Err(err) => match on_missing {
@@ -345,19 +421,21 @@ pub(crate) async fn record_tool_call_result(
 
     let started_at = updated.started_at;
     let completed_at = updated.completed_at;
-    let _ = deps.emit(session, Some(run_id), completion_event(status, updated));
+    let provider_call_id = updated.provider_call_id.clone();
+    emit(completion_event(status, updated));
 
     let payload = match outcome {
         ToolCallOutcome::Completed { payload } | ToolCallOutcome::Failed { payload, .. } => payload,
     };
     let message = conversation
         .create_message(
-            &deps.pool,
+            pool,
             CreateMessageParams {
-                session_id: session.id.clone(),
+                session_id: session_id.to_string(),
                 role: MessageRole::Tool,
                 content: vec![ContentPart::ToolResult {
                     tool_call_id: tool_call_id.to_string(),
+                    provider_call_id,
                     payload,
                     started_at: Some(started_at),
                     completed_at,
@@ -368,11 +446,7 @@ pub(crate) async fn record_tool_call_result(
         )
         .await?;
 
-    let _ = deps.emit(
-        session,
-        Some(run_id),
-        AssistantUiEvent::MessageCreated { message },
-    );
+    emit(AssistantUiEvent::MessageCreated { message });
 
     Ok(())
 }
@@ -441,6 +515,7 @@ mod tests {
             error: None,
             started_at: 0,
             completed_at: None,
+            provider_call_id: None,
         }
     }
 

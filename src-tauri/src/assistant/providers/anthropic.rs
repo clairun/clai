@@ -12,7 +12,7 @@ use crate::assistant::auth::secrets::ProviderSecretStorage;
 use std::collections::HashMap;
 
 use crate::assistant::types::{
-    AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
+    wire_call_id, AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
     ProviderConnection, ProviderDescriptor, ProviderEvent, ResolvedImage, ToolInvocationDraft,
 };
 
@@ -196,7 +196,7 @@ pub(super) fn endpoint_url(connection: &ProviderConnection, endpoint: &str) -> S
 // Request Building
 // =============================================================================
 
-fn build_request_body(
+pub(in crate::assistant) fn build_request_body(
     connection: &ProviderConnection,
     request: &CompletionRequest,
 ) -> serde_json::Value {
@@ -329,13 +329,14 @@ fn build_message(
                     ContentPart::Text { .. } => {}
                     ContentPart::ToolUse {
                         tool_call_id,
+                        provider_call_id,
                         tool_name,
                         arguments,
                         ..
                     } => {
                         content.push(json!({
                             "type": "tool_use",
-                            "id": tool_call_id,
+                            "id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
                             "name": tool_name,
                             "input": arguments,
                         }));
@@ -356,13 +357,14 @@ fn build_message(
             for part in &msg.content {
                 if let ContentPart::ToolResult {
                     tool_call_id,
+                    provider_call_id,
                     payload,
                     ..
                 } = part
                 {
                     content.push(json!({
                         "type": "tool_result",
-                        "tool_use_id": tool_call_id,
+                        "tool_use_id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
                         "content": payload.to_string(),
                     }));
                 }
@@ -627,12 +629,12 @@ fn parse_sse_frame(
                 }
                 let params = super::parse_tool_arguments(&tc.name, &tc.arguments);
                 events.push(Ok(ProviderEvent::ToolCallReady {
-                    tool_call: ToolInvocationDraft {
-                        tool_call_id: tc.id.clone(),
-                        tool_name: tc.name.clone(),
+                    tool_call: ToolInvocationDraft::new(
+                        tc.id.clone(),
+                        tc.name.clone(),
                         params,
-                        thought_signature: None,
-                    },
+                        None,
+                    ),
                 }));
             }
         }
@@ -737,6 +739,7 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "toolu_123".into(),
+                    provider_call_id: None,
                     tool_name: "get_weather".into(),
                     arguments: json!({"city": "London"}),
                     thought_signature: None,
@@ -821,6 +824,7 @@ mod tests {
             role: MessageRole::Tool,
             content: vec![ContentPart::ToolResult {
                 tool_call_id: "toolu_123".into(),
+                provider_call_id: None,
                 payload: json!({"temperature": 15}),
                 started_at: Some(1_700_000_000_000),
                 completed_at: Some(1_700_000_000_250),
@@ -1353,6 +1357,7 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "toolu_1".into(),
+                    provider_call_id: None,
                     tool_name: "bash".into(),
                     arguments: json!({}),
                     thought_signature: None,
@@ -1436,6 +1441,7 @@ mod tests {
             .iter()
             .map(|id| ContentPart::ToolUse {
                 tool_call_id: (*id).into(),
+                provider_call_id: None,
                 tool_name: "bash_exec".into(),
                 arguments: json!({}),
                 thought_signature: None,
@@ -1449,6 +1455,7 @@ mod tests {
             MessageRole::Tool,
             vec![ContentPart::ToolResult {
                 tool_call_id: id.into(),
+                provider_call_id: None,
                 payload: json!({ "ok": id }),
                 started_at: None,
                 completed_at: None,

@@ -30,7 +30,7 @@ use crate::assistant::repository::{self, CreateMessageParams};
 use crate::assistant::run_context::RunContext;
 use crate::assistant::run_lifecycle::{
     cancel_run, complete_run, fail_run, record_tool_call_result, record_tool_call_started,
-    resolve_run_id, MissingToolCall, ToolCallOutcome,
+    resolve_run_id, MissingToolCall, RunReporter, ToolCallOutcome,
 };
 use crate::assistant::signals;
 use crate::assistant::system_prompt::build_system_prompt;
@@ -39,8 +39,9 @@ use crate::assistant::turn_common::{
     build_trigger_message, discard_unanswered_run_input, provider_content, run_produced_no_content,
 };
 use crate::assistant::types::{
-    AssistantMessage, AssistantSession, CompactionTrigger, ContentPart, MessageOrigin, MessageRole,
-    ProviderConnection, ProviderInputMessage, RunStatus, SessionContext,
+    new_tool_call_id, AssistantMessage, AssistantSession, CompactionTrigger, ContentPart,
+    MessageOrigin, MessageRole, ProviderConnection, ProviderInputMessage, RunStatus,
+    SessionContext, ToolCallId,
 };
 use crate::assistant::{compaction, compaction_service};
 
@@ -399,6 +400,7 @@ pub async fn run_session_turn(
     let mut assistant_slot: Option<AssistantMessage> = None;
     let mut reply_order_key = None;
     let mut recoveries_used = RecoveriesUsed::default();
+    let mut claude_tool_calls = ClaudeToolCalls::default();
 
     let run_result = loop {
         let attempt = match provider_runtime {
@@ -422,6 +424,7 @@ pub async fn run_session_turn(
                     &mut conversation,
                     &run_input,
                     &mut reply_order_key,
+                    &mut claude_tool_calls,
                 )
                 .await
             }
@@ -935,7 +938,7 @@ fn record_cli_session(
 }
 
 async fn set_cli_session_id(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &mut AssistantSession,
     cli_session_id: String,
     connection: &ProviderConnection,
@@ -944,7 +947,7 @@ async fn set_cli_session_id(
         return Ok(());
     }
     session.updated_at = chrono::Utc::now().timestamp_millis();
-    *session = repository::update_session(&deps.pool, session)
+    *session = repository::update_session(deps.pool(), session)
         .await
         .map_err(LocalAgentRunError::failed)?;
     Ok(())
@@ -1043,7 +1046,7 @@ async fn rotate_assistant_bubble(
     metadata_source: &str,
     assistant_message: &mut AssistantMessage,
     assistant_slot: &mut Option<AssistantMessage>,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     let finalized = finalize_assistant_message(
@@ -1067,10 +1070,7 @@ async fn rotate_assistant_bubble(
         None,
     )
     .await?;
-    let mut next = ClaudeStreamState::new();
-    next.persisted_tool_use_ids = std::mem::take(&mut state.persisted_tool_use_ids);
-    next.pending_tool_results = std::mem::take(&mut state.pending_tool_results);
-    *state = next;
+    state.clear_message();
     Ok(())
 }
 
@@ -1424,6 +1424,7 @@ async fn run_claude_turn(
     conversation: &mut RunConversation,
     run_input: &[AssistantMessage],
     reply_order_key: &mut Option<i64>,
+    tool_calls: &mut ClaudeToolCalls,
 ) -> Result<(), LocalAgentRunError> {
     let prompt = prepare_prompt(
         deps,
@@ -1517,7 +1518,7 @@ async fn run_claude_turn(
         .take()
         .ok_or_else(|| LocalAgentRunError::failed("Claude stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
-    let mut state = ClaudeStreamState::new();
+    let mut state = ClaudeStreamState::new(tool_calls);
     let mut result_error: Option<String> = None;
     let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.
@@ -1808,7 +1809,7 @@ async fn run_codex_turn(
         .take()
         .ok_or_else(|| LocalAgentRunError::failed("Codex stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
-    let mut state = CodexStreamState::new();
+    let mut state = CodexStreamState::exec();
     let mut result_error: Option<String> = None;
 
     loop {
@@ -2035,7 +2036,7 @@ async fn run_codex_turn_app_server(
         .await
         .map_err(LocalAgentRunError::failed)?;
 
-    let mut state = CodexStreamState::new();
+    let mut state = CodexStreamState::app_server();
     let mut result_error: Option<String> = None;
     let mut connection_closed = false;
     // Set on turn/started, cleared on turn/completed. Steering is only valid
@@ -2291,7 +2292,7 @@ async fn aps_request_await(
 /// items into the exec item shape.
 #[allow(clippy::too_many_arguments)]
 async fn handle_app_server_notification(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
     run_id: &str,
@@ -3467,23 +3468,70 @@ fn system_prompt_text(
 /// persisted assistant message we keep a single ordered `Vec<ContentPart>`
 /// and remember which content_block index maps to which open part.
 ///
-/// `persisted_tool_use_ids` lets us safely consume tool_use blocks from
-/// either the streamed (`stream_event` deltas) or the complete
-/// (`"type":"assistant"`) message envelope without double-persisting.
-/// `pending_tool_results` buffers `tool_result` blocks that arrive
-/// before their `tool_use` (rare, but possible when Claude Code emits
-/// tool_use only in the complete assistant message): we replay the
-/// buffer as soon as the matching tool_use is registered.
+/// `tool_calls` lets us safely consume tool_use blocks from either the
+/// streamed (`stream_event` deltas) or the complete (`"type":"assistant"`)
+/// message envelope without double-persisting, and holds `tool_result`
+/// blocks that arrive before their `tool_use`.
 /// `update_throttle` coalesces `AssistantMessageUpdated` emissions
 /// — without it a tool-heavy turn fires one full message-replacement
 /// event per tool_use and React re-renders the entire chat tree each
 /// time, wedging WebKit on long runs.
-struct ClaudeStreamState {
+struct ClaudeStreamState<'run> {
     parts: Vec<ContentPart>,
     open_blocks: HashMap<u64, OpenBlock>,
-    persisted_tool_use_ids: std::collections::HashSet<String>,
-    pending_tool_results: HashMap<String, Value>,
+    tool_calls: &'run mut ClaudeToolCalls,
     update_throttle: UpdateThrottle<AssistantMessage>,
+}
+
+/// The tool calls one run's Claude Code processes reported, by the CLI's own
+/// `tool_use` id. Within the run that id names one call, across a restarted
+/// process too: the stream and the complete message both report it, and its
+/// result can arrive first or more than once. The first result closes the
+/// call; later copies are dropped. A new run starts empty, so a CLI that
+/// reuses an id there opens a new call.
+#[derive(Default)]
+struct ClaudeToolCalls {
+    calls: HashMap<String, ClaudeCall>,
+}
+
+enum ClaudeCall {
+    /// A result arrived before any copy of its call.
+    ResultFirst(Value),
+    Open(ToolCallId),
+    Closed,
+}
+
+impl ClaudeToolCalls {
+    fn has_call(&self, cli_id: &str) -> bool {
+        matches!(
+            self.calls.get(cli_id),
+            Some(ClaudeCall::Open(_) | ClaudeCall::Closed)
+        )
+    }
+
+    /// Open the call the CLI reported as `cli_id` under a new id, with the
+    /// result that arrived first, if any, for the caller to apply.
+    fn open(&mut self, cli_id: &str) -> (ToolCallId, Option<Value>) {
+        let id = new_tool_call_id();
+        let (call, early_result) = match self.calls.remove(cli_id) {
+            Some(ClaudeCall::ResultFirst(result)) => (ClaudeCall::Closed, Some(result)),
+            _ => (ClaudeCall::Open(id.clone()), None),
+        };
+        self.calls.insert(cli_id.to_string(), call);
+        (id, early_result)
+    }
+
+    /// The call a result for `cli_id` closes, if it is open. A result for a
+    /// call not yet reported is held for [`Self::open`].
+    fn close(&mut self, cli_id: &str, result: &Value) -> Option<ToolCallId> {
+        let (call, target) = match self.calls.remove(cli_id) {
+            None => (ClaudeCall::ResultFirst(result.clone()), None),
+            Some(ClaudeCall::Open(id)) => (ClaudeCall::Closed, Some(id)),
+            Some(seen) => (seen, None),
+        };
+        self.calls.insert(cli_id.to_string(), call);
+        target
+    }
 }
 
 /// Minimum gap between consecutive `AssistantMessageUpdated` emissions.
@@ -3566,7 +3614,7 @@ async fn sleep_until_due(deadline: Option<std::time::Instant>) {
 }
 
 fn emit_assistant_update(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     message: Option<AssistantMessage>,
@@ -3584,7 +3632,7 @@ fn emit_assistant_update(
 /// drops its delta accumulator on `AssistantMessageUpdated`, so a held update
 /// sent after this delta would erase the streamed text.
 fn emit_assistant_delta(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     throttle: &mut UpdateThrottle<AssistantMessage>,
@@ -3639,24 +3687,37 @@ enum OpenBlock {
     Thinking { parts_index: usize },
     /// Tool-use block being streamed. JSON input chunks accumulate in
     /// `accumulated_json` until `content_block_stop`, at which point we
-    /// parse it, persist the tool_call record with the Claude-supplied
-    /// `tool_call_id`, and push a `ContentPart::ToolUse` onto `parts`.
+    /// parse it, persist the tool_call record for the Claude-supplied
+    /// `cli_id`, and push a `ContentPart::ToolUse` onto `parts`.
     ToolUse {
-        tool_call_id: String,
+        cli_id: String,
         tool_name: String,
         accumulated_json: String,
     },
 }
 
-impl ClaudeStreamState {
-    fn new() -> Self {
+impl<'run> ClaudeStreamState<'run> {
+    fn new(tool_calls: &'run mut ClaudeToolCalls) -> Self {
         Self {
             parts: Vec::new(),
             open_blocks: HashMap::new(),
-            persisted_tool_use_ids: std::collections::HashSet::new(),
-            pending_tool_results: HashMap::new(),
+            tool_calls,
             update_throttle: UpdateThrottle::default(),
         }
+    }
+
+    /// Start the next message: drop what the finished one held, keeping the
+    /// run's tool calls.
+    fn clear_message(&mut self) {
+        let Self {
+            parts,
+            open_blocks,
+            tool_calls: _,
+            update_throttle,
+        } = self;
+        parts.clear();
+        open_blocks.clear();
+        *update_throttle = UpdateThrottle::default();
     }
 
     /// True iff the message accumulated any prose (non-empty Text part).
@@ -3690,15 +3751,31 @@ struct CodexStreamState {
     parts: Vec<ContentPart>,
     persisted_tool_item_ids: std::collections::HashSet<String>,
     tool_item_to_call_id: HashMap<String, String>,
+    /// Tool items whose result is recorded; a repeated completion is dropped.
+    completed_tool_item_ids: std::collections::HashSet<String>,
+    /// Whether a tool item's id is the model's call id. The app server
+    /// reports the call id; `codex exec` numbers its items from `item_0` in
+    /// every process.
+    item_ids_are_call_ids: bool,
     update_throttle: UpdateThrottle<AssistantMessage>,
 }
 
 impl CodexStreamState {
-    fn new() -> Self {
+    fn exec() -> Self {
+        Self::new(false)
+    }
+
+    fn app_server() -> Self {
+        Self::new(true)
+    }
+
+    fn new(item_ids_are_call_ids: bool) -> Self {
         Self {
             parts: Vec::new(),
             persisted_tool_item_ids: std::collections::HashSet::new(),
             tool_item_to_call_id: HashMap::new(),
+            completed_tool_item_ids: std::collections::HashSet::new(),
+            item_ids_are_call_ids,
             update_throttle: UpdateThrottle::default(),
         }
     }
@@ -3722,7 +3799,7 @@ impl OpenCodeStreamState {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_opencode_event(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
     run_id: &str,
@@ -3817,7 +3894,7 @@ fn push_opencode_text(state: &mut OpenCodeStreamState, text: &str) {
 
 #[allow(clippy::too_many_arguments)]
 async fn persist_opencode_tool_use_and_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
@@ -3831,6 +3908,11 @@ async fn persist_opencode_tool_use_and_result(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // The part id is OpenCode's own; `callID` is the one the model gave.
+    let provider_call_id = part
+        .get("callID")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
     if state.persisted_tool_part_ids.contains(&raw_part_id) {
         return Ok(());
     }
@@ -3843,6 +3925,7 @@ async fn persist_opencode_tool_use_and_result(
         session,
         run_id,
         &tool_call_id,
+        provider_call_id,
         &tool_name,
         params.clone(),
     )
@@ -3851,6 +3934,7 @@ async fn persist_opencode_tool_use_and_result(
 
     state.parts.push(ContentPart::ToolUse {
         tool_call_id: tool_call_id.clone(),
+        provider_call_id: provider_call_id.map(str::to_string),
         tool_name,
         arguments: params,
         thought_signature: None,
@@ -3870,7 +3954,7 @@ async fn persist_opencode_tool_use_and_result(
 }
 
 async fn apply_opencode_tool_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     tool_call_id: &str,
@@ -3976,7 +4060,7 @@ fn opencode_error_value_message(value: &Value) -> Option<String> {
 }
 
 async fn flush_opencode_assistant_message_content(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
@@ -3988,7 +4072,7 @@ async fn flush_opencode_assistant_message_content(
         return Ok(());
     }
     let updated = match conversation
-        .update_message_content(&deps.pool, &assistant_message.id, &content)
+        .update_message_content(deps.pool(), &assistant_message.id, &content)
         .await
     {
         Ok(m) => m,
@@ -4010,7 +4094,7 @@ async fn flush_opencode_assistant_message_content(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_event(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
     run_id: &str,
@@ -4068,7 +4152,7 @@ async fn handle_codex_event(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_item(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
@@ -4170,7 +4254,7 @@ fn push_codex_text(state: &mut CodexStreamState, text: &str) {
 
 #[allow(clippy::too_many_arguments)]
 async fn persist_codex_mcp_tool_use(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
@@ -4178,15 +4262,17 @@ async fn persist_codex_mcp_tool_use(
     item: &Value,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
-    let raw_item_id = item
+    let cli_item_id = item
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty());
+    let raw_item_id = cli_item_id
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     if state.persisted_tool_item_ids.contains(&raw_item_id) {
         return Ok(());
     }
+    let provider_call_id = cli_item_id.filter(|_| state.item_ids_are_call_ids);
 
     let tool_call_id = codex_tool_call_id(run_id, &raw_item_id);
     let tool_name = codex_tool_name(item);
@@ -4200,6 +4286,7 @@ async fn persist_codex_mcp_tool_use(
         session,
         run_id,
         &tool_call_id,
+        provider_call_id,
         &tool_name,
         params.clone(),
     )
@@ -4208,6 +4295,7 @@ async fn persist_codex_mcp_tool_use(
 
     state.parts.push(ContentPart::ToolUse {
         tool_call_id: tool_call_id.clone(),
+        provider_call_id: provider_call_id.map(str::to_string),
         tool_name,
         arguments: params,
         thought_signature: None,
@@ -4226,7 +4314,7 @@ async fn persist_codex_mcp_tool_use(
 }
 
 async fn apply_codex_mcp_tool_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     state: &mut CodexStreamState,
@@ -4237,6 +4325,12 @@ async fn apply_codex_mcp_tool_result(
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| LocalAgentRunError::failed("Codex MCP tool item missing id"))?;
+    if !state
+        .completed_tool_item_ids
+        .insert(raw_item_id.to_string())
+    {
+        return Ok(());
+    }
     let tool_call_id = state
         .tool_item_to_call_id
         .get(raw_item_id)
@@ -4343,7 +4437,7 @@ fn codex_auxiliary_item_summary(item: &Value) -> Option<String> {
 }
 
 async fn flush_codex_assistant_message_content(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
@@ -4355,7 +4449,7 @@ async fn flush_codex_assistant_message_content(
         return Ok(());
     }
     let updated = match conversation
-        .update_message_content(&deps.pool, &assistant_message.id, &content)
+        .update_message_content(deps.pool(), &assistant_message.id, &content)
         .await
     {
         Ok(m) => m,
@@ -4377,12 +4471,12 @@ async fn flush_codex_assistant_message_content(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_event(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
     value: &Value,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     result_error: &mut Option<String>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
@@ -4491,12 +4585,12 @@ async fn handle_claude_event(
     reason = "lint debt: 193 lines against a 100-line budget; split it, do not raise the budget"
 )]
 async fn handle_stream_event(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
     event: &Value,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     let event_type = event.get("type").and_then(Value::as_str);
@@ -4556,7 +4650,7 @@ async fn handle_stream_event(
                         .insert(block_index, OpenBlock::Thinking { parts_index });
                 }
                 Some("tool_use") => {
-                    let tool_call_id = block
+                    let cli_id = block
                         .get("id")
                         .and_then(Value::as_str)
                         .map(str::to_string)
@@ -4569,7 +4663,7 @@ async fn handle_stream_event(
                     state.open_blocks.insert(
                         block_index,
                         OpenBlock::ToolUse {
-                            tool_call_id,
+                            cli_id,
                             tool_name,
                             accumulated_json: String::new(),
                         },
@@ -4669,12 +4763,12 @@ async fn handle_stream_event(
         }
         Some("content_block_stop") => {
             if let Some(OpenBlock::ToolUse {
-                tool_call_id,
+                cli_id,
                 tool_name,
                 accumulated_json,
             }) = state.open_blocks.remove(&block_index)
             {
-                if !state.persisted_tool_use_ids.contains(&tool_call_id) {
+                if !state.tool_calls.has_call(&cli_id) {
                     let params: Value = if accumulated_json.is_empty() {
                         serde_json::json!({})
                     } else {
@@ -4688,7 +4782,7 @@ async fn handle_stream_event(
                         run_id,
                         assistant_message,
                         state,
-                        &tool_call_id,
+                        &cli_id,
                         &tool_name,
                         params,
                         conversation,
@@ -4711,34 +4805,32 @@ async fn handle_stream_event(
 /// `"type":"assistant"` complete-message envelope rather than as
 /// streamed `content_block_start`/`content_block_stop` deltas), the
 /// raw block is buffered and replayed once `persist_tool_use` registers
-/// the id.
+/// the id. Only the first result for a call is recorded; the CLI can report
+/// it again.
 async fn handle_tool_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     block: &Value,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
-    let tool_use_id = match block.get("tool_use_id").and_then(Value::as_str) {
-        Some(id) if !id.is_empty() => id.to_string(),
-        _ => return Ok(()),
-    };
-    if !state.persisted_tool_use_ids.contains(&tool_use_id) {
-        // No matching tool_use yet — buffer and replay later.
-        state
-            .pending_tool_results
-            .insert(tool_use_id, block.clone());
+    let Some(tool_use_id) = block
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
         return Ok(());
-    }
-    apply_tool_result(deps, session, run_id, &tool_use_id, block, conversation).await
+    };
+    let Some(tool_call_id) = state.tool_calls.close(tool_use_id, block) else {
+        return Ok(());
+    };
+    apply_tool_result(deps, session, run_id, &tool_call_id, block, conversation).await
 }
 
 /// Persist a tool_use block (from either streamed or complete envelopes)
-/// and emit its `ToolCallStarted` UI event. Idempotent: callers should
-/// guard with `state.persisted_tool_use_ids.contains(id)` before calling,
-/// but if the DB INSERT fails because the row already exists we just
-/// surface the error to the caller (it's unexpected at that point).
+/// as a new call and emit its `ToolCallStarted` UI event. Not idempotent:
+/// callers guard with `state.tool_calls.has_call(cli_id)` first.
 ///
 /// Crucially, this also flushes the growing assistant message content
 /// to the DB and emits `AssistantMessageUpdated` so the chat surfaces
@@ -4748,12 +4840,12 @@ async fn handle_tool_result(
 /// Claude makes many tool calls in a row.
 #[allow(clippy::too_many_arguments)]
 async fn persist_tool_use(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
-    state: &mut ClaudeStreamState,
-    tool_call_id: &str,
+    state: &mut ClaudeStreamState<'_>,
+    cli_id: &str,
     tool_name: &str,
     params: Value,
     conversation: &mut RunConversation,
@@ -4765,11 +4857,13 @@ async fn persist_tool_use(
     // provider (after a provider switch) to mimic the qualified names,
     // which used to fail dispatch with "not allowed for this session".
     let tool_name = strip_local_mcp_qualifier(tool_name);
+    let (tool_call_id, early_result) = state.tool_calls.open(cli_id);
     record_tool_call_started(
         deps,
         session,
         run_id,
-        tool_call_id,
+        &tool_call_id,
+        Some(cli_id),
         tool_name,
         params.clone(),
     )
@@ -4777,14 +4871,12 @@ async fn persist_tool_use(
     .map_err(LocalAgentRunError::failed)?;
 
     state.parts.push(ContentPart::ToolUse {
-        tool_call_id: tool_call_id.to_string(),
+        tool_call_id: tool_call_id.clone(),
+        provider_call_id: Some(cli_id.to_string()),
         tool_name: tool_name.to_string(),
         arguments: params,
         thought_signature: None,
     });
-    state
-        .persisted_tool_use_ids
-        .insert(tool_call_id.to_string());
 
     // Flush the running parts vec into the assistant message so the
     // chat UI's tool_use renderer can pick it up immediately. The DB
@@ -4804,8 +4896,8 @@ async fn persist_tool_use(
     // If a tool_result arrived before this tool_use was registered (e.g.
     // tool_use only present in the complete assistant message), flush it
     // now.
-    if let Some(pending) = state.pending_tool_results.remove(tool_call_id) {
-        apply_tool_result(deps, session, run_id, tool_call_id, &pending, conversation).await?;
+    if let Some(pending) = early_result {
+        apply_tool_result(deps, session, run_id, &tool_call_id, &pending, conversation).await?;
     }
 
     Ok(())
@@ -4820,11 +4912,11 @@ async fn persist_tool_use(
 /// emissions would re-render the entire chat tree dozens of times,
 /// pinning WebKit at 100%+ CPU.
 async fn flush_assistant_message_content(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     let content: Vec<ContentPart> = state
@@ -4837,7 +4929,7 @@ async fn flush_assistant_message_content(
         return Ok(());
     }
     let updated = match conversation
-        .update_message_content(&deps.pool, &assistant_message.id, &content)
+        .update_message_content(deps.pool(), &assistant_message.id, &content)
         .await
     {
         Ok(m) => m,
@@ -4865,12 +4957,12 @@ async fn flush_assistant_message_content(
 /// here because the streamed path already accumulated them; re-adding
 /// would double up.
 async fn adopt_complete_assistant_message(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
     message: &Value,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     let Some(content) = message.get("content").and_then(Value::as_array) else {
@@ -4887,7 +4979,7 @@ async fn adopt_complete_assistant_message(
             Some(id) if !id.is_empty() => id.to_string(),
             _ => continue,
         };
-        if state.persisted_tool_use_ids.contains(&tool_use_id) {
+        if state.tool_calls.has_call(&tool_use_id) {
             continue;
         }
         let tool_name = block
@@ -4917,10 +5009,10 @@ async fn adopt_complete_assistant_message(
 /// and create the Tool-role message whose `ContentPart::ToolResult`
 /// carries the payload back to the provider on the next request.
 async fn apply_tool_result(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     session: &AssistantSession,
     run_id: &str,
-    tool_use_id: &str,
+    tool_call_id: &str,
     block: &Value,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
@@ -4949,7 +5041,7 @@ async fn apply_tool_result(
         deps,
         session,
         run_id,
-        tool_use_id,
+        tool_call_id,
         outcome,
         Some(CliProviderRuntime::ClaudeCode.metadata_source()),
         MissingToolCall::SkipQuietly,
@@ -4989,7 +5081,7 @@ async fn finalize_assistant_message(
     session: &AssistantSession,
     run_id: &str,
     assistant_message: &AssistantMessage,
-    state: &mut ClaudeStreamState,
+    state: &mut ClaudeStreamState<'_>,
     conversation: &mut RunConversation,
 ) -> Result<(), LocalAgentRunError> {
     finalize_assistant_message_from_parts(
@@ -5204,6 +5296,9 @@ impl From<String> for LocalAgentRunError {
         LocalAgentRunError::failed(value)
     }
 }
+
+#[cfg(test)]
+mod cli_tool_call_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5870,6 +5965,7 @@ mod tests {
             MessageRole::Tool,
             vec![ContentPart::ToolResult {
                 tool_call_id: "tool-1".to_string(),
+                provider_call_id: None,
                 payload: serde_json::json!({ "stdout": huge }),
                 started_at: None,
                 completed_at: None,
@@ -5894,6 +5990,7 @@ mod tests {
         let calls = (0..n)
             .map(|i| ContentPart::ToolUse {
                 tool_call_id: format!("call-{i}"),
+                provider_call_id: None,
                 tool_name: "bash_exec".to_string(),
                 arguments: serde_json::json!({ "command": format!("echo {i}") }),
                 thought_signature: None,
@@ -5906,6 +6003,7 @@ mod tests {
                 MessageRole::Tool,
                 vec![ContentPart::ToolResult {
                     tool_call_id: format!("call-{i}"),
+                    provider_call_id: None,
                     payload: serde_json::json!({ "stdout": format!("out {i}") }),
                     started_at: None,
                     completed_at: None,

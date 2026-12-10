@@ -157,6 +157,12 @@ pub enum ContentPart {
     },
     ToolUse {
         tool_call_id: ToolCallId,
+        /// The id the provider gave this call, which requests to the provider
+        /// carry in place of `tool_call_id`. `None` for calls stored before
+        /// this field and calls whose CLI does not report the model's id,
+        /// such as `codex exec`, which reuses its item ids.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_call_id: Option<String>,
         tool_name: String,
         #[serde(default)]
         arguments: serde_json::Value,
@@ -168,6 +174,9 @@ pub enum ContentPart {
     },
     ToolResult {
         tool_call_id: ToolCallId,
+        /// See `ToolUse::provider_call_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_call_id: Option<String>,
         payload: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<i64>,
@@ -195,6 +204,20 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<u32>,
     },
+}
+
+/// The id a provider request carries for a tool call and its result.
+pub fn wire_call_id<'part>(
+    tool_call_id: &'part str,
+    provider_call_id: Option<&'part str>,
+) -> &'part str {
+    provider_call_id.unwrap_or(tool_call_id)
+}
+
+/// A new id for one tool invocation. Providers choose their call ids freely
+/// and may repeat them, so CLAI never uses one to identify an invocation.
+pub fn new_tool_call_id() -> ToolCallId {
+    uuid::Uuid::new_v4().to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -406,6 +429,10 @@ pub struct ToolInvocation {
     pub started_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+    /// See `ContentPart::ToolUse::provider_call_id`. Not sent to the UI,
+    /// which knows a call by `id` alone.
+    #[serde(skip)]
+    pub provider_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -533,11 +560,31 @@ pub struct ResolvedImage {
 #[serde(rename_all = "camelCase")]
 pub struct ToolInvocationDraft {
     pub tool_call_id: ToolCallId,
+    /// See `ContentPart::ToolUse::provider_call_id`.
+    pub provider_call_id: String,
     pub tool_name: String,
     pub params: serde_json::Value,
     /// See `ContentPart::ToolUse::thought_signature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
+}
+
+impl ToolInvocationDraft {
+    /// A call the provider reported, as a new invocation with its own id.
+    pub fn new(
+        provider_call_id: String,
+        tool_name: String,
+        params: serde_json::Value,
+        thought_signature: Option<String>,
+    ) -> Self {
+        Self {
+            tool_call_id: new_tool_call_id(),
+            provider_call_id,
+            tool_name,
+            params,
+            thought_signature,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

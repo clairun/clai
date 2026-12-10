@@ -20,8 +20,8 @@ use crate::assistant::repository;
 use crate::assistant::repository::CreateMessageParams;
 use crate::assistant::run_context::RunContext;
 use crate::assistant::run_lifecycle::{
-    cancel_run, complete_run, fail_run, record_tool_call_result, record_tool_call_started,
-    resolve_run_id, MissingToolCall, ToolCallOutcome,
+    cancel_run, complete_run, fail_run, record_tool_call_result_with_sink,
+    record_tool_call_started_with_sink, resolve_run_id, MissingToolCall, ToolCallOutcome,
 };
 use crate::assistant::signals;
 use crate::assistant::system_prompt::build_system_prompt;
@@ -294,6 +294,17 @@ trait ApiTurnHost: Sync {
         run_id: &str,
         error: &str,
     ) -> Result<(), AssistantEngineError>;
+    async fn cancel(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+    ) -> Result<(), AssistantEngineError>;
+    async fn execute_tool(
+        &self,
+        context: &ToolExecutionContext,
+        tool_name: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String>;
 
     fn retry_hooks<'a>(
         &'a self,
@@ -336,6 +347,23 @@ impl ApiTurnHost for AssistantDeps {
         error: &str,
     ) -> Result<(), AssistantEngineError> {
         fail_run(self, session, run_id, error, None).await
+    }
+
+    async fn cancel(
+        &self,
+        session: &AssistantSession,
+        run_id: &str,
+    ) -> Result<(), AssistantEngineError> {
+        cancel_run(self, session, run_id).await
+    }
+
+    async fn execute_tool(
+        &self,
+        context: &ToolExecutionContext,
+        tool_name: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        tools::execute_tool(self, context, tool_name, params).await
     }
 }
 
@@ -688,8 +716,8 @@ async fn try_context_limit_recovery(
     Ok(false)
 }
 
-async fn finalize_api_message(
-    deps: &AssistantDeps,
+async fn finalize_api_message<H: ApiTurnHost>(
+    deps: &H,
     session: &crate::assistant::types::AssistantSession,
     run_id: &str,
     message_id: &str,
@@ -701,11 +729,11 @@ async fn finalize_api_message(
     if exit_keeps_streamed_message(exit, produced_no_content) {
         let final_content = final_content_parts(parts);
         let updated_message = conversation
-            .update_message_content(&deps.pool, message_id, &final_content)
+            .update_message_content(deps.pool(), message_id, &final_content)
             .await?;
-        let _ = deps.emit(
+        deps.emit_event(
             session,
-            Some(run_id),
+            run_id,
             AssistantUiEvent::AssistantMessageCompleted {
                 message: updated_message,
             },
@@ -719,8 +747,8 @@ enum ToolLoopOutcome {
     Cancelled,
 }
 
-async fn execute_api_tool_calls(
-    deps: &AssistantDeps,
+async fn execute_api_tool_calls<H: ApiTurnHost>(
+    deps: &H,
     session: &crate::assistant::types::AssistantSession,
     run_id: &str,
     calls: &[ToolInvocationDraft],
@@ -735,30 +763,31 @@ async fn execute_api_tool_calls(
     // Execute each tool call
     for tc in calls {
         if state.tool_context.cancel_token.is_cancelled() {
-            cancel_run(deps, session, run_id).await?;
+            deps.cancel(session, run_id).await?;
             return Ok(ToolLoopOutcome::Cancelled);
         }
 
         state.tool_context.tool_call_id = Some(tc.tool_call_id.clone());
 
         // Persist tool call
-        record_tool_call_started(
-            deps,
-            session,
+        record_tool_call_started_with_sink(
+            deps.pool(),
+            &session.id,
             run_id,
             &tc.tool_call_id,
+            Some(tc.provider_call_id.as_str()),
             &tc.tool_name,
             tc.params.clone(),
+            |event| deps.emit_event(session, run_id, event),
         )
         .await?;
 
         let tool_result = tokio::select! {
             _ = state.tool_context.cancel_token.cancelled() => {
-                cancel_run(deps, session, run_id).await?;
+                deps.cancel(session, run_id).await?;
                 return Ok(ToolLoopOutcome::Cancelled);
             }
-            result = tools::execute_tool(
-                deps,
+            result = deps.execute_tool(
                 &state.tool_context,
                 &tc.tool_name,
                 tc.params.clone()
@@ -774,15 +803,16 @@ async fn execute_api_tool_calls(
                 error: Some(error.as_str()),
             },
         };
-        record_tool_call_result(
-            deps,
-            session,
+        record_tool_call_result_with_sink(
+            deps.pool(),
+            &session.id,
             run_id,
             &tc.tool_call_id,
             outcome,
             None,
             MissingToolCall::Propagate,
             &mut state.conversation,
+            |event| deps.emit_event(session, run_id, event),
         )
         .await?;
     }
@@ -851,6 +881,7 @@ async fn consume_api_stream_with_sink(
                     // (for the execution loop below).
                     content_parts.push(ContentPart::ToolUse {
                         tool_call_id: tool_call.tool_call_id.clone(),
+                        provider_call_id: Some(tool_call.provider_call_id.clone()),
                         tool_name: tool_call.tool_name.clone(),
                         arguments: tool_call.params.clone(),
                         thought_signature: tool_call.thought_signature.clone(),
@@ -950,6 +981,17 @@ mod tests {
             _: &str,
         ) -> Result<(), AssistantEngineError> {
             Ok(())
+        }
+        async fn cancel(&self, _: &AssistantSession, _: &str) -> Result<(), AssistantEngineError> {
+            Ok(())
+        }
+        async fn execute_tool(
+            &self,
+            _: &ToolExecutionContext,
+            tool_name: &str,
+            _: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Err(format!("no tools in this test: {tool_name}"))
         }
     }
 
@@ -1343,6 +1385,7 @@ mod tests {
             .unwrap();
         let call = ToolInvocationDraft {
             tool_call_id: "call-1".into(),
+            provider_call_id: "call-1".into(),
             tool_name: "test".into(),
             params: serde_json::json!({"x": 1}),
             thought_signature: Some("sig-1".into()),
@@ -1384,6 +1427,7 @@ mod tests {
                     role: MessageRole::Tool,
                     content: vec![ContentPart::ToolResult {
                         tool_call_id: "call-1".into(),
+                        provider_call_id: None,
                         payload: serde_json::json!({"ok": true}),
                         started_at: None,
                         completed_at: None,
@@ -1498,12 +1542,12 @@ mod tests {
 
     fn tool_call_ready() -> ProviderEvent {
         ProviderEvent::ToolCallReady {
-            tool_call: ToolInvocationDraft {
-                tool_call_id: "call-1".into(),
-                tool_name: "bash_exec".into(),
-                params: serde_json::json!({}),
-                thought_signature: None,
-            },
+            tool_call: ToolInvocationDraft::new(
+                "call-1".into(),
+                "bash_exec".into(),
+                serde_json::json!({}),
+                None,
+            ),
         }
     }
 
@@ -1805,6 +1849,7 @@ mod tests {
             role: MessageRole::Tool,
             content: vec![ContentPart::ToolResult {
                 tool_call_id: tool_call_id.to_string(),
+                provider_call_id: None,
                 payload: serde_json::json!({ "ok": true }),
                 started_at: None,
                 completed_at: None,
@@ -1831,6 +1876,7 @@ mod tests {
             summary,
             assistant_message_with_content(vec![ContentPart::ToolUse {
                 tool_call_id: "call_b".into(),
+                provider_call_id: None,
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
                 thought_signature: None,
@@ -1905,6 +1951,7 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_a".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -1955,6 +2002,7 @@ mod tests {
             user_message("do work"),
             assistant_message_with_content(vec![ContentPart::ToolUse {
                 tool_call_id: "call_old".into(),
+                provider_call_id: None,
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
                 thought_signature: None,
@@ -1989,18 +2037,21 @@ mod tests {
             assistant_message_with_content(vec![
                 ContentPart::ToolUse {
                     tool_call_id: "call_a".into(),
+                    provider_call_id: None,
                     tool_name: "mcp__clai__web_fetch".into(),
                     arguments: serde_json::json!({"url": "https://example.com"}),
                     thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
+                    provider_call_id: None,
                     tool_name: "mcp__clai__mcp__1c47ed2d__search".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_c".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -2039,6 +2090,7 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_a".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -2085,12 +2137,14 @@ mod tests {
             assistant_message_with_content(vec![
                 ContentPart::ToolUse {
                     tool_call_id: "call_a".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -2149,12 +2203,14 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_a".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "call_b".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -2192,6 +2248,7 @@ mod tests {
             user_message("kick off"),
             assistant_message_with_content(vec![ContentPart::ToolUse {
                 tool_call_id: "call_orphan".into(),
+                provider_call_id: None,
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
                 thought_signature: None,
@@ -2268,6 +2325,7 @@ mod tests {
             user_message("do work"),
             assistant_message_with_content(vec![ContentPart::ToolUse {
                 tool_call_id: "call_a".into(),
+                provider_call_id: None,
                 tool_name: "bash_exec".into(),
                 arguments: serde_json::json!({}),
                 thought_signature: None,
@@ -2378,6 +2436,7 @@ mod tests {
         // ToolUse alone is always non-empty.
         assert!(!assistant_content_is_empty(&[ContentPart::ToolUse {
             tool_call_id: "call_a".into(),
+            provider_call_id: None,
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
             thought_signature: None,
@@ -2386,6 +2445,7 @@ mod tests {
         // the helper still treats it as not-empty).
         assert!(!assistant_content_is_empty(&[ContentPart::ToolResult {
             tool_call_id: "call_a".into(),
+            provider_call_id: None,
             payload: serde_json::json!({}),
             started_at: None,
             completed_at: None,
@@ -2416,6 +2476,7 @@ mod tests {
         // a new Text part, not merged into anything.
         let mut target = vec![ContentPart::ToolUse {
             tool_call_id: "call_a".into(),
+            provider_call_id: None,
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
             thought_signature: None,
@@ -2438,6 +2499,7 @@ mod tests {
         }];
         let source = vec![ContentPart::ToolUse {
             tool_call_id: "call_a".into(),
+            provider_call_id: None,
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({}),
             thought_signature: None,
@@ -2506,6 +2568,7 @@ mod tests {
         push_text_delta(&mut parts, "the plan.");
         parts.push(ContentPart::ToolUse {
             tool_call_id: "call_1".into(),
+            provider_call_id: None,
             tool_name: "bash".into(),
             arguments: serde_json::json!({}),
             thought_signature: None,
@@ -2691,22 +2754,11 @@ fn normalized_assistant_parts(parts: &[ContentPart]) -> Vec<ContentPart> {
     parts
         .iter()
         .cloned()
-        .map(|part| match part {
-            ContentPart::ToolUse {
-                tool_call_id,
-                tool_name,
-                arguments,
-                thought_signature,
-            } => {
-                let canonical = tools::strip_local_mcp_qualifier(&tool_name).to_string();
-                ContentPart::ToolUse {
-                    tool_call_id,
-                    tool_name: canonical,
-                    arguments,
-                    thought_signature,
-                }
+        .map(|mut part| {
+            if let ContentPart::ToolUse { tool_name, .. } = &mut part {
+                *tool_name = tools::strip_local_mcp_qualifier(tool_name).to_string();
             }
-            other => other,
+            part
         })
         .collect()
 }
@@ -3140,3 +3192,6 @@ fn provider_error_with_compaction_context(
         ProviderError::RequestFailed(failure_message)
     }
 }
+
+#[cfg(test)]
+mod tool_call_id_tests;

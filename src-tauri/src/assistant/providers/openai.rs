@@ -12,7 +12,7 @@ use crate::assistant::auth::secrets::ProviderSecretStorage;
 use std::collections::HashMap;
 
 use crate::assistant::types::{
-    AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
+    wire_call_id, AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
     ProviderConnection, ProviderDescriptor, ProviderEvent, ResolvedImage, ToolInvocationDraft,
 };
 
@@ -267,7 +267,7 @@ fn ends_with_version_segment(base: &str) -> bool {
 
 /// `replay_thought_signatures` sends stored Gemini thought signatures back;
 /// for every other brand the body is what it was before they existed.
-fn build_request_body(
+pub(in crate::assistant) fn build_request_body(
     request: &CompletionRequest,
     replay_thought_signatures: bool,
 ) -> serde_json::Value {
@@ -341,6 +341,7 @@ fn build_message(
     // Check if this is a tool result message
     if let Some(ContentPart::ToolResult {
         tool_call_id,
+        provider_call_id,
         payload,
         started_at,
         completed_at,
@@ -354,7 +355,7 @@ fn build_message(
             });
             return json!({
                 "role": "tool",
-                "tool_call_id": tool_call_id,
+                "tool_call_id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
                 "content": content.to_string(),
             });
         }
@@ -466,6 +467,7 @@ fn build_message(
 fn tool_call_json(part: &ContentPart, replay_thought_signatures: bool) -> serde_json::Value {
     let ContentPart::ToolUse {
         tool_call_id,
+        provider_call_id,
         tool_name,
         arguments,
         thought_signature,
@@ -474,7 +476,7 @@ fn tool_call_json(part: &ContentPart, replay_thought_signatures: bool) -> serde_
         return json!(null);
     };
     let mut call = json!({
-        "id": tool_call_id,
+        "id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
         "type": "function",
         "function": {
             "name": tool_name,
@@ -775,12 +777,7 @@ fn flush_tool_calls(
         let params = super::parse_tool_arguments(&tc.name, &tc.arguments);
 
         events.push(Ok(ProviderEvent::ToolCallReady {
-            tool_call: ToolInvocationDraft {
-                tool_call_id: tc.id,
-                tool_name: tc.name,
-                params,
-                thought_signature: tc.thought_signature,
-            },
+            tool_call: ToolInvocationDraft::new(tc.id, tc.name, params, tc.thought_signature),
         }));
     }
 }
@@ -797,6 +794,7 @@ mod tests {
             role: MessageRole::Tool,
             content: vec![ContentPart::ToolResult {
                 tool_call_id: "call_123".to_string(),
+                provider_call_id: None,
                 payload: serde_json::json!({ "openIssues": 0 }),
                 started_at: Some(1_700_000_000_000),
                 completed_at: Some(1_700_000_000_250),
@@ -1192,7 +1190,7 @@ mod tests {
                 Ok(ProviderEvent::StopReason { reason }),
                 Ok(ProviderEvent::MessageComplete),
             ] if
-                tool_call.tool_call_id == call_id &&
+                tool_call.provider_call_id == call_id &&
                 tool_call.tool_name == "bash_exec" &&
                 tool_call.params == serde_json::json!({"cmd": "sed -n '35,75p' .github/workflows/ci.yml"}) &&
                 reason == "tool_calls"
@@ -1259,7 +1257,7 @@ mod tests {
                 Ok(ProviderEvent::StopReason { reason }),
                 Ok(ProviderEvent::MessageComplete),
             ] if
-                tool_call.tool_call_id == "call_1" &&
+                tool_call.provider_call_id == "call_1" &&
                 tool_call.tool_name == "bash_exec" &&
                 tool_call.params == serde_json::json!({"cmd": "ls"}) &&
                 reason == "tool_calls"
@@ -1297,7 +1295,7 @@ mod tests {
                 Ok(ProviderEvent::StopReason { reason }),
                 Ok(ProviderEvent::MessageComplete),
             ] if
-                tool_call.tool_call_id == "call_2" &&
+                tool_call.provider_call_id == "call_2" &&
                 tool_call.params == serde_json::json!({"cmd": "ls"}) &&
                 reason == "tool_calls"
         ));
@@ -1381,6 +1379,7 @@ mod tests {
         fn tool_use(id: &str, location: &str, signature: Option<&str>) -> ContentPart {
             ContentPart::ToolUse {
                 tool_call_id: id.into(),
+                provider_call_id: None,
                 tool_name: "get_current_temperature".into(),
                 arguments: serde_json::json!({ "location": location }),
                 thought_signature: signature.map(Into::into),
@@ -1419,7 +1418,7 @@ mod tests {
             let calls = ready_calls(&[PARALLEL_CALLS, TOOL_CALLS_FINISH]);
             let got: Vec<_> = calls
                 .iter()
-                .map(|c| (c.tool_call_id.as_str(), c.thought_signature.as_deref()))
+                .map(|c| (c.provider_call_id.as_str(), c.thought_signature.as_deref()))
                 .collect();
             assert_eq!(got, [(PARIS, Some("<SIGNATURE_A>")), (LONDON, None)]);
         }
