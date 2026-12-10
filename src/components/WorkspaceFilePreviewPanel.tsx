@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { save } from '@tauri-apps/plugin-dialog';
 import MarkdownMessage from './Chat/MarkdownMessage';
 import { codePalette } from './Chat/codePalette';
+import { renderCodeRows } from './Chat/codeRenderer';
 import { useAppTheme } from '../hooks/useAppTheme';
 import VegaChart, { isVegaLiteSpecPath } from './Chat/VegaChart';
 import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation } from './Chat/WorkspaceFileContext';
@@ -153,7 +154,16 @@ const detectLanguage = (path: string | null | undefined): string | null => {
   return EXT_TO_LANG[name.slice(dot + 1)] || null;
 };
 
-export const CodeView = ({ content, language, line, navigationId }: { content: string; language: string | null; line?: number; navigationId?: number }) => {
+interface CodeViewProps {
+  content: string;
+  language: string | null;
+  line?: number;
+  navigationId?: number;
+}
+
+// Memoized: highlighting a whole file is expensive, and the panel re-renders
+// on every workspace poll while the file is unchanged.
+export const CodeView = memo(({ content, language, line, navigationId }: CodeViewProps) => {
   const theme = useAppTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -174,12 +184,29 @@ export const CodeView = ({ content, language, line, navigationId }: { content: s
           'data-preview-line': number,
           className: number === line ? styles.targetLine : undefined,
         })}
+        renderer={renderCodeRows}
       >
         {content}
       </SyntaxHighlighter>
     </div>
   );
-};
+});
+CodeView.displayName = 'CodeView';
+
+// JSON opens pretty-printed, except at a linked line, whose number refers to
+// the raw file.
+const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'language'>) => {
+  const pretty = useMemo(() => {
+    if (line) return content;
+    try {
+      return JSON.stringify(JSON.parse(content), null, 2);
+    } catch {
+      return content;
+    }
+  }, [content, line]);
+  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} />;
+});
+JsonView.displayName = 'JsonView';
 
 // postMessage `type` used by the HTML-preview iframe to ask the parent
 // to open an external URL in the OS default browser. Keep in sync with
@@ -401,15 +428,7 @@ const renderBody = (
     return <CodeView content={file.content} language="markup" line={line} navigationId={navigationId} />;
   }
   if (isJsonLike(file.viewer, file.path)) {
-    let pretty = file.content;
-    if (!line) {
-      try {
-        pretty = JSON.stringify(JSON.parse(file.content), null, 2);
-      } catch {
-        // Leave raw content if parse fails.
-      }
-    }
-    return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} />;
+    return <JsonView content={file.content} line={line} navigationId={navigationId} />;
   }
   return <CodeView content={file.content} language={detectLanguage(file.path)} line={line} navigationId={navigationId} />;
 };
