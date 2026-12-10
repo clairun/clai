@@ -35,6 +35,34 @@ pub(crate) async fn workspace_pool() -> (TempDir, DbPool) {
     (tmp, pool)
 }
 
+/// A pool with every migration older than `version` applied. Tests seed it
+/// with raw SQL: repository code targets the current schema, not this one.
+pub(crate) async fn pool_migrated_before(version: i64) -> DbPool {
+    // One connection: every connection to `:memory:` is its own database.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().in_memory(true))
+        .await
+        .unwrap();
+    let mut before = sqlx::migrate!("./migrations/workspace");
+    before.migrations = before
+        .migrations
+        .iter()
+        .filter(|migration| migration.version < version)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    before.run(&pool).await.unwrap();
+    pool
+}
+
+pub(crate) async fn run_all_migrations(pool: &DbPool) {
+    sqlx::migrate!("./migrations/workspace")
+        .run(pool)
+        .await
+        .unwrap();
+}
+
 /// Opens the workspace at `root` as the next process would, through
 /// [`init_workspace_db`]: recovery runs again.
 pub(crate) async fn restart(root: &Path) -> DbPool {

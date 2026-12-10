@@ -852,6 +852,7 @@ mod tests {
                 .iter()
                 .map(|call_id| ContentPart::ToolUse {
                     tool_call_id: (*call_id).to_string(),
+                    provider_call_id: None,
                     tool_name: "probe".to_string(),
                     arguments: serde_json::Value::Null,
                     thought_signature: None,
@@ -866,6 +867,7 @@ mod tests {
             MessageRole::Tool,
             vec![ContentPart::ToolResult {
                 tool_call_id: call_id.to_string(),
+                provider_call_id: None,
                 payload: serde_json::Value::Null,
                 started_at: None,
                 completed_at: None,
@@ -961,6 +963,7 @@ mod tests {
             MessageRole::Tool,
             vec![ContentPart::ToolResult {
                 tool_call_id: "c".to_string(),
+                provider_call_id: None,
                 payload: serde_json::Value::String(" a".repeat(1000)),
                 started_at: None,
                 completed_at: None,
@@ -1807,6 +1810,7 @@ mod tests {
                         &placeholder.id,
                         &[ContentPart::ToolUse {
                             tool_call_id: call_id.clone(),
+                            provider_call_id: None,
                             tool_name: "probe".to_string(),
                             arguments: serde_json::json!({"i": i}),
                             thought_signature: None,
@@ -1821,6 +1825,7 @@ mod tests {
                             MessageRole::Tool,
                             vec![ContentPart::ToolResult {
                                 tool_call_id: call_id,
+                                provider_call_id: None,
                                 payload: serde_json::json!({"ok": i % 2 == 0}),
                                 started_at: None,
                                 completed_at: None,
@@ -2011,6 +2016,7 @@ mod tests {
                 MessageRole::Tool,
                 vec![ContentPart::ToolResult {
                     tool_call_id: "x".to_string(),
+                    provider_call_id: None,
                     payload: serde_json::Value::String(" a".repeat(30_000)),
                     started_at: None,
                     completed_at: None,
@@ -2023,6 +2029,7 @@ mod tests {
                 MessageRole::Tool,
                 vec![ContentPart::ToolResult {
                     tool_call_id: "y".to_string(),
+                    provider_call_id: None,
                     payload: serde_json::Value::String(" b".repeat(30_000)),
                     started_at: None,
                     completed_at: None,
@@ -2252,6 +2259,7 @@ mod tests {
                 MessageRole::Assistant,
                 vec![ContentPart::ToolUse {
                     tool_call_id: "c1".to_string(),
+                    provider_call_id: None,
                     tool_name: "probe".to_string(),
                     arguments: serde_json::Value::Null,
                     thought_signature: None,
@@ -2264,6 +2272,7 @@ mod tests {
                 MessageRole::Tool,
                 vec![ContentPart::ToolResult {
                     tool_call_id: "c1".to_string(),
+                    provider_call_id: None,
                     payload: serde_json::Value::Null,
                     started_at: None,
                     completed_at: None,

@@ -192,23 +192,7 @@ pub async fn assistant_load_session_messages_page(
     .await?;
     let (messages, has_more, next_cursor) = build_message_page(newest_first, limit);
 
-    let mut tool_call_ids: Vec<String> = Vec::new();
-    for message in &messages {
-        for part in &message.content {
-            let (ContentPart::ToolUse { tool_call_id, .. }
-            | ContentPart::ToolResult { tool_call_id, .. }) = part
-            else {
-                continue;
-            };
-            if !tool_call_ids
-                .iter()
-                .any(|existing| existing == tool_call_id)
-            {
-                tool_call_ids.push(tool_call_id.clone());
-            }
-        }
-    }
-    let tool_calls = repository::list_tool_calls_by_ids(&target_pool, &tool_call_ids).await?;
+    let tool_calls = repository::list_tool_calls_for_messages(&target_pool, &messages).await?;
 
     let total_count = repository::count_session_messages(&target_pool, &request.session_id).await?;
 
@@ -948,6 +932,7 @@ mod tests {
 
         assert!(validate_send_images(&[ContentPart::ToolResult {
             tool_call_id: "t1".into(),
+            provider_call_id: None,
             payload: json!({}),
             started_at: None,
             completed_at: None,

@@ -1342,6 +1342,7 @@ mod tests {
                 text("I'm applying the code-review checklist."),
                 ContentPart::ToolUse {
                     tool_call_id: "t1".to_string(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".to_string(),
                     arguments: serde_json::json!({}),
                     thought_signature: None,
@@ -2766,6 +2767,7 @@ mod tests {
             pool,
             repository::CreateToolCallParams {
                 id: "call-1".into(),
+                provider_call_id: None,
                 run_id: run.id.clone(),
                 session_id: session.clone(),
                 tool_name: "bash_exec".into(),

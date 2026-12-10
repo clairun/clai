@@ -140,12 +140,14 @@ fn emptied(part: ContentPart) -> ContentPart {
             ..
         } => ContentPart::ToolUse {
             tool_call_id,
+            provider_call_id: None,
             tool_name,
             arguments: serde_json::Value::Null,
             thought_signature: None,
         },
         ContentPart::ToolResult { tool_call_id, .. } => ContentPart::ToolResult {
             tool_call_id,
+            provider_call_id: None,
             payload: serde_json::Value::Null,
             started_at: None,
             completed_at: None,
@@ -434,6 +436,7 @@ mod tests {
                 },
                 ContentPart::ToolUse {
                     tool_call_id: "c".into(),
+                    provider_call_id: None,
                     tool_name: "bash_exec".into(),
                     arguments: serde_json::json!({ "command": "ls", "stdin": long_reply }),
                     thought_signature: None,
@@ -516,6 +519,7 @@ mod tests {
         let text = |text: &str| ContentPart::Text { text: text.into() };
         let call = |id: &str| ContentPart::ToolUse {
             tool_call_id: id.into(),
+            provider_call_id: None,
             tool_name: "bash_exec".into(),
             arguments: serde_json::json!({ "command": "x".repeat(300) }),
             thought_signature: None,
@@ -541,6 +545,7 @@ mod tests {
         };
         let empty_call = ContentPart::ToolUse {
             tool_call_id: "c1".into(),
+            provider_call_id: None,
             tool_name: "bash_exec".into(),
             arguments: serde_json::Value::Null,
             thought_signature: None,
@@ -839,6 +844,7 @@ mod tests {
         }
         let tool_call = vec![ContentPart::ToolUse {
             tool_call_id: "call".to_string(),
+            provider_call_id: None,
             tool_name: "bash".to_string(),
             arguments: serde_json::Value::Null,
             thought_signature: None,
@@ -923,6 +929,7 @@ mod tests {
         );
         let call = || ContentPart::ToolUse {
             tool_call_id: "call".into(),
+            provider_call_id: None,
             tool_name: "bash".into(),
             arguments: serde_json::Value::Null,
             thought_signature: None,

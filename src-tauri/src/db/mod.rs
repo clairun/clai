@@ -243,7 +243,9 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{insert_task, workspace_pool};
+    use super::test_support::{
+        insert_task, pool_migrated_before, run_all_migrations, workspace_pool,
+    };
     use super::*;
 
     #[tokio::test]
@@ -321,34 +323,6 @@ mod tests {
                     .unwrap();
             assert_eq!(present, 0, "{table}.{column} should be dropped");
         }
-    }
-
-    /// A pool with every migration older than `version` applied. Tests seed it
-    /// with raw SQL: repository code targets the current schema, not this one.
-    async fn pool_migrated_before(version: i64) -> DbPool {
-        // One connection: every connection to `:memory:` is its own database.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().in_memory(true))
-            .await
-            .unwrap();
-        let mut before = sqlx::migrate!("./migrations/workspace");
-        before.migrations = before
-            .migrations
-            .iter()
-            .filter(|migration| migration.version < version)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
-        before.run(&pool).await.unwrap();
-        pool
-    }
-
-    async fn run_all_migrations(pool: &DbPool) {
-        sqlx::migrate!("./migrations/workspace")
-            .run(pool)
-            .await
-            .unwrap();
     }
 
     /// Legacy `retry`/`inter_agent_call` rows, quoted or not, must still
