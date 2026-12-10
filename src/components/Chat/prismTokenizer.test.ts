@@ -47,8 +47,8 @@ function randomMarkdown(count: number, seed: number) {
   const pieces = ['*', '*', '**', '_', '__', '\\', 'a', 'b', ' ', '\n', '\n\n', '\r\n', '~', '`', '#', '- ', '[', ']', '(', ')', '>'];
   let state = seed;
   const next = (n: number) => {
-    state = (state * 1103515245 + 12345) >>> 0;
-    return state % n;
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 16) % n;
   };
   return Array.from({ length: count }, () =>
     Array.from({ length: next(40) + 1 }, () => pieces[next(pieces.length)]).join('')
@@ -150,7 +150,9 @@ describe('Prism tokenizer with probes', () => {
   });
 
   it('tokenizes markdown fixtures and random markdown exactly as Prism', () => {
-    for (const text of [...MARKDOWN_FIXTURES, ...randomMarkdown(3000, 1)]) {
+    const generated = randomMarkdown(3000, 1);
+    expect(new Set(generated).size).toBeGreaterThan(2700);
+    for (const text of [...MARKDOWN_FIXTURES, ...generated]) {
       expect(tokens(tokenize, text, 'markdown'), JSON.stringify(text)).toBe(tokens(prismTokenize, text, 'markdown'));
       expect(tokens(tokenize, text, 'md'), JSON.stringify(text)).toBe(tokens(prismTokenize, text, 'markdown'));
     }
