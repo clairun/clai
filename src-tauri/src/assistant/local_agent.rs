@@ -1518,7 +1518,8 @@ async fn run_claude_turn(
         .take()
         .ok_or_else(|| LocalAgentRunError::failed("Claude stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
-    let mut state = ClaudeStreamState::new(tool_calls);
+    let mut state =
+        ClaudeStreamState::resume(&deps.pool, &assistant_message.id, tool_calls).await?;
     let mut result_error: Option<String> = None;
     let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.
@@ -3704,6 +3705,27 @@ impl<'run> ClaudeStreamState<'run> {
             tool_calls,
             update_throttle: UpdateThrottle::default(),
         }
+    }
+
+    /// The state of a process writing into `assistant_message_id`. A process
+    /// restarted within the run refills the message its predecessor wrote,
+    /// so it starts from the tool uses persisted there: their results are
+    /// already recorded, and each needs the use that issued it.
+    async fn resume(
+        pool: &crate::db::DbPool,
+        assistant_message_id: &str,
+        tool_calls: &'run mut ClaudeToolCalls,
+    ) -> Result<Self, LocalAgentRunError> {
+        let persisted = repository::get_message(pool, assistant_message_id)
+            .await
+            .map_err(LocalAgentRunError::failed)?;
+        let mut state = Self::new(tool_calls);
+        state.parts = persisted
+            .into_iter()
+            .flat_map(|message| message.content)
+            .filter(|part| matches!(part, ContentPart::ToolUse { .. }))
+            .collect();
+        Ok(state)
     }
 
     /// Start the next message: drop what the finished one held, keeping the

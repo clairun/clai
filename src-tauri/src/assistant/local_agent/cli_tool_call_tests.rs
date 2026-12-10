@@ -280,10 +280,10 @@ mod claude {
         ]}})
     }
 
-    /// One run of `session`. Each process of the run gets a new stream state
-    /// and the run's tool calls, as `run_claude_turn` does, and each
-    /// notification goes through the handler it gives every stdout line.
-    /// Returns the run id.
+    /// One run of `session`. Each process of the run resumes the run's
+    /// assistant message with the run's tool calls, as `run_claude_turn`
+    /// does, and each notification goes through the handler it gives every
+    /// stdout line. Returns the run id.
     async fn run_claude(
         reporter: &RecordingReporter,
         session: &AssistantSession,
@@ -292,7 +292,13 @@ mod claude {
         let mut run = start_run(reporter.pool(), session, "claude-code").await;
         let mut tool_calls = ClaudeToolCalls::default();
         for notifications in processes {
-            let mut state = ClaudeStreamState::new(&mut tool_calls);
+            let mut state = ClaudeStreamState::resume(
+                reporter.pool(),
+                &run.assistant_message.id,
+                &mut tool_calls,
+            )
+            .await
+            .unwrap();
             let mut result_error = None;
             for value in *notifications {
                 let handled = handle_claude_event(
@@ -363,6 +369,7 @@ mod claude {
 
     /// A process restarted within the run still reaches the calls the first
     /// one opened, and a call it reports for the first time opens normally.
+    /// The run's assistant message keeps every use, as first reported.
     #[tokio::test]
     async fn a_restarted_process_keeps_the_runs_calls() {
         let (_tmp, reporter, session) = setup().await;
@@ -370,7 +377,7 @@ mod claude {
         let mut before_restart = streamed_use(0, "toolu_a", "a").to_vec();
         before_restart.extend([result("toolu_a", "a first"), complete_use("toolu_b", "b")]);
         let mut after_restart = vec![
-            complete_use("toolu_a", "a"),
+            complete_use("toolu_a", "a again"),
             result("toolu_a", "a copy"),
             result("toolu_b", "b"),
         ];
@@ -383,9 +390,7 @@ mod claude {
         )
         .await;
 
-        // The restarted process refills the run's one assistant message, so
-        // only the uses it reported itself remain there.
-        assert_recorded(
+        let rows = assert_recorded(
             &reporter,
             &session,
             &[
@@ -395,6 +400,19 @@ mod claude {
             ],
         )
         .await;
+        assert_uses_stored(&reporter, &session, &rows).await;
+        let messages = repository::list_messages(reporter.pool(), &session.id)
+            .await
+            .unwrap();
+        let arguments: Vec<Value> = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|part| match part {
+                ContentPart::ToolUse { arguments, .. } => Some(arguments["sql"].clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arguments, [json!("a"), json!("b"), json!("c")]);
     }
 }
 
