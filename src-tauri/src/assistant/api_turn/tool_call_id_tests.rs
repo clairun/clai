@@ -593,6 +593,83 @@ async fn repeated_block_stop_dispatches_its_call_once() {
     assert_eq!(tool_rows(&pool).await.len(), 2);
 }
 
+/// Of two calls under one provider id, only the second has a result. They
+/// pair by their own ids: history keeps that call with its result, and each
+/// adapter sends only that pair.
+#[tokio::test]
+async fn only_the_answered_call_of_a_shared_provider_id_is_replayed() {
+    let (_tmp, pool) = workspace_pool().await;
+    let session = new_session(&pool).await;
+    let tool_use = |id: &str, sql: &str| ContentPart::ToolUse {
+        tool_call_id: id.to_string(),
+        provider_call_id: Some("call_0".into()),
+        tool_name: "history_query".into(),
+        arguments: json!({ "sql": sql }),
+        thought_signature: None,
+    };
+    let answered = new_tool_call_id();
+    let messages = [
+        (
+            MessageRole::Assistant,
+            vec![
+                tool_use(&new_tool_call_id(), "SELECT 'A'"),
+                tool_use(&answered, "SELECT 'B'"),
+            ],
+        ),
+        (
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                tool_call_id: answered.clone(),
+                provider_call_id: Some("call_0".into()),
+                payload: json!({ "answer": "SELECT 'B'" }),
+                started_at: None,
+                completed_at: None,
+            }],
+        ),
+    ];
+    for (role, content) in messages {
+        let params = CreateMessageParams {
+            session_id: session.id.clone(),
+            role,
+            content,
+            provider_metadata: None,
+            run_id: None,
+        };
+        repository::create_message(&pool, params).await.unwrap();
+    }
+
+    let stored = repository::list_messages(&pool, &session.id).await.unwrap();
+    let history = normalize_history_for_provider(&stored);
+
+    let kept: Vec<&str> = history
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            ContentPart::ToolUse { tool_call_id, .. }
+            | ContentPart::ToolResult { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, [answered.as_str(), answered.as_str()]);
+    let request = CompletionRequest {
+        run_id: "r".into(),
+        session_id: session.id.clone(),
+        model_id: "m".into(),
+        messages: history,
+        tools: Vec::new(),
+        temperature: None,
+        max_output_tokens: None,
+        images: Default::default(),
+    };
+    for wire in WIRES {
+        assert_eq!(
+            wire.sent_exchange(&request),
+            expected_exchange(&[("call_0", "SELECT 'B'")]),
+            "{wire:?}"
+        );
+    }
+}
+
 /// Gemini signs only the first of parallel calls; the signature goes back
 /// on that call even when both calls share a provider id.
 #[tokio::test]
