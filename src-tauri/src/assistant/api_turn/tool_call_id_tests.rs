@@ -573,8 +573,9 @@ async fn repeated_wire_id_within_one_response_runs_both_calls() {
     }
 }
 
-/// A repeated stop for an Anthropic tool block runs its call once, while
-/// another block under the same provider id still runs.
+/// An Anthropic tool block runs once, with its final arguments, when its
+/// stop repeats or stops without a valid index arrive while its arguments
+/// still stream. Another block under the same provider id still runs.
 #[tokio::test]
 async fn repeated_block_stop_dispatches_its_call_once() {
     let (_tmp, pool) = workspace_pool().await;
@@ -582,9 +583,39 @@ async fn repeated_block_stop_dispatches_its_call_once() {
     let session = new_session(&pool).await;
     let wire = Wire::Anthropic;
     let calls = [("call_0", "SELECT 'A'"), ("call_0", "SELECT 'B'")];
-    let stop = "event: content_block_stop\ndata: {\"index\":0}\n\n";
-    let response = wire.tool_calls(&calls).replacen(stop, &stop.repeat(2), 1);
-    assert_eq!(response.matches(stop).count(), 2);
+    let frame = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
+    let start = |index: usize, input: Value| {
+        let block =
+            json!({ "type": "tool_use", "id": "call_0", "name": "history_query", "input": input });
+        frame(
+            "content_block_start",
+            json!({ "index": index, "content_block": block }),
+        )
+    };
+    let arguments = |partial: &str| {
+        let delta = json!({ "type": "input_json_delta", "partial_json": partial });
+        frame("content_block_delta", json!({ "index": 0, "delta": delta }))
+    };
+    let stop = |data: Value| frame("content_block_stop", data);
+    let response = [
+        start(0, json!({})),
+        arguments(r#"{"sql":"#),
+        stop(json!({ "index": 7 })),
+        stop(json!({})),
+        stop(json!({ "index": -1 })),
+        stop(json!({ "index": "0" })),
+        arguments(r#""SELECT 'A'"}"#),
+        stop(json!({ "index": 0 })),
+        stop(json!({ "index": 0 })),
+        start(1, json!({ "sql": "SELECT 'B'" })),
+        stop(json!({ "index": 1 })),
+        frame(
+            "message_delta",
+            json!({ "delta": { "stop_reason": "tool_use" } }),
+        ),
+        frame("message_stop", json!({})),
+    ]
+    .concat();
 
     let requests = run_turn(&host, &session, wire, vec![response, wire.answer()]).await;
 

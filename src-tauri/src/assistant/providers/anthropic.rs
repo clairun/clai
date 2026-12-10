@@ -621,8 +621,15 @@ fn parse_sse_frame(
         }
         "content_block_stop" => {
             // When a tool_use content block stops, emit it as ready. A
-            // repeated stop for the block must not run the call again.
-            let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            // repeated stop for the block must not run the call again, and a
+            // stop without a valid index closes no block.
+            let Some(index) = json
+                .get("index")
+                .and_then(|i| i.as_u64())
+                .and_then(|i| usize::try_from(i).ok())
+            else {
+                return events;
+            };
             if let Some(tc) = tool_calls.calls.get_mut(&index).filter(|tc| !tc.closed) {
                 tc.closed = true;
                 if tc.id.is_empty() {
