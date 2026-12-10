@@ -1435,24 +1435,19 @@ const ChatFirstLayout = ({
   const streamingText = useAssistantStore((state) =>
     (sessionId && state.streamingText[sessionId]) || EMPTY_STREAMING
   );
+  const { composerElement } = useWindowUi();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const owner = useMemo(() => resolveSessionOwner(taskRoster), [taskRoster]);
   // The chat's questions are its owner's; approvals and grants name their agent.
   const asker = useMemo(() => rosterAgent(owner?.workspaceAgentId, taskRoster), [owner, taskRoster]);
 
-  // Publish the conversation card's viewport geometry as document-level
-  // CSS vars so the fixed input bar (TerminalEmulator) can align itself
-  // with the conversation column instead of spanning the whole detail
-  // pane (same pattern as --terminal-height / --fleet-rail-width). The
-  // card's own ResizeObserver misses pure position shifts (margin:auto
-  // recentering while width stays at max), so the parent — whose content
-  // box changes whenever the side-panel padding animates or the window
-  // resizes — is observed too. Cleared on unmount so other routes fall
-  // back to the pane-centered default.
+  // The card can recenter without resizing. Observe its parent too, whose
+  // content box changes as the side panel animates or the window resizes.
   useLayoutEffect(() => {
     const node = cardRef.current;
-    if (!node || typeof ResizeObserver === 'undefined') return undefined;
+    if (!node || !composerElement || typeof ResizeObserver === 'undefined') return undefined;
 
+    const style = composerElement.style;
     let raf: number | null = null;
     const publish = () => {
       raf = null;
@@ -1465,9 +1460,8 @@ const ChatFirstLayout = ({
       const pane = node.parentElement?.getBoundingClientRect() ?? rect;
       const visibleLeft = Math.max(rect.left, pane.left);
       const width = Math.max(rect.right - visibleLeft, Math.min(420, pane.width));
-      const rootStyle = document.documentElement.style;
-      rootStyle.setProperty('--chat-card-center', `${visibleLeft + width / 2}px`);
-      rootStyle.setProperty('--chat-card-width', `${width}px`);
+      style.setProperty('--chat-card-center', `${visibleLeft + width / 2}px`);
+      style.setProperty('--chat-card-width', `${width}px`);
     };
     const schedule = () => {
       if (raf == null) raf = window.requestAnimationFrame(publish);
@@ -1481,11 +1475,10 @@ const ChatFirstLayout = ({
     return () => {
       observer.disconnect();
       if (raf != null) window.cancelAnimationFrame(raf);
-      const rootStyle = document.documentElement.style;
-      rootStyle.removeProperty('--chat-card-center');
-      rootStyle.removeProperty('--chat-card-width');
+      style.removeProperty('--chat-card-center');
+      style.removeProperty('--chat-card-width');
     };
-  }, []);
+  }, [composerElement]);
 
   return (
     <div className={styles.chatFirstContent} ref={cardRef}>

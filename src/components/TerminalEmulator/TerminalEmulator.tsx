@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { useWindowUi } from '../../windowUi';
 import { useFleetStore } from '../../fleet/fleetStore';
 import { useTerminalTarget } from './useTerminalTarget';
 import { openGlobalSettings } from '../../utils/globalSettings';
@@ -93,6 +94,11 @@ const TerminalEmulator = ({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const outputRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<HTMLDivElement>(null);
+  const { setComposerElement } = useWindowUi();
+  const attachTerminal = useCallback((element: HTMLDivElement | null) => {
+    terminalRef.current = element;
+    setComposerElement(element);
+  }, [setComposerElement]);
   const autoCollapseTimerRef = useRef<number | null>(null);
   // CHANGED: Ref for the wrapper element instead of display to handle scrolling
   const inputWrapperRef = useRef<HTMLDivElement>(null);
@@ -668,7 +674,7 @@ const TerminalEmulator = ({
 
   return (
     <div
-      ref={terminalRef}
+      ref={attachTerminal}
       className={`${styles.terminal} ${
         showTerminal && fullscreen ? styles.terminalFullscreen : ''
       }`}
