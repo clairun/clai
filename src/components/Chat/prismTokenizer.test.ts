@@ -142,11 +142,23 @@ describe('Prism tokenizer with probes', () => {
     ['rust', 'cli.rs', cliRs],
     ['bash', 'assert-pristine-tree.sh', pristineTree],
     ['makefile', 'Makefile', makefile],
-    ['graphql', 'a description of bold items', graphqlDescription(boldRows(40))],
   ])('tokenizes %s (%s) exactly as Prism', (language, _name, text) => {
     const expected = tokens(prismTokenize, text, language);
     expect(tokens(tokenize, text, language)).toBe(expected);
     expect(tokens(tokenizeWithoutProbes, text, language)).toBe(expected);
+  });
+
+  it('matches Prism when GraphQL dispatches nested Markdown to the candidate tokenizer', () => {
+    const description = boldRows(40);
+    const text = graphqlDescription(description);
+    const expected = tokens(prismTokenize, text, 'graphql');
+    const dispatch = vi.spyOn(prism, 'tokenize').mockImplementation(tokenize);
+    try {
+      expect(tokens(prism.tokenize, text, 'graphql')).toBe(expected);
+      expect(dispatch).toHaveBeenCalledWith(`\n${description}\n`, grammar('markdown'));
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('tokenizes markdown fixtures and random markdown exactly as Prism', () => {
