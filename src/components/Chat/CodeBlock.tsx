@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { SyntaxHighlighter } from './highlighter';
 import { useAppTheme } from '../../hooks/useAppTheme';
 import { codePalette } from './codePalette';
 import { renderCodeRows } from './codeRenderer';
