@@ -9,6 +9,7 @@ import { WindowUiProvider, useWindowUi } from '../windowUi';
 import WorkspaceRail from '../components/Fleet/WorkspaceRail';
 import TerminalEmulator from '../components/TerminalEmulator/TerminalEmulator';
 import styles from './Workspace.module.css';
+import terminalStyles from '../components/TerminalEmulator/TerminalEmulator.module.css';
 import previewStyles from '../components/WorkspaceFilePreviewPanel.module.css';
 import useAssistantStore from '../assistant/sessionStore';
 import { useAssistantEvents } from '../assistant/useAssistantEvents';
@@ -1679,6 +1680,17 @@ describe('Workspace file preview', () => {
   });
 });
 
+const workspaceWithComposer = (composerKey: string | null = 'composer', showWorkspace = true) => (
+  <WindowUiProvider><MemoryRouter initialEntries={['/workspace/a']}>
+    <Routes>
+      <Route element={<FleetOutlet />}>
+        <Route path="/workspace/:workspaceId" element={showWorkspace ? <Workspace /> : null} />
+      </Route>
+    </Routes>
+    {composerKey && <TerminalEmulator key={composerKey} onSendToChat={vi.fn(async () => ({}))} />}
+  </MemoryRouter></WindowUiProvider>
+);
+
 describe('Workspace composer geometry', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -1704,11 +1716,16 @@ describe('Workspace composer geometry', () => {
       if (this.matches(`.${styles.chatFirstContent}`)) return rectOf(40, 420);
       return rectOf(0, 0);
     });
-    renderWorkspace();
+    const view = render(workspaceWithComposer());
+    const composer = view.container.querySelector<HTMLDivElement>(`.${terminalStyles.terminal}`)!;
+    await waitFor(() => expect(composer.style.getPropertyValue('--chat-card-width')).toBe('360px'));
+    expect(composer.style.getPropertyValue('--chat-card-center')).toBe('280px');
+    expect(document.documentElement.style.getPropertyValue('--chat-card-width')).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--chat-card-center')).toBe('');
 
-    const rootStyle = document.documentElement.style;
-    await waitFor(() => expect(rootStyle.getPropertyValue('--chat-card-width')).toBe('360px'));
-    expect(rootStyle.getPropertyValue('--chat-card-center')).toBe('280px');
+    view.rerender(workspaceWithComposer('composer', false));
+    expect(composer.style.getPropertyValue('--chat-card-width')).toBe('');
+    expect(composer.style.getPropertyValue('--chat-card-center')).toBe('');
   });
 
   it('floors the published chat width at 420px when the visible strip is narrower', async () => {
@@ -1726,11 +1743,14 @@ describe('Workspace composer geometry', () => {
       if (this.matches(`.${styles.chatFirstContent}`)) return rectOf(20, 420);
       return rectOf(0, 0);
     });
-    renderWorkspace();
-
-    const rootStyle = document.documentElement.style;
-    await waitFor(() => expect(rootStyle.getPropertyValue('--chat-card-width')).toBe('420px'));
-    expect(rootStyle.getPropertyValue('--chat-card-center')).toBe('310px');
+    const view = render(workspaceWithComposer(null));
+    await screen.findByRole('button', { name: /artifacts/ });
+    for (const key of ['first', 'replacement']) {
+      view.rerender(workspaceWithComposer(key));
+      const composer = view.container.querySelector<HTMLDivElement>(`.${terminalStyles.terminal}`)!;
+      expect(composer.style.getPropertyValue('--chat-card-width')).toBe('420px');
+      expect(composer.style.getPropertyValue('--chat-card-center')).toBe('310px');
+    }
   });
 });
 
@@ -1951,22 +1971,11 @@ describe('Ctrl/Cmd+Shift+A', () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  const renderWithComposer = () =>
-    render(
-      <WindowUiProvider><MemoryRouter initialEntries={['/workspace/a']}>
-        <Routes>
-          <Route element={<FleetOutlet />}>
-            <Route path="/workspace/:workspaceId" element={<Workspace />} />
-          </Route>
-        </Routes>
-        <TerminalEmulator onSendToChat={vi.fn(async () => ({}))} />
-      </MemoryRouter></WindowUiProvider>
-    );
   const pressA = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElement!, { key: 'A', code: 'KeyA', ...init });
   const artifacts = () => screen.getByRole('button', { name: /artifacts/ });
 
   it('shows and hides the artifacts panel from the focused composer, which never sees the key', async () => {
-    renderWithComposer();
+    render(workspaceWithComposer());
     await screen.findByRole('button', { name: /artifacts/ });
     const composer = screen.getByPlaceholderText(/Message this workspace/);
     expect(composer).toHaveFocus();
@@ -1986,7 +1995,7 @@ describe('Ctrl/Cmd+Shift+A', () => {
   });
 
   it('acts once while held: repeats are swallowed and change nothing', async () => {
-    renderWithComposer();
+    render(workspaceWithComposer());
     await screen.findByRole('button', { name: /artifacts/ });
     pressA({ ctrlKey: true, shiftKey: true });
     expect(pressA({ ctrlKey: true, shiftKey: true, repeat: true })).toBe(false);
@@ -1994,7 +2003,7 @@ describe('Ctrl/Cmd+Shift+A', () => {
   });
 
   it('switches to artifacts from another open panel', async () => {
-    renderWithComposer();
+    render(workspaceWithComposer());
     await userEvent.click(await screen.findByRole('button', { name: /tasks/ }));
     expect(screen.getByRole('complementary', { name: 'tasks drawer' })).toBeInTheDocument();
     // In act: the artifacts list loads its first folder once shown.
@@ -2009,7 +2018,7 @@ describe('Ctrl/Cmd+Shift+A', () => {
     ['Ctrl+A', { ctrlKey: true }],
     ['Shift+A', { shiftKey: true }],
   ])('leaves %s alone', async (_, init) => {
-    renderWithComposer();
+    render(workspaceWithComposer());
     await screen.findByRole('button', { name: /artifacts/ });
     expect(pressA(init)).toBe(true);
     expect(artifacts()).toHaveAttribute('aria-pressed', 'false');

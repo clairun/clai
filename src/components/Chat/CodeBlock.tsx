@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { SyntaxHighlighter } from './highlighter';
 import { useAppTheme } from '../../hooks/useAppTheme';
 import { codePalette } from './codePalette';
+import { renderCodeRows } from './codeRenderer';
 import styles from './CodeBlock.module.css';
 
 interface CodeBlockProps {
@@ -61,6 +62,8 @@ const CodeBlock = ({ code, language }: CodeBlockProps) => {
         customStyle={highlighterStyle}
         codeTagProps={{ style: codeTagStyle }}
         PreTag="div"
+        wrapLines={false}
+        renderer={renderCodeRows}
       >
         {code}
       </SyntaxHighlighter>

@@ -13,6 +13,11 @@ export default defineConfig(async () => ({
     // Tauri's custom protocol doesn't provide in sandboxed environments)
     viteSingleFile(),
   ],
+  // Keep `/*!` and `@license` comments in the bundle: some modules carry
+  // copied third-party code whose license requires its notice.
+  esbuild: {
+    legalComments: "inline",
+  },
   build: {
     // Target Safari 15 to ensure compatibility with WebKitGTK in Flatpak runtimes
     target: ["es2021", "safari15"],

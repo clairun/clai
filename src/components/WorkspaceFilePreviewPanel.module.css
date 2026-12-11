@@ -196,6 +196,9 @@
 }
 
 .body {
+  /* The panel uses the composer height. Stop it inheriting into every
+     syntax token when typing adds or removes a line. */
+  --terminal-height: initial;
   flex: 1;
   min-height: 0;
   overflow: auto;
