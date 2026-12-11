@@ -675,7 +675,7 @@ fn push_craft(prompt: &mut String, dir: &std::path::Path) {
         "\n## Your Craft\n\
          `{dir_text}` holds your craft: what you have learnt about doing your job well, carried into every run, in every workspace that assigns you. You reach it through the shell; on Linux and macOS no other agent's shell can. The user can read, edit and delete it in the CLAI app. The workspace's `.clai/memory/` belongs to its Main and is read-only to you.\n\n\
          Use it. Before you start, open the catalog files whose description fits the task. Before you deliver, check your work against your principles.\n\n\
-         Write a lesson only when work went wrong or surprised you: a check or the user found a problem in it, your own check nearly missed one, an assumption cost you rework, an unusual approach saved real effort, or a tool behaved differently from what you expected and you verified it. Smooth work writes nothing.\n\n\
+         Learn from your work, other agents' work and feedback. Write a lesson only when something went wrong or surprised you, you have checked that it holds, and you can use it again. Smooth work writes nothing.\n\n\
          A principle states the cause, not the incident. Ask what you should have done differently, then state it so it would guide someone in your profession on a different project with different tools. If it would not, go one level up. If a principle already covers it, sharpen that one; never append a case to it.\n\
          - Incident: \"Check that the stream parser accepts unknown event types.\"\n\
          - Principle: \"For each guarantee a change relies on, list every input, exit and consumer from the code, and check it at each.\"\n\n\
@@ -915,6 +915,8 @@ mod tests {
             assert!(text.contains(&format!("`{}` holds your craft", shown_dir)));
             for rule in [
                 "Use it. Before you start, open the catalog files whose description fits the task.",
+                "Learn from your work, other agents' work and feedback.",
+                "you have checked that it holds, and you can use it again.",
                 "A principle states the cause, not the incident.",
                 "sharpen that one; never append a case to it.",
                 "on Linux and macOS no other agent's shell can.",
