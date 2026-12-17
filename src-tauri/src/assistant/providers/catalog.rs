@@ -175,9 +175,9 @@ pub fn catalog_entries() -> Vec<ProviderCatalogEntry> {
         "https://www.perplexity.ai/settings/api",
         // Source: https://docs.perplexity.ai/docs/resources/changelog, checked 2026-11-19.
         vec![
-            model("sonar"),
-            model("sonar-pro"),
-            model("sonar-reasoning-pro"),
+            model_with_capabilities("sonar", false, true),
+            model_with_capabilities("sonar-pro", false, true),
+            model_with_capabilities("sonar-reasoning-pro", false, true),
         ],
     );
     perplexity.models_endpoint_style = ModelsEndpointStyle::None;
@@ -482,6 +482,18 @@ pub fn error_code_brand(connection: &ProviderConnection) -> String {
         }
     }
     connection.provider_id.clone()
+}
+
+/// Unlisted models keep the adapter's default of offering tools.
+pub fn model_supports_tools(connection: &ProviderConnection) -> bool {
+    get_entry(&error_code_brand(connection))
+        .and_then(|entry| {
+            entry
+                .curated_models
+                .into_iter()
+                .find(|m| m.id == connection.model_id)
+        })
+        .is_none_or(|model| model.supports_tools)
 }
 
 /// The `max_tokens` a connection's brand asks for when a request sets none.
