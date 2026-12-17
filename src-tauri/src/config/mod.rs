@@ -441,7 +441,8 @@ pub fn compose_agent_instructions(
     let mut prompt = base;
     prompt.push_str("\n\n## Selected Skills\n");
     prompt.push_str(
-        "Use these reusable skill instructions when they are relevant to the current task. \
+        "Identify and follow the skills relevant to your task. \
+         Before finishing, verify that you followed them and correct any missed steps. \
          If a skill expects a tool or runtime capability that is unavailable, report that as a runtime blocker.\n",
     );
     for skill in selected {
