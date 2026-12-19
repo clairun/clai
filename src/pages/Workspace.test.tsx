@@ -2000,37 +2000,6 @@ describe('Workspace file preview', () => {
         }
       );
 
-      it.each([
-        ['before', true],
-        ['after', false],
-      ])(
-        'refreshes the previewed file when a newer link opens in the default app %s its answer',
-        async (_label, pngFirst) => {
-          let disk = 'version one';
-          readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: disk }));
-          renderWorkspace();
-          const preview = await openNotes();
-          await userEvent.click(within(preview).getByRole('button', { name: 'Delete file' }));
-          disk = 'version two';
-          const notes = deferred<'preview'>();
-          const plot = deferred<'opened'>();
-          openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => plot.promise);
-
-          await userEvent.click(screen.getByRole('link', { name: 'notes' }));
-          await userEvent.click(screen.getByRole('link', { name: 'plot' }));
-          if (pngFirst) await act(async () => plot.resolve('opened'));
-          await act(async () => notes.resolve('preview'));
-          if (!pngFirst) await act(async () => plot.resolve('opened'));
-
-          const refreshed = await screen.findByRole('region', { name: 'Artifact: notes.md' });
-          expect(await within(refreshed).findByText('version two', { exact: false })).toBeInTheDocument();
-          expect(within(refreshed).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
-          expect(screen.queryByRole('alert')).toBeNull();
-          expect(openWorkspaceArtifact.mock.calls.filter((call) => call[1] === 'plot.png')).toHaveLength(1);
-          expect(deleteWorkspacePath).not.toHaveBeenCalled();
-        }
-      );
-
       it('refreshes the previewed file and still opens a newer link whose answer was pending', async () => {
         renderWorkspace();
         await openNotes();

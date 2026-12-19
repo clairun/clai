@@ -1,52 +1,34 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
-import {
-  hasDirectorySyntax,
-  hasParentReference,
-  type FileActivation,
-} from '../components/Chat/WorkspaceFileContext';
+import { unsafeLinkSyntax, type FileActivation } from '../components/Chat/WorkspaceFileContext';
 import { openWorkspaceArtifact } from '../workspace/client';
 
-interface ChatFileActivationOptions {
+interface ChatFileActivationOptions<View> {
   workspaceId: string;
   /**
-   * Opens the file in the app's preview panel, at `line` when given. For a
-   * backend answer, `answer.view` is what `currentView` returned when it was
-   * asked and still returns: open only if the user's view is still that one
-   * when the change applies, after any change already queued (a link in the
-   * preview, say) that the view does not show yet.
+   * What the user sees, captured at each activation and handed back with its
+   * answer, for the page to tell whether the answer still applies.
    */
-  openPreview: (path: string, line?: number, answer?: { view: unknown }) => void;
+  captureView: () => View;
   /**
-   * An activation of `path` that newer activations in its workspace followed
-   * answered with a preview, and the user has not moved on since it was
-   * asked. If `shown`, what `currentPreview` returned when it was asked, is
-   * a preview of `path` still shown, reload it at `line` in place: a newer
-   * link that opened in the default app, or has not answered yet, does not
-   * supersede it.
+   * Opens the file in the app's preview panel, at `line` when given. For a
+   * backend answer, `asked` is the view captured when it was asked: open only
+   * if the user is still there when the change applies.
    */
-  refreshPreview?: (path: string, line: number | undefined, shown: unknown) => void;
+  openPreview: (path: string, line?: number, asked?: View) => void;
+  /**
+   * A preview answer for an activation that newer ones in its workspace
+   * followed: if `asked` showed a preview of `path` that is still shown,
+   * reload it at `line`. A newer link that opened in the default app, or has
+   * not answered yet, does not supersede it.
+   */
+  refreshPreview?: (path: string, line: number | undefined, asked: View) => void;
   /** Shows a failure to the user. */
   onError: (message: string) => void;
   /**
-   * The backend failed to open `path`, in the workspace visit it was asked
-   * from, whether or not newer activations followed; `shown` is what
-   * `currentPreview` returned when it was asked. Any preview of `path` shown
-   * then is stale.
+   * The backend failed to open `path`, whether or not newer activations
+   * followed: a preview of it shown in `asked` is stale.
    */
-  onOpenFailed?: (path: string, shown: unknown) => void;
-  /**
-   * The workspace view the user is looking at, compared by identity: it must
-   * return a new value whenever they open another file, panel or task, and
-   * keep it when the app refreshes or closes a preview on their behalf.
-   */
-  currentView: () => unknown;
-  /**
-   * The preview on screen, captured at each activation and handed back to
-   * `refreshPreview` and `onOpenFailed`. Unlike `currentView`, it changes
-   * when the app refreshes a preview in place, so the next activation names
-   * the preview actually shown.
-   */
-  currentPreview?: () => unknown;
+  onOpenFailed?: (path: string, asked: View) => void;
 }
 
 // Memories are private app state the backend never opens externally; chat
@@ -66,47 +48,35 @@ const errorText = (err: unknown, path: string): string => {
  * leaving the panel as it was. Refusals and launch failures reach `onError`;
  * nothing falls back to another route.
  *
- * - A link whose target climbs with `..` is refused before anything is asked:
- *   resolution would quietly turn `../plot.png` into the workspace's own
- *   `plot.png`.
- * - So is a link that ends as a folder does (`plot.png/`, `plot.png/.`):
- *   resolution drops the ending and would reach the file `plot.png`.
+ * - A link whose target climbs with `..`, or ends as a folder does
+ *   (`plot.png/`), is refused before anything is asked: resolution would
+ *   quietly reach another file, such as the workspace's own `plot.png`.
  * - A leading `/` that resolution could not match to the workspace folder
- *   never reaches the OS. While the folder is unknown it is refused: an
- *   absolute path inside the workspace cannot be told apart yet. Outside the
- *   known folder it takes the preview route, whose header names the
+ *   never reaches the OS. While the folder is unknown it is refused. Outside
+ *   the known folder it takes the preview route, whose header names the
  *   workspace file it resolved to: it may mean a host path (`/tmp/out.png`)
  *   whose workspace namesake the OS would otherwise open.
  * - Activating a file whose open is still pending sends nothing new, but its
- *   answer serves the newer activation. (The link itself ignores the later
- *   clicks of a double click.)
- * - A preview answer counts only in the workspace visit and view it was
- *   asked from: a slow answer never replaces where the user has gone since.
- *   The latest request in its workspace opens the preview; an older one may
- *   only refresh the preview of the same file through `refreshPreview`.
- * - A failed answer in the workspace visit it was asked from reaches
- *   `onOpenFailed`, even when newer activations followed: the preview it
- *   shows to be stale must not stay up silently.
- * - A failed answer is reported unless a newer activation in the same
- *   workspace has reported an error, including a refusal: it never replaces
- *   a newer error or brings back one the user dismissed. Activations in
- *   other workspaces, and newer ones that succeeded, do not hide it.
+ *   answer serves the newer activation.
+ * - Answers count only in the workspace visit they were asked from. There,
+ *   the latest request in the workspace opens its preview; an older one may
+ *   only refresh the same file's preview. Failures reach `onOpenFailed`.
+ * - A failure is reported unless a newer activation in the same workspace
+ *   has reported an error, including a refusal: it never replaces a newer
+ *   error or brings back one the user dismissed. Activations in other
+ *   workspaces, and newer ones that succeeded, do not hide it.
  */
-export function useChatFileActivation({
+export function useChatFileActivation<View>({
   workspaceId,
+  captureView,
   openPreview,
-  onError,
   refreshPreview,
+  onError,
   onOpenFailed,
-  currentView,
-  currentPreview,
-}: ChatFileActivationOptions) {
+}: ChatFileActivationOptions<View>) {
   // In-flight opens by workspace and path: the latest request for each, with
-  // its line, the workspace visit and view it was made from, and the preview
-  // shown then.
-  const pending = useRef(
-    new Map<string, { request: number; line?: number; visit: number; view: unknown; shown: unknown }>()
-  );
+  // its line, workspace visit and view.
+  const pending = useRef(new Map<string, { request: number; line?: number; visit: number; view: View }>());
   const requests = useRef(0);
   // By workspace: the newest request, and the newest one that reported an
   // error.
@@ -123,20 +93,21 @@ export function useChatFileActivation({
     ({ path, line, href, absolute }: FileActivation) => {
       const request = ++requests.current;
       latest.current.set(workspaceId, request);
-      const refuse = (message: string) => {
+      const report = (message: string) => {
         lastError.current.set(workspaceId, request);
         onError(message);
       };
-      if (hasParentReference(href)) {
-        refuse(`Not opening ${href}: links from chat cannot use "..".`);
+      const unsafe = unsafeLinkSyntax(href);
+      if (unsafe === 'parent') {
+        report(`Not opening ${href}: links from chat cannot use "..".`);
         return;
       }
-      if (hasDirectorySyntax(href)) {
-        refuse(`Not opening ${href}: links from chat must name a file, not a folder.`);
+      if (unsafe === 'directory') {
+        report(`Not opening ${href}: links from chat must name a file, not a folder.`);
         return;
       }
       if (absolute === 'unresolved') {
-        refuse(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
+        report(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
         return;
       }
       if (absolute === 'outside' || isMemoryPath(path)) {
@@ -145,18 +116,12 @@ export function useChatFileActivation({
       }
       const key = `${workspaceId}\u0000${path}`;
       const inFlight = pending.current.has(key);
-      pending.current.set(key, {
-        request,
-        line,
-        visit: visit.current,
-        view: currentView(),
-        shown: currentPreview?.(),
-      });
+      pending.current.set(key, { request, line, visit: visit.current, view: captureView() });
       if (inFlight) return;
       const fail = (message: string) => {
         const asked = pending.current.get(key);
         if (!asked) return;
-        if (asked.visit === visit.current) onOpenFailed?.(path, asked.shown);
+        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
         if ((lastError.current.get(workspaceId) ?? 0) > asked.request) return;
         lastError.current.set(workspaceId, asked.request);
         onError(message);
@@ -169,15 +134,13 @@ export function useChatFileActivation({
             return;
           }
           const asked = pending.current.get(key);
-          if (!asked || asked.visit !== visit.current || !Object.is(currentView(), asked.view)) return;
-          if (asked.request === latest.current.get(workspaceId)) {
-            openPreview(path, asked.line, { view: asked.view });
-          }
-          else refreshPreview?.(path, asked.line, asked.shown);
+          if (!asked || asked.visit !== visit.current) return;
+          if (asked.request === latest.current.get(workspaceId)) openPreview(path, asked.line, asked.view);
+          else refreshPreview?.(path, asked.line, asked.view);
         })
         .catch((err: unknown) => fail(errorText(err, path)))
         .finally(() => pending.current.delete(key));
     },
-    [workspaceId, openPreview, onError, refreshPreview, onOpenFailed, currentView, currentPreview]
+    [workspaceId, captureView, openPreview, refreshPreview, onError, onOpenFailed]
   );
 }

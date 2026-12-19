@@ -26,7 +26,7 @@ const renderChat = (content: string, options: { rootPath?: string } = {}) => {
       workspaceId: 'ws-1',
       openPreview,
       onError,
-      currentView: () => view,
+      captureView: () => view,
     });
     return (
       <WorkspaceFileContext.Provider
@@ -108,7 +108,7 @@ describe('chat file links through the activation route', () => {
     await user.click(screen.getByRole('link', { name: 'plot' }));
 
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', ' plots/q3.png', 'chat');
-    await waitFor(() => expect(openPreview).toHaveBeenCalledWith(' plots/q3.png', 3, { view }));
+    await waitFor(() => expect(openPreview).toHaveBeenCalledWith(' plots/q3.png', 3, view));
     expect(onError).not.toHaveBeenCalled();
   });
 
@@ -154,8 +154,8 @@ describe('chat file links through the activation route', () => {
         ['ws-1', secondPath, 'chat'],
       ]);
       expect(openPreview.mock.calls).toEqual([
-        [firstPath, firstLine, { view }],
-        [secondPath, secondLine, { view }],
+        [firstPath, firstLine, view],
+        [secondPath, secondLine, view],
       ]);
       expect(onError).not.toHaveBeenCalled();
     });

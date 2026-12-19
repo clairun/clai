@@ -120,35 +120,25 @@ const decodeExact = (href: string): string =>
 export const resolveWorkspaceHref = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   href: string,
-): string => resolveDecoded(location, decodePath(href.trim().replace(/[?#].*$/, ''))).path;
+): string => resolveTarget(location, decodePath(href.trim().replace(/[?#].*$/, '')), resolveWorkspacePath).path;
 
-const resolveDecoded = (
+// Resolves a decoded target: inside the workspace folder, against the
+// document, or for a leading `/` against the root, noting why (see
+// `AbsoluteTarget`). The root is matched before `join` runs, so with root
+// `/work`, `%20/work/a.png` resolves to `work/a.png`, as it always did.
+// `join` trims and drops `?`/`#` (`resolveWorkspacePath`) or keeps the name
+// exactly (`joinWorkspacePath`, chat activation).
+const resolveTarget = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   target: string,
-): { path: string; absolute?: AbsoluteTarget } => {
-  // The root is matched before resolveWorkspacePath trims, as it always was:
-  // with root `/work`, `%20/work/a.png` resolves to `work/a.png`.
-  const root = location?.rootPath?.replace(/\/+$/, '');
-  if (root && (target === root || target.startsWith(`${root}/`))) {
-    return { path: resolveWorkspacePath('', target.slice(root.length)) };
-  }
-  const path = resolveWorkspacePath(location?.basePath ?? '', target);
-  if (!target.startsWith('/')) return { path };
-  return { path, absolute: root ? 'outside' : 'unresolved' };
-};
-
-// As `resolveDecoded`, but the target is the file name exactly: no trimming,
-// and `?`/`#` in it are part of the name.
-const resolveExact = (
-  location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
-  target: string,
+  join: (base: string, path: string) => string,
 ): { path: string; absolute?: AbsoluteTarget } => {
   if (!target) return { path: '' };
   const root = location?.rootPath?.replace(/\/+$/, '');
   if (root && (target === root || target.startsWith(`${root}/`))) {
-    return { path: joinWorkspacePath('', target.slice(root.length)) };
+    return { path: join('', target.slice(root.length)) };
   }
-  const path = joinWorkspacePath(location?.basePath ?? '', target);
+  const path = join(location?.basePath ?? '', target);
   if (!target.startsWith('/')) return { path };
   return { path, absolute: root ? 'outside' : 'unresolved' };
 };
@@ -183,13 +173,19 @@ export const isBareFileLineHref = (href: string): boolean =>
   /^[^/\\?#:\s]*\.[^/\\?#:\s.]+:[1-9]\d*$/.test(href);
 
 /**
- * Whether a file link target ends as a folder does: with a separator or a
- * `.` component (`plot.png/`, `plot.png/.`, `plot.png%2F`, `plot.png/%2E:3`).
- * Resolution drops both, so it would reach the file `plot.png` instead.
- * Checked on the forms `hasParentReference` checks, with the last component
- * trimmed, and either slash counting as a separator.
+ * Why a chat file link must not open, checked on every form either
+ * resolution reads (the decoded target, its exact decoding), the target as
+ * written and fully decoded, each split on either slash so an encoded or
+ * backslash separator cannot hide a component, and each component trimmed:
+ * - `parent`: it names a `..` component (`../plot.png`, `%2E%2E/plot.png`,
+ *   `..%2Fplot.png`, `%20../plot.png`). Resolution collapses them, so a
+ *   target that climbs out of the workspace would reach a same-named file
+ *   inside it.
+ * - `directory`: it ends as a folder does, with a separator or a `.`
+ *   component (`plot.png/`, `plot.png/.`, `plot.png%2F`). Resolution drops
+ *   both, so it would reach the file `plot.png` instead.
  */
-export const hasDirectorySyntax = (href: string): boolean => {
+export const unsafeLinkSyntax = (href: string): 'parent' | 'directory' | undefined => {
   const { written, target, exact } = splitFileLink(href);
   const forms = [target, exact, written];
   try {
@@ -197,33 +193,10 @@ export const hasDirectorySyntax = (href: string): boolean => {
   } catch {
     // not decodable as a whole; the other forms still apply
   }
-  return forms.some((form) => {
-    const last = form.split(/[\\/]/).pop()?.trim();
-    return last === '' || last === '.';
-  });
-};
-
-/**
- * Whether a file link target names a `..` component. Resolution collapses
- * them, dropping those above the root, so a target that climbs out of the
- * workspace would otherwise reach a same-named file inside it. Checked:
- * - the components either resolution collapses: the decoded target, trimmed,
- *   so `%20../plot.png` and `plots/..%20:3` count, and its exact decoding;
- * - the target as written and fully decoded, split on either slash, so an
- *   encoded or backslash separator cannot hide one: `%2E%2E/plot.png`,
- *   `..%2Fplot.png`, `..\plot.png`.
- * A component counts once trimmed, so `.. ` and `%09..` do too.
- */
-export const hasParentReference = (href: string): boolean => {
-  const { written, target, exact } = splitFileLink(href);
-  // resolveWorkspacePath trims the decoded target, then splits it on `/`.
-  const forms = [target.trim(), exact, written, decodePath(written)];
-  try {
-    forms.push(decodeURIComponent(written));
-  } catch {
-    // not decodable as a whole; the other forms still apply
-  }
-  return forms.some((form) => form.split(/[\\/]/).some((part) => part.trim() === '..'));
+  const components = forms.map((form) => form.split(/[\\/]/).map((part) => part.trim()));
+  if (components.some((parts) => parts.includes('..'))) return 'parent';
+  if (components.some((parts) => ['', '.'].includes(parts.at(-1) ?? ''))) return 'directory';
+  return undefined;
 };
 
 /**
@@ -236,7 +209,7 @@ export const resolveWorkspaceFileLink = (
   href: string,
 ): { path: string; line?: number; absolute?: AbsoluteTarget } => {
   const { target, line } = splitFileLink(href);
-  const resolved = resolveDecoded(location, target);
+  const resolved = resolveTarget(location, target, resolveWorkspacePath);
   return line === undefined ? resolved : { ...resolved, line };
 };
 
@@ -253,6 +226,6 @@ export const resolveActivatedFileLink = (
   href: string,
 ): { path: string; line?: number; absolute?: AbsoluteTarget } => {
   const { exact, line } = splitFileLink(href);
-  const resolved = resolveExact(location, exact);
+  const resolved = resolveTarget(location, exact, joinWorkspacePath);
   return line === undefined ? resolved : { ...resolved, line };
 };
