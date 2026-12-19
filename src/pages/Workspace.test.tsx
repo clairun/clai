@@ -2137,6 +2137,59 @@ describe('Workspace file preview', () => {
         }
       );
 
+      it.each([
+        ['a link clicked in the HTML preview, then the answer', 'link-answer'],
+        ['the answer, then a link clicked in the HTML preview', 'answer-link'],
+        ['the answer handled, then a link clicked in the HTML preview', 'handled-link'],
+      ] as const)(
+        'keeps a navigation from the HTML preview that the view does not show yet when an older chat link answers: %s',
+        async (_label, order) => {
+          chatLinks('See [start](report.html) and [older](older.md)');
+          readWorkspaceFile.mockImplementation(async (_workspaceId, path) =>
+            path === 'report.html'
+              ? { path, viewer: 'html', content: '<a href="next.md">next</a>' }
+              : { path, viewer: 'text', content: `${path} body` }
+          );
+          const earlierReads = readWorkspaceFile.mock.calls.length;
+          const reads = () => readWorkspaceFile.mock.calls.slice(earlierReads).map((call) => call[1]);
+          renderWorkspace();
+          await userEvent.click(await screen.findByRole('link', { name: 'start' }));
+          const frame = await screen.findByTitle<HTMLIFrameElement>('report.html preview');
+          const source = frame.contentWindow;
+          expect(source).not.toBeNull();
+          const older = deferred<'preview'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => older.promise);
+          await userEvent.click(screen.getByRole('link', { name: 'older' }));
+          // What the frame's injected script posts when its link is clicked.
+          const clickNext = () =>
+            window.dispatchEvent(
+              new MessageEvent('message', { source, data: { type: 'clai-html-preview-open-artifact', href: 'next.md' } })
+            );
+
+          // Both changes are queued before React renders either, as when the
+          // answer lands between the frame's message and the next render.
+          // Awaiting the open's own promise runs after the page's handler.
+          await act(async () => {
+            if (order === 'link-answer') clickNext();
+            older.resolve('preview');
+            if (order === 'answer-link') clickNext();
+            await older.promise;
+            if (order === 'handled-link') clickNext();
+          });
+
+          const preview = await screen.findByRole('region', { name: 'Artifact: next.md' });
+          expect(await within(preview).findByText('next.md body', { exact: false })).toBeVisible();
+          expect(reads().at(-1)).toBe('next.md');
+          expect(reads()).not.toContain('older.md');
+          expect(screen.queryByRole('region', { name: 'Artifact: older.md' })).toBeNull();
+          expect(openWorkspaceArtifact.mock.calls).toEqual([
+            ['a', 'report.html', 'chat'],
+            ['a', 'older.md', 'chat'],
+          ]);
+          expect(screen.queryByRole('alert')).toBeNull();
+        }
+      );
+
       it('does not refresh the previewed file once a newer link previewed another', async () => {
         renderWorkspace();
         await openNotes();

@@ -37,7 +37,7 @@ const renderChat = (content: string, options: { rootPath?: string } = {}) => {
     );
   };
   render(<Chat />);
-  return { openPreview, onError };
+  return { openPreview, onError, view };
 };
 
 // A keydown as the browser sends it: when nothing prevents its default, Enter
@@ -103,12 +103,12 @@ describe('chat file links through the activation route', () => {
   it('still opens a link with encoded whitespace and no parent reference, at its line', async () => {
     openWorkspaceArtifact.mockResolvedValue('preview');
     const user = userEvent.setup();
-    const { openPreview, onError } = renderChat('[plot](%20plots/q3.png:3)');
+    const { openPreview, onError, view } = renderChat('[plot](%20plots/q3.png:3)');
 
     await user.click(screen.getByRole('link', { name: 'plot' }));
 
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', ' plots/q3.png', 'chat');
-    await waitFor(() => expect(openPreview).toHaveBeenCalledWith(' plots/q3.png', 3));
+    await waitFor(() => expect(openPreview).toHaveBeenCalledWith(' plots/q3.png', 3, { view }));
     expect(onError).not.toHaveBeenCalled();
   });
 
@@ -140,7 +140,7 @@ describe('chat file links through the activation route', () => {
     it('previews exactly the file each link names, at its line', async () => {
       openWorkspaceArtifact.mockResolvedValue('preview');
       const user = userEvent.setup();
-      const { openPreview, onError } = renderChat(
+      const { openPreview, onError, view } = renderChat(
         `[first](${firstHref}:${firstLine}) and [second](${secondHref}:${secondLine})`,
       );
 
@@ -154,8 +154,8 @@ describe('chat file links through the activation route', () => {
         ['ws-1', secondPath, 'chat'],
       ]);
       expect(openPreview.mock.calls).toEqual([
-        [firstPath, firstLine],
-        [secondPath, secondLine],
+        [firstPath, firstLine, { view }],
+        [secondPath, secondLine, { view }],
       ]);
       expect(onError).not.toHaveBeenCalled();
     });

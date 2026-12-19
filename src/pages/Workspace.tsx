@@ -2096,26 +2096,29 @@ const Workspace = () => {
   // Also opens files linked from chat, where no drawer may be open: the
   // preview only shows under the memories/artifacts drawer, so open the one
   // that owns the file unless one of them already is.
+  const previewNavigation = useCallback(
+    (current: WorkspaceUiState, path: string, line?: number): WorkspaceUiState => {
+      const next = { ...previewEntryForPath(path), line, navigationId: (current.previewEntry?.navigationId ?? 0) + 1 };
+      const showsPreview = current.activePanel === 'memories' || current.activePanel === 'artifacts';
+      return {
+        ...current,
+        activePanel: showsPreview ? current.activePanel : next.kind === 'memory' ? 'memories' : 'artifacts',
+        previewEntry: next,
+        viewingTask: null,
+        previousTasks: EMPTY_TASKS,
+        crewPickerOpen: false,
+      };
+    },
+    [previewEntryForPath]
+  );
   const navigatePreviewFile = useCallback(
     (path: string, line?: number) => {
-      setUiByWorkspace((prev) => {
-        const current = prev[workspaceId] ?? EMPTY_WORKSPACE_UI;
-        const next = { ...previewEntryForPath(path), line, navigationId: (current.previewEntry?.navigationId ?? 0) + 1 };
-        const showsPreview = current.activePanel === 'memories' || current.activePanel === 'artifacts';
-        return {
-          ...prev,
-          [workspaceId]: {
-            ...current,
-            activePanel: showsPreview ? current.activePanel : next.kind === 'memory' ? 'memories' : 'artifacts',
-            previewEntry: next,
-            viewingTask: null,
-            previousTasks: EMPTY_TASKS,
-            crewPickerOpen: false,
-          },
-        };
-      });
+      setUiByWorkspace((prev) => ({
+        ...prev,
+        [workspaceId]: previewNavigation(prev[workspaceId] ?? EMPTY_WORKSPACE_UI, path, line),
+      }));
     },
-    [previewEntryForPath, workspaceId]
+    [previewNavigation, workspaceId]
   );
   // "Open in default app" from the preview, kept here so a request in flight
   // or its failure survives closing the preview and switching workspace.
@@ -2140,6 +2143,20 @@ const Workspace = () => {
     const view = workspaceUiRef.current;
     return view && userView(view);
   }, [userView]);
+  // Opens a chat link's preview. A backend answer opens it only if the user
+  // is still in the view it was asked from, checked in the updater: a
+  // navigation already queued but not yet shown, such as a link clicked in
+  // an HTML preview, is the user moving on and wins.
+  const openChatPreview = useCallback(
+    (path: string, line?: number, answer?: { view: unknown }) => {
+      setUiByWorkspace((prev) => {
+        const current = prev[workspaceId];
+        if (answer && (current && userView(current)) !== answer.view) return prev;
+        return { ...prev, [workspaceId]: previewNavigation(current ?? EMPTY_WORKSPACE_UI, path, line) };
+      });
+    },
+    [previewNavigation, userView, workspaceId]
+  );
   // The preview on screen, including one the app refreshed in place: what a
   // late answer may replace. The view above names only where the user went.
   const currentChatPreview = useCallback(() => workspaceUiRef.current?.previewEntry, []);
@@ -2186,7 +2203,7 @@ const Workspace = () => {
   // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
   const activateChatFileRoute = useChatFileActivation({
     workspaceId,
-    openPreview: navigatePreviewFile,
+    openPreview: openChatPreview,
     onError: setFileOpenError,
     refreshPreview: refreshChatPreview,
     onOpenFailed: closeFailedChatPreview,

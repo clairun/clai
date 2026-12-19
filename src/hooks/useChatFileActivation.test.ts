@@ -89,11 +89,13 @@ describe('useChatFileActivation', () => {
 
   it('previews a supported file at the linked line', async () => {
     openWorkspaceArtifact.mockResolvedValue('preview');
-    const { result, openPreview, onError } = setup();
+    const { result, openPreview, onError, currentView } = setup();
 
     result.current(link('src/main.rs', 42));
 
-    await waitFor(() => expect(openPreview).toHaveBeenCalledWith('src/main.rs', 42));
+    // The answer names the view it was asked from, for the page to check
+    // again when the change applies.
+    await waitFor(() => expect(openPreview).toHaveBeenCalledWith('src/main.rs', 42, { view: currentView() }));
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'src/main.rs', 'chat');
     expect(onError).not.toHaveBeenCalled();
@@ -299,17 +301,18 @@ describe('useChatFileActivation', () => {
     it('is dropped once a newer link previewed', async () => {
       const answerFirst = deferredOpen();
       openWorkspaceArtifact.mockResolvedValueOnce('preview');
-      const { result, openPreview, refreshPreview, navigate } = setup();
+      const { result, openPreview, refreshPreview, navigate, currentView } = setup();
       openPreview.mockImplementation(navigate);
+      const asked = { view: currentView() };
 
       result.current(link('notes/first.md'));
       result.current(link('notes/second.md', 4));
       await flush();
-      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4]]);
+      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4, asked]]);
 
       await answerFirst('preview');
 
-      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4]]);
+      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4, asked]]);
       expect(refreshPreview).not.toHaveBeenCalled();
     });
 
@@ -412,7 +415,7 @@ describe('useChatFileActivation', () => {
     it('serves the file activated again while its open was pending, at the newer line', async () => {
       const answerFirst = deferredOpen();
       openWorkspaceArtifact.mockResolvedValueOnce('opened');
-      const { result, openPreview } = setup();
+      const { result, openPreview, currentView } = setup();
 
       result.current(link('src/main.rs', 10));
       result.current(link('plots/q3.png'));
@@ -421,7 +424,7 @@ describe('useChatFileActivation', () => {
       await answerFirst('preview');
 
       expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
-      expect(openPreview.mock.calls).toEqual([['src/main.rs', 42]]);
+      expect(openPreview.mock.calls).toEqual([['src/main.rs', 42, { view: currentView() }]]);
     });
 
     it('still reports a failure', async () => {

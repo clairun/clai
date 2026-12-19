@@ -8,8 +8,14 @@ import { openWorkspaceArtifact } from '../workspace/client';
 
 interface ChatFileActivationOptions {
   workspaceId: string;
-  /** Opens the file in the app's preview panel, at `line` when given. */
-  openPreview: (path: string, line?: number) => void;
+  /**
+   * Opens the file in the app's preview panel, at `line` when given. For a
+   * backend answer, `answer.view` is what `currentView` returned when it was
+   * asked and still returns: open only if the user's view is still that one
+   * when the change applies, after any change already queued (a link in the
+   * preview, say) that the view does not show yet.
+   */
+  openPreview: (path: string, line?: number, answer?: { view: unknown }) => void;
   /**
    * An activation of `path` that newer activations in its workspace followed
    * answered with a preview, and the user has not moved on since it was
@@ -164,7 +170,9 @@ export function useChatFileActivation({
           }
           const asked = pending.current.get(key);
           if (!asked || asked.visit !== visit.current || !Object.is(currentView(), asked.view)) return;
-          if (asked.request === latest.current.get(workspaceId)) openPreview(path, asked.line);
+          if (asked.request === latest.current.get(workspaceId)) {
+            openPreview(path, asked.line, { view: asked.view });
+          }
           else refreshPreview?.(path, asked.line, asked.shown);
         })
         .catch((err: unknown) => fail(errorText(err, path)))
