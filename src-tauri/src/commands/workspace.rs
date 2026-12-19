@@ -4129,20 +4129,22 @@ mod tests {
     fn only_the_tree_deletes_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        write_file(&root.join("docs/keep.md"), "keep");
+        write_file(&root.join("docs/deep/keep.md"), "keep");
+        write_file(&root.join("keep.md"), "keep");
         write_file(&root.join("docs/report.md"), "delete");
 
         let err = delete_artifact_within_workspace_root(&root, "docs", true).unwrap_err();
         assert!(err.contains("not a file"), "{err}");
-        assert_eq!(read(&root, "docs/keep.md"), "keep");
+        assert_eq!(read(&root, "docs/deep/keep.md"), "keep");
 
         delete_artifact_within_workspace_root(&root, "docs/report.md", true).unwrap();
         assert!(!root.join("docs/report.md").exists());
-        assert_eq!(read(&root, "docs/keep.md"), "keep");
+        assert_eq!(read(&root, "docs/deep/keep.md"), "keep");
 
         // The artifacts tree still removes the folder recursively.
         delete_artifact_within_workspace_root(&root, "docs", false).unwrap();
         assert!(root.join("docs").symlink_metadata().is_err());
+        assert_eq!(read(&root, "keep.md"), "keep");
     }
 
     #[cfg(unix)]
