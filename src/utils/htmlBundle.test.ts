@@ -108,14 +108,41 @@ describe('bundleHtmlForPreview', () => {
     expect(mockRead).not.toHaveBeenCalled();
   });
 
-  it('keeps the original reference when a resource fails to load', async () => {
-    seedFiles({}); // every read throws "not found"
-    const html = '<link rel="stylesheet" href="missing.css"><img src="gone.png">';
+  it('takes local references it could not read out of the page', async () => {
+    // Left as written, each would resolve against the app's own address.
+    seedFiles({
+      'reports/ok.png': { mime: 'image/png', base64: 'QUJD' },
+      'reports/main.css': { mime: 'text/css', text: '@import "gone-import.css"; .a { background: url(gone-bg.png); }' },
+    });
+    const html = [
+      '<link rel="stylesheet" href="missing.css" id="sheet">',
+      '<link rel="stylesheet" href="main.css">',
+      '<link rel="icon" href="gone-icon.png" id="icon">',
+      '<script defer src="gone.js" id="script">ignored text</script>',
+      '<img src="gone.png" id="img" alt="x">',
+      '<img srcset="gone-1x.png 1x, ok.png 2x" id="set">',
+      '<video poster="gone-poster.png" id="video"><source src="gone.mp4" type="video/mp4"></video>',
+      '<div style="background: url(gone-div.png)" id="div"></div>',
+    ].join('');
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
 
-    expect(out).toContain('href="missing.css"');
-    expect(out).toContain('src="gone.png"');
+    const doc = parse(result.html);
+    expect(result.html).not.toMatch(/gone|missing/);
+    expect(doc.getElementById('sheet')!.hasAttribute('href')).toBe(false);
+    expect(doc.getElementById('icon')!.hasAttribute('href')).toBe(false);
+    const script = doc.getElementById('script')!;
+    expect(script.hasAttribute('src')).toBe(false);
+    expect(script.textContent).toBe('');
+    expect(doc.getElementById('img')!.hasAttribute('src')).toBe(false);
+    expect(doc.getElementById('img')!.getAttribute('alt')).toBe('x');
+    expect(doc.getElementById('set')!.getAttribute('srcset')).toBe('data:image/png;base64,QUJD 2x');
+    expect(doc.getElementById('video')!.hasAttribute('poster')).toBe(false);
+    expect(doc.querySelector('#video source')).toBeNull();
+    expect(doc.querySelector('style')!.textContent).toBe(' .a { background: url("data:,"); }');
+    expect(doc.getElementById('div')!.getAttribute('style')).toBe('background: url("data:,")');
+    expect(result.failedPaths).toHaveLength(10);
+    expect(result.omittedCount).toBe(0);
   });
 
   it('reports the local files it could not read', async () => {
@@ -262,9 +289,9 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const result = await bundleHtmlForPreview('ws', 'reports/page.html', page);
 
     const doc = parse(result.html);
+    // Deferred <source> elements go entirely: one left without `src` fires an error event.
     const sources = [...doc.querySelectorAll('#hero source')];
-    expect(sources.map((s) => s.getAttribute('src'))).toEqual([null, null, 'https://cdn.example.com/clip.ogv']);
-    expect(sources[0]!.getAttribute('type')).toBe('video/webm');
+    expect(sources.map((s) => s.getAttribute('src'))).toEqual(['https://cdn.example.com/clip.ogv']);
     expect(doc.getElementById('hero')!.getAttribute('poster')).toBe('data:image/png;base64,UE5H');
     expect(doc.getElementById('song')!.getAttribute('src')).toBe('data:audio/mpeg;base64,TVAz');
     expect(doc.getElementById('auto')!.getAttribute('src')).toBe('data:video/mp4;base64,TE9PUA==');
@@ -287,6 +314,20 @@ describe('bundleHtmlForPreview on-demand media', () => {
     ]);
     expect(result.onDemandMediaCount).toBe(0);
   });
+
+  it('does not embed a deferred file through a matching preload hint', async () => {
+    seedFiles(files);
+    const withHint = `<link rel="preload" as="video" href="./clip.mp4?v=1" id="hint">${page}`;
+
+    const deferred = await bundleHtmlForPreview('ws', 'reports/page.html', withHint);
+
+    expect(parse(deferred.html).getElementById('hint')!.hasAttribute('href')).toBe(false);
+    expect(mockRead.mock.calls.map((c) => c[1])).not.toContain('reports/clip.mp4');
+
+    const loaded = await bundleHtmlForPreview('ws', 'reports/page.html', withHint, { includeOnDemandMedia: true });
+
+    expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,TVA0');
+  });
 });
 
 describe('bundleHtmlForPreview limits', () => {
@@ -300,9 +341,53 @@ describe('bundleHtmlForPreview limits', () => {
 
     // Counted in the string: parsing ~22 MB back would only slow the test.
     expect(result.html.split('src="data:image/png;base64,').length - 1).toBe(2);
-    expect(result.html.split('src="big.png"').length - 1).toBe(1);
+    expect(result.html).not.toContain('big.png');
+    expect(result.html).toMatch(/<img id="[abc]">/);
     expect(result.omittedCount).toBe(1);
     expect(mockRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops reading many large files once the budget is spent', async () => {
+    // One shared string: the test holds a single copy however many reads
+    // return it. Three fit the budget; the rest must not all be read.
+    const base64 = 'A'.repeat(10 * 1024 * 1024);
+    const started: string[] = [];
+    mockRead.mockImplementation(async (_ws: string, path: string) => {
+      started.push(path);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return { path, mime: 'image/png', base64 };
+    });
+    const count = 40;
+    const html = Array.from({ length: count }, (_, i) => `<img src="img${i}.png"><img src="img${i}.png">`).join('');
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+
+    const fitting = Math.floor(MAX_EMBEDDED_CHARS / base64.length);
+    expect(started.length).toBeLessThanOrEqual(fitting + MAX_CONCURRENT_READS);
+    expect(new Set(started).size).toBe(started.length);
+    const embedded = result.html.split('src="data:image/png;base64,').length - 1;
+    expect(embedded).toBeGreaterThan(0);
+    expect(embedded).toBeLessThanOrEqual(fitting);
+    expect(result.omittedCount).toBe(2 * count - embedded);
+    expect(result.html.length).toBeLessThan(MAX_EMBEDDED_CHARS + html.length);
+    expect(result.html).not.toMatch(/img\d+\.png/);
+    expect(result.failedPaths).toEqual([]);
+  });
+
+  it('decodes a text file that does not fit once, however often it is referenced', async () => {
+    // 20 MiB of base64 fits the budget; its 15 MiB of decoded text doesn't fit beside it.
+    seedFiles({ 'reports/huge.css': { mime: 'text/css', base64: 'YWFh'.repeat(5 * 1024 * 1024) } });
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    const html = '<link rel="stylesheet" href="huge.css">'.repeat(3) + '<p>body</p>';
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+
+    expect(decode).toHaveBeenCalledTimes(1);
+    decode.mockRestore();
+    expect(mockRead).toHaveBeenCalledTimes(1);
+    expect(result.omittedCount).toBe(3);
+    expect(result.html).not.toContain('huge.css');
+    expect(parse(result.html).querySelector('p')?.textContent).toBe('body');
   });
 
   it('keeps at most MAX_CONCURRENT_READS reads in flight', async () => {

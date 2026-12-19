@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkspaceFilePreviewPanel, { CodeView, MAX_HIGHLIGHT_CHARS } from './WorkspaceFilePreviewPanel';
 import type { WorkspaceFileEntry } from '../generated/bindings';
@@ -12,17 +12,20 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: mockInvoke }));
 type ReadRequest = { request: { workspaceId: string; path: string; completeHtml?: boolean } };
 
 let files: Record<string, string>;
+// The viewer the backend reports, by the file a path resolves to.
+let viewers: Record<string, string>;
 let assets: Record<string, { mime: string; base64: string } | Promise<{ mime: string; base64: string }>>;
 
 beforeEach(() => {
   mockInvoke.mockReset();
   files = {};
+  viewers = {};
   assets = {};
   mockInvoke.mockImplementation(async (command: string, args: unknown) => {
     if (command === 'workspace_read_file') {
       const { path } = (args as ReadRequest).request;
       if (!(path in files)) throw `File not found: ${path}`;
-      return { path, viewer: path.endsWith('.html') ? 'html' : 'text', content: files[path] };
+      return { path, viewer: viewers[path] ?? (path.endsWith('.html') ? 'html' : 'text'), content: files[path] };
     }
     if (command === 'workspace_read_file_base64') {
       const { path } = (args as ReadRequest).request;
@@ -59,7 +62,7 @@ const frameDoc = async (path: string) => {
 };
 
 describe('WorkspaceFilePreviewPanel HTML preview', () => {
-  it('reads HTML whole and other files with the default request', async () => {
+  it('asks for complete HTML on every read and lets the backend decide', async () => {
     files['site/index.html'] = '<h1>Hello</h1>';
     files['notes/a.txt'] = 'plain-marker';
     const { rerender } = render(renderPanel('site/index.html'));
@@ -73,8 +76,48 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(await screen.findByText('plain-marker', { exact: false })).toBeInTheDocument();
     expect(readRequests()).toEqual([
       { workspaceId: 'ws-1', path: 'site/index.html', completeHtml: true },
-      { workspaceId: 'ws-1', path: 'notes/a.txt' },
+      { workspaceId: 'ws-1', path: 'notes/a.txt', completeHtml: true },
     ]);
+  });
+
+  it('previews a non-HTML name that resolves to a page, in full', async () => {
+    // A `.txt` link to a page: the backend reports it as HTML and, asked for
+    // complete HTML, returns all of it rather than the first 200,000 bytes.
+    files['site/link.txt'] = `<h1>Linked</h1>${'<p>row</p>'.repeat(25_000)}<p id="end">end-marker</p>`;
+    viewers['site/link.txt'] = 'html';
+    render(renderPanel('site/link.txt'));
+
+    const doc = await frameDoc('site/link.txt');
+    expect(doc.querySelector('h1')?.textContent).toBe('Linked');
+    expect(doc.getElementById('end')?.textContent).toBe('end-marker');
+    expect(readRequests()).toEqual([{ workspaceId: 'ws-1', path: 'site/link.txt', completeHtml: true }]);
+  });
+
+  it('shows the backend error for a non-HTML name that resolves to a page too large to read', async () => {
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === 'workspace_read_file') {
+        throw new Error('/w/site/page.html is too large to preview completely (more than 10000000 bytes)');
+      }
+      return undefined;
+    });
+    render(renderPanel('site/link.txt'));
+
+    expect(await screen.findByText(/too large to preview completely/)).toBeInTheDocument();
+    expect(screen.queryByTitle('site/link.txt preview')).not.toBeInTheDocument();
+  });
+
+  it('keeps an HTML name that resolves to another file in the HTML views', async () => {
+    const user = userEvent.setup();
+    files['site/page.html'] = 'Plain notes <b>bold</b>';
+    viewers['site/page.html'] = 'text';
+    render(renderPanel('site/page.html'));
+
+    const doc = await frameDoc('site/page.html');
+    expect(doc.querySelector('b')?.textContent).toBe('bold');
+    expect(readRequests()).toEqual([{ workspaceId: 'ws-1', path: 'site/page.html', completeHtml: true }]);
+
+    await user.click(screen.getByRole('button', { name: 'Source' }));
+    expect(await screen.findByText(/Plain notes/)).toBeInTheDocument();
   });
 
   it('embeds on-demand media only after Load media, keeping the poster meanwhile', async () => {
@@ -86,13 +129,14 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
 
     let doc = await frameDoc('site/index.html');
     expect(doc.querySelector('video')?.getAttribute('poster')).toBe('data:image/png;base64,UE5H');
-    expect(doc.querySelector('source')?.hasAttribute('src')).toBe(false);
+    // The deferred <source> is gone, so the frame has no sourceless element to error on.
+    expect(doc.querySelector('source')).toBeNull();
     expect(screen.getByText(/Loading media reloads the page/)).toBeInTheDocument();
     expect(mockInvoke.mock.calls.some(([, args]) => (args as ReadRequest).request?.path === 'site/v.mp4')).toBe(false);
 
     await user.click(screen.getByRole('button', { name: 'Load media' }));
 
-    await vi.waitFor(async () => {
+    await waitFor(async () => {
       doc = await frameDoc('site/index.html');
       expect(doc.querySelector('source')?.getAttribute('src')).toBe('data:video/mp4;base64,VklE');
     });
@@ -120,14 +164,16 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     files['b/fast.html'] = '<h1>Fast</h1>';
     assets['a/big.png'] = new Promise((resolve) => { releaseSlow = resolve; });
     const { rerender } = render(renderPanel('a/slow.html'));
-    await vi.waitFor(() => expect(mockInvoke).toHaveBeenCalledWith(
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith(
       'workspace_read_file_base64', { request: { workspaceId: 'ws-1', path: 'a/big.png' } },
     ));
 
     rerender(renderPanel('b/fast.html'));
     const doc = await frameDoc('b/fast.html');
-    releaseSlow({ mime: 'image/png', base64: 'QklH' });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await act(async () => {
+      releaseSlow({ mime: 'image/png', base64: 'QklH' });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
 
     expect(doc.querySelector('h1')?.textContent).toBe('Fast');
     expect(screen.queryByTitle('a/slow.html preview')).not.toBeInTheDocument();

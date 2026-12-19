@@ -18,9 +18,10 @@
  *
  * Absolute and remote references (`http(s):`, protocol-relative `//`,
  * `data:`, `blob:`, root-absolute `/…`, in-page `#…`) are left untouched.
- * Anything that fails to load is left as-is so a single missing asset never
- * breaks the rest of the preview; the result lists what was left out so the
- * viewer can say so.
+ * A local reference that fails to load or passes a limit is taken out of
+ * the page: left as written it would resolve against the app's own address.
+ * One missing asset never breaks the rest of the preview, and the result
+ * lists what was left out so the viewer can say so.
  */
 
 import type { WorkspaceFileBytes } from '../generated/bindings';
@@ -108,7 +109,10 @@ export function resolveWorkspacePath(baseFilePath: string, href: string): string
  * Most characters of local content embedded into one preview, counted at
  * each place it lands (a file referenced three times counts three times).
  * Room for two of the largest assets the backend serves (10 MB, ~13.3 MB as
- * base64) plus the rest of a page.
+ * base64) plus the rest of a page. The same number bounds the file content
+ * a build holds in memory (base64 plus decoded text, once per file); reads
+ * already in flight when it runs out may add up to MAX_CONCURRENT_READS
+ * more files until they're dropped.
  */
 export const MAX_EMBEDDED_CHARS = 32 * 1024 * 1024;
 /** Most distinct local files one preview reads. */
@@ -118,7 +122,7 @@ export const MAX_CONCURRENT_READS = 4;
 
 // ── Bundle context ───────────────────────────────────────────────────────────
 
-/** A reference left as written because embedding it would pass a limit. */
+/** A reference left out because embedding it would pass a limit. */
 class OverLimit extends Error {}
 
 const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
@@ -136,29 +140,38 @@ export const base64ToText = (base64: string): string => {
 };
 
 interface BundleContext {
-  /** Bytes of a local file: one read per path, at most MAX_CONCURRENT_READS at once. */
-  read: (path: string) => Promise<WorkspaceFileBytes>;
-  /** Text of a local file, charged against the embedding budget. */
-  readText: (path: string) => Promise<string>;
-  /** A `data:` URI for a local file, charged against the embedding budget. */
-  readDataUri: (path: string) => Promise<string>;
-  /** Charge `payload` against the budget and return it, or throw OverLimit. */
-  charge: (payload: string) => string;
   /**
-   * Called by every site that leaves a reference as written after a failure.
-   * Rethrows when the build was cancelled; read failures and limits were
-   * already recorded where they happened.
+   * Bytes of a local file: one read per path, at most MAX_CONCURRENT_READS
+   * at once, none started once a limit is reached. A file that failed or
+   * didn't fit stays rejected, so later references neither re-read nor
+   * re-decode it.
    */
-  recover: () => void;
+  read: (path: string) => Promise<WorkspaceFileBytes>;
+  /** Text of a local file, decoded once and charged at each use. */
+  readText: (path: string) => Promise<string>;
+  /** A `data:` URI for a local file, charged at each use. */
+  readDataUri: (path: string) => Promise<string>;
+  /** `prefix + base64`, charged before it's built, or throw OverLimit. */
+  embed: (prefix: string, base64: string) => string;
+  /**
+   * Called by every site that leaves a reference out after a failure.
+   * Rethrows when the build was cancelled and counts limit hits; read
+   * failures were recorded where they happened.
+   */
+  skip: (error: unknown) => void;
   failedPaths: () => string[];
   omittedCount: () => number;
 }
 
 const createContext = (workspaceId: string, signal: AbortSignal | undefined): BundleContext => {
-  const cache = new Map<string, Promise<WorkspaceFileBytes>>();
+  const files = new Map<string, Promise<WorkspaceFileBytes>>();
+  const texts = new Map<string, Promise<string>>();
   const failed = new Set<string>();
   let omitted = 0;
   let embedded = 0;
+  let retained = 0;
+  // Set when either budget runs out: reads that haven't started never do.
+  let exhausted = false;
   let active = 0;
   const waiting: (() => void)[] = [];
 
@@ -173,49 +186,80 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
     waiting.shift()?.();
   };
 
-  const read = (path: string): Promise<WorkspaceFileBytes> => {
-    const cached = cache.get(path);
-    if (cached) return cached;
-    if (cache.size >= MAX_LOCAL_FILES) {
-      omitted += 1;
-      return Promise.reject(new OverLimit());
+  /** Count `chars` against a budget, or mark the build exhausted and throw. */
+  const spend = (used: number, chars: number): number => {
+    if (used + chars > MAX_EMBEDDED_CHARS) {
+      exhausted = true;
+      throw new OverLimit();
     }
+    return used + chars;
+  };
+
+  const read = (path: string): Promise<WorkspaceFileBytes> => {
+    const cached = files.get(path);
+    if (cached) return cached;
+    if (exhausted || files.size >= MAX_LOCAL_FILES) return Promise.reject(new OverLimit());
     const pending = (async () => {
       await acquire();
       try {
-        // Checked after the wait so queued reads never start once cancelled.
+        // Checked after the wait so queued reads never start once cancelled
+        // or out of budget.
         throwIfAborted(signal);
-        return await readWorkspaceFileBase64(workspaceId, path);
-      } catch (error) {
-        if (!signal?.aborted) failed.add(path);
-        throw error;
+        if (exhausted) throw new OverLimit();
+        let file: WorkspaceFileBytes;
+        try {
+          file = await readWorkspaceFileBase64(workspaceId, path);
+        } catch (error) {
+          if (!signal?.aborted) failed.add(path);
+          throw error;
+        }
+        throwIfAborted(signal);
+        // Only a payload that fits is kept; anything else, including reads
+        // that were in flight when a limit was reached, is dropped here.
+        if (exhausted) throw new OverLimit();
+        retained = spend(retained, file.base64.length);
+        return file;
       } finally {
         release();
       }
     })();
-    cache.set(path, pending);
+    files.set(path, pending);
     return pending;
   };
 
-  const charge = (payload: string): string => {
-    if (embedded + payload.length > MAX_EMBEDDED_CHARS) {
-      omitted += 1;
-      throw new OverLimit();
+  const textOf = (path: string): Promise<string> => {
+    let text = texts.get(path);
+    if (!text) {
+      text = read(path).then(({ base64 }) => {
+        const decoded = base64ToText(base64);
+        retained = spend(retained, decoded.length);
+        return decoded;
+      });
+      texts.set(path, text);
     }
-    embedded += payload.length;
-    return payload;
+    return text;
+  };
+
+  const embed = (prefix: string, base64: string): string => {
+    embedded = spend(embedded, prefix.length + base64.length);
+    return prefix + base64;
   };
 
   return {
     read,
-    readText: async (path) => charge(base64ToText((await read(path)).base64)),
+    readText: async (path) => {
+      const text = await textOf(path);
+      embedded = spend(embedded, text.length);
+      return text;
+    },
     readDataUri: async (path) => {
       const { mime, base64 } = await read(path);
-      return charge(`data:${mime};base64,${base64}`);
+      return embed(`data:${mime};base64,`, base64);
     },
-    charge,
-    recover: () => {
+    embed,
+    skip: (error) => {
       throwIfAborted(signal);
+      if (error instanceof OverLimit) omitted += 1;
     },
     failedPaths: () => [...failed],
     omittedCount: () => omitted,
@@ -252,14 +296,18 @@ const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
 
 const MAX_CSS_DEPTH = 8;
 
+// A local reference left in the page would resolve against the app's own
+// address (a `srcDoc` frame's base URL is its parent's), never the
+// workspace, so whatever isn't embedded is taken out instead: CSS gets an
+// empty `data:` URL, elements lose the attribute.
+const EMPTY_CSS_URL = 'url("data:,")';
+
 const inlineCss = async (
   ctx: BundleContext,
   cssText: string,
   cssDir: string,
   depth: number,
 ): Promise<string> => {
-  if (depth > MAX_CSS_DEPTH) return cssText;
-
   // Resolve @import first so the pulled-in CSS also gets its url()s inlined,
   // relative to the imported file's own directory.
   let out = await replaceAsync(cssText, CSS_IMPORT_RE, async (match) => {
@@ -267,11 +315,12 @@ const inlineCss = async (
     if (!isInlinableUrl(url)) return match[0];
     const path = joinPath(cssDir, stripQuery(url));
     try {
+      if (depth >= MAX_CSS_DEPTH) throw new OverLimit();
       const imported = await ctx.readText(path);
       return await inlineCss(ctx, imported, dirname(path), depth + 1);
-    } catch {
-      ctx.recover();
-      return match[0];
+    } catch (error) {
+      ctx.skip(error);
+      return '';
     }
   });
 
@@ -281,9 +330,9 @@ const inlineCss = async (
     const path = joinPath(cssDir, stripQuery(url));
     try {
       return `url("${await ctx.readDataUri(path)}")`;
-    } catch {
-      ctx.recover();
-      return match[0];
+    } catch (error) {
+      ctx.skip(error);
+      return EMPTY_CSS_URL;
     }
   });
 
@@ -308,13 +357,13 @@ const rewriteSrcset = async (
         try {
           const dataUri = await ctx.readDataUri(joinPath(baseDir, stripQuery(url)));
           return descriptor.length ? `${dataUri} ${descriptor.join(' ')}` : dataUri;
-        } catch {
-          ctx.recover();
-          return candidate;
+        } catch (error) {
+          ctx.skip(error);
+          return null;
         }
       }),
   );
-  return rewritten.join(', ');
+  return rewritten.filter((candidate) => candidate !== null).join(', ');
 };
 
 // ── Scripts and media ────────────────────────────────────────────────────────
@@ -332,20 +381,36 @@ const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*\(?\s*['"`](?:\.{1,2})?\//;
 /**
  * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) whose
  * sources are local files: the author asked not to fetch them up front, so
- * drop their local `src` instead of embedding megabytes of base64. The
- * poster still renders; the viewer offers to embed them on request.
- * Returns how many elements were deferred.
+ * drop their local `src` and `<source>` children instead of embedding
+ * megabytes of base64. A `<source>` without `src` would fire an error
+ * event, so it goes entirely. The poster still renders; the viewer offers to
+ * embed them on request. A `<link rel="preload">` for one of those files
+ * loses its `href` too, or it would embed the file anyway. Returns how many
+ * elements were deferred.
  */
-const deferOnDemandMedia = (doc: Document): number => {
+const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   let deferred = 0;
+  const deferredPaths = new Set<string>();
   for (const media of doc.querySelectorAll('video[preload], audio[preload]')) {
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
-    const sources = [media, ...[...media.children].filter((child) => child.localName === 'source')]
-      .filter((el) => isInlinableUrl(el.getAttribute('src')));
-    if (sources.length === 0) continue;
-    for (const el of sources) el.removeAttribute('src');
-    deferred += 1;
+    const sources = [media, ...[...media.children].filter((child) => child.localName === 'source')];
+    let local = 0;
+    for (const el of sources) {
+      const src = el.getAttribute('src');
+      if (!isInlinableUrl(src)) continue;
+      deferredPaths.add(joinPath(baseDir, stripQuery(src)));
+      if (el === media) el.removeAttribute('src');
+      else el.remove();
+      local += 1;
+    }
+    if (local > 0) deferred += 1;
+  }
+  for (const link of doc.querySelectorAll('link[rel~="preload"][href]')) {
+    const href = link.getAttribute('href');
+    if (isInlinableUrl(href) && deferredPaths.has(joinPath(baseDir, stripQuery(href)))) {
+      link.removeAttribute('href');
+    }
   }
   return deferred;
 };
@@ -370,7 +435,7 @@ export interface HtmlBundle {
   html: string;
   /** Workspace paths that are referenced but couldn't be read. */
   failedPaths: string[];
-  /** References left as written because a size or file-count limit was hit. */
+  /** References left out because a size or file-count limit was hit. */
   omittedCount: number;
   /** `preload="none"` media elements whose local sources weren't embedded. */
   onDemandMediaCount: number;
@@ -412,7 +477,7 @@ export async function bundleHtmlForPreview(
     const ctx = createContext(workspaceId, signal);
     const baseDir = dirname(htmlPath);
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
-    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc);
+    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc, baseDir);
     let mayImportLocalModules = [...doc.querySelectorAll('script:not([src])')].some(
       (script) => isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(script.textContent ?? ''),
     );
@@ -434,8 +499,9 @@ export async function bundleHtmlForPreview(
           if (media) style.setAttribute('media', media);
           style.textContent = css;
           link.replaceWith(style);
-        } catch {
-          ctx.recover();
+        } catch (error) {
+          ctx.skip(error);
+          link.removeAttribute('href');
         }
       }),
     );
@@ -447,8 +513,8 @@ export async function bundleHtmlForPreview(
         if (!style.textContent) return;
         try {
           style.textContent = await inlineCss(ctx, style.textContent, baseDir, 0);
-        } catch {
-          ctx.recover();
+        } catch (error) {
+          ctx.skip(error);
         }
       }),
     );
@@ -458,18 +524,29 @@ export async function bundleHtmlForPreview(
     // schedules it exactly as authored. The code never enters the markup, so
     // a `</script>` inside it can't end the element early.
     const scripts = [...doc.querySelectorAll<HTMLScriptElement>('script[src]')];
+    const importsLocalModules = new Map<string, boolean>();
     await Promise.all(
       scripts.map(async (script) => {
         const src = script.getAttribute('src');
         if (!isInlinableUrl(src)) return;
+        const path = joinPath(baseDir, stripQuery(src));
         try {
-          const { base64 } = await ctx.read(joinPath(baseDir, stripQuery(src)));
-          script.setAttribute('src', ctx.charge(`data:text/javascript;charset=utf-8;base64,${base64}`));
-          if (isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(base64ToText(base64))) {
-            mayImportLocalModules = true;
+          const { base64 } = await ctx.read(path);
+          script.setAttribute('src', ctx.embed('data:text/javascript;charset=utf-8;base64,', base64));
+          if (isModuleScript(script)) {
+            let imports = importsLocalModules.get(path);
+            if (imports === undefined) {
+              imports = LOCAL_IMPORT_HINT_RE.test(base64ToText(base64));
+              importsLocalModules.set(path, imports);
+            }
+            if (imports) mayImportLocalModules = true;
           }
-        } catch {
-          ctx.recover();
+        } catch (error) {
+          ctx.skip(error);
+          // An empty inline script runs nothing; text beside a `src` never
+          // ran either.
+          script.removeAttribute('src');
+          script.textContent = '';
         }
       }),
     );
@@ -487,8 +564,11 @@ export async function bundleHtmlForPreview(
           if (!isInlinableUrl(value)) continue;
           try {
             el.setAttribute(attr, await ctx.readDataUri(joinPath(baseDir, stripQuery(value))));
-          } catch {
-            ctx.recover();
+          } catch (error) {
+            ctx.skip(error);
+            // A `<source>` without `src` fires an error event; drop it whole.
+            if (el.localName === 'source' && attr === 'src') el.remove();
+            else el.removeAttribute(attr);
           }
         }
       }),
@@ -516,8 +596,9 @@ export async function bundleHtmlForPreview(
         if (!isInlinableUrl(href)) return;
         try {
           link.setAttribute('href', await ctx.readDataUri(joinPath(baseDir, stripQuery(href))));
-        } catch {
-          ctx.recover();
+        } catch (error) {
+          ctx.skip(error);
+          link.removeAttribute('href');
         }
       }),
     );

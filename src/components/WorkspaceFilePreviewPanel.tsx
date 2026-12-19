@@ -412,13 +412,14 @@ export default function WorkspaceFilePreviewPanel({
     setLoading(true);
     setError('');
     setFile(null);
-    // HTML is read whole so the preview gets every script and closing tag;
-    // other files keep the backend's 200,000-byte cut.
-    const isHtml = looksLikeHtml(undefined, path);
+    // Every read asks for complete HTML: the backend applies it when the
+    // name or the file it resolves to is HTML (a `.txt` link to a page
+    // still previews as HTML) and keeps its 200,000-byte cut otherwise.
+    const isHtml = looksLikeHtml(entry.viewer, path);
 
     const load = async () => {
       try {
-        const result = (await readWorkspaceFile(workspaceId, path, { completeHtml: isHtml })) as WorkspaceFileContent | null;
+        const result = (await readWorkspaceFile(workspaceId, path, { completeHtml: true })) as WorkspaceFileContent | null;
         if (cancelled) return;
         setFile({
           content: result?.content || '',
