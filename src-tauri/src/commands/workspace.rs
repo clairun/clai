@@ -1853,6 +1853,22 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
     if !canon_parent.starts_with(&canon_root) {
         return Err(format!("Path {} is outside the workspace root", rel));
     }
+    // A symlinked parent (`alias -> .clai`) can reach a protected directory
+    // the requested components never name, so check where it resolves too.
+    let protected_parent = canon_parent
+        .strip_prefix(&canon_root)
+        .map_err(|_| format!("Path {} is outside the workspace root", rel))?
+        .components()
+        .any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(is_skipped_artifact_dir_name)
+        });
+    if protected_parent {
+        return Err(format!("Refusing to delete a protected path: {}", rel));
+    }
+
     let name = requested
         .file_name()
         .ok_or_else(|| format!("Path {} is outside the workspace root", rel))?;
@@ -4057,6 +4073,31 @@ mod tests {
         let err = delete_artifact_within_workspace_root(&root, "docs ", false).unwrap_err();
         assert!(err.contains("Path not found"), "{err}");
         assert!(root.join("docs/keep.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_protected_directory_reached_through_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join(".clai/memory/notes.md"), "private");
+        write_file(&root.join("work/.git/config"), "cfg");
+        std::os::unix::fs::symlink(root.join(".clai"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/.git"), root.join("git-alias")).unwrap();
+
+        for rel in ["alias/memory", "alias/memory/notes.md", "git-alias/config"] {
+            for file_only in [false, true] {
+                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
+                assert!(err.contains("protected path"), "{rel}: {err}");
+            }
+        }
+        assert_eq!(read(&root, ".clai/memory/notes.md"), "private");
+        assert_eq!(read(&root, "work/.git/config"), "cfg");
+
+        // The link itself is not protected: deleting it leaves `.clai` alone.
+        delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
+        assert!(root.join("alias").symlink_metadata().is_err());
+        assert_eq!(read(&root, ".clai/memory/notes.md"), "private");
     }
 
     #[test]
