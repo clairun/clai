@@ -271,6 +271,40 @@ describe('bundleHtmlForPreview scripts', () => {
     expect(inline.mayImportLocalModules).toBe(true);
     expect(none.mayImportLocalModules).toBe(false);
   });
+
+  // 60,000 whitespace characters: overlapping repetitions around the
+  // optional parenthesis would take billions of steps to reject this.
+  const whitespace = ' \t\n'.repeat(20_000);
+
+  it('rejects a long whitespace run that leads to no local import in linear time', async () => {
+    const code = `import${whitespace}{ a } from${whitespace}x;`;
+    seedFiles({ 'reports/spaced.js': { mime: 'text/javascript', text: code } });
+
+    const started = performance.now();
+    const inline = await ready('ws', 'reports/page.html', `<script type="module">${code}</script>`);
+    const external = await ready('ws', 'reports/page.html', '<script type="module" src="spaced.js"></script>');
+    const elapsed = performance.now() - started;
+
+    expect(inline.mayImportLocalModules).toBe(false);
+    expect(external.mayImportLocalModules).toBe(false);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('flags a local import whatever whitespace surrounds the parenthesis', async () => {
+    const dynamic = await ready(
+      'ws',
+      'reports/page.html',
+      `<script type="module">import${whitespace}(${whitespace}'./x.js')</script>`,
+    );
+    const fromClause = await ready(
+      'ws',
+      'reports/page.html',
+      `<script type="module">import { a } from${whitespace}"../lib/a.js";</script>`,
+    );
+
+    expect(dynamic.mayImportLocalModules).toBe(true);
+    expect(fromClause.mayImportLocalModules).toBe(true);
+  });
 });
 
 describe('bundleHtmlForPreview on-demand media', () => {
@@ -494,6 +528,73 @@ describe('bundleHtmlForPreview reference budget', () => {
     expect(parse(result.html).querySelector('img')!.getAttribute('srcset'))
       .toBe('data:image/png;base64,AAAA 1x, data:image/png;base64,QkJC 2x');
     expect(result.failedPaths).toEqual(['reports/c.png']);
+  });
+});
+
+describe('bundleHtmlForPreview reference budget with deferred media', () => {
+  const files = {
+    'reports/a.png': { mime: 'image/png', base64: 'QUJD' },
+    'reports/clip.mp4': { mime: 'video/mp4', base64: 'TVA0' },
+    'reports/song.mp3': { mime: 'audio/mpeg', base64: 'TVAz' },
+  };
+  const modes = [
+    { mode: 'deferred', includeOnDemandMedia: false },
+    { mode: 'embedded', includeOnDemandMedia: true },
+  ];
+  // A <video> with neither a local src nor a poster is no reference itself.
+  const sourcesOnly = (count: number) => `<video preload="none" controls>${'<source src="clip.mp4">'.repeat(count)}</video>`;
+  // Five references besides the <source> children.
+  const mixed = (count: number) => [
+    '<link rel="preload" as="video" href="clip.mp4">', // 1, loses its href when deferred
+    '<style>.x{background:url(a.png)}</style>', // 2: the element and its url()
+    '<video preload="none" poster="a.png" src="clip.mp4">', // 1, kept in the media pass by its poster
+    '<source src="clip.mp4">'.repeat(count),
+    '</video>',
+    '<audio preload="none" src="song.mp3"></audio>', // 1, loses its src when deferred
+  ].join('');
+  // Five references in inline CSS besides the <source> children.
+  const inline = (count: number) => [
+    '<div style="background:url(a.png)"></div>', // 2: the element and its url()
+    `<style>${'.x{background:url(a.png)}'.repeat(2)}</style>`, // 3
+    sourcesOnly(count),
+  ].join('');
+
+  it.each(modes)('previews $mode sources exactly at the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', sourcesOnly(MAX_REFERENCES), { includeOnDemandMedia });
+
+    expect(result.onDemandMediaCount).toBe(includeOnDemandMedia ? 0 : 1);
+    expect(mockRead).toHaveBeenCalledTimes(includeOnDemandMedia ? 1 : 0);
+  });
+
+  it.each(modes)('shows no preview for one $mode source past the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', sourcesOnly(MAX_REFERENCES + 1), { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+    if (!includeOnDemandMedia) expect(mockRead).not.toHaveBeenCalled();
+  });
+
+  it.each(modes)('counts $mode media, hints and CSS together at the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 5), { includeOnDemandMedia });
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 4), { includeOnDemandMedia });
+
+    expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 2 });
+    expect(pastLimit.status).toBe('unavailable');
+  });
+
+  it('counts deferred sources with inline CSS references at the budget', async () => {
+    seedFiles(files);
+
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', inline(MAX_REFERENCES - 5));
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', inline(MAX_REFERENCES - 4));
+
+    expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: 1 });
+    expect(pastLimit.status).toBe('unavailable');
   });
 });
 

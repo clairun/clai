@@ -470,7 +470,16 @@ const isModuleScript = (script: Element): boolean =>
 // `about:srcdoc`, so local imports can't load. This only decides whether to
 // tell the user so; it never rewrites code, and a match inside a string or
 // comment just shows the hint needlessly.
-const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*\(?\s*['"`](?:\.{1,2})?\//;
+// The parenthesis owns the whitespace after it, so no two `\s*` compete for
+// one run: a long run that leads nowhere fails in linear time.
+const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*(?:\(\s*)?['"`](?:\.{1,2})?\//;
+
+// Elements the media pass examines, and the links the stylesheet and asset
+// passes examine. Deferral charges what it takes away from them.
+const POSTER_SELECTOR = 'video[poster]';
+const MEDIA_SELECTOR = `img[src], source[src], video[src], audio[src], ${POSTER_SELECTOR}, input[type="image"][src]`;
+const STYLESHEET_SELECTOR = 'link[rel~="stylesheet"][href]';
+const ASSET_SELECTOR = 'link[rel~="icon"][href], link[rel="apple-touch-icon"][href], link[rel="mask-icon"][href], link[rel="preload"][href]';
 
 /**
  * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) whose
@@ -479,30 +488,46 @@ const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*\(?\s*['"`](?:\.{1,2})?\//;
  * megabytes of base64. A `<source>` without `src` would fire an error
  * event, so it goes entirely. The poster still renders; the viewer offers to
  * embed them on request. A `<link rel="preload">` for one of those files
- * loses its `href` too, or it would embed the file anyway. Returns how many
- * elements were deferred.
+ * loses its `href` too, or it would embed the file anyway. Each reference
+ * taken away from a later pass is examined here first, so a page costs the
+ * same references whether its media is deferred or embedded. Returns how
+ * many elements were deferred.
  */
-const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
+const deferOnDemandMedia = (ctx: BundleContext, doc: Document, baseDir: string): number => {
   let deferred = 0;
   const deferredPaths = new Set<string>();
   for (const media of doc.querySelectorAll('video[preload], audio[preload]')) {
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
-    const sources = [media, ...[...media.children].filter((child) => child.localName === 'source')];
     let local = 0;
-    for (const el of sources) {
-      const src = el.getAttribute('src');
-      if (!isInlinableUrl(src)) continue;
+    const src = media.getAttribute('src');
+    if (isInlinableUrl(src)) {
+      // A poster keeps the element in the media pass, which examines it there.
+      if (!media.matches(POSTER_SELECTOR)) ctx.examine();
       deferredPaths.add(joinPath(baseDir, stripQuery(src)));
-      if (el === media) el.removeAttribute('src');
-      else el.remove();
+      media.removeAttribute('src');
       local += 1;
+    }
+    // Walked one sibling at a time: a removed child must not end the walk.
+    let child = media.firstElementChild;
+    while (child) {
+      const next = child.nextElementSibling;
+      const childSrc = child.localName === 'source' ? child.getAttribute('src') : null;
+      if (isInlinableUrl(childSrc)) {
+        ctx.examine();
+        deferredPaths.add(joinPath(baseDir, stripQuery(childSrc)));
+        child.remove();
+        local += 1;
+      }
+      child = next;
     }
     if (local > 0) deferred += 1;
   }
+  if (deferredPaths.size === 0) return deferred;
   for (const link of doc.querySelectorAll('link[rel~="preload"][href]')) {
     const href = link.getAttribute('href');
     if (isInlinableUrl(href) && deferredPaths.has(joinPath(baseDir, stripQuery(href)))) {
+      if (link.matches(`${STYLESHEET_SELECTOR}, ${ASSET_SELECTOR}`)) ctx.examine();
       link.removeAttribute('href');
     }
   }
@@ -573,16 +598,20 @@ export async function bundleHtmlForPreview(
     const ctx = createContext(workspaceId, signal);
     const baseDir = dirname(htmlPath);
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
-    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc, baseDir);
-    let mayImportLocalModules = [...doc.querySelectorAll('script:not([src])')].some(
-      (script) => isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(script.textContent ?? ''),
-    );
+    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(ctx, doc, baseDir);
+    let mayImportLocalModules = false;
+    for (const script of doc.querySelectorAll('script:not([src])')) {
+      if (isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(script.textContent ?? '')) {
+        mayImportLocalModules = true;
+        break;
+      }
+    }
     // Taken before stylesheets become <style> elements, whose CSS is
     // already resolved against its own file.
     const styleBlocks = doc.querySelectorAll<HTMLStyleElement>('style');
 
     // Stylesheets: <link rel="stylesheet" href> → inlined <style>.
-    await forEachReference(ctx, doc.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]'), (link) => {
+    await forEachReference(ctx, doc.querySelectorAll<HTMLLinkElement>(STYLESHEET_SELECTOR), (link) => {
       const href = link.getAttribute('href');
       if (!isInlinableUrl(href)) return null;
       const path = joinPath(baseDir, stripQuery(href));
@@ -643,8 +672,7 @@ export async function bundleHtmlForPreview(
     });
 
     // Media `src`/`poster` attributes → data URIs.
-    const mediaSelector = 'img[src], source[src], video[src], audio[src], video[poster], input[type="image"][src]';
-    await forEachReference(ctx, doc.querySelectorAll<HTMLElement>(mediaSelector), (el) => {
+    await forEachReference(ctx, doc.querySelectorAll<HTMLElement>(MEDIA_SELECTOR), (el) => {
       const attrs = ['src', 'poster'].filter((attr) => isInlinableUrl(el.getAttribute(attr)));
       if (attrs.length === 0) return null;
       return (async () => {
@@ -671,8 +699,7 @@ export async function bundleHtmlForPreview(
     });
 
     // Favicons, apple-touch-icons, and preload hints → data URIs.
-    const assetSelector = 'link[rel~="icon"][href], link[rel="apple-touch-icon"][href], link[rel="mask-icon"][href], link[rel="preload"][href]';
-    await forEachReference(ctx, doc.querySelectorAll<HTMLLinkElement>(assetSelector), (link) => {
+    await forEachReference(ctx, doc.querySelectorAll<HTMLLinkElement>(ASSET_SELECTOR), (link) => {
       const href = link.getAttribute('href');
       if (!isInlinableUrl(href)) return null;
       return (async () => {
