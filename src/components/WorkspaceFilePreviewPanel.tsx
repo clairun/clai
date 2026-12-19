@@ -8,7 +8,7 @@ import { useAppTheme } from '../hooks/useAppTheme';
 import VegaChart, { isVegaLiteSpecPath } from './Chat/VegaChart';
 import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation } from './Chat/WorkspaceFileContext';
 import { downloadWorkspaceFile, openWorkspaceArtifact, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
-import { bundleHtmlForPreview, resolveWorkspacePath } from '../utils/htmlBundle';
+import { bundleHtmlForPreview, joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
 import styles from './WorkspaceFilePreviewPanel.module.css';
@@ -354,6 +354,7 @@ const renderBody = (
   htmlBundle: string | null,
   bundling: boolean,
   onOpenExternal: () => void,
+  frameRef: (frame: HTMLIFrameElement | null) => void,
   line?: number,
   navigationId?: number,
 ) => {
@@ -417,6 +418,7 @@ const renderBody = (
     return (
       <div className={styles.htmlBody}>
         <iframe
+          ref={frameRef}
           className={styles.htmlFrame}
           title={`${file.path} preview`}
           srcDoc={augmentHtmlForPreview(htmlBundle)}
@@ -718,20 +720,28 @@ export default function WorkspaceFilePreviewPanel({
   // parent so it can swap the previewed artifact. The href is resolved
   // against the file currently on screen, which is what the link is relative
   // to. No-ops without an `onNavigate` handler.
+  //
+  // Only the frame showing the current file may navigate: a message from an
+  // earlier frame or any other window is ignored. A link to the file already
+  // shown is ignored too: navigating counts as an activation, which reads the
+  // file again and remounts the frame, so a page that requests its own path
+  // as it loads would reload forever.
+  const [previewFrame, setPreviewFrame] = useState<HTMLIFrameElement | null>(null);
   useEffect(() => {
     const currentPath = file?.path || entry?.path;
-    if (!onNavigate || !currentPath) return undefined;
+    if (!onNavigate || !currentPath || !previewFrame) return undefined;
     const handler = (event: MessageEvent) => {
-      const data = event?.data as { type?: string; href?: string } | null;
+      if (!event.source || event.source !== previewFrame.contentWindow) return;
+      const data = event.data as { type?: string; href?: string } | null;
       if (!data || data.type !== INTERNAL_LINK_MESSAGE_TYPE) return;
       const { href } = data;
       if (typeof href !== 'string' || href.length === 0) return;
       const resolved = resolveWorkspacePath(currentPath, href);
-      if (resolved) onNavigate(resolved);
+      if (resolved && resolved !== joinWorkspacePath('', currentPath)) onNavigate(resolved);
     };
     window.addEventListener('message', handler);
     return () => window.removeEventListener('message', handler);
-  }, [file?.path, entry?.path, onNavigate]);
+  }, [file?.path, entry?.path, onNavigate, previewFrame]);
 
   // Stable per file so chart effects keyed on it don't re-run on unrelated
   // panel re-renders (copy feedback, fullscreen toggle, …). Markdown links to
@@ -943,7 +953,7 @@ export default function WorkspaceFilePreviewPanel({
         {openError && <div className={styles.error} role="alert">{openError}</div>}
         {loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
-        {!loading && !error && renderBody(file, fileLocation, viewMode, htmlBundle, bundling, handleOpenExternal, line, navigationId)}
+        {!loading && !error && renderBody(file, fileLocation, viewMode, htmlBundle, bundling, handleOpenExternal, setPreviewFrame, line, navigationId)}
       </div>
     </aside>
   );
