@@ -1777,8 +1777,6 @@ pub async fn workspace_read_file_base64(
     request: WorkspaceReadFileRequest,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceFileBytes, String> {
-    use base64::Engine as _;
-
     let descriptor =
         resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
     let root_path = descriptor
