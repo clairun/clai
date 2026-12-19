@@ -8,8 +8,8 @@ use std::path::Path;
 use tokio::time::Instant;
 
 use crate::assistant::compaction::{
-    self, AutoCheck, CompactionError, CompactionMeta, CompactionOutcome, PreparedCompaction,
-    SummaryJob, ATTEMPT_DEADLINE, VERBATIM_TAIL_MAX_TOKENS,
+    self, AutoCheck, CompactionError, CompactionMeta, CompactionOutcome, Interrupts,
+    PreparedCompaction, SummaryJob, ATTEMPT_DEADLINE, VERBATIM_TAIL_MAX_TOKENS,
 };
 use crate::assistant::compaction_budget::{
     route_capacity, same_connection_version, summary_output_cap, CompactionBudget,
@@ -206,6 +206,12 @@ pub(crate) async fn run_compaction(
         trigger: trigger.clone(),
         cancel: retry.cancel,
     };
+    // The deadline starts before any sizing or preparation and is never
+    // renewed.
+    let interrupts = Interrupts {
+        cancel: retry.cancel.clone(),
+        deadline: Instant::now() + ATTEMPT_DEADLINE,
+    };
     if trigger == CompactionTrigger::Automatic {
         if run.superseded {
             return AttemptOutcome::NotDue;
@@ -214,18 +220,16 @@ pub(crate) async fn run_compaction(
             return outcome;
         }
     }
-
-    // The deadline starts before any preparation and is never renewed.
-    let deadline = Instant::now() + ATTEMPT_DEADLINE;
     let verbatim_tail = match trigger {
         CompactionTrigger::Automatic => budget.verbatim_tail(),
         CompactionTrigger::Manual => VERBATIM_TAIL_MAX_TOKENS,
         CompactionTrigger::ErrorRecovery => 0,
     };
-    let job = match SummaryJob::new(conversation, verbatim_tail, budget.standalone_allowance) {
+    let allowance = budget.standalone_allowance;
+    let job = match SummaryJob::new(conversation, verbatim_tail, allowance, &interrupts) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
-        Err(kind) => return attempt.fail(session, conversation, kind.into()).await,
+        Err(error) => return attempt.fail(session, conversation, error).await,
     };
     let stored = async {
         // A stale view is found before the first paid request, not only in
@@ -238,10 +242,11 @@ pub(crate) async fn run_compaction(
             &*conversation,
             trigger,
             job,
-            deadline,
+            &interrupts,
             retry,
         )
         .await?;
+        let deadline = interrupts.deadline;
         commit(route, session, conversation, prepared, retry, deadline).await
     };
     let stored = stored.await;
@@ -285,17 +290,17 @@ async fn check_current(
     }
 }
 
-/// Send `job`'s summary requests on the route, all within `deadline`. Each
-/// request, retries included, is dispatched only if [`check_current`]
-/// first finds the attempt's view current, so a stale attempt pays for
-/// nothing more.
+/// Send `job`'s summary requests on the route until Stop or the deadline in
+/// `interrupts`. Each request, retries included, is dispatched only if
+/// [`check_current`] first finds the attempt's view current, so a stale
+/// attempt pays for nothing more.
 async fn summarize(
     route: &AttemptRoute<'_>,
     session: &AssistantSession,
     conversation: &RunConversation,
     trigger: CompactionTrigger,
     job: SummaryJob,
-    deadline: Instant,
+    interrupts: &Interrupts,
     retry: &RetryHooks<'_>,
 ) -> Result<PreparedCompaction, CompactionError> {
     let output_cap = summary_output_cap(route_capacity(route.connection));
@@ -308,7 +313,7 @@ async fn summarize(
             trigger,
             run_id: route.run_id,
         },
-        deadline,
+        interrupts,
         |chunk| {
             tracing::debug!(
                 session_id = %session.id,

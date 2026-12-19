@@ -198,6 +198,12 @@ impl RunConversation {
         &self.messages
     }
 
+    /// The rendered summary-request cost of `message`, if
+    /// [`Self::rendered_prefix_tokens`] has counted it since it last changed.
+    pub(crate) fn cached_rendered_tokens(&self, message: &AssistantMessage) -> Option<usize> {
+        self.rendered.get(&message.id).copied()
+    }
+
     /// Rendered summary-request cost of the first `len` rows, each counted
     /// once and cached until the row changes.
     pub(crate) fn rendered_prefix_tokens(&mut self, len: usize) -> usize {

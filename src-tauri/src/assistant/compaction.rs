@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::assistant::compaction_budget::CompactionBudget;
 pub(crate) use crate::assistant::compaction_budget::VERBATIM_TAIL_MAX_TOKENS;
@@ -23,6 +24,26 @@ use crate::assistant::types::{
 /// provider retry and backoff, and the checks before commit share it. It is
 /// not renewed by progress.
 pub(crate) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(600);
+
+/// Stop and the attempt's deadline. Synchronous preparation checks them
+/// between rows and before each recount, because no await interrupts it.
+pub(crate) struct Interrupts {
+    pub cancel: CancellationToken,
+    pub deadline: Instant,
+}
+
+impl Interrupts {
+    /// `cancelled` after Stop, `timed out` once the deadline has passed.
+    pub(crate) fn check(&self) -> Result<(), CompactionError> {
+        if self.cancel.is_cancelled() {
+            return Err(CompactionError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(CompactionFailureKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
 /// Summary requests one attempt may make, each carrying the previous one's
 /// summary forward. More would compound latency and loss.
 pub(crate) const MAX_SUMMARY_REQUESTS: usize = 3;
@@ -347,36 +368,44 @@ pub(crate) struct SummaryJob {
 impl SummaryJob {
     /// `Ok(None)` when nothing is eligible. Fails before any provider call
     /// when even an optimistic packing (empty carried summaries) needs more
-    /// than [`MAX_SUMMARY_REQUESTS`] or a unit cannot fit one request.
+    /// than [`MAX_SUMMARY_REQUESTS`] or a unit cannot fit one request, and
+    /// stops at the first row after Stop or the deadline. Rows the automatic
+    /// check already counted are not counted again.
     pub(crate) fn new(
         conversation: &RunConversation,
         verbatim_tail_tokens: usize,
         standalone_allowance: Option<usize>,
-    ) -> Result<Option<Self>, CompactionFailureKind> {
+        interrupts: &Interrupts,
+    ) -> Result<Option<Self>, CompactionError> {
         let Some(plan) = plan_compaction(conversation, verbatim_tail_tokens) else {
             return Ok(None);
         };
         let allowance = standalone_allowance.ok_or(CompactionFailureKind::InsufficientRoom)?;
-        let rendered: Vec<String> = plan.messages.iter().map(render_message).collect();
+        let mut rendered = Vec::with_capacity(plan.messages.len());
+        let mut row_costs = Vec::with_capacity(plan.messages.len());
+        for message in &plan.messages {
+            interrupts.check()?;
+            let entry = render_message(message);
+            row_costs.push(
+                conversation
+                    .cached_rendered_tokens(message)
+                    .unwrap_or_else(|| entry_tokens(&entry)),
+            );
+            rendered.push(entry);
+        }
         let mut units = plan.groups.clone();
         if plan.has_summary {
             units[0].start = 0;
         }
         let costs: Vec<usize> = units
             .iter()
-            .map(|unit| {
-                rendered[unit.clone()]
-                    .iter()
-                    .map(String::as_str)
-                    .map(entry_tokens)
-                    .sum()
-            })
+            .map(|unit| row_costs[unit.clone()].iter().sum())
             .collect();
         let first_room = room(allowance, None).ok_or(CompactionFailureKind::InsufficientRoom)?;
         let later_room =
             room(allowance, Some("")).ok_or(CompactionFailureKind::InsufficientRoom)?;
         if pack_units(&costs, first_room, later_room, MAX_SUMMARY_REQUESTS).is_none() {
-            return Err(CompactionFailureKind::HistoryTooLarge);
+            return Err(CompactionFailureKind::HistoryTooLarge.into());
         }
         Ok(Some(Self {
             plan,
@@ -388,12 +417,13 @@ impl SummaryJob {
     }
 
     /// Summarize every unit in order with at most [`MAX_SUMMARY_REQUESTS`]
-    /// calls, each carrying the previous summary, all before `deadline`.
+    /// calls, each carrying the previous summary, all before the deadline
+    /// and stopping at Stop.
     /// Nothing is written: the caller commits the result.
     pub(crate) async fn prepare<F, Fut>(
         &self,
         meta: CompactionMeta<'_>,
-        deadline: Instant,
+        interrupts: &Interrupts,
         mut summarize: F,
     ) -> Result<PreparedCompaction, CompactionError>
     where
@@ -424,6 +454,7 @@ impl SummaryJob {
             // assembled request and give back whole units until it fits.
             end = end.max(next + 1);
             let request_text = loop {
+                interrupts.check()?;
                 if end == next {
                     return Err(carried_room_error.into());
                 }
@@ -447,9 +478,7 @@ impl SummaryJob {
             {
                 return Err(CompactionFailureKind::HistoryTooLarge.into());
             }
-            if Instant::now() >= deadline {
-                return Err(CompactionFailureKind::TimedOut.into());
-            }
+            interrupts.check()?;
             let rows = self.units[next].start..self.units[end - 1].end;
             let chunk = SummaryChunk {
                 index: requests,
@@ -460,7 +489,7 @@ impl SummaryJob {
             // one that expired during synchronous preparation sends nothing.
             let reply = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(deadline) => {
+                () = tokio::time::sleep_until(interrupts.deadline) => {
                     Err(CompactionFailureKind::TimedOut.into())
                 }
                 reply = summarize(chunk) => reply,
@@ -469,9 +498,7 @@ impl SummaryJob {
             next = end;
             requests += 1;
         }
-        if Instant::now() >= deadline {
-            return Err(CompactionFailureKind::TimedOut.into());
-        }
+        interrupts.check()?;
         let body = carry.ok_or(CompactionFailureKind::Internal)?;
         let strategy = if providers::is_cli_provider(meta.protocol_id) {
             CompactionStrategy::SessionRotationSummary
@@ -862,14 +889,19 @@ where
     F: FnOnce(Vec<AssistantMessage>) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
+    let interrupts = Interrupts {
+        cancel: CancellationToken::new(),
+        deadline: Instant::now() + ATTEMPT_DEADLINE,
+    };
     let job = match SummaryJob::new(
         conversation,
         verbatim_tail_tokens,
         Some(crate::assistant::compaction_budget::FALLBACK_STANDALONE_ALLOWANCE),
+        &interrupts,
     ) {
         Ok(Some(job)) => job,
         Ok(None) => return Ok(None),
-        Err(kind) => return Err(kind.message().to_string()),
+        Err(error) => return Err(error.message().to_string()),
     };
     let mut summarize = Some(summarize);
     job.prepare(
@@ -880,7 +912,7 @@ where
             trigger,
             run_id,
         },
-        Instant::now() + ATTEMPT_DEADLINE,
+        &interrupts,
         |chunk| {
             let reply = summarize.take().expect("one summary request")(chunk.messages);
             async move {
@@ -1751,8 +1783,15 @@ mod tests {
         }
     }
 
-    fn far_deadline() -> Instant {
-        Instant::now() + ATTEMPT_DEADLINE
+    fn until(deadline: Instant) -> Interrupts {
+        Interrupts {
+            cancel: CancellationToken::new(),
+            deadline,
+        }
+    }
+
+    fn no_interrupts() -> Interrupts {
+        until(Instant::now() + ATTEMPT_DEADLINE)
     }
 
     #[test]
@@ -1774,13 +1813,13 @@ mod tests {
     async fn three_requests_cover_every_row_in_order_and_carry_each_summary() {
         let conversation = facts(9, 200);
         let allowance = three_per_request(&conversation);
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .expect("eligible");
         let recorded = Recorded::default();
 
         let prepared = job
-            .prepare(meta(), far_deadline(), recorder(&recorded))
+            .prepare(meta(), &no_interrupts(), recorder(&recorded))
             .await
             .expect("three requests fit");
 
@@ -1823,11 +1862,11 @@ mod tests {
             .map(|id| unit_cost(&conversation, id))
             .sum();
         let allowance = fixed_request_tokens(None) + first_unit + 2;
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .expect("eligible");
         let recorded = Recorded::default();
-        job.prepare(meta(), far_deadline(), recorder(&recorded))
+        job.prepare(meta(), &no_interrupts(), recorder(&recorded))
             .await
             .unwrap();
         let recorded = recorded.lock().unwrap();
@@ -1846,24 +1885,30 @@ mod tests {
         let conversation = facts(12, 200);
         let allowance = three_per_request(&conversation);
         assert_eq!(
-            SummaryJob::new(&conversation, 0, Some(allowance)).err(),
-            Some(CompactionFailureKind::HistoryTooLarge)
+            SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts()).err(),
+            Some(CompactionFailureKind::HistoryTooLarge.into())
         );
 
         let conversation = facts(1, 2_000);
         let allowance = fixed_request_tokens(None) + 1_000;
         assert_eq!(
-            SummaryJob::new(&conversation, 0, Some(allowance)).err(),
-            Some(CompactionFailureKind::HistoryTooLarge)
+            SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts()).err(),
+            Some(CompactionFailureKind::HistoryTooLarge.into())
         );
 
         assert_eq!(
-            SummaryJob::new(&conversation, 0, None).err(),
-            Some(CompactionFailureKind::InsufficientRoom)
+            SummaryJob::new(&conversation, 0, None, &no_interrupts()).err(),
+            Some(CompactionFailureKind::InsufficientRoom.into())
         );
         assert_eq!(
-            SummaryJob::new(&conversation, 0, Some(fixed_request_tokens(None))).err(),
-            Some(CompactionFailureKind::InsufficientRoom)
+            SummaryJob::new(
+                &conversation,
+                0,
+                Some(fixed_request_tokens(None)),
+                &no_interrupts()
+            )
+            .err(),
+            Some(CompactionFailureKind::InsufficientRoom.into())
         );
     }
 
@@ -1874,19 +1919,19 @@ mod tests {
         let exact = request_tokens(&chunk_request_text(None, &[entry]));
 
         let recorded = Recorded::default();
-        let job = SummaryJob::new(&conversation, 0, Some(exact))
+        let job = SummaryJob::new(&conversation, 0, Some(exact), &no_interrupts())
             .unwrap()
             .unwrap();
-        job.prepare(meta(), far_deadline(), recorder(&recorded))
+        job.prepare(meta(), &no_interrupts(), recorder(&recorded))
             .await
             .expect("a request of exactly S fits");
         assert_eq!(recorded.lock().unwrap().len(), 1);
 
         let recorded = Recorded::default();
-        let result = match SummaryJob::new(&conversation, 0, Some(exact - 1)) {
+        let result = match SummaryJob::new(&conversation, 0, Some(exact - 1), &no_interrupts()) {
             Ok(job) => job
                 .unwrap()
-                .prepare(meta(), far_deadline(), recorder(&recorded))
+                .prepare(meta(), &no_interrupts(), recorder(&recorded))
                 .await
                 .err(),
             Err(kind) => Some(kind.into()),
@@ -1899,12 +1944,12 @@ mod tests {
     async fn a_carried_summary_that_leaves_no_room_stops_the_attempt() {
         let conversation = facts(9, 200);
         let allowance = three_per_request(&conversation);
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .unwrap();
         let mut calls = 0;
         let result = job
-            .prepare(meta(), far_deadline(), |_| {
+            .prepare(meta(), &no_interrupts(), |_| {
                 calls += 1;
                 // Within the byte limit, but far larger than S in tokens.
                 std::future::ready(Ok("word ".repeat(4_000)))
@@ -1948,11 +1993,16 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_summary_is_rejected_not_stored() {
         let conversation = facts(2, 50);
-        let job = SummaryJob::new(&conversation, 0, Some(FALLBACK_STANDALONE_ALLOWANCE))
-            .unwrap()
-            .unwrap();
+        let job = SummaryJob::new(
+            &conversation,
+            0,
+            Some(FALLBACK_STANDALONE_ALLOWANCE),
+            &no_interrupts(),
+        )
+        .unwrap()
+        .unwrap();
         let result = job
-            .prepare(meta(), far_deadline(), |_| {
+            .prepare(meta(), &no_interrupts(), |_| {
                 std::future::ready(Ok("b".repeat(SUMMARY_BODY_MAX_BYTES + 1)))
             })
             .await;
@@ -1968,13 +2018,13 @@ mod tests {
     async fn the_deadline_is_shared_by_every_request_of_an_attempt() {
         let conversation = facts(9, 200);
         let allowance = three_per_request(&conversation);
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .unwrap();
         for (third, succeeds) in [(99, true), (101, false)] {
             let started = Instant::now();
             let result = job
-                .prepare(meta(), started + ATTEMPT_DEADLINE, |chunk| {
+                .prepare(meta(), &until(started + ATTEMPT_DEADLINE), |chunk| {
                     let secs = if chunk.index < 2 { 250 } else { third };
                     async move {
                         tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -1999,18 +2049,55 @@ mod tests {
     async fn a_cancelled_request_ends_the_attempt() {
         let conversation = facts(9, 200);
         let allowance = three_per_request(&conversation);
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .unwrap();
         let mut calls = 0;
         let result = job
-            .prepare(meta(), far_deadline(), |_| {
+            .prepare(meta(), &no_interrupts(), |_| {
                 calls += 1;
                 std::future::ready(Err(CompactionError::Cancelled))
             })
             .await;
         assert_eq!(result.err(), Some(CompactionError::Cancelled));
         assert_eq!(calls, 1);
+    }
+
+    /// Stop and the deadline end the real preparation (rendering, packing,
+    /// recounting), not only a pending request: Stop during the first reply
+    /// leaves the second request unprepared and unsent, and either one
+    /// already in force ends the attempt before any row is rendered.
+    #[tokio::test]
+    async fn stop_or_expiry_ends_preparation_before_the_next_request() {
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let interrupts = no_interrupts();
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &interrupts)
+            .unwrap()
+            .unwrap();
+        let mut calls = 0;
+        let result = job
+            .prepare(meta(), &interrupts, |_| {
+                calls += 1;
+                interrupts.cancel.cancel();
+                std::future::ready(Ok("carry".to_string()))
+            })
+            .await;
+        assert_eq!(result.err(), Some(CompactionError::Cancelled));
+        assert_eq!(calls, 1, "the second request is never sent");
+
+        let stopped = no_interrupts();
+        stopped.cancel.cancel();
+        let expired = until(Instant::now());
+        for (interrupts, error) in [
+            (stopped, CompactionError::Cancelled),
+            (expired, CompactionFailureKind::TimedOut.into()),
+        ] {
+            assert_eq!(
+                SummaryJob::new(&conversation, 0, Some(allowance), &interrupts).err(),
+                Some(error)
+            );
+        }
     }
 
     /// A deadline that passes while a request's synchronous preparation
@@ -2021,7 +2108,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let conversation = facts(9, 200);
         let allowance = three_per_request(&conversation);
-        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+        let job = SummaryJob::new(&conversation, 0, Some(allowance), &no_interrupts())
             .unwrap()
             .unwrap();
         let sent = AtomicBool::new(false);
@@ -2029,7 +2116,7 @@ mod tests {
         let result = job
             .prepare(
                 meta(),
-                Instant::now() + Duration::from_millis(50),
+                &until(Instant::now() + Duration::from_millis(50)),
                 move |_| async move {
                     std::thread::sleep(Duration::from_millis(200));
                     tokio::task::yield_now().await;
@@ -2147,15 +2234,19 @@ mod tests {
             let (conversation, request) = request_of(size - base);
             assert_eq!(request, size);
             let recorded = Recorded::default();
-            let result =
-                match SummaryJob::new(&conversation, 0, Some(FALLBACK_STANDALONE_ALLOWANCE)) {
-                    Ok(job) => job
-                        .unwrap()
-                        .prepare(meta(), far_deadline(), recorder(&recorded))
-                        .await
-                        .err(),
-                    Err(kind) => Some(kind.into()),
-                };
+            let result = match SummaryJob::new(
+                &conversation,
+                0,
+                Some(FALLBACK_STANDALONE_ALLOWANCE),
+                &no_interrupts(),
+            ) {
+                Ok(job) => job
+                    .unwrap()
+                    .prepare(meta(), &no_interrupts(), recorder(&recorded))
+                    .await
+                    .err(),
+                Err(kind) => Some(kind.into()),
+            };
             if sent {
                 assert_eq!(result, None);
                 assert_eq!(recorded.lock().unwrap().len(), 1);
