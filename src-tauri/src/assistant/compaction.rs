@@ -597,9 +597,11 @@ fn checked_summary_body(summary: &str) -> Result<String, CompactionError> {
 }
 
 /// Send one summary request to the connection's own provider and model,
-/// without tools or a session, retrying transient failures.
+/// without tools or a session, retrying transient failures. Each send,
+/// retries included, first awaits `still_current`; its error ends the
+/// request unsent.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn summarize_chunk(
+pub(crate) async fn summarize_chunk<G, GFut>(
     session: &AssistantSession,
     connection: &ProviderConnection,
     summary_working_dir: Option<&Path>,
@@ -607,14 +609,26 @@ pub(crate) async fn summarize_chunk(
     request_text: String,
     output_cap: u32,
     retry: &RetryHooks<'_>,
-) -> Result<String, CompactionError> {
+    still_current: G,
+) -> Result<String, CompactionError>
+where
+    G: Fn() -> GFut,
+    GFut: Future<Output = Result<(), CompactionError>>,
+{
     let adapter = providers::resolve_connection_adapter(connection)
         .map_err(|_| CompactionError::from(CompactionFailureKind::ProviderError))?;
     let request = summary_request(session, connection, source_run_id, request_text, output_cap);
-    let (summary, stop_reason) = retry_transient(retry, || {
+    let (adapter, request, still_current) = (&adapter, &request, &still_current);
+    // A stale check ends the retries as a value, not a provider error.
+    let sent = retry_transient(retry, || async move {
+        if let Err(stale) = still_current().await {
+            return Ok(Err(stale));
+        }
         adapter
             .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
             .and_then(collect_summary)
+            .await
+            .map(Ok)
     })
     .await
     .map_err(|stop| match stop {
@@ -624,6 +638,7 @@ pub(crate) async fn summarize_chunk(
         RetryStop::Failed(_) => CompactionFailureKind::ProviderError.into(),
         RetryStop::Cancelled => CompactionError::Cancelled,
     })?;
+    let (summary, stop_reason) = sent?;
     finish_summary(summary, stop_reason.as_deref())
 }
 
@@ -1002,6 +1017,7 @@ mod tests {
                 render_message(&messages[0]),
                 SUMMARY_MAX_OUTPUT_TOKENS,
                 &hooks,
+                || async { Ok::<(), CompactionError>(()) },
             )
             .await;
             server.abort();

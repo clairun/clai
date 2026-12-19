@@ -182,11 +182,13 @@ pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnecti
 /// attempt of the run was superseded, and
 /// [`compaction::auto_compaction_check`] finds them due. Manual and
 /// recovery attempts ignore pauses. Every attempt checks that its view of
-/// the session is current before the first summary request and again in
-/// the commit. Every failure except cancellation and `superseded` pauses
+/// the session is current before each summary request, retries included,
+/// and again in the commit; a failure once the view is stale counts as
+/// `superseded`. Every failure except cancellation and `superseded` pauses
 /// the route. Nothing is written unless every summary request completed
-/// within [`ATTEMPT_DEADLINE`]; the commit, with a CLI session's rotation
-/// and the clearing of the session's pauses, is one transaction.
+/// within [`ATTEMPT_DEADLINE`]; the commit, with the rotation of any native
+/// CLI session and the clearing of the session's pauses, is one
+/// transaction.
 pub(crate) async fn run_compaction(
     route: &AttemptRoute<'_>,
     session: &mut AssistantSession,
@@ -220,25 +222,35 @@ pub(crate) async fn run_compaction(
     let job = match SummaryJob::new(conversation, verbatim_tail, budget.standalone_allowance) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
-        Err(kind) => return attempt.fail(session, kind.into()).await,
+        Err(kind) => return attempt.fail(session, conversation, kind.into()).await,
     };
     let stored = async {
         // A stale view is found before the first paid request, not only in
         // the commit.
         check_current(route, session, conversation).await?;
         attempt.emit(session, CompactionPhase::Started, None, true, None);
-        let prepared = summarize(route, session, trigger, job, deadline, retry).await?;
+        let prepared = summarize(
+            route,
+            session,
+            &*conversation,
+            trigger,
+            job,
+            deadline,
+            retry,
+        )
+        .await?;
         commit(route, session, conversation, prepared, retry, deadline).await
     };
     let stored = stored.await;
     let outcome = match stored {
         Ok(outcome) => outcome,
         Err(error) => {
+            let outcome = attempt.fail(session, conversation, error).await;
             run.superseded |= matches!(
-                error,
-                CompactionError::Failed(CompactionFailureKind::Superseded)
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(CompactionFailureKind::Superseded))
             );
-            return attempt.fail(session, error).await;
+            return outcome;
         }
     };
     (route.emit)(
@@ -269,16 +281,39 @@ async fn check_current(
     }
 }
 
-/// Send `job`'s summary requests on the route, all within `deadline`.
+/// A failure of an attempt whose view is no longer current, such as a
+/// request rejected after its connection was edited, is `superseded`: it
+/// says nothing about the route now configured, so it must not pause it.
+async fn superseded_if_stale(
+    route: &AttemptRoute<'_>,
+    session: &AssistantSession,
+    conversation: &RunConversation,
+    error: CompactionError,
+) -> CompactionError {
+    let superseded = CompactionError::from(CompactionFailureKind::Superseded);
+    if error == CompactionError::Cancelled || error == superseded {
+        return error;
+    }
+    match check_current(route, session, conversation).await {
+        Err(stale) if stale == superseded => stale,
+        _ => error,
+    }
+}
+
+/// Send `job`'s summary requests on the route, all within `deadline`. Each
+/// request, retries included, is sent only while [`check_current`] finds
+/// the attempt's view current, so a stale attempt pays for nothing more.
 async fn summarize(
     route: &AttemptRoute<'_>,
     session: &AssistantSession,
+    conversation: &RunConversation,
     trigger: CompactionTrigger,
     job: SummaryJob,
     deadline: Instant,
     retry: &RetryHooks<'_>,
 ) -> Result<PreparedCompaction, CompactionError> {
     let output_cap = summary_output_cap(route_capacity(route.connection));
+    let still_current = || check_current(route, session, conversation);
     job.prepare(
         CompactionMeta {
             session_id: &session.id,
@@ -303,6 +338,7 @@ async fn summarize(
                 chunk.request_text,
                 output_cap,
                 retry,
+                &still_current,
             )
         },
     )
@@ -316,7 +352,7 @@ async fn automatic_gate(
     attempt: &Attempt<'_>,
     session: &AssistantSession,
     budget: &CompactionBudget,
-    conversation: &RunConversation,
+    conversation: &mut RunConversation,
     run: &mut RunAttempts,
 ) -> Option<AttemptOutcome> {
     // The pause is read before any history is rendered: a paused route
@@ -341,7 +377,11 @@ async fn automatic_gate(
         AutoCheck::NotDue => Some(AttemptOutcome::NotDue),
         AutoCheck::NoRoom => Some(
             attempt
-                .fail(session, CompactionFailureKind::InsufficientRoom.into())
+                .fail(
+                    session,
+                    conversation,
+                    CompactionFailureKind::InsufficientRoom.into(),
+                )
                 .await,
         ),
         AutoCheck::Due => None,
@@ -398,10 +438,10 @@ async fn current_session_on(
 }
 
 /// Store `prepared` in one IMMEDIATE transaction: the summary, its
-/// compaction, a CLI session's rotation and the clearing of the session's
-/// pauses, so a stored summary never leaves the CLI on its uncompacted
-/// thread or the route paused. The write lock is held from
-/// [`current_session_on`] to the commit, so two attempts cannot both pass
+/// compaction, the rotation of any native CLI session the session holds
+/// and the clearing of the session's pauses, so a stored summary never
+/// leaves a CLI on its uncompacted thread or the route paused. The write
+/// lock is held from [`current_session_on`] to the commit, so two attempts cannot both pass
 /// it; stop and deadline are checked after the writes, just before the
 /// commit.
 ///
@@ -432,7 +472,7 @@ async fn commit(
     let outcome = write_compaction_on(&mut tx, prepared, route.summary_order_key)
         .await
         .map_err(internal)?;
-    let rotated = rotated_cli_session(route.connection, &stored);
+    let rotated = rotated_cli_session(&stored);
     if let Some(rotated) = &rotated {
         repository::update_session_on(&mut *tx, rotated)
             .await
@@ -465,15 +505,14 @@ fn internal<E>(_: E) -> CompactionError {
     CompactionFailureKind::Internal.into()
 }
 
-/// A CLI session holding a native session id, with that id dropped: the
-/// next turn starts fresh from the stored summary.
-fn rotated_cli_session(
-    connection: &ProviderConnection,
-    session: &AssistantSession,
-) -> Option<AssistantSession> {
+/// A session holding a native CLI session id and its owner, with both
+/// dropped. Whichever protocol summarized, the native thread lacks the
+/// summary, and after an API compaction also the API turns since it was
+/// used: the next CLI turn starts fresh from the summary and the tail.
+fn rotated_cli_session(session: &AssistantSession) -> Option<AssistantSession> {
     let holds_id =
         session.context.cli_session_id.is_some() || session.context.cli_session_provider.is_some();
-    if !crate::assistant::providers::is_cli_provider(&connection.protocol_id) || !holds_id {
+    if !holds_id {
         return None;
     }
     let mut rotated = session.clone();
@@ -516,9 +555,16 @@ impl Attempt<'_> {
     }
 
     /// Report a failed or cancelled attempt; failures other than
-    /// `superseded` pause the route. History is unchanged: the commit is
-    /// one transaction.
-    async fn fail(&self, session: &AssistantSession, error: CompactionError) -> AttemptOutcome {
+    /// `superseded`, including those [`superseded_if_stale`] reclassifies,
+    /// pause the route. History is unchanged: the commit is one
+    /// transaction.
+    async fn fail(
+        &self,
+        session: &AssistantSession,
+        conversation: &RunConversation,
+        error: CompactionError,
+    ) -> AttemptOutcome {
+        let error = superseded_if_stale(self.route, session, conversation, error).await;
         match error {
             CompactionError::Cancelled => {
                 self.emit(session, CompactionPhase::Cancelled, None, true, None);
@@ -592,6 +638,8 @@ mod tests {
         /// Rejects bodies over this many bytes as a context-length error,
         /// like a model smaller than the fallback assumes.
         RejectAbove(usize),
+        /// A transient 503, which the request retries after a delay.
+        Unavailable,
     }
 
     /// A local OpenAI-compatible endpoint recording each request body. With
@@ -662,6 +710,10 @@ mod tests {
                         Answer::Malformed => (
                             StatusCode::OK,
                             format!("data: {{broken {SENTINEL}\n\n{COMPLETE}"),
+                        ),
+                        Answer::Unavailable => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(r#"{{"error":{{"message":"overloaded {SENTINEL}"}}}}"#),
                         ),
                     }
                 }
@@ -1475,6 +1527,118 @@ mod tests {
             AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
         ));
         h.assert_history_untouched(ROWS.len()).await;
+    }
+
+    /// Edits the connection while the first summary request is answered.
+    async fn edit_during_first_request(
+        provider: &Fake,
+        gate: &Semaphore,
+        current: Arc<Mutex<Option<ProviderConnection>>>,
+    ) {
+        during_summary(provider, gate, async move {
+            current.lock().unwrap().as_mut().unwrap().updated_at += 1;
+        })
+        .await;
+    }
+
+    /// An attempt needing two requests whose connection is edited during
+    /// the first: the second is never sent to the old route.
+    #[tokio::test]
+    async fn an_edit_during_one_request_stops_the_next_one() {
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
+        let mut rows = vec![613; 300];
+        rows.push(19_890);
+        let mut h = harness(&provider.base_url, &rows).await;
+        let cancel = CancellationToken::new();
+        let mut run = RunAttempts::default();
+        let edit = edit_during_first_request(&provider, &gate, h.current.clone());
+        let (outcome, ()) = tokio::join!(
+            h.attempt(CompactionTrigger::Automatic, fallback(), &cancel, &mut run),
+            edit
+        );
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(provider.calls(), 1);
+        assert_eq!(h.pause().await, None);
+        h.assert_history_untouched(rows.len()).await;
+    }
+
+    /// A request that fails after its connection was edited: a transient
+    /// failure is not retried on the old route, and no failure pauses the
+    /// route, since it says nothing about the one configured now.
+    #[tokio::test]
+    async fn a_failure_after_an_edit_is_superseded_and_not_retried() {
+        for answer in [Answer::Unavailable, Answer::Reject] {
+            let gate = Arc::new(Semaphore::new(0));
+            let provider = fake(Some(gate.clone())).await;
+            provider.answer(answer);
+            let mut h = harness(&provider.base_url, &ROWS).await;
+            let cancel = CancellationToken::new();
+            let mut run = RunAttempts::default();
+            let edit = edit_during_first_request(&provider, &gate, h.current.clone());
+            let (outcome, ()) = tokio::join!(
+                h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut run),
+                edit
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+                ),
+                "{answer:?}: {outcome:?}"
+            );
+            assert_eq!(provider.calls(), 1, "{answer:?}");
+            assert_eq!(h.pause().await, None, "{answer:?}");
+            h.assert_history_untouched(ROWS.len()).await;
+            h.assert_no_secret_in_events();
+        }
+    }
+
+    /// A session switched from a CLI to an API connection: the API summary
+    /// drops the native CLI session it still holds, in storage and in the
+    /// attempt's session, so the CLI resumes nothing that lacks the summary.
+    /// The next attempt with that session is not mistaken for a replaced
+    /// CLI session.
+    #[tokio::test]
+    async fn an_api_summary_drops_the_native_cli_session() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        h.session.context.cli_session_id = Some("native-1".into());
+        h.session.context.cli_session_provider = Some("claude-conn".into());
+        h.session.context.automation_id = Some("agent-a".into());
+        h.session = repository::update_session(&h.pool, &h.session)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let mut run = RunAttempts::default();
+        let outcome = h
+            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut run)
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        for session in [h.session.clone(), h.stored_session().await] {
+            assert_eq!(session.context.cli_session_id, None);
+            assert_eq!(session.context.cli_session_provider, None);
+            assert_eq!(session.context.automation_id.as_deref(), Some("agent-a"));
+        }
+        let outcome = h
+            .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut run)
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(h.compaction_count().await, 2);
     }
 
     #[tokio::test]

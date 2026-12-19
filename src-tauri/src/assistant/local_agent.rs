@@ -370,6 +370,11 @@ pub async fn run_session_turn(
         | AttemptOutcome::NothingToCompact
         | AttemptOutcome::Failed(CompactionError::Cancelled) => {}
     }
+    // A Stop during compaction ends the run before the CLI starts.
+    if input.cancel_token.is_cancelled() {
+        cancel_run(deps, &session, &run_id).await?;
+        return Ok(());
+    }
 
     let mcp_runtime = local_mcp::ensure_started(&deps.app).await?;
     let run_network = Arc::new(RunNetwork::new(
@@ -406,6 +411,10 @@ pub async fn run_session_turn(
     let mut claude_tool_calls = ClaudeToolCalls::default();
 
     let run_result = loop {
+        // Recovery restarts the CLI; after a Stop it must not.
+        if input.cancel_token.is_cancelled() {
+            break Err(LocalAgentRunError::Cancelled);
+        }
         let attempt = match provider_runtime {
             CliProviderRuntime::ClaudeCode => {
                 let (cli_session_id, is_new_session) =
@@ -531,7 +540,7 @@ pub async fn run_session_turn(
                     emit: &emit,
                     current_connection: &current_connection,
                 };
-                match compaction_service::run_compaction(
+                let outcome = compaction_service::run_compaction(
                     &recovery_route,
                     &mut session,
                     CompactionTrigger::ErrorRecovery,
@@ -540,8 +549,13 @@ pub async fn run_session_turn(
                     &RetryHooks::silent(&input.cancel_token),
                     &mut RunAttempts::default(),
                 )
-                .await
-                {
+                .await;
+                // Stopped during recovery: the run is cancelled, not failed
+                // with the context-limit error it was recovering from.
+                if input.cancel_token.is_cancelled() {
+                    break Err(LocalAgentRunError::Cancelled);
+                }
+                match outcome {
                     AttemptOutcome::Committed(_) => {
                         compaction_attempt.record_success();
                         recoveries_used.compact = true;
