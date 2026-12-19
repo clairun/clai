@@ -1947,7 +1947,7 @@ mod tests {
                 .prepare(meta(), &no_interrupts(), recorder(&recorded))
                 .await
                 .err(),
-            Err(kind) => Some(kind.into()),
+            Err(kind) => Some(kind),
         };
         assert_eq!(result, Some(CompactionFailureKind::HistoryTooLarge.into()));
         assert!(recorded.lock().unwrap().is_empty(), "nothing was paid for");
@@ -2258,7 +2258,7 @@ mod tests {
                     .prepare(meta(), &no_interrupts(), recorder(&recorded))
                     .await
                     .err(),
-                Err(kind) => Some(kind.into()),
+                Err(kind) => Some(kind),
             };
             if sent {
                 assert_eq!(result, None);
