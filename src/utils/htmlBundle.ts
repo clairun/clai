@@ -878,9 +878,18 @@ const MAX_RESOLVED_BASE = 2048;
 const RESOLVED_BASE_BUDGET = 1 << 22;
 
 /**
+ * The scheme an `http:` fetch may become: an `upgrade-insecure-requests`
+ * policy, or a browser's own mixed-content upgrade, fetches it as
+ * `https:`, port 80 as 443 and any other port kept.
+ */
+const upgradedScheme = (scheme: string): string => (scheme === 'http:' ? 'https:' : scheme);
+
+/**
  * Keys for remote URLs, equal when the frame would fetch the same URL from
- * `base`: browser serialization with the fragment dropped (it's never
- * sent) and the query kept. The base is parsed once here; a reference is
+ * `base`, or might once `http:` is upgraded: browser serialization with
+ * the fragment dropped (it's never sent), the query kept, and `http:`
+ * keyed as the `https:` URL it may become, so an http hint matches an
+ * https source and the reverse. The base is parsed once here; a reference is
  * parsed on its own or against a short base standing in for this one, and
  * its key never copies the base, not even its scheme, so a long
  * `<base href>` costs nothing per reference. The forms that need the base's
@@ -898,18 +907,24 @@ const remoteKeys = (base: URL): {
   keyOf: (url: URL) => string;
   mayBe: (key: string) => boolean;
 } => {
+  // References resolve against the base as written; keys are of the
+  // upgraded URL, which differs from it only in scheme and an explicit
+  // port 443.
   const scheme = base.protocol;
+  const keyScheme = upgradedScheme(scheme);
   const special = SPECIAL_SCHEMES.has(scheme);
   const hasAuthority = base.href.startsWith(`${scheme}//`);
   const userinfo = base.username || base.password
     ? `${base.username}${base.password ? `:${base.password}` : ''}@`
     : '';
+  const writtenAuthority = hasAuthority ? `//${userinfo}${base.host}` : '';
+  const host = keyScheme !== scheme && base.port === '443' ? base.hostname : base.host;
   // Everything after the scheme that ON_BASE leaves out.
-  const authority = hasAuthority ? `//${userinfo}${base.host}` : '';
+  const authority = hasAuthority ? `//${userinfo}${host}` : '';
   const baseRest = base.href.slice(scheme.length);
-  const baseTail = baseRest.slice(authority.length);
+  const baseTail = baseRest.slice(writtenAuthority.length);
   // A file: base keeps its drive letter for root paths; don't model that.
-  const comparable = baseRest.startsWith(authority) && scheme !== 'file:';
+  const comparable = baseRest.startsWith(writtenAuthority) && scheme !== 'file:';
   // Only a base without an authority can have an opaque path; one with an
   // authority and an empty path (`custom://host`) still takes `/x`.
   const hierarchical = hasAuthority || base.pathname.startsWith('/');
@@ -920,9 +935,11 @@ const remoteKeys = (base: URL): {
   // `url` as parsed, its scheme `carried`: the base's, or the stand-in for it.
   const keyFor = (url: URL, carried: string): string => {
     url.hash = '';
+    if (url.protocol === 'http:') url.protocol = 'https:';
     const { href } = url;
-    if (!href.startsWith(carried)) return href;
-    const rest = href.slice(carried.length);
+    const prefix = upgradedScheme(carried);
+    if (!href.startsWith(prefix)) return href;
+    const rest = href.slice(prefix.length);
     const onBase = comparable && rest.startsWith(authority) && (hasAuthority
       ? rest.length === authority.length || rest[authority.length] === '/' || rest[authority.length] === '?'
       : !rest.startsWith('//'));

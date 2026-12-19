@@ -612,8 +612,11 @@ describe('bundleHtmlForPreview on-demand media', () => {
       hint('host', 'HTTP://EXAMPLE.com:80/a/clip.mp4?v=2'),
       hint('dots', 'http://example.com/a/b/../clip.mp4?v=2'),
       hint('other-query', 'http://example.com/a/clip.mp4?v=3'),
-      hint('other-scheme', 'https://example.com/a/clip.mp4?v=2'),
+      // An http fetch may be upgraded to this.
+      hint('upgraded', 'https://example.com/a/clip.mp4?v=2'),
       hint('other-port', 'http://example.com:8080/a/clip.mp4?v=2'),
+      // The upgrade fetches port 80 on 443, never on 80.
+      hint('https-port-80', 'https://example.com:80/a/clip.mp4?v=2'),
       '<video preload="none"><source src="clip.webm">',
       '<source src="http://Example.COM:80/a/./clip.mp4?v=2#t=5"></video>',
     ].join('');
@@ -622,8 +625,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     const doc = parse(result.html);
     const kept = (id: string) => doc.getElementById(id)!.hasAttribute('href');
-    expect(['fragment', 'host', 'dots'].map(kept)).toEqual([false, false, false]);
-    expect(['other-query', 'other-scheme', 'other-port'].map(kept)).toEqual([true, true, true]);
+    expect(['fragment', 'host', 'dots', 'upgraded'].map(kept)).toEqual([false, false, false, false]);
+    expect(['other-query', 'other-port', 'https-port-80'].map(kept)).toEqual([true, true, true]);
   });
 
   // The frame resolves remote URLs against the page's first <base href>,
@@ -653,11 +656,12 @@ describe('bundleHtmlForPreview on-demand media', () => {
       preloadHint('backslashes', 'http:\\\\cdn.example\\clip.mp4'),
       preloadHint('spelled', 'HTTP://CDN.example:80/media/../clip.mp4#t=1'),
       preloadHint('https', 'https://cdn.example/clip.mp4'),
+      preloadHint('https-port-80', 'https://cdn.example:80/clip.mp4'),
       preloadHint('query', '//cdn.example/clip.mp4?v=2'),
       preloadHint('other', '/other.mp4'),
       deferredList('http://cdn.example/clip.mp4'),
     ].join('');
-    const ids = ['scheme-relative', 'root-relative', 'same-scheme', 'backslashes', 'spelled', 'https', 'query', 'other'];
+    const ids = ['scheme-relative', 'root-relative', 'same-scheme', 'backslashes', 'spelled', 'https', 'https-port-80', 'query', 'other'];
 
     const deferred = await ready('ws', 'reports/page.html', html);
 
@@ -667,7 +671,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
       'same-scheme': false,
       backslashes: false,
       spelled: false,
-      https: true,
+      https: false,
+      'https-port-80': true,
       query: true,
       other: true,
     });
@@ -699,7 +704,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(hrefsKept(result.html, ['a', 'b', 'https', 'other-query'])).toEqual({
       a: false,
       b: false,
-      https: true,
+      https: false,
       'other-query': true,
     });
   });
@@ -714,12 +719,13 @@ describe('bundleHtmlForPreview on-demand media', () => {
       preloadHint('explicit', `http://${parent.host}/clip.mp4`),
       preloadHint('root', '/clip.mp4'),
       preloadHint('https', `https://${parent.host}/clip.mp4`),
+      preloadHint('other', `https://${parent.host}/other.mp4`),
       deferredList(`//${parent.host}/clip.mp4`),
     ].join('');
 
     const result = await ready('ws', 'reports/page.html', html);
 
-    expect(hrefsKept(result.html, ['explicit', 'root', 'https'])).toEqual({ explicit: false, root: false, https: true });
+    expect(hrefsKept(result.html, ['explicit', 'root', 'https', 'other'])).toEqual({ explicit: false, root: false, https: false, other: true });
   });
 
   it('uses the first <base> with an href, resolved against the fallback, and keys the base itself', async () => {
@@ -755,7 +761,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
     seedFiles(files);
     const parent = new URL(document.baseURI);
     expect(parent.protocol).toBe('http:');
-    // The frame resolves against its http parent, so `//host/a` is http.
+    // The frame resolves against its http parent, so `//host/a` is http,
+    // and `/a.mp4` is on the parent's host, not cdn.example.
     const html = [
       `<base href="${href}">`,
       '<base href="https://cdn.example/">',
@@ -763,6 +770,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
       responsiveHint('responsive', '//cdn.example/a.mp4 1x'),
       preloadHint('explicit', 'http://cdn.example/a.mp4#t=1'),
       preloadHint('https', 'https://cdn.example/a.mp4'),
+      preloadHint('root', '/a.mp4'),
       preloadHint('other', '//cdn.example/b.mp4'),
       responsiveHint('relative', 'logo.png 1x'),
       deferredList('http://cdn.example/a.mp4'),
@@ -770,10 +778,11 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     const deferred = await ready('ws', 'reports/page.html', html);
 
-    expect(hrefsKept(deferred.html, ['scheme-relative', 'explicit', 'https', 'other'])).toEqual({
+    expect(hrefsKept(deferred.html, ['scheme-relative', 'explicit', 'https', 'root', 'other'])).toEqual({
       'scheme-relative': false,
       explicit: false,
-      https: true,
+      https: false,
+      root: true,
       other: true,
     });
     expect(hintAttributes(deferred.html, 'responsive')).toEqual([]);
@@ -965,7 +974,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
       'same-origin': false,
       'other-host': true,
       elsewhere: true,
-      'other-scheme': true,
+      // http:clip.mp4 may be upgraded onto https://cdn.example.
+      'other-scheme': false,
     });
     expect(hintAttributes(fromSource.html, 'responsive')).toEqual([]);
     expect(hrefsKept(fromHint.html, ['relative', 'elsewhere'])).toEqual({ relative: false, elsewhere: true });
@@ -1191,33 +1201,39 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(parent.protocol).toBe('http:');
     // Fetched as it's inserted, the early ones resolve against the http
     // fallback, not the https base that follows them; under a base-uri
-    // policy the frame ignores the base, so the late one may too.
+    // policy the frame ignores the base, so the late one may too. Against
+    // the fallback `//cdn.example:80/x` is http://cdn.example/x; against
+    // the base it's https on port 80, which no upgrade fetches.
     const html = [
-      preloadHint('early', '//cdn.example/late.webm'),
-      responsiveHint('early-responsive', '//cdn.example/late.webm 1x'),
+      preloadHint('early', '//cdn.example:80/late.webm'),
+      responsiveHint('early-responsive', '//cdn.example:80/late.webm 1x'),
       '<base href="https://cdn.example/">',
-      preloadHint('late', '//cdn.example/late.webm'),
+      preloadHint('late', '//cdn.example:80/late.webm'),
       preloadHint('late-https', 'https://cdn.example/late.webm'),
+      preloadHint('late-https-80', 'https://cdn.example:80/late.webm'),
       deferredList('http://cdn.example/late.webm'),
     ].join('');
+    const ids = ['early', 'late', 'late-https', 'late-https-80'];
 
     const result = await ready('ws', 'reports/page.html', html);
 
-    expect(hrefsKept(result.html, ['early', 'late', 'late-https'])).toEqual({ early: false, late: false, 'late-https': true });
+    expect(hrefsKept(result.html, ids)).toEqual({ early: false, late: false, 'late-https': false, 'late-https-80': true });
     expect(hintAttributes(result.html, 'early-responsive')).toEqual([]);
     // Load media leaves every hint as written.
     const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
-    expect(hrefsKept(loaded.html, ['early', 'late', 'late-https'])).toEqual({ early: true, late: true, 'late-https': true });
+    expect(Object.values(hrefsKept(loaded.html, ids))).toEqual(ids.map(() => true));
   });
 
   it('compares a deferred source before the <base> as resolved against the fallback too', async () => {
     seedFiles(files);
     const html = [
       '<body>',
-      deferredList('//cdn.example/early.webm'),
+      // http://cdn.example/early.webm against the fallback; https on port
+      // 80 against the base.
+      deferredList('//cdn.example:80/early.webm'),
       '<base href="https://cdn.example/">',
       preloadHint('fallback', 'http://cdn.example/early.webm'),
-      preloadHint('base', 'https://cdn.example/early.webm'),
+      preloadHint('base', 'https://cdn.example:80/early.webm'),
       preloadHint('other', 'http://cdn.example/other.webm'),
       '</body>',
     ].join('');
@@ -2314,6 +2330,73 @@ describe('bundleHtmlForPreview local URL spellings', () => {
       expect(doc.getElementById('b')!.hasAttribute('src')).toBe(false);
       expect(requested()).toEqual(['reports/gone.js']);
       expect(result.failedPaths).toEqual(['reports/gone.js']);
+    });
+  });
+
+  describe('hints an http upgrade may fetch', () => {
+    // An upgrade-insecure-requests policy, the page's or one the frame
+    // inherits, or a browser's mixed-content upgrade fetches http: as
+    // https:, port 80 as 443 and other ports kept. A hint is dropped when
+    // either side may become the other, with or without a policy written.
+    const policy = '<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">';
+    const files = { 'reports/tiny.mp4': { mime: 'video/mp4', base64: 'VElOWQ==' } };
+    const page = (withPolicy: boolean, hint: string, movie: string) =>
+      `${withPolicy ? policy : ''}${hint}<h1>t</h1><video preload="none"><source src="tiny.mp4"><source src="${movie}"></video>`;
+    const hintKept = (html: string) => parse(html).querySelector('link')!.hasAttribute('href');
+
+    it.each([
+      // The QA pages, as written there.
+      { name: 'an http fetch preload, an https source', hint: '<link rel="preload" as="fetch" href="http://asset.test/upgrade.mp4">', movie: 'https://asset.test/upgrade.mp4', kept: false },
+      { name: 'a CORS http fetch preload', hint: '<link crossorigin=anonymous rel="preload" as="fetch" href="http://asset.test/cors.mp4">', movie: 'https://asset.test/cors.mp4', kept: false },
+      { name: 'an http image preload', hint: '<link rel="preload" as="image" href="http://asset.test/image.mp4">', movie: 'https://asset.test/image.mp4', kept: false },
+      { name: 'an https preload of the source', hint: '<link rel="preload" as="fetch" href="https://asset.test/direct.mp4">', movie: 'https://asset.test/direct.mp4', kept: false },
+      { name: 'an http preload of another query', hint: '<link rel="preload" as="fetch" href="http://asset.test/other.mp4">', movie: 'https://asset.test/other.mp4?unrelated', kept: true },
+      { name: 'an https preload of another query', hint: '<link rel="preload" as="fetch" href="https://asset.test/secure.mp4">', movie: 'https://asset.test/secure.mp4?unrelated', kept: true },
+      // The reverse: an https hint fetches what an upgraded http source would.
+      { name: 'an https preload, an http source', hint: '<link rel="preload" as="fetch" href="https://asset.test/r.mp4">', movie: 'http://asset.test/r.mp4', kept: false },
+      { name: 'an https prefetch, an http source', hint: '<link rel="prefetch" href="https://asset.test/r.mp4">', movie: 'http://asset.test/r.mp4', kept: false },
+      { name: 'an http modulepreload, an https source', hint: '<link rel="modulepreload" href="http://asset.test/m.mp4">', movie: 'https://asset.test/m.mp4', kept: false },
+      { name: 'an http image candidate, an https source', hint: '<link rel="preload" as="image" imagesrcset="http://asset.test/i.mp4 1x" href="https://asset.test/kept.png">', movie: 'https://asset.test/i.mp4', kept: false },
+      // Ports: 80 becomes 443; any other port is kept.
+      { name: 'an http preload on port 80', hint: '<link rel="preload" as="fetch" href="http://asset.test:80/p.mp4">', movie: 'https://asset.test/p.mp4', kept: false },
+      { name: 'an http preload on port 443', hint: '<link rel="preload" as="fetch" href="http://asset.test:443/p.mp4">', movie: 'https://asset.test/p.mp4', kept: false },
+      { name: 'an http preload on port 8443, the source too', hint: '<link rel="preload" as="fetch" href="http://asset.test:8443/p.mp4">', movie: 'https://asset.test:8443/p.mp4', kept: false },
+      { name: 'an http preload on port 8443, the source on 443', hint: '<link rel="preload" as="fetch" href="http://asset.test:8443/p.mp4">', movie: 'https://asset.test/p.mp4', kept: true },
+      { name: 'an https preload on port 80, an http source', hint: '<link rel="preload" as="fetch" href="https://asset.test:80/p.mp4">', movie: 'http://asset.test/p.mp4', kept: true },
+      { name: 'an http preload of another host', hint: '<link rel="preload" as="fetch" href="http://other.test/upgrade.mp4">', movie: 'https://asset.test/upgrade.mp4', kept: true },
+    ])('$name: kept $kept, policy or not, and every hint back on Load media', async ({ hint, movie, kept }) => {
+      seedFiles(files);
+      for (const withPolicy of [true, false]) {
+        mockRead.mockClear();
+        const result = await ready('ws', 'reports/page.html', page(withPolicy, hint, movie));
+
+        expect(hintKept(result.html)).toBe(kept);
+        expect(parse(result.html).querySelectorAll('source')).toHaveLength(0);
+        expect(mockRead).not.toHaveBeenCalled();
+        expect(result.onDemandMediaCount).toBe(1);
+
+        const loaded = await ready('ws', 'reports/page.html', page(withPolicy, hint, movie), { includeOnDemandMedia: true });
+        const doc = parse(loaded.html);
+        expect(doc.querySelector('link')!.outerHTML).toBe(parse(hint).querySelector('link')!.outerHTML);
+        expect([...doc.querySelectorAll('source')].map((s) => s.getAttribute('src'))).toEqual(['data:video/mp4;base64,VElOWQ==', movie]);
+      }
+    });
+
+    it('drops an https hint for an http source resolved against an http <base>, and keeps others', async () => {
+      seedFiles(files);
+      const html = [
+        policy,
+        '<base href="http://asset.test/media/">',
+        '<link rel="preload" as="fetch" id="root" href="https://asset.test/x.mp4">',
+        '<link rel="preload" as="fetch" id="port" href="https://asset.test:80/x.mp4">',
+        '<link rel="preload" as="fetch" id="other" href="https://asset.test/y.mp4">',
+        '<video preload="none"><source src="tiny.mp4"><source src="/x.mp4"></video>',
+      ].join('');
+
+      const result = await ready('ws', 'reports/page.html', html);
+
+      const doc = parse(result.html);
+      expect(['root', 'port', 'other'].map((id) => doc.getElementById(id)!.hasAttribute('href'))).toEqual([false, true, true]);
     });
   });
 
