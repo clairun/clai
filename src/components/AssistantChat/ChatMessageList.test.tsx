@@ -36,7 +36,12 @@ vi.mock('../Chat/MarkdownMessage', async () => {
     // (`.vl.json` charts, `data.url`) against.
     const location = useWorkspaceFileLocation();
     return (
-      <div data-testid="markdown" data-workspace={location?.workspaceId ?? ''} data-base={location?.basePath ?? ''}>
+      <div
+        data-testid="markdown"
+        data-workspace={location?.workspaceId ?? ''}
+        data-base={location?.basePath ?? ''}
+        data-activates={String(!!location?.activateFile)}
+      >
         {content}
       </div>
     );
@@ -314,6 +319,16 @@ describe('ChatMessageList', () => {
     );
     const markdown = screen.getByText('![Q3 Revenue](/charts/q3-revenue.vl.json)');
     expect(markdown).toHaveAttribute('data-workspace', 'ws-1');
+  });
+
+  it('gives message links the activation route only when one is passed', () => {
+    const messages = [msg({ id: 'm2', role: 'assistant', content: [{ type: 'text', text: '[plot](plot.png)' }] })];
+    const { rerender } = render(<ChatMessageList workspaceId="ws-1" messages={messages} onActivateFile={vi.fn()} />);
+    expect(screen.getByTestId('markdown')).toHaveAttribute('data-activates', 'true');
+
+    // A task log passes none and keeps the page's preview opener.
+    rerender(<ChatMessageList workspaceId="ws-1" messages={messages} />);
+    expect(screen.getByTestId('markdown')).toHaveAttribute('data-activates', 'false');
   });
 
   const taskPayload = (over: Record<string, unknown> = {}) => ({

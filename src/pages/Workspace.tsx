@@ -22,6 +22,7 @@ import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
+import { useChatFileActivation } from '../hooks/useChatFileActivation';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
 import { runFailure, type RunFailure } from '../assistant/runErrors';
 import { mainIdentity } from '../components/Agents/agentIdentity';
@@ -1401,6 +1402,8 @@ interface ChatFirstLayoutProps {
   // keep a stable identity across details polls; see `chatRoster` below.
   taskRoster: readonly WorkspaceAgentResponse[];
   onOpenTask: (taskId: string) => void;
+  /** A deliberate click or keyboard activation of a file link in chat. */
+  onActivateFile: (path: string, line?: number) => void;
   /** The latest polled tasks, read when a request card draws its asker. */
   loadedTasks: () => readonly WorkspaceTaskResponse[];
 }
@@ -1423,6 +1426,7 @@ const ChatFirstLayout = ({
   onLoadOlderMessages,
   taskRoster,
   onOpenTask,
+  onActivateFile,
   loadedTasks,
 }: ChatFirstLayoutProps) => {
   // The workspace chat is always the Main's session, so its in-flight footer
@@ -1507,6 +1511,7 @@ const ChatFirstLayout = ({
             onLoadOlderMessages={onLoadOlderMessages}
             taskRoster={taskRoster}
             onOpenTask={onOpenTask}
+            onActivateFile={onActivateFile}
             owner={owner}
           />
           <AskUserPanel sessionId={sessionId} asker={asker} />
@@ -1606,6 +1611,9 @@ const Workspace = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useByWorkspace(workspaceId, '');
   const [launcherWarning, setLauncherWarning] = useByWorkspace(workspaceId, '');
+  // Failures opening a file from a chat link. Kept apart from `error`, which
+  // every details refresh clears, so the user sees it until dismissed.
+  const [fileOpenError, setFileOpenError] = useByWorkspace(workspaceId, '');
   // The drawer chip that's open plus its contextual slide-out panel. The
   // Workspace component instance is REUSED across workspace→workspace
   // navigations (both routes resolve to the same element), so a plain useState
@@ -2102,6 +2110,13 @@ const Workspace = () => {
     },
     [previewEntryForPath, workspaceId]
   );
+  // The chat's own file links: supported files preview here, the rest open
+  // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
+  const activateChatFile = useChatFileActivation({
+    workspaceId,
+    openPreview: navigatePreviewFile,
+    onError: setFileOpenError,
+  });
   // Lets markdown anywhere on the page (chat, task logs, previews) open
   // workspace files and resolve absolute paths inside the workspace.
   const rootPath = details?.rootPath ?? undefined;
@@ -2409,6 +2424,19 @@ const Workspace = () => {
       />
 
       {error && <div className={styles.errorBanner}>{error}</div>}
+      {fileOpenError && (
+        <div className={`${styles.errorBanner} ${styles.dismissibleBanner}`} role="alert">
+          <span>{fileOpenError}</span>
+          <button
+            type="button"
+            className={styles.bannerDismiss}
+            onClick={() => setFileOpenError('')}
+            aria-label="Dismiss file error"
+          >
+            ×
+          </button>
+        </div>
+      )}
       {launcherWarning && <div className={styles.errorBanner} role="alert">{launcherWarning}</div>}
 
 
@@ -2443,6 +2471,7 @@ const Workspace = () => {
             onLoadOlderMessages={handleLoadOlderMessages}
             taskRoster={chatRoster}
             onOpenTask={openTask}
+            onActivateFile={activateChatFile}
             loadedTasks={loadedTasks}
           />
         </div>

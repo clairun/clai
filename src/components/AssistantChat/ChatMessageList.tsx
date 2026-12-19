@@ -537,6 +537,10 @@ interface ChatMessageListProps {
   // Open a delegated task's own log, by task id. Omit in read-only views —
   // cards then render inert.
   onOpenTask?: (taskId: string) => void;
+  // A deliberate click or keyboard activation of a workspace file link in a
+  // message. Omit to keep the page's preview opener (task logs). Pass a
+  // stable function: it feeds the context every message reads.
+  onActivateFile?: (path: string, line?: number) => void;
   // The agent `assistant` messages are signed with, resolved against
   // `taskRoster`. Omit for sessions no workspace agent owns ("Clai").
   owner?: SessionOwner;
@@ -560,6 +564,7 @@ const ChatMessageList = ({
   onLoadOlderMessages,
   taskRoster = EMPTY_ROSTER,
   onOpenTask,
+  onActivateFile,
   owner = null,
 }: ChatMessageListProps) => {
   const ownerAgent = useMemo(
@@ -580,7 +585,7 @@ const ChatMessageList = ({
   // Lets markdown in messages resolve workspace-relative references (a
   // `.vl.json` chart link, a spec's `data.url`, an image, a file link)
   // against the workspace root.
-  const fileLocation = useDocumentLocation(workspaceId, '');
+  const fileLocation = useDocumentLocation(workspaceId, '', undefined, onActivateFile);
 
   // External scroll-to-bottom nudges (e.g. entering terminal mode shrinks the
   // conversation viewport). Folded into scrollToBottomSignal below with a wide

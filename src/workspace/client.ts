@@ -176,6 +176,28 @@ export async function openWorkspacePath(
   return invoke('open_workspace_path', { workspaceId, relPath, target });
 }
 
+/** How `openWorkspaceArtifact` was asked: a deliberate click on a file link
+ *  in chat (`chat`) or the artifact panel's "Open in default app" (`manual`). */
+export type WorkspaceArtifactOpenMode = 'chat' | 'manual';
+
+/** `preview`: the file has an in-app viewer and was not opened elsewhere.
+ *  `opened`: the file was handed to the OS default app. */
+export type WorkspaceArtifactOpenResult = 'preview' | 'opened';
+
+/**
+ * Hand a workspace artifact to the OS default app, or, in `chat` mode, report
+ * that it should be previewed in the app instead. The backend validates the
+ * file and refuses launchable types; a refusal or launch failure rejects with
+ * a message to show the user.
+ */
+export async function openWorkspaceArtifact(
+  workspaceId: string,
+  path: string,
+  mode: WorkspaceArtifactOpenMode
+): Promise<WorkspaceArtifactOpenResult> {
+  return invoke('open_workspace_artifact', { workspaceId, path, mode });
+}
+
 export type WorkspaceImportKind = 'files' | 'folders';
 
 /** Open a backend-owned native picker and copy selected files/folders into the workspace root. */

@@ -7,7 +7,7 @@ import { renderCodeRows } from './Chat/codeRenderer';
 import { useAppTheme } from '../hooks/useAppTheme';
 import VegaChart, { isVegaLiteSpecPath } from './Chat/VegaChart';
 import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation } from './Chat/WorkspaceFileContext';
-import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
+import { downloadWorkspaceFile, openWorkspaceArtifact, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
 import { bundleHtmlForPreview, resolveWorkspacePath } from '../utils/htmlBundle';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
@@ -481,6 +481,14 @@ export default function WorkspaceFilePreviewPanel({
   // resets the affordance.
   const [justCopied, setJustCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  // "Open in default app": the path whose launch is in flight (a second click
+  // waits for it), and the last launch failure. Both name their path, so
+  // switching files drops them by derivation. The failure shows above the
+  // preview instead of replacing it.
+  const [openingPath, setOpeningPath] = useState<string | null>(null);
+  const [openFailure, setOpenFailure] = useState<{ path: string; message: string } | null>(null);
+  const openingDefaultApp = openingPath !== null && openingPath === entry?.path;
+  const openError = openFailure && openFailure.path === entry?.path ? openFailure.message : '';
   // Maximize the preview to fill the conversation area (keeps the artifacts
   // list + workspace rail visible). View-only; resets when the panel closes.
   const [fullscreen, setFullscreen] = useState(false);
@@ -620,6 +628,28 @@ export default function WorkspaceFilePreviewPanel({
     }
   };
 
+  const handleOpenInDefaultApp = async () => {
+    const target = entry?.path;
+    if (!target || openingDefaultApp) return;
+    setOpeningPath(target);
+    setOpenFailure(null);
+    try {
+      await openWorkspaceArtifact(workspaceId, target, 'manual');
+    } catch (err) {
+      setOpenFailure({
+        path: target,
+        message:
+          typeof err === 'string' && err
+            ? err
+            : err instanceof Error && err.message
+              ? err.message
+              : 'Failed to open in the default app.',
+      });
+    } finally {
+      setOpeningPath((current) => (current === target ? null : current));
+    }
+  };
+
   const handleDownload = async () => {
     if (!canAct || downloading || !entry?.path) return;
     setDownloading(true);
@@ -721,6 +751,22 @@ export default function WorkspaceFilePreviewPanel({
               <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
             </svg>
           </button>
+          {kind === 'artifact' && (
+            <button
+              type="button"
+              className={styles.iconButton}
+              onClick={() => void handleOpenInDefaultApp()}
+              disabled={!entry?.path || openingDefaultApp}
+              title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
+              aria-label="Open in default app"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className={styles.iconButton}
@@ -858,6 +904,7 @@ export default function WorkspaceFilePreviewPanel({
             )}
           </div>
         )}
+        {openError && <div className={styles.error} role="alert">{openError}</div>}
         {loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
         {!loading && !error && renderBody(file, fileLocation, viewMode, htmlBundle, bundling, handleOpenExternal, line, navigationId)}

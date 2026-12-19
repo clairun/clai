@@ -15,6 +15,11 @@ import { resolveWorkspacePath } from '../../utils/htmlBundle';
  *   reference written as an absolute path inside it resolves too.
  * - `openFile`: opens a workspace file in the app's preview panel. Without
  *   it, links to workspace files don't navigate.
+ * - `activateFile`: replaces `openFile` for a link the user deliberately
+ *   clicks or activates by keyboard; it may hand the file to the OS default
+ *   app instead of previewing it. Only the workspace chat sets it, and
+ *   `useDocumentLocation` never inherits it, so documents nested inside
+ *   (previews, task logs) keep the plain preview route.
  *
  * `null` (no provider) means relative references cannot be resolved; the
  * consumer should degrade to an explanatory placeholder, not throw.
@@ -24,6 +29,7 @@ export interface WorkspaceFileLocation {
   basePath: string;
   rootPath?: string;
   openFile?: (path: string, line?: number) => void;
+  activateFile?: (path: string, line?: number) => void;
 }
 
 export const WorkspaceFileContext = createContext<WorkspaceFileLocation | null>(null);
@@ -34,20 +40,22 @@ export const useWorkspaceFileLocation = (): WorkspaceFileLocation | null =>
 /**
  * The location of a document in `workspaceId`, keeping the enclosing
  * provider's workspace-wide `rootPath` and `openFile` when it is for the same
- * workspace. `openFile` overrides the inherited opener.
+ * workspace. `openFile` overrides the inherited opener. `activateFile` is
+ * never inherited: only the caller that passes it gets it.
  */
 export const useDocumentLocation = (
   workspaceId: string,
   basePath: string,
   openFile?: (path: string, line?: number) => void,
+  activateFile?: (path: string, line?: number) => void,
 ): WorkspaceFileLocation => {
   const parent = useWorkspaceFileLocation();
   const inherited = parent?.workspaceId === workspaceId ? parent : null;
   const rootPath = inherited?.rootPath;
   const opener = openFile ?? inherited?.openFile;
   return useMemo(
-    () => ({ workspaceId, basePath, rootPath, openFile: opener }),
-    [workspaceId, basePath, rootPath, opener],
+    () => ({ workspaceId, basePath, rootPath, openFile: opener, activateFile }),
+    [workspaceId, basePath, rootPath, opener, activateFile],
   );
 };
 

@@ -55,14 +55,17 @@ const containsChartLink = (node: HastNodeLike | undefined): boolean =>
       containsChartLink(child),
   );
 
-// A link to a workspace file opens it in the app's preview panel. It must
-// never reach the WebView, which would resolve it against the app origin.
-// Without an opener (no workspace UI around) it renders as plain text.
+// A link to a workspace file opens it in the app's preview panel, or, where
+// the location provides `activateFile` (the workspace chat), through that
+// route, which may hand the file to the OS default app. It must never reach
+// the WebView, which would resolve it against the app origin. Without an
+// opener (no workspace UI around) it renders as plain text.
 const WorkspaceLink = ({ href, children }: { href: string; children: React.ReactNode }) => {
   const location = useWorkspaceFileLocation();
   const { path, line } = resolveWorkspaceFileLink(location, href);
-  const openFile = location?.openFile;
-  if (!openFile || !path) {
+  const activateFile = location?.activateFile;
+  const previewFile = location?.openFile;
+  if (!(activateFile ?? previewFile) || !path) {
     return <span title={href}>{children}</span>;
   }
   return (
@@ -72,6 +75,11 @@ const WorkspaceLink = ({ href, children }: { href: string; children: React.React
       title={path}
       onClick={(event) => {
         event.preventDefault();
+        // A click on an image inside the link is aimed at the image (it
+        // zooms), so it never takes the activation route.
+        const onImage = event.target instanceof Element && event.target.closest('img') !== null;
+        const openFile = onImage ? previewFile : (activateFile ?? previewFile);
+        if (!openFile) return;
         if (line) openFile(path, line);
         else openFile(path);
       }}
