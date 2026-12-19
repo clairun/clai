@@ -72,24 +72,76 @@ const stripQuery = (url: string): string => {
 
 /**
  * Whether a URL points at a local sibling we can inline. Rejects empty
- * values, in-page anchors, root-absolute paths, and anything carrying a URL
- * scheme (`http:`, `https:`, `data:`, `blob:`, `mailto:`, protocol-relative
+ * values, in-page anchors, root-absolute paths (`/…`, or `\…`, which the
+ * URL parser reads the same way), and anything carrying a URL scheme
+ * (`http:`, `https:`, `data:`, `blob:`, `mailto:`, protocol-relative
  * `//…`, …).
  */
 const isInlinableUrl = (url: string | null | undefined): url is string => {
   if (!url) return false;
   const u = urlText(url);
-  if (u === '' || u.startsWith('#') || u.startsWith('/')) return false;
+  if (u === '' || u.startsWith('#') || u.startsWith('/') || u.startsWith('\\')) return false;
   // Any leading `scheme:` (or protocol-relative `//`, caught above) is remote.
   if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return false;
   return true;
 };
 
+// Local references resolve as URLs, as they would were the workspace
+// served from the root of this stand-in origin, so every spelling of one
+// URL names one file.
+const WORKSPACE_ORIGIN = 'https://workspace.invalid';
+
+/** The URL of workspace directory `dir`, each name escaped to read back as written; null if one can't be. */
+const directoryUrl = (dir: string): string | null => {
+  try {
+    return `${WORKSPACE_ORIGIN}/${dir.split('/').filter(Boolean).map((name) => `${encodeURIComponent(name)}/`).join('')}`;
+  } catch {
+    return null;
+  }
+};
+
+/** A local reference: the URL the browser would give it, and the workspace file that URL names. */
+interface LocalTarget {
+  url: URL;
+  path: string;
+}
+
 /**
- * The workspace path a local reference in `dir` names, read as the frame
- * reads the URL, so ` a.png ` is `a.png`. Escapes are kept as written.
+ * Resolve local reference `ref`, which appears in workspace directory
+ * `dir`, as a URL against that directory, then decode each path name once
+ * as UTF-8: `my%20clip.mp4` and ` my clip.mp4 ` both name `my clip.mp4`,
+ * and `my%2520clip.mp4` names `my%20clip.mp4`. The query and fragment
+ * name no file, and `..` stops at the workspace root. A decoded name is
+ * never read as a URL again. Null for a reference no file can answer: a
+ * malformed escape, invalid UTF-8, an escaped NUL, `/` or `\`, or a URL
+ * that leaves the workspace.
  */
-const localPath = (dir: string, ref: string): string => joinPath(dir, stripQuery(urlText(ref)));
+const resolveLocal = (dir: string, ref: string): LocalTarget | null => {
+  const base = directoryUrl(dir);
+  if (base === null) return null;
+  let url: URL;
+  try {
+    url = new URL(ref, base);
+  } catch {
+    return null;
+  }
+  if (url.origin !== WORKSPACE_ORIGIN || url.username !== '' || url.password !== '') return null;
+  const names: string[] = [];
+  // Empty names are skipped: the backend's path lookup collapses repeated
+  // separators.
+  for (const segment of url.pathname.split('/')) {
+    if (segment === '') continue;
+    let name: string;
+    try {
+      name = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (name === '.' || name === '..' || /[\0/\\]/.test(name)) return null;
+    names.push(name);
+  }
+  return names.length === 0 ? null : { url, path: names.join('/') };
+};
 
 /**
  * Whether a link href points at another file in the workspace (a relative or
@@ -185,6 +237,9 @@ class TooMuchAttributeText extends Error {}
 /** The page has a declarative shadow root template; ends the build. */
 class DeclarativeShadowRoot extends Error {}
 
+/** A local reference that names no workspace file; recorded as failed. */
+class UnusableReference extends Error {}
+
 const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
 
 const throwIfAborted = (signal: AbortSignal | undefined): void => {
@@ -238,6 +293,13 @@ interface BundleContext {
   readDataUri: (path: string) => Promise<string>;
   /** `prefix + base64`, charged before it's built, or throw OverLimit. */
   embed: (prefix: string, base64: string) => string;
+  /** `text` already built, charged again for one more use, or throw OverLimit. */
+  charge: (text: string) => string;
+  /**
+   * The file local reference `ref` in directory `dir` names, or record the
+   * reference as failed, as written, and throw UnusableReference.
+   */
+  local: (dir: string, ref: string) => LocalTarget;
   /** Count `count` examined references, or throw TooManyReferences. */
   examine: (count?: number) => void;
   /** The MAX_PENDING_REFERENCES slots every reference operation holds. */
@@ -340,6 +402,16 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
       return embed(`data:${mime};base64,`, base64);
     },
     embed,
+    charge: (text) => {
+      embedded = spend(embedded, text.length);
+      return text;
+    },
+    local: (dir, ref) => {
+      const target = resolveLocal(dir, ref);
+      if (target) return target;
+      failed.add(joinPath(dir, stripQuery(urlText(ref))));
+      throw new UnusableReference();
+    },
     examine: (count = 1) => {
       examined += count;
       if (examined > MAX_REFERENCES) {
@@ -469,14 +541,13 @@ const inlineCss = async (
     // Only the groups of the form that matched are set.
     const url = match.slice(1).find(Boolean);
     if (!isInlinableUrl(url)) continue;
-    const path = localPath(cssDir, url);
     // Edits are made in match order, so they stay sorted.
     const edit = { index: match.index, length: match[0].length, text: '' };
     edits.push(edit);
     if (match[0].startsWith('@')) {
       try {
         if (depth >= MAX_CSS_DEPTH) throw new OverLimit();
-        edit.text = await stylesheetCss(ctx, path, depth + 1);
+        edit.text = await stylesheetCss(ctx, ctx.local(cssDir, url).path, depth + 1);
       } catch (error) {
         ctx.skip(error);
       }
@@ -484,7 +555,7 @@ const inlineCss = async (
     }
     await urls.start(async () => {
       try {
-        edit.text = `url("${await ctx.readDataUri(path)}")`;
+        edit.text = `url("${await ctx.readDataUri(ctx.local(cssDir, url).path)}")`;
       } catch (error) {
         ctx.skip(error);
         edit.text = EMPTY_CSS_URL;
@@ -547,7 +618,7 @@ const rewriteSrcset = async (
       continue;
     }
     try {
-      rewritten.push(candidate(await ctx.readDataUri(localPath(baseDir, url)), descriptors));
+      rewritten.push(candidate(await ctx.readDataUri(ctx.local(baseDir, url).path), descriptors));
     } catch (error) {
       ctx.skip(error);
     }
@@ -561,28 +632,19 @@ const isModuleScript = (script: Element): boolean =>
   (script.getAttribute('type') ?? '').trim().toLowerCase() === 'module';
 
 /**
- * Keys for a page's relative module URLs, equal when the browser would
- * treat them as one module were the page served from the workspace root:
- * resolved against the page's own path, so `..` stops where the workspace
- * lookup stops, and serialized as the browser does (`?q=é` is
- * `?q=%C3%A9`, `lib//a.js` isn't `lib/a.js`), whatever file each reads.
- * Like the lookup, an authored `<base>` plays no part. A key holds how much
- * of the page's directory the URL shares and the rest, so it's about as
- * long as the reference, not the path.
+ * Keys for the module URLs of a page in workspace directory `dir`, equal
+ * when the browser would treat them as one module were the workspace
+ * served from its root: the URL resolveLocal gives a reference,
+ * serialized as the browser does (`?q=é` is `?q=%C3%A9`, `lib//a.js`
+ * isn't `lib/a.js`, `#x` makes another module). Equal keys name one file,
+ * whose bytes every reference then shares. Like the lookup, an authored
+ * `<base>` plays no part. A key holds how much of the page's directory
+ * the URL shares and the rest, so it's about as long as the reference,
+ * not the path.
  */
-const moduleKeys = (htmlPath: string): ((src: string) => string) => {
-  // Escapes what the URL parser would read as something other than a name;
-  // `./` keeps a first name with a colon from reading as a scheme.
-  const name = htmlPath.replace(/[%?#\\\t\n\r]/g, encodeURIComponent);
-  const page = new URL(`./${name}`, 'https://page.invalid/');
-  const pageDir = new URL('.', page).href;
-  return (src) => {
-    let href: string;
-    try {
-      href = new URL(src, page).href;
-    } catch {
-      return src;
-    }
+const moduleKeys = (dir: string): ((url: URL) => string) => {
+  const pageDir = directoryUrl(dir) ?? '';
+  return ({ href }) => {
     let shared = 0;
     const end = Math.min(href.length, pageDir.length);
     for (let at = 0; at < end && href[at] === pageDir[at]; at += 1) {
@@ -934,23 +996,27 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
       return null;
     }
   };
-  // Where the frame may fetch `ref` as a URL. An element before the page's
-  // <base> may resolve against the fallback instead: a hint is fetched as
-  // it's inserted, before the base exists.
-  const urlKeys = (ref: string, beforeBase: boolean, reachMatters = true): RemoteKey[] => {
-    if (!baseElement) return [fallbackKey(ref)];
-    const keys: RemoteKey[] = [baseKey(ref, reachMatters)];
-    return beforeBase ? [...keys, fallbackKey(ref)] : keys;
-  };
-  // A local `src` or `href` is embedded or removed, never fetched as a URL.
-  const localKey = (ref: string): string => LOCAL_KEY + localPath(baseDir, ref);
+  // Where the frame may fetch `ref` as a URL. With a <base>, against the
+  // fallback too: a hint is fetched as it's inserted, before the base
+  // exists, and the frame ignores the base under a `base-uri` policy, the
+  // page's or one the frame inherits, which this build can't fully know.
+  const urlKeys = (ref: string, reachMatters = true): RemoteKey[] =>
+    baseElement ? [baseKey(ref, reachMatters), fallbackKey(ref)] : [fallbackKey(ref)];
 
   let deferred = 0;
   const deferredKeys = new Set<string>();
   let unknownDeferred = false;
-  let beforeBase = baseElement !== null;
+  // A local `src` or `href` is embedded or removed, never fetched as a URL;
+  // one that names no file is removed and has no key.
+  const localKey = (ref: string): string | null => {
+    const target = resolveLocal(baseDir, ref);
+    return target && LOCAL_KEY + target.path;
+  };
+  const isDeferredFile = (ref: string): boolean => {
+    const key = localKey(ref);
+    return key !== null && deferredKeys.has(key);
+  };
   for (const media of elementsIn(doc)) {
-    if (media === baseElement) beforeBase = false;
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
@@ -962,7 +1028,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     if (!sources.some(isInlinableUrl)) continue;
     for (const src of sources) {
       if (!src) continue;
-      for (const key of isInlinableUrl(src) ? [localKey(src)] : urlKeys(src, beforeBase)) {
+      for (const key of isInlinableUrl(src) ? [localKey(src)] : urlKeys(src)) {
         if (key === UNKNOWN) unknownDeferred = true;
         else if (key !== null) deferredKeys.add(key);
       }
@@ -980,16 +1046,14 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   // hint. When none of those is deferred, such a hint needs no resolving.
   const reachMatters = unknownDeferred || [...deferredKeys].some(mayBe);
   const fetchesDeferred = (ref: string): boolean =>
-    urlKeys(ref, beforeBase, reachMatters).some((key) => key === UNKNOWN
+    urlKeys(ref, reachMatters).some((key) => key === UNKNOWN
       || (key !== null && (deferredKeys.has(key) || (unknownDeferred && mayBe(key)))));
   // A candidate, like the href of a hint no pass rewrites, is fetched as
   // written, so a relative one naming a deferred local file asks for that
   // media too, wherever it resolves.
   const candidateFetchesDeferred = (ref: string): boolean =>
-    (isInlinableUrl(ref) && deferredKeys.has(localKey(ref))) || fetchesDeferred(ref);
-  beforeBase = baseElement !== null;
+    (isInlinableUrl(ref) && isDeferredFile(ref)) || fetchesDeferred(ref);
   for (const link of elementsIn(doc)) {
-    if (link === baseElement) beforeBase = false;
     if (link.localName !== 'link') continue;
     const isPreload = link.matches(HINT_SELECTOR);
     if (!isPreload && !link.matches(OTHER_FETCH_HINT_SELECTOR)) continue;
@@ -1001,7 +1065,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     // hint loses all three.
     const href = link.getAttribute('href');
     let drop = !!href && (isPreload && isInlinableUrl(href)
-      ? deferredKeys.has(localKey(href))
+      ? isDeferredFile(href)
       : candidateFetchesDeferred(href));
     const imagesrcset = isPreload ? link.getAttribute('imagesrcset') : null;
     if (!drop && imagesrcset) {
@@ -1101,7 +1165,7 @@ export async function bundleHtmlForPreview(
       const href = link.getAttribute('href');
       if (!isInlinableUrl(href)) continue;
       try {
-        const css = await stylesheetCss(ctx, localPath(baseDir, href), 0);
+        const css = await stylesheetCss(ctx, ctx.local(baseDir, href).path, 0);
         const style = doc.createElement('style');
         // Preserve a media constraint if the original <link> carried one.
         const media = link.getAttribute('media');
@@ -1128,27 +1192,35 @@ export async function bundleHtmlForPreview(
     // A module runs once per URL, so two files with the same bytes would
     // share one data: URL and the second would never run. Each module URL
     // gets its own fragment, `#m1`, `#m2`, …, numbered in page order and
-    // saying nothing about the path; references to the same URL share it
-    // and still run once.
+    // saying nothing about the path, and one data: URL that every
+    // reference to it shares, read once, charged at each use and failing
+    // together, so it still runs once.
     const moduleIds = new Map<string, string>();
-    const moduleKey = moduleKeys(htmlPath);
+    const moduleUrls = new Map<string, Promise<string>>();
+    const moduleKey = moduleKeys(baseDir);
     const scripts = operations(ctx);
     for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
       const src = script.getAttribute('src');
       if (!isInlinableUrl(src)) continue;
-      const path = localPath(baseDir, src);
-      let fragment = '';
-      if (isModuleScript(script)) {
-        const key = moduleKey(src);
-        fragment = moduleIds.get(key) ?? `#m${moduleIds.size + 1}`;
-        moduleIds.set(key, fragment);
-      }
+      const target = resolveLocal(baseDir, src);
+      const isModule = isModuleScript(script);
+      const key = isModule && target ? moduleKey(target.url) : null;
+      const fragment = key === null ? '' : moduleIds.get(key) ?? `#m${moduleIds.size + 1}`;
+      if (key !== null) moduleIds.set(key, fragment);
       await scripts.start(async () => {
         try {
-          const { base64 } = await ctx.read(path);
-          // The fragment is charged with the code it labels.
-          script.setAttribute('src', ctx.embed('data:text/javascript;charset=utf-8;base64,', base64 + fragment));
-          if (isModuleScript(script)) {
+          const { path } = target ?? ctx.local(baseDir, src);
+          let url = key === null ? undefined : moduleUrls.get(key);
+          if (url) {
+            script.setAttribute('src', ctx.charge(await url));
+          } else {
+            // The fragment is charged with the code it labels.
+            url = ctx.read(path).then(({ base64 }) => ctx.embed('data:text/javascript;charset=utf-8;base64,', base64 + fragment));
+            if (key !== null) moduleUrls.set(key, url);
+            script.setAttribute('src', await url);
+          }
+          if (isModule) {
+            const { base64 } = await ctx.read(path);
             let imports = importsLocalModules.get(path);
             if (imports === undefined) {
               imports = LOCAL_IMPORT_HINT_RE.test(base64ToText(base64));
@@ -1175,7 +1247,7 @@ export async function bundleHtmlForPreview(
       await mediaSources.start(async () => {
         for (const attr of attrs) {
           try {
-            el.setAttribute(attr, await ctx.readDataUri(localPath(baseDir, el.getAttribute(attr) ?? '')));
+            el.setAttribute(attr, await ctx.readDataUri(ctx.local(baseDir, el.getAttribute(attr) ?? '').path));
           } catch (error) {
             ctx.skip(error);
             // A `<source>` without `src` fires an error event; drop it whole.
@@ -1205,7 +1277,7 @@ export async function bundleHtmlForPreview(
       if (!isInlinableUrl(href)) continue;
       await assets.start(async () => {
         try {
-          link.setAttribute('href', await ctx.readDataUri(localPath(baseDir, href)));
+          link.setAttribute('href', await ctx.readDataUri(ctx.local(baseDir, href).path));
         } catch (error) {
           ctx.skip(error);
           link.removeAttribute('href');

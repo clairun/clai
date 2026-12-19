@@ -998,8 +998,10 @@ describe('bundleHtmlForPreview on-demand media', () => {
     }
 
     expect(hrefsKept(result.html, ['h0', `h${count - 1}`])).toEqual({ h0: true, [`h${count - 1}`]: false });
-    // The budget is 2^22 base characters; the rest is the hrefs themselves.
-    expect(parsedChars).toBeLessThan((1 << 22) + 100_000);
+    // The budget is 2^22 base characters; the rest is each href, parsed on
+    // its own and against the app's short address, the base the frame
+    // falls back to.
+    expect(parsedChars).toBeLessThan((1 << 22) + count * document.baseURI.length + 100_000);
   });
 
   it('parses a long <base href> once, not once per reference', async () => {
@@ -1031,9 +1033,10 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const ids = Array.from({ length: count }, (_, i) => `h${i}`);
     expect(Object.values(hrefsKept(result.html, ids))).toEqual(ids.map(() => false));
     expect(hrefsKept(result.html, ['self', 'kept'])).toEqual({ self: false, kept: true });
-    // The base once where it's found and once in the hint that spells it
-    // out; resolving each of 400 references against it would be 400 times.
-    expect(parsedChars).toBeLessThan(3 * long.length);
+    // The base once where it's found, and in the hint that spells it out
+    // once for each base the frame may resolve it against; resolving each
+    // of 400 references against it would be 400 times.
+    expect(parsedChars).toBeLessThan(4 * long.length);
   });
 
   it('drops a responsive hint whose imagesrcset may fetch a deferred source, with or without href', async () => {
@@ -1182,12 +1185,13 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(mockRead.mock.calls.map((c) => c[1])).not.toContain('reports/clip.webm');
   });
 
-  it('compares a hint before the <base> as resolved against the fallback too', async () => {
+  it('compares a hint before or after the <base> as resolved against the fallback too', async () => {
     seedFiles(files);
     const parent = new URL(document.baseURI);
     expect(parent.protocol).toBe('http:');
-    // Fetched as it's inserted, these resolve against the http fallback,
-    // not the https base that follows them.
+    // Fetched as it's inserted, the early ones resolve against the http
+    // fallback, not the https base that follows them; under a base-uri
+    // policy the frame ignores the base, so the late one may too.
     const html = [
       preloadHint('early', '//cdn.example/late.webm'),
       responsiveHint('early-responsive', '//cdn.example/late.webm 1x'),
@@ -1199,7 +1203,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     const result = await ready('ws', 'reports/page.html', html);
 
-    expect(hrefsKept(result.html, ['early', 'late', 'late-https'])).toEqual({ early: false, late: true, 'late-https': true });
+    expect(hrefsKept(result.html, ['early', 'late', 'late-https'])).toEqual({ early: false, late: false, 'late-https': true });
     expect(hintAttributes(result.html, 'early-responsive')).toEqual([]);
     // Load media leaves every hint as written.
     const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
@@ -2076,13 +2080,18 @@ describe('bundleHtmlForPreview URLs with surrounding whitespace', () => {
     expect(doc.getElementById('inline')!.getAttribute('style')).toContain('data:image/png;base64,aTE=');
   });
 
-  it('keeps escapes in a spaced name as written', async () => {
-    seedFiles({ 'reports/my%20clip.png': { mime: 'image/png', base64: 'RU5D' } });
+  it('decodes escapes in a spaced reference once', async () => {
+    seedFiles({
+      'reports/my clip.png': { mime: 'image/png', base64: 'U1BD' },
+      'reports/my%20clip.png': { mime: 'image/png', base64: 'UENU' },
+    });
 
-    const result = await ready('ws', 'reports/page.html', '<img src=" my%20clip.png ">');
+    const result = await ready('ws', 'reports/page.html', '<img id="a" src=" my%20clip.png "><img id="b" src=" my%2520clip.png ">');
 
-    expect(requested()).toEqual(['reports/my%20clip.png']);
-    expect(parse(result.html).querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,RU5D');
+    const doc = parse(result.html);
+    expect(doc.getElementById('a')!.getAttribute('src')).toBe('data:image/png;base64,U1BD');
+    expect(doc.getElementById('b')!.getAttribute('src')).toBe('data:image/png;base64,UENU');
+    expect(new Set(requested())).toEqual(new Set(['reports/my clip.png', 'reports/my%20clip.png']));
   });
 
   it('leaves a spaced remote URL and an unrelated hint as written', async () => {
@@ -2100,6 +2109,269 @@ describe('bundleHtmlForPreview URLs with surrounding whitespace', () => {
     expect(doc.getElementById('other')!.getAttribute('href')).toBe('https://cdn.example/other.png');
     expect(doc.getElementById('remote')!.getAttribute('src')).toBe(' https://cdn.example/a.png ');
     expect(result.html).not.toContain(fallback);
+  });
+});
+
+describe('bundleHtmlForPreview local URL spellings', () => {
+  // A local reference is a URL relative to its file's directory, decoded
+  // once into a workspace path: `my%20clip.mp4` and `my clip.mp4` name
+  // `my clip.mp4`; a file literally named `my%20clip.mp4` is `my%2520clip.mp4`.
+  const fallback = 'https://cdn.example/fallback.mp4';
+  const spaced = { mime: 'video/mp4', base64: 'U1BD' };
+  const literal = { mime: 'video/mp4', base64: 'UENU' };
+  const setups: { files: string; table: Record<string, Entry> }[] = [
+    { files: 'only the spaced file', table: { 'reports/my clip.mp4': spaced } },
+    { files: 'both files', table: { 'reports/my clip.mp4': spaced, 'reports/my%20clip.mp4': literal } },
+  ];
+  const cases = setups.flatMap((setup) => [
+    { ...setup, source: 'my%20clip.mp4', hint: 'my clip.mp4', rel: 'preload' },
+    { ...setup, source: 'my clip.mp4', hint: 'my%20clip.mp4', rel: 'preload' },
+    { ...setup, source: 'my%20clip.mp4', hint: 'my clip.mp4', rel: 'prefetch' },
+    { ...setup, source: 'my clip.mp4', hint: 'my%20clip.mp4', rel: 'prefetch' },
+  ]);
+  const pageWith = (source: string, hint: string, rel: string) => [
+    `<link rel="${rel}" as="video" href="${hint}" id="hint">`,
+    `<video id="v" preload="none" controls><source src="${source}" type="video/mp4"><source src="${fallback}"></video>`,
+  ].join('');
+
+  it.each(cases)('source $source, $rel hint $hint, $files: reads nothing before Load media', async ({ table, source, hint, rel }) => {
+    seedFiles(table);
+
+    const result = await ready('ws', 'reports/page.html', pageWith(source, hint, rel));
+
+    const doc = parse(result.html);
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(doc.querySelectorAll('#v source')).toHaveLength(0);
+    expect(doc.getElementById('hint')!.hasAttribute('href')).toBe(false);
+    expect(result.html).not.toContain(fallback);
+    expect(result.onDemandMediaCount).toBe(1);
+  });
+
+  it.each(cases)('source $source, $rel hint $hint, $files: embeds the spaced file first on Load media', async ({ table, source, hint, rel }) => {
+    seedFiles(table);
+
+    const result = await ready('ws', 'reports/page.html', pageWith(source, hint, rel), { includeOnDemandMedia: true });
+
+    const doc = parse(result.html);
+    expect([...doc.querySelectorAll('#v source')].map((s) => s.getAttribute('src')))
+      .toEqual(['data:video/mp4;base64,U1BD', fallback]);
+    // A preload hint is embedded; a prefetch hint is never rewritten.
+    expect(doc.getElementById('hint')!.getAttribute('href'))
+      .toBe(rel === 'preload' ? 'data:video/mp4;base64,U1BD' : hint);
+    expect(requested()).toEqual(['reports/my clip.mp4']);
+    expect(result.failedPaths).toEqual([]);
+  });
+
+  it('defers only the literal file for a %2520 source, and keeps a hint for the spaced one', async () => {
+    seedFiles(setups[1]!.table);
+
+    const html = pageWith('my%2520clip.mp4', 'my%20clip.mp4', 'preload');
+    const result = await ready('ws', 'reports/page.html', html);
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(parse(result.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,U1BD');
+    expect(parse(result.html).querySelectorAll('#v source')).toHaveLength(0);
+    expect([...parse(loaded.html).querySelectorAll('#v source')].map((s) => s.getAttribute('src')))
+      .toEqual(['data:video/mp4;base64,UENU', fallback]);
+    expect(requested().filter((path) => path === 'reports/my%20clip.mp4')).toHaveLength(1);
+  });
+
+  it.each([
+    ['a%23b.png', 'reports/a#b.png'],
+    ['a%3Fb.png', 'reports/a?b.png'],
+    ['100%25.png', 'reports/100%.png'],
+    ['a#b.png', 'reports/a'],
+    ['a?b.png', 'reports/a'],
+    ['a//b.png', 'reports/a/b.png'],
+    ['a\\b.png', 'reports/a/b.png'],
+    ['%2e%2e/x.png', 'x.png'],
+    ['../../../x.png', 'x.png'],
+    ['caf%C3%A9.png', 'reports/café.png'],
+    ['café.png', 'reports/café.png'],
+  ])('reads %s as the browser resolves it, file %s', async (ref, path) => {
+    seedFiles({ [path]: { mime: 'image/png', base64: 'T0s=' } });
+
+    const result = await ready('ws', 'reports/page.html', `<img src="${ref}">`);
+
+    expect(requested()).toEqual([path]);
+    expect(parse(result.html).querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,T0s=');
+    expect(result.failedPaths).toEqual([]);
+  });
+
+  it.each([
+    ['a lone %', 'a%.png'],
+    ['a malformed escape', 'a%zz.png'],
+    ['a truncated UTF-8 sequence', 'caf%C3.png'],
+    ['an invalid UTF-8 byte', '%FF.png'],
+    ['an encoded surrogate', '%ED%A0%80.png'],
+    ['an escaped NUL', 'a%00.png'],
+    ['an escaped slash', 'a%2Fb.png'],
+    ['an escaped backslash', 'a%5Cb.png'],
+    ['an escaped slash between dots', '..%2F..%2Fsecret.png'],
+  ])('reads nothing for %s and drops every use of it', async (_name, ref) => {
+    seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QQ==' } });
+    const html = [
+      `<img id="img" src="${ref}">`,
+      `<link rel="stylesheet" href="${ref}">`,
+      `<link rel="icon" id="icon" href="${ref}">`,
+      `<script id="classic" src="${ref}"></script>`,
+      `<script id="module" type="module" src="${ref}"></script>`,
+      `<div id="inline" style="background:url('${ref}')"></div>`,
+      `<img id="set" srcset="${ref} 1x, a.png 2x">`,
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    const doc = parse(result.html);
+    expect(requested()).toEqual(['reports/a.png']);
+    expect(result.failedPaths).toEqual([`reports/${ref}`]);
+    expect(doc.getElementById('img')!.hasAttribute('src')).toBe(false);
+    expect(doc.querySelector('link[rel="stylesheet"]')!.hasAttribute('href')).toBe(false);
+    expect(doc.getElementById('icon')!.hasAttribute('href')).toBe(false);
+    expect(doc.getElementById('classic')!.hasAttribute('src')).toBe(false);
+    expect(doc.getElementById('module')!.hasAttribute('src')).toBe(false);
+    expect(doc.getElementById('set')!.getAttribute('srcset')).toBe('data:image/png;base64,QQ== 2x');
+    expect(result.html).not.toContain(ref);
+  });
+
+  it.each([
+    ['a leading backslash', '\\x.png'],
+    ['a scheme-relative URL behind a control', '\u0001//evil.example/x.png'],
+    ['a scheme-relative URL with backslashes', '\\\\evil.example\\x.png'],
+  ])('leaves %s to the frame, reading nothing', async (_name, ref) => {
+    seedFiles({ 'x.png': { mime: 'image/png', base64: 'QQ==' } });
+
+    const result = await ready('ws', 'reports/page.html', `<img id="img" src="${ref}">`);
+
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(result.failedPaths).toEqual([]);
+    expect(parse(result.html).getElementById('img')!.getAttribute('src')).toBe(ref);
+  });
+
+  describe('module scripts', () => {
+    const code = (text: string) => `data:text/javascript;charset=utf-8;base64,${b64(text)}`;
+    const files = {
+      'reports/a b.js': { mime: 'text/javascript', text: 'parent.postMessage("SPACE", "*")' },
+      'reports/a%20b.js': { mime: 'text/javascript', text: 'parent.postMessage("PERCENT", "*")' },
+    };
+
+    it('gives every spelling of one module URL one data: URL from one read', async () => {
+      seedFiles(files);
+      const html = [
+        '<script type="module" src="a b.js" id="raw"></script>',
+        '<script type="module" src="a%20b.js" id="encoded"></script>',
+        '<script type="module" src="./x/../a%20b.js" id="climb"></script>',
+        '<script type="module" src="a%2520b.js" id="literal"></script>',
+        '<script type="module" src="a%20b.js?v=1" id="query"></script>',
+        '<script type="module" src="a%20b.js#x" id="hash"></script>',
+        '<script src="a b.js" id="classic-raw"></script>',
+        '<script src="a%20b.js" id="classic-encoded"></script>',
+      ].join('');
+
+      const result = await ready('ws', 'reports/page.html', html);
+
+      const doc = parse(result.html);
+      const src = (id: string) => doc.getElementById(id)!.getAttribute('src');
+      const spacedCode = code(files['reports/a b.js'].text);
+      // The browser serializes `a b.js` as `a%20b.js`: one module, run once.
+      expect(src('raw')).toBe(`${spacedCode}#m1`);
+      expect(src('encoded')).toBe(src('raw'));
+      expect(src('climb')).toBe(src('raw'));
+      expect(src('literal')).toBe(`${code(files['reports/a%20b.js'].text)}#m2`);
+      expect(src('query')).toBe(`${spacedCode}#m3`);
+      expect(src('hash')).toBe(`${spacedCode}#m4`);
+      // Classic scripts run once per element and carry no fragment.
+      expect(src('classic-raw')).toBe(spacedCode);
+      expect(src('classic-encoded')).toBe(spacedCode);
+      expect(mockRead).toHaveBeenCalledTimes(2);
+      expect(new Set(requested())).toEqual(new Set(['reports/a b.js', 'reports/a%20b.js']));
+    });
+
+    it('charges every use of a shared module URL against the budget', async () => {
+      // Each data: URL is just over a third of the budget, so two fit.
+      const base64 = 'A'.repeat(4 * Math.floor(MAX_EMBEDDED_CHARS / 12));
+      seedFiles({ 'reports/big.js': { mime: 'text/javascript', base64 } });
+      const html = ['big.js', './big.js', 'x/../big.js']
+        .map((src, i) => `<script type="module" src="${src}" id="s${i}"></script>`).join('');
+
+      const result = await ready('ws', 'reports/page.html', html);
+
+      expect(result.html.split('src="data:text/javascript;charset=utf-8;base64,').length - 1).toBe(2);
+      expect(result.html.split('#m1"').length - 1).toBe(2);
+      expect(result.omittedCount).toBe(1);
+      expect(mockRead).toHaveBeenCalledTimes(1);
+      expect(result.html).not.toContain('big.js');
+    });
+
+    it('fails every use of a module URL together, after one read', async () => {
+      seedFiles({});
+      const html = '<script type="module" src="gone.js" id="a"></script><script type="module" src="./gone.js" id="b"></script>';
+
+      const result = await ready('ws', 'reports/page.html', html);
+
+      const doc = parse(result.html);
+      expect(doc.getElementById('a')!.hasAttribute('src')).toBe(false);
+      expect(doc.getElementById('b')!.hasAttribute('src')).toBe(false);
+      expect(requested()).toEqual(['reports/gone.js']);
+      expect(result.failedPaths).toEqual(['reports/gone.js']);
+    });
+  });
+
+  describe('hints under a base-uri policy', () => {
+    // The frame ignores a <base> under `base-uri 'none'`, the page's own or
+    // one it inherits, so a hint may resolve against the app's address.
+    const app = new URL(document.baseURI).origin;
+    const pageWith = (csp: boolean) => [
+      csp ? `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">` : '',
+      '<base href="https://cdn.example/sub/">',
+      '<link rel="preload" as="fetch" id="fallback-match" href="/blocked.bin">',
+      '<link rel="prefetch" id="fallback-prefetch" href="/blocked.bin">',
+      `<link rel="preload" as="fetch" id="absolute" href="${app}/blocked.bin">`,
+      '<link rel="preload" as="fetch" id="base-only" href="https://cdn.example/blocked.bin">',
+      '<link rel="preload" as="fetch" id="other" href="/other.bin">',
+      `<video preload="none"><source src="clip.mp4"><source src="${app}/blocked.bin"></video>`,
+    ].join('');
+    const ids = ['fallback-match', 'fallback-prefetch', 'absolute', 'base-only', 'other'];
+    const keptHrefs = (html: string) => {
+      const doc = parse(html);
+      return Object.fromEntries(ids.map((id) => [id, doc.getElementById(id)!.hasAttribute('href')]));
+    };
+
+    it.each([true, false])('drops a hint whose fallback resolution is deferred media, policy written: %s', async (csp) => {
+      seedFiles({ 'reports/clip.mp4': { mime: 'video/mp4', base64: 'TVA0' } });
+
+      const result = await ready('ws', 'reports/page.html', pageWith(csp));
+
+      expect(mockRead).not.toHaveBeenCalled();
+      expect(keptHrefs(result.html)).toEqual({
+        'fallback-match': false,
+        'fallback-prefetch': false,
+        absolute: false,
+        'base-only': true,
+        other: true,
+      });
+      expect(result.html).not.toContain(`${app}/blocked.bin`);
+      const loaded = await ready('ws', 'reports/page.html', pageWith(csp), { includeOnDemandMedia: true });
+      expect(Object.values(keptHrefs(loaded.html))).toEqual(ids.map(() => true));
+    });
+
+    it('drops a hint for a relative remote source under either base', async () => {
+      seedFiles({ 'reports/clip.mp4': { mime: 'video/mp4', base64: 'TVA0' } });
+      const html = [
+        `<meta http-equiv="Content-Security-Policy" content="base-uri 'none'">`,
+        '<base href="https://cdn.example/sub/">',
+        `<link rel="preload" as="fetch" id="on-app" href="${app}/d.bin">`,
+        '<link rel="preload" as="fetch" id="on-base" href="https://cdn.example/d.bin">',
+        '<link rel="preload" as="fetch" id="elsewhere" href="https://other.example/d.bin">',
+        '<video preload="none"><source src="clip.mp4"><source src="/d.bin"></video>',
+      ].join('');
+
+      const result = await ready('ws', 'reports/page.html', html);
+
+      const doc = parse(result.html);
+      expect(['on-app', 'on-base', 'elsewhere'].map((id) => doc.getElementById(id)!.hasAttribute('href')))
+        .toEqual([false, false, true]);
+    });
   });
 });
 
