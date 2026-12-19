@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The bundler pulls every local resource through readWorkspaceFileBase64.
 // Back it with an in-memory file table keyed by workspace-relative path so
@@ -1838,6 +1838,85 @@ describe('bundleHtmlForPreview reference budget for scripts and nested CSS', () 
 
     expect(atLimit.html.split('data:image/png;base64,QUJD').length - 1).toBe(MAX_REFERENCES - 2);
     expect(pastLimit.status).toBe('unavailable');
+  });
+});
+
+describe('bundleHtmlForPreview with properties replaced by named elements', () => {
+  // In browsers a form control named after a property of its form replaces
+  // that property on the form. jsdom does that for the document only, so
+  // forms get the browser's lookup here for the names these tests use.
+  const FORM_PROPERTIES = ['parentElement', 'nextElementSibling', 'firstElementChild', 'attributes', 'matches', 'localName'];
+  beforeEach(() => {
+    for (const name of FORM_PROPERTIES) {
+      const owner = [Element.prototype, Node.prototype].find((proto) => Object.hasOwn(proto, name))!;
+      const builtIn = Object.getOwnPropertyDescriptor(owner, name)!;
+      Object.defineProperty(HTMLFormElement.prototype, name, {
+        configurable: true,
+        get(this: HTMLFormElement): unknown {
+          return this.elements.namedItem(name) ?? (builtIn.get ? builtIn.get.call(this) : builtIn.value);
+        },
+      });
+    }
+  });
+  afterEach(() => {
+    for (const name of FORM_PROPERTIES) Reflect.deleteProperty(HTMLFormElement.prototype, name);
+  });
+
+  const files = { 'reports/clip.webm': { mime: 'video/webm', base64: 'V0VCTQ==' } };
+  const mixed = '<video preload="none" controls><source src="clip.webm"><source src="https://cdn.example/movie"></video>';
+  const control = (name: string) => `<form><input name="${name}"></form>`;
+
+  it.each([
+    // A walk that climbs through parentElement never leaves the form.
+    { place: 'a form ending the page with a control named parentElement', html: mixed + control('parentElement') },
+    // A walk that steps through nextElementSibling goes back into the form.
+    { place: 'a form with a control named nextElementSibling', html: control('nextElementSibling') + mixed },
+    // A walk that descends through firstElementChild skips the media.
+    { place: 'a control named firstElementChild after media in its form', html: `<form>${mixed}<input name="firstElementChild"></form>` },
+    { place: 'a form with a control named attributes', html: control('attributes') + mixed },
+    { place: 'a form with a control named matches', html: control('matches') + mixed },
+    { place: 'a form with a control named localName', html: control('localName') + mixed },
+    {
+      place: 'a form among the media children with a control named nextElementSibling',
+      html: '<video preload="none" controls><source src="clip.webm"><form><input name="nextElementSibling"></form>'
+        + '<source src="https://cdn.example/movie"></video>',
+    },
+    // jsdom's own document lookup; a walk starting at its firstElementChild skips what precedes.
+    { place: 'an <img name="firstElementChild"> after the media', html: `${mixed}<img name="firstElementChild" alt="">` },
+  ])('defers mixed media and finishes with $place', async ({ html }) => {
+    seedFiles(files);
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(deferred.onDemandMediaCount).toBe(1);
+    expect(deferred.html).not.toContain('cdn.example');
+    expect(deferred.html).not.toContain('<source');
+    expect(mockRead).not.toHaveBeenCalled();
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+    const sources = [...parse(loaded.html).querySelectorAll('source')].map((source) => source.getAttribute('src'));
+
+    expect(loaded.onDemandMediaCount).toBe(0);
+    expect(sources).toEqual(['data:video/webm;base64,V0VCTQ==', 'https://cdn.example/movie']);
+  });
+
+  // html, head, body, the form and its two controls are six more elements.
+  const withForm = (fillers: number) => `${'<i></i>'.repeat(fillers)}<form><input name="parentElement"><input name="attributes"></form>`;
+
+  it('previews a page with a form at exactly the element budget', async () => {
+    seedFiles({});
+
+    const result = await ready('ws', 'reports/page.html', withForm(MAX_ELEMENTS - 6));
+
+    expect(result.html).toContain('name="attributes"');
+  });
+
+  it('counts a form and its controls against the element budget', async () => {
+    seedFiles({});
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', withForm(MAX_ELEMENTS - 5));
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
   });
 });
 

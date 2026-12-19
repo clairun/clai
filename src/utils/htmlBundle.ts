@@ -609,6 +609,13 @@ const ELEMENT_PASSES = [
 // Most elements match no pass; one check rules them out.
 const ANY_ELEMENT_PASS = ELEMENT_PASSES.join(', ');
 
+// A page's form control named after a form property, such as
+// `parentElement` or `attributes`, replaces that property on its form, and
+// test DOMs do the same for an <img name> on the document. So every walk
+// here goes through a TreeWalker, which follows the tree itself, and
+// anything read from an element that may be a form comes from the
+// prototype. Tag names are safe to compare: a replaced one matches no tag.
+
 /**
  * The elements in `root` in document order, found one at a time, so
  * nothing is collected up front. The children of the element last
@@ -616,17 +623,20 @@ const ANY_ELEMENT_PASS = ELEMENT_PASSES.join(', ');
  * is a separate fragment, not among its children.
  */
 function* elementsIn(root: Document | DocumentFragment): Generator<Element> {
-  let el: Element | null = root.firstElementChild;
-  while (el) {
-    yield el;
-    let next: Element | null = el.firstElementChild;
-    // Top-level elements have no parent element, so the climb stops in `root`.
-    for (let at: Element | null = el; !next && at; at = at.parentElement) {
-      next = at.nextElementSibling;
-    }
-    el = next;
-  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) yield node as Element;
 }
+
+/** The child elements of `parent`, listed before any is removed. */
+const childElements = (parent: Element): Element[] => {
+  const walker = document.createTreeWalker(parent, NodeFilter.SHOW_ELEMENT);
+  const children: Element[] = [];
+  for (let node = walker.firstChild(); node; node = walker.nextSibling()) children.push(node as Element);
+  return children;
+};
+
+const matches = (el: Element, selector: string): boolean => Element.prototype.matches.call(el, selector);
+const attributesOf = (el: Element): NamedNodeMap => Reflect.get(Element.prototype, 'attributes', el) as NamedNodeMap;
 
 const isAsciiLetter = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 
@@ -660,7 +670,7 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   const templates: DocumentFragment[] = [];
   const count = (el: Element) => {
     if (++elements > MAX_ELEMENTS) throw new TooManyElements();
-    for (const attr of el.attributes) {
+    for (const attr of attributesOf(el)) {
       attributeChars += attr.name.length + attr.value.length;
       if (attributeChars > MAX_ATTRIBUTE_CHARS) throw new TooMuchAttributeText();
     }
@@ -668,10 +678,10 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   };
   for (const el of elementsIn(doc)) {
     count(el);
-    if (el.matches(ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => el.matches(selector)).length);
-    const isHint = el.localName === 'link' && el.matches(HINT_SELECTOR);
+    if (matches(el, ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => matches(el, selector)).length);
+    const isHint = el.localName === 'link' && matches(el, HINT_SELECTOR);
     // Deferral compares the href of each other fetching hint once.
-    if (el.localName === 'link' && !isHint && el.hasAttribute('href') && el.matches(OTHER_FETCH_HINT_SELECTOR)) ctx.examine();
+    if (el.localName === 'link' && !isHint && el.hasAttribute('href') && matches(el, OTHER_FETCH_HINT_SELECTOR)) ctx.examine();
     const imagesrcset = isHint ? el.getAttribute('imagesrcset') : null;
     if (imagesrcset) {
       for (const _candidate of srcsetCandidates(imagesrcset)) ctx.examine();
@@ -925,7 +935,8 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
     const sources = [media.getAttribute('src')];
-    for (let child = media.firstElementChild; child; child = child.nextElementSibling) {
+    const children = childElements(media);
+    for (const child of children) {
       if (child.localName === 'source') sources.push(child.getAttribute('src'));
     }
     if (!sources.some(isInlinableUrl)) continue;
@@ -937,12 +948,8 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
       }
     }
     media.removeAttribute('src');
-    // Walked one sibling at a time: a removed child must not end the walk.
-    let child = media.firstElementChild;
-    while (child) {
-      const next = child.nextElementSibling;
+    for (const child of children) {
       if (child.localName === 'source') child.remove();
-      child = next;
     }
     deferred += 1;
   }
