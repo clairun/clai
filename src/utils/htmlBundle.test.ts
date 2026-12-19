@@ -794,6 +794,98 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(parsedChars).toBeLessThan(3 * long.length);
   });
 
+  const responsiveHint = (id: string, imagesrcset: string, href?: string) =>
+    `<link rel="preload" as="image" id="${id}" imagesrcset="${imagesrcset}" imagesizes="50vw"${href ? ` href="${href}"` : ''}>`;
+  const hintAttributes = (html: string, id: string) => {
+    const link = parse(html).getElementById(id)!;
+    return ['href', 'imagesrcset', 'imagesizes'].filter((name) => link.hasAttribute(name));
+  };
+
+  it('drops a responsive hint whose imagesrcset may fetch a deferred source, with or without href', async () => {
+    seedFiles(files);
+    const clip = 'http://cdn.example/clip.mp4';
+    const html = [
+      responsiveHint('bare', `${clip} 1x, http://cdn.example/clip-2x.mp4 2x`),
+      responsiveHint('same-href', `${clip} 640w`, clip),
+      // Removing only the candidate would leave href to be fetched instead.
+      responsiveHint('other-href', `http://cdn.example/a.png 1x, //cdn.example/clip.mp4 2x`, 'http://cdn.example/b.png'),
+      responsiveHint('unrelated', 'http://cdn.example/a.png 1x, http://cdn.example/clip.mp4?v=2 2x', 'http://cdn.example/b.png'),
+      deferredList(clip),
+    ].join('');
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hintAttributes(deferred.html, 'bare')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'same-href')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'other-href')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'unrelated')).toEqual(['href', 'imagesrcset', 'imagesizes']);
+    expect(deferred.html).not.toContain('clip-2x.mp4');
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    for (const id of ['same-href', 'other-href', 'unrelated']) {
+      expect(hintAttributes(loaded.html, id)).toEqual(['href', 'imagesrcset', 'imagesizes']);
+    }
+    expect(hintAttributes(loaded.html, 'bare')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('resolves a relative imagesrcset candidate as the frame does, against this document’s base', async () => {
+    seedFiles(files);
+    // Candidates are never embedded, so a relative one is fetched from the
+    // app's address, where the root-relative deferred source points too.
+    const html = [
+      responsiveHint('relative', 'clip.ogv 1x'),
+      responsiveHint('other', 'poster-a.png 1x'),
+      deferredList('/clip.ogv'),
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hintAttributes(result.html, 'relative')).toEqual([]);
+    expect(hintAttributes(result.html, 'other')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('compares a hint before the <base> as resolved against the fallback too', async () => {
+    seedFiles(files);
+    const parent = new URL(document.baseURI);
+    expect(parent.protocol).toBe('http:');
+    // Fetched as it's inserted, these resolve against the http fallback,
+    // not the https base that follows them.
+    const html = [
+      preloadHint('early', '//cdn.example/late.webm'),
+      responsiveHint('early-responsive', '//cdn.example/late.webm 1x'),
+      '<base href="https://cdn.example/">',
+      preloadHint('late', '//cdn.example/late.webm'),
+      preloadHint('late-https', 'https://cdn.example/late.webm'),
+      deferredList('http://cdn.example/late.webm'),
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(result.html, ['early', 'late', 'late-https'])).toEqual({ early: false, late: true, 'late-https': true });
+    expect(hintAttributes(result.html, 'early-responsive')).toEqual([]);
+    // Load media leaves every hint as written.
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+    expect(hrefsKept(loaded.html, ['early', 'late', 'late-https'])).toEqual({ early: true, late: true, 'late-https': true });
+  });
+
+  it('compares a deferred source before the <base> as resolved against the fallback too', async () => {
+    seedFiles(files);
+    const html = [
+      '<body>',
+      deferredList('//cdn.example/early.webm'),
+      '<base href="https://cdn.example/">',
+      preloadHint('fallback', 'http://cdn.example/early.webm'),
+      preloadHint('base', 'https://cdn.example/early.webm'),
+      preloadHint('other', 'http://cdn.example/other.webm'),
+      '</body>',
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(result.html, ['fallback', 'base', 'other'])).toEqual({ fallback: false, base: false, other: true });
+  });
+
   it('treats a preload hint with several rel tokens like a plain one', async () => {
     seedFiles(files);
     const withHint = `<link rel="preload prefetch" as="video" href="clip.mp4" id="hint">${page}`;

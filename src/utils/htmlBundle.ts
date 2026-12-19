@@ -578,7 +578,8 @@ const STYLE_SELECTOR = 'style';
 const SCRIPT_SELECTOR = 'script[src]';
 const MEDIA_SELECTOR = 'img[src], source[src], video[src], audio[src], video[poster], input[type="image"][src]';
 const SRCSET_SELECTOR = '[srcset]';
-const PRELOAD_SELECTOR = 'link[rel~="preload"][href]';
+const HINT_SELECTOR = 'link[rel~="preload"]';
+const PRELOAD_SELECTOR = `${HINT_SELECTOR}[href]`;
 const ASSET_SELECTOR = `link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], ${PRELOAD_SELECTOR}`;
 // `URL(` is as much a url() as `url(`.
 const INLINE_STYLE_SELECTOR = '[style*="url(" i]';
@@ -669,29 +670,40 @@ const urlText = (text: string): string => {
   return text.slice(start, end).replace(/[\t\n\r]/g, '');
 };
 
+interface FrameBase {
+  /** This document's base, which a `srcDoc` frame falls back to. */
+  fallback: URL;
+  /** The page's first `<base>` with an href that parses, if any. */
+  element: Element | null;
+  /** The base the frame resolves remote URLs against once `element` is in. */
+  base: URL;
+}
+
 /**
- * The base the preview frame resolves remote URLs against: the first
- * `<base href>` in the page, resolved against the frame's fallback, which
- * for a `srcDoc` frame is this document's base (the app's address).
+ * The bases the preview frame resolves remote URLs against: the first
+ * `<base href>` in the page, resolved against the fallback, which for a
+ * `srcDoc` frame is this document's base (the app's address).
  */
-const frameBase = (doc: Document): URL => {
-  let base: URL;
+const frameBase = (doc: Document): FrameBase => {
+  let fallback: URL;
   try {
-    base = new URL(document.baseURI);
+    fallback = new URL(document.baseURI);
   } catch {
-    base = new URL('about:blank');
+    fallback = new URL('about:blank');
   }
+  fallback.hash = '';
   for (const el of doc.getElementsByTagName('base')) {
     if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !el.hasAttribute('href')) continue;
     try {
-      base = new URL(el.getAttribute('href') ?? '', base);
+      const base = new URL(el.getAttribute('href') ?? '', fallback);
+      base.hash = '';
+      return { fallback, element: el, base };
     } catch {
       // An href that isn't a URL leaves the fallback in place.
+      break;
     }
-    break;
   }
-  base.hash = '';
-  return base;
+  return { fallback, element: null, base: fallback };
 };
 
 /** A remote URL whose resolution depends on more of the base than remoteKeys compares. */
@@ -703,6 +715,8 @@ type RemoteKey = string | null | typeof UNKNOWN;
 const ON_BASE = '\u0000';
 const SELF = '\u0001';
 const SYNTHETIC_HOST = 'h.invalid';
+// Keys of local references, by workspace path.
+const LOCAL_KEY = '\u0002';
 
 /**
  * Keys for remote URLs, equal when the frame would fetch the same URL from
@@ -713,7 +727,7 @@ const SYNTHETIC_HOST = 'h.invalid';
  * reference. The few forms that need the base's path (`http:x`,
  * `http:?q` on an http base) are UNKNOWN.
  */
-const remoteKeys = (base: URL): ((ref: string) => RemoteKey) => {
+const remoteKeys = (base: URL): { key: (ref: string) => RemoteKey; keyOf: (url: URL) => string } => {
   const scheme = base.protocol;
   const special = SPECIAL_SCHEMES.has(scheme);
   const hasAuthority = base.href.startsWith(`${scheme}//`);
@@ -737,7 +751,7 @@ const remoteKeys = (base: URL): ((ref: string) => RemoteKey) => {
     return onBase ? tailKey(href.slice(prefix.length)) : href;
   };
 
-  return (ref) => {
+  const key = (ref: string): RemoteKey => {
     let text = urlText(ref);
     const refScheme = SCHEME_RE.exec(text)?.[0].toLowerCase();
     if (refScheme && !(special && refScheme === scheme)) {
@@ -764,6 +778,7 @@ const remoteKeys = (base: URL): ((ref: string) => RemoteKey) => {
       return null;
     }
   };
+  return { key, keyOf };
 };
 
 /**
@@ -773,18 +788,37 @@ const remoteKeys = (base: URL): ((ref: string) => RemoteKey) => {
  * `src` and every `<source>` child, remote ones too. Otherwise playing it
  * would fall through to a remote source before the local one is embedded.
  * The poster still renders; the viewer offers to embed them on request,
- * which keeps the list as written. A preload hint for one of those
- * sources loses its `href` too, or it would fetch it anyway. Returns how
- * many elements were deferred.
+ * which keeps the list as written. A preload hint that may fetch one of
+ * those sources goes too, or it would fetch it anyway. Returns how many
+ * elements were deferred.
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
+  const { fallback, element: baseElement, base } = frameBase(doc);
+  const { key: baseKey, keyOf } = remoteKeys(base);
+  // The fallback is the app's short address, so it's resolved against whole.
+  const fallbackKey = (ref: string): RemoteKey => {
+    try {
+      return keyOf(new URL(ref, fallback));
+    } catch {
+      return null;
+    }
+  };
+  // Where the frame may fetch `ref` as a URL. An element before the page's
+  // <base> may resolve against the fallback instead: a hint is fetched as
+  // it's inserted, before the base exists.
+  const urlKeys = (ref: string, beforeBase: boolean): RemoteKey[] => {
+    if (!baseElement) return [fallbackKey(ref)];
+    return beforeBase ? [baseKey(ref), fallbackKey(ref)] : [baseKey(ref)];
+  };
+  // A local `src` or `href` is embedded or removed, never fetched as a URL.
+  const localKey = (ref: string): string => LOCAL_KEY + joinPath(baseDir, stripQuery(ref));
+
   let deferred = 0;
-  const localPath = (url: string): string => joinPath(baseDir, stripQuery(url));
-  const remoteKey = remoteKeys(frameBase(doc));
-  const localPaths = new Set<string>();
-  const remoteUrls = new Set<string>();
+  const deferredKeys = new Set<string>();
   let unknownRemote = false;
+  let beforeBase = baseElement !== null;
   for (const media of elementsIn(doc)) {
+    if (media === baseElement) beforeBase = false;
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
@@ -795,13 +829,10 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     if (!sources.some(isInlinableUrl)) continue;
     for (const src of sources) {
       if (!src) continue;
-      if (isInlinableUrl(src)) {
-        localPaths.add(localPath(src));
-        continue;
+      for (const key of isInlinableUrl(src) ? [localKey(src)] : urlKeys(src, beforeBase)) {
+        if (key === UNKNOWN) unknownRemote = true;
+        else if (key !== null) deferredKeys.add(key);
       }
-      const key = remoteKey(src);
-      if (key === UNKNOWN) unknownRemote = true;
-      else if (key !== null) remoteUrls.add(key);
     }
     media.removeAttribute('src');
     // Walked one sibling at a time: a removed child must not end the walk.
@@ -814,18 +845,34 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     deferred += 1;
   }
   if (deferred === 0) return deferred;
-  for (const link of doc.querySelectorAll(PRELOAD_SELECTOR)) {
+
+  // When a deferred URL or this one can't be compared, it counts as deferred.
+  const fetchesDeferred = (ref: string): boolean =>
+    unknownRemote || urlKeys(ref, beforeBase).some((key) => key === UNKNOWN || (key !== null && deferredKeys.has(key)));
+  beforeBase = baseElement !== null;
+  for (const link of elementsIn(doc)) {
+    if (link === baseElement) beforeBase = false;
+    if (link.localName !== 'link' || !link.matches(HINT_SELECTOR)) continue;
+    // A responsive hint fetches one candidate of `imagesrcset`, with href
+    // among them as the default, and is never rewritten, so each candidate
+    // resolves as written. Taking out only the deferred ones would let
+    // another, or href, be chosen instead, so the hint loses all three.
     const href = link.getAttribute('href');
-    if (!href) continue;
-    let fetchesDeferred: boolean;
-    if (isInlinableUrl(href)) {
-      fetchesDeferred = localPaths.has(localPath(href));
-    } else {
-      // When a deferred URL or this hint can't be compared, the hint goes.
-      const key = unknownRemote ? UNKNOWN : remoteKey(href);
-      fetchesDeferred = key === UNKNOWN || (key !== null && remoteUrls.has(key));
+    let drop = !!href && (isInlinableUrl(href) ? deferredKeys.has(localKey(href)) : fetchesDeferred(href));
+    const imagesrcset = link.getAttribute('imagesrcset');
+    if (!drop && imagesrcset) {
+      for (const { url } of srcsetCandidates(imagesrcset)) {
+        if (fetchesDeferred(url)) {
+          drop = true;
+          break;
+        }
+      }
     }
-    if (fetchesDeferred) link.removeAttribute('href');
+    if (drop) {
+      link.removeAttribute('href');
+      link.removeAttribute('imagesrcset');
+      link.removeAttribute('imagesizes');
+    }
   }
   return deferred;
 };
