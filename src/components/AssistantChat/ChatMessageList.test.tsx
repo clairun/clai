@@ -36,12 +36,7 @@ vi.mock('../Chat/MarkdownMessage', async () => {
     // (`.vl.json` charts, `data.url`) against.
     const location = useWorkspaceFileLocation();
     return (
-      <div
-        data-testid="markdown"
-        data-workspace={location?.workspaceId ?? ''}
-        data-base={location?.basePath ?? ''}
-        data-activates={String(!!location?.activateFile)}
-      >
+      <div data-testid="markdown" data-workspace={location?.workspaceId ?? ''} data-base={location?.basePath ?? ''}>
         {content}
       </div>
     );
@@ -53,7 +48,12 @@ vi.mock('../Chat/StreamingMarkdown', async () => {
   const StreamingMock = ({ content }: { content: string }) => {
     const location = useWorkspaceFileLocation();
     return (
-      <div data-testid="streaming" data-workspace={location?.workspaceId ?? ''}>
+      <div
+        data-testid="streaming"
+        data-workspace={location?.workspaceId ?? ''}
+        data-opens={String(!!location?.openFile)}
+        data-activates={String(!!location?.activateFile)}
+      >
         {content}
       </div>
     );
@@ -98,6 +98,7 @@ import { clearToolCallResultCache } from '../../assistant/toolCallResult';
 import type { RunRetry } from '../../assistant/sessionStore';
 import { mainIdentity } from '../Agents/agentIdentity';
 import { useTaskStore } from '../../workspace/taskStore';
+import { WorkspaceFileContext } from '../Chat/WorkspaceFileContext';
 import type {
   AgentRefSnapshot,
   AssistantMessage,
@@ -322,13 +323,23 @@ describe('ChatMessageList', () => {
   });
 
   it('gives message links the activation route only when one is passed', () => {
+    // Assistant text renders through StreamingMarkdown.
     const messages = [msg({ id: 'm2', role: 'assistant', content: [{ type: 'text', text: '[plot](plot.png)' }] })];
-    const { rerender } = render(<ChatMessageList workspaceId="ws-1" messages={messages} onActivateFile={vi.fn()} />);
-    expect(screen.getByTestId('markdown')).toHaveAttribute('data-activates', 'true');
+    const page = (onActivateFile?: () => void) => (
+      <WorkspaceFileContext.Provider value={{ workspaceId: 'ws-1', basePath: '', openFile: vi.fn() }}>
+        <ChatMessageList workspaceId="ws-1" messages={messages} onActivateFile={onActivateFile} />
+      </WorkspaceFileContext.Provider>
+    );
+    const { rerender } = render(page(vi.fn()));
+    const text = () => screen.getByText('[plot](plot.png)');
+    expect(text()).toHaveAttribute('data-testid', 'streaming');
+    expect(text()).toHaveAttribute('data-activates', 'true');
+    expect(text()).toHaveAttribute('data-opens', 'true');
 
     // A task log passes none and keeps the page's preview opener.
-    rerender(<ChatMessageList workspaceId="ws-1" messages={messages} />);
-    expect(screen.getByTestId('markdown')).toHaveAttribute('data-activates', 'false');
+    rerender(page());
+    expect(text()).toHaveAttribute('data-activates', 'false');
+    expect(text()).toHaveAttribute('data-opens', 'true');
   });
 
   const taskPayload = (over: Record<string, unknown> = {}) => ({

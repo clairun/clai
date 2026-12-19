@@ -21,7 +21,11 @@ import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat'
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
-import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
+import {
+  WorkspaceFileContext,
+  type ActivateFile,
+  type WorkspaceFileLocation,
+} from '../components/Chat/WorkspaceFileContext';
 import { useChatFileActivation } from '../hooks/useChatFileActivation';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
 import { runFailure, type RunFailure } from '../assistant/runErrors';
@@ -1403,7 +1407,7 @@ interface ChatFirstLayoutProps {
   taskRoster: readonly WorkspaceAgentResponse[];
   onOpenTask: (taskId: string) => void;
   /** A deliberate click or keyboard activation of a file link in chat. */
-  onActivateFile: (path: string, line?: number) => void;
+  onActivateFile: ActivateFile;
   /** The latest polled tasks, read when a request card draws its asker. */
   loadedTasks: () => readonly WorkspaceTaskResponse[];
 }
@@ -2110,12 +2114,20 @@ const Workspace = () => {
     },
     [previewEntryForPath, workspaceId]
   );
+  // Any change to this workspace's view state is the user moving on, which a
+  // late preview answer for a chat link must not undo.
+  const workspaceUiRef = useRef<WorkspaceUiState | undefined>(undefined);
+  useLayoutEffect(() => {
+    workspaceUiRef.current = uiByWorkspace[workspaceId];
+  });
+  const currentChatView = useCallback(() => workspaceUiRef.current, []);
   // The chat's own file links: supported files preview here, the rest open
   // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
   const activateChatFile = useChatFileActivation({
     workspaceId,
     openPreview: navigatePreviewFile,
     onError: setFileOpenError,
+    currentView: currentChatView,
   });
   // Lets markdown anywhere on the page (chat, task logs, previews) open
   // workspace files and resolve absolute paths inside the workspace.

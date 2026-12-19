@@ -103,8 +103,12 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     await user.click(screen.getByRole('button', { name: 'Open in default app' }));
     await screen.findByRole('alert');
 
-    rerender(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('other.txt')} onClose={() => {}} />);
+    // The new file's read settles inside act.
+    await act(async () => {
+      rerender(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('other.txt')} onClose={() => {}} />);
+    });
 
+    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'other.txt');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 

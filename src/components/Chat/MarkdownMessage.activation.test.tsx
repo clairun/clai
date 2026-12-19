@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import * as workspaceClient from '../../workspace/client';
 
 vi.mock('../../workspace/client', () => ({
   readWorkspaceFileBase64: vi.fn(async () => ({ path: 'plot.png', mime: 'image/png', base64: 'QUJD' })),
@@ -11,8 +12,11 @@ import {
   WorkspaceFileContext,
   useDocumentLocation,
   useWorkspaceFileLocation,
+  type ActivateFile,
   type WorkspaceFileLocation,
 } from './WorkspaceFileContext';
+
+const readWorkspaceFileBase64 = vi.mocked(workspaceClient.readWorkspaceFileBase64);
 
 const renderIn = (content: string, location: Partial<WorkspaceFileLocation> = {}) => {
   const openFile = vi.fn();
@@ -33,7 +37,7 @@ describe('MarkdownMessage — chat file activation', () => {
     await user.click(screen.getByRole('link', { name: 'the plot' }));
 
     expect(activateFile).toHaveBeenCalledTimes(1);
-    expect(activateFile).toHaveBeenCalledWith('plots/q3.png');
+    expect(activateFile).toHaveBeenCalledWith({ path: 'plots/q3.png', href: 'plots/q3.png' });
     expect(openFile).not.toHaveBeenCalled();
   });
 
@@ -46,7 +50,7 @@ describe('MarkdownMessage — chat file activation', () => {
     await user.keyboard('{Enter}');
 
     expect(activateFile).toHaveBeenCalledTimes(1);
-    expect(activateFile).toHaveBeenCalledWith('docs/report.pdf');
+    expect(activateFile).toHaveBeenCalledWith({ path: 'docs/report.pdf', href: 'docs/report.pdf' });
   });
 
   it('passes the line of a line reference', async () => {
@@ -55,7 +59,7 @@ describe('MarkdownMessage — chat file activation', () => {
 
     await user.click(screen.getByRole('link', { name: 'main' }));
 
-    expect(activateFile).toHaveBeenCalledWith('src/main.rs', 42);
+    expect(activateFile).toHaveBeenCalledWith({ path: 'src/main.rs', line: 42, href: 'src/main.rs:42' });
   });
 
   it.each([
@@ -67,7 +71,7 @@ describe('MarkdownMessage — chat file activation', () => {
 
     await user.click(screen.getByRole('link', { name: 'plot' }));
 
-    expect(activateFile).toHaveBeenCalledWith('plots/Q3 Revenue.PNG');
+    expect(activateFile).toHaveBeenCalledWith(expect.objectContaining({ path: 'plots/Q3 Revenue.PNG' }));
   });
 
   it('sends a file of unknown type unchanged', async () => {
@@ -76,7 +80,7 @@ describe('MarkdownMessage — chat file activation', () => {
 
     await user.click(screen.getByRole('link', { name: 'weights' }));
 
-    expect(activateFile).toHaveBeenCalledWith('exports/model.weights');
+    expect(activateFile).toHaveBeenCalledWith({ path: 'exports/model.weights', href: 'exports/model.weights' });
   });
 
   it('ignores a middle click', () => {
@@ -108,6 +112,75 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile).toHaveBeenCalledWith('plot.png');
   });
 
+  it('hands the activation route a parent reference as written, for it to refuse', async () => {
+    const user = userEvent.setup();
+    const { openFile, activateFile } = renderIn('[plot](../plot.png) and [encoded](%2E%2E/plot.png)');
+
+    await user.click(screen.getByRole('link', { name: 'plot' }));
+    await user.click(screen.getByRole('link', { name: 'encoded' }));
+
+    expect(activateFile.mock.calls).toEqual([
+      [{ path: 'plot.png', href: '../plot.png' }],
+      [{ path: 'plot.png', href: '%2E%2E/plot.png' }],
+    ]);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  describe('a link around an image', () => {
+    const content = '[![plot](plot.png)](plot.png)';
+
+    it('previews from the keyboard and never activates', async () => {
+      const user = userEvent.setup();
+      const { openFile, activateFile } = renderIn(content);
+      await screen.findByRole('button', { name: 'plot' });
+
+      screen.getByRole('link').focus();
+      await user.keyboard('{Enter}');
+
+      expect(openFile).toHaveBeenCalledWith('plot.png');
+      expect(activateFile).not.toHaveBeenCalled();
+    });
+
+    it('previews a click on the loading placeholder and never activates', async () => {
+      const user = userEvent.setup();
+      readWorkspaceFileBase64.mockImplementationOnce(() => new Promise(() => {}));
+      const { openFile, activateFile } = renderIn(content);
+
+      await user.click(screen.getByText('Loading image…'));
+
+      expect(openFile).toHaveBeenCalledWith('plot.png');
+      expect(activateFile).not.toHaveBeenCalled();
+    });
+
+    it('previews a click on the load error and never activates', async () => {
+      const user = userEvent.setup();
+      readWorkspaceFileBase64.mockRejectedValueOnce(new Error('File not found: plot.png'));
+      const { openFile, activateFile } = renderIn(content);
+
+      await user.click(await screen.findByText('Image failed to load'));
+
+      expect(openFile).toHaveBeenCalledWith('plot.png');
+      expect(activateFile).not.toHaveBeenCalled();
+    });
+
+    it('opens nothing when the zoomed image is dismissed', async () => {
+      const user = userEvent.setup();
+      const { openFile, activateFile } = renderIn(content);
+      await user.click(await screen.findByRole('button', { name: 'plot' }));
+      openFile.mockClear();
+
+      await user.click(screen.getByRole('button', { name: 'Close' }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'plot' }));
+      openFile.mockClear();
+      await user.click(screen.getByRole('dialog'));
+
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(openFile).not.toHaveBeenCalled();
+      expect(activateFile).not.toHaveBeenCalled();
+    });
+  });
+
   it('dispatches nothing when a message renders again', () => {
     const openFile = vi.fn();
     const activateFile = vi.fn();
@@ -131,10 +204,19 @@ describe('MarkdownMessage — chat file activation', () => {
 
     expect(openFile).toHaveBeenCalledWith('charts/plot.png', 3);
   });
+
+  it('keeps resolving parent references on the preview route', async () => {
+    const user = userEvent.setup();
+    const { openFile } = renderIn('[plot](../plot.png)', { activateFile: undefined, basePath: 'docs/readme.md' });
+
+    await user.click(screen.getByRole('link', { name: 'plot' }));
+
+    expect(openFile).toHaveBeenCalledWith('plot.png');
+  });
 });
 
 describe('useDocumentLocation', () => {
-  const Probe = ({ activateFile }: { activateFile?: (path: string) => void }) => {
+  const Probe = ({ activateFile }: { activateFile?: ActivateFile }) => {
     const location = useDocumentLocation('ws-1', 'docs/readme.md', undefined, activateFile);
     return (
       <WorkspaceFileContext.Provider value={location}>

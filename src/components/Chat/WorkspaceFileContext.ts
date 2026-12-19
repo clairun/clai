@@ -1,6 +1,15 @@
 import { createContext, useContext, useMemo } from 'react';
 import { resolveWorkspacePath } from '../../utils/htmlBundle';
 
+/** A file link the user activated: where it resolves and the target as written. */
+export interface FileActivation {
+  path: string;
+  line?: number;
+  href: string;
+}
+
+export type ActivateFile = (link: FileActivation) => void;
+
 /**
  * Where a piece of markdown "lives" in the workspace, so embedded content
  * that references sibling files by relative path (a `.vl.json` chart spec,
@@ -19,7 +28,8 @@ import { resolveWorkspacePath } from '../../utils/htmlBundle';
  *   clicks or activates by keyboard; it may hand the file to the OS default
  *   app instead of previewing it. Only the workspace chat sets it, and
  *   `useDocumentLocation` never inherits it, so documents nested inside
- *   (previews, task logs) keep the plain preview route.
+ *   (previews, task logs) keep the plain preview route. It also gets the
+ *   link target as written, so it can refuse what resolution would hide.
  *
  * `null` (no provider) means relative references cannot be resolved; the
  * consumer should degrade to an explanatory placeholder, not throw.
@@ -29,7 +39,7 @@ export interface WorkspaceFileLocation {
   basePath: string;
   rootPath?: string;
   openFile?: (path: string, line?: number) => void;
-  activateFile?: (path: string, line?: number) => void;
+  activateFile?: ActivateFile;
 }
 
 export const WorkspaceFileContext = createContext<WorkspaceFileLocation | null>(null);
@@ -47,7 +57,7 @@ export const useDocumentLocation = (
   workspaceId: string,
   basePath: string,
   openFile?: (path: string, line?: number) => void,
-  activateFile?: (path: string, line?: number) => void,
+  activateFile?: ActivateFile,
 ): WorkspaceFileLocation => {
   const parent = useWorkspaceFileLocation();
   const inherited = parent?.workspaceId === workspaceId ? parent : null;
@@ -87,6 +97,25 @@ export const resolveWorkspaceHref = (
     return resolveWorkspacePath('', target.slice(root.length));
   }
   return resolveWorkspacePath(location?.basePath ?? '', target);
+};
+
+/**
+ * Whether a file link target, as written, names a `..` component once
+ * decoded: `../plot.png`, `%2E%2E/plot.png`, `..%2Fplot.png`, `..\plot.png`.
+ * Resolution collapses such components and drops those above the root, so a
+ * target that climbs out of the workspace would otherwise reach a same-named
+ * file inside it. Both URI decodings are checked, so an encoded separator
+ * cannot hide one.
+ */
+export const hasParentReference = (href: string): boolean => {
+  const target = href.trim().replace(/[?#].*$/, '').replace(/:[1-9]\d*$/, '');
+  const decodings = [target, decodePath(target)];
+  try {
+    decodings.push(decodeURIComponent(target));
+  } catch {
+    // not decodable as a whole; the other forms still apply
+  }
+  return decodings.some((form) => form.split(/[\\/]/).includes('..'));
 };
 
 /** A literal trailing `:line` is link metadata; `%3A` keeps a filename colon. */

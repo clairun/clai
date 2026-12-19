@@ -12,11 +12,27 @@ const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 const setup = (workspaceId = 'ws-1') => {
   const openPreview = vi.fn();
   const onError = vi.fn();
-  const view = renderHook(
-    (props: { workspaceId: string }) => useChatFileActivation({ ...props, openPreview, onError }),
+  // Stands in for the page's view state; replacing it is the user navigating.
+  let view: object = {};
+  const currentView = () => view;
+  const hook = renderHook(
+    (props: { workspaceId: string }) => useChatFileActivation({ ...props, openPreview, onError, currentView }),
     { initialProps: { workspaceId } },
   );
-  return { ...view, openPreview, onError };
+  const navigate = () => {
+    view = {};
+  };
+  return { ...hook, openPreview, onError, navigate };
+};
+
+// A link as the chat renders it: the resolved path and the target as written.
+const link = (path: string, line?: number, href = line ? `${path}:${line}` : path) => ({ path, line, href });
+
+// An open whose answer the test releases.
+const deferredOpen = () => {
+  let answer: (value: 'preview' | 'opened') => void = () => {};
+  openWorkspaceArtifact.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+  return (value: 'preview' | 'opened') => act(async () => answer(value));
 };
 
 // Settles every pending promise chain the handler started.
@@ -31,7 +47,7 @@ describe('useChatFileActivation', () => {
     openWorkspaceArtifact.mockResolvedValue('preview');
     const { result, openPreview, onError } = setup();
 
-    result.current('src/main.rs', 42);
+    result.current(link('src/main.rs', 42));
 
     await waitFor(() => expect(openPreview).toHaveBeenCalledWith('src/main.rs', 42));
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
@@ -46,7 +62,7 @@ describe('useChatFileActivation', () => {
     openWorkspaceArtifact.mockResolvedValue('opened');
     const { result, openPreview, onError } = setup();
 
-    result.current(path);
+    result.current(link(path));
     await flush();
 
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
@@ -63,7 +79,7 @@ describe('useChatFileActivation', () => {
     openWorkspaceArtifact.mockRejectedValue(rejection);
     const { result, openPreview, onError } = setup();
 
-    result.current('plot.png', 3);
+    result.current(link('plot.png', 3));
 
     await waitFor(() => expect(onError).toHaveBeenCalledWith(message));
     expect(onError).toHaveBeenCalledTimes(1);
@@ -74,7 +90,7 @@ describe('useChatFileActivation', () => {
     openWorkspaceArtifact.mockResolvedValue('launched' as never);
     const { result, openPreview, onError } = setup();
 
-    result.current('plot.png');
+    result.current(link('plot.png'));
 
     await waitFor(() => expect(onError).toHaveBeenCalledWith('Unexpected response while opening plot.png.'));
     expect(openPreview).not.toHaveBeenCalled();
@@ -83,24 +99,56 @@ describe('useChatFileActivation', () => {
   it('keeps memory links on the preview route without asking the backend', () => {
     const { result, openPreview } = setup();
 
-    result.current('.clai/memory/notes.md', 7);
+    result.current(link('.clai/memory/notes.md', 7));
 
     expect(openPreview).toHaveBeenCalledWith('.clai/memory/notes.md', 7);
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['a plain parent reference', '../plot.png'],
+    ['an encoded parent reference', '%2E%2E/plot.png'],
+    ['an encoded separator', '..%2Fplot.png'],
+    ['a backslash', '..\\plot.png'],
+    ['a reference inside the workspace', 'reports/../plot.png'],
+    ['a line reference', '../plot.png:12'],
+  ])('refuses %s before asking the backend', async (_label, href) => {
+    const { result, openPreview, onError } = setup();
+
+    result.current({ path: 'plot.png', href });
+    await flush();
+
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+    expect(openPreview).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(`Not opening ${href}: links from chat cannot use "..".`);
+  });
+
+  it.each([
+    ['a root-relative target', '/plots/q3.png'],
+    ['an absolute target inside the workspace', '/home/user/ws/plots/q3.png'],
+    ['a name with dots', 'plots/q3..final.png'],
+  ])('still opens %s', async (_label, href) => {
+    openWorkspaceArtifact.mockResolvedValue('opened');
+    const { result, onError } = setup();
+
+    result.current({ path: 'plots/q3.png', href });
+    await flush();
+
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'plots/q3.png', 'chat');
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it('opens a file once when it is activated again before the first open settles', async () => {
-    let settle: (value: 'opened') => void = () => {};
-    openWorkspaceArtifact.mockImplementation(() => new Promise((resolve) => { settle = resolve; }));
+    const answer = deferredOpen();
     const { result } = setup();
 
-    result.current('plot.png');
-    result.current('plot.png');
+    result.current(link('plot.png'));
+    result.current(link('plot.png'));
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
 
-    await act(async () => settle('opened'));
+    await answer('opened');
     openWorkspaceArtifact.mockResolvedValue('opened');
-    result.current('plot.png');
+    result.current(link('plot.png'));
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
   });
 
@@ -109,12 +157,94 @@ describe('useChatFileActivation', () => {
     openWorkspaceArtifact.mockResolvedValueOnce('opened');
     const { result, onError } = setup();
 
-    result.current('plot.png');
+    result.current(link('plot.png'));
     await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
-    result.current('plot.png');
+    result.current(link('plot.png'));
     await flush();
 
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+  });
+
+  describe('a late preview answer', () => {
+    it('is dropped once a newer link was activated', async () => {
+      const answerFirst = deferredOpen();
+      openWorkspaceArtifact.mockResolvedValueOnce('preview');
+      const { result, openPreview } = setup();
+
+      result.current(link('notes/first.md'));
+      result.current(link('notes/second.md', 4));
+      await flush();
+      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4]]);
+
+      await answerFirst('preview');
+
+      expect(openPreview.mock.calls).toEqual([['notes/second.md', 4]]);
+    });
+
+    it('is dropped once a newer link opened in the default app', async () => {
+      const answerFirst = deferredOpen();
+      openWorkspaceArtifact.mockResolvedValueOnce('opened');
+      const { result, openPreview } = setup();
+
+      result.current(link('notes/first.md'));
+      result.current(link('plots/q3.png'));
+      await flush();
+      await answerFirst('preview');
+
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
+    it('is dropped once the user navigated elsewhere', async () => {
+      const answer = deferredOpen();
+      const { result, openPreview, navigate } = setup();
+
+      result.current(link('notes/first.md'));
+      navigate();
+      await answer('preview');
+
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['shows another workspace', ['ws-2']],
+      ['left the workspace and came back', ['ws-2', 'ws-1']],
+    ])('is dropped once the page %s', async (_label, switches) => {
+      const answer = deferredOpen();
+      const { result, rerender, openPreview } = setup('ws-1');
+
+      result.current(link('notes/first.md'));
+      for (const workspaceId of switches) rerender({ workspaceId });
+      await answer('preview');
+
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
+    it('serves the file activated again while its open was pending, at the newer line', async () => {
+      const answerFirst = deferredOpen();
+      openWorkspaceArtifact.mockResolvedValueOnce('opened');
+      const { result, openPreview } = setup();
+
+      result.current(link('src/main.rs', 10));
+      result.current(link('plots/q3.png'));
+      await flush();
+      result.current(link('src/main.rs', 42));
+      await answerFirst('preview');
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+      expect(openPreview.mock.calls).toEqual([['src/main.rs', 42]]);
+    });
+
+    it('still reports a failure', async () => {
+      let fail: (reason: string) => void = () => {};
+      openWorkspaceArtifact.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const { result, onError, navigate } = setup();
+
+      result.current(link('plots/q3.png'));
+      navigate();
+      await act(async () => fail('No application is associated with this file'));
+
+      expect(onError).toHaveBeenCalledWith('No application is associated with this file');
+    });
   });
 
   it('dispatches nothing on mount or re-render', async () => {

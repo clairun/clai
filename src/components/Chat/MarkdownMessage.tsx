@@ -55,15 +55,33 @@ const containsChartLink = (node: HastNodeLike | undefined): boolean =>
       containsChartLink(child),
   );
 
+// Whether a link wraps an image. The image is a zoom button whose loading
+// and error states and zoom overlay all sit inside the link, so such a link
+// never takes the activation route, whatever part of it is clicked or
+// activated by keyboard.
+const containsImage = (node: HastNodeLike | undefined): boolean =>
+  (node?.children ?? []).some(
+    (child) => (child.type === 'element' && child.tagName === 'img') || containsImage(child),
+  );
+
 // A link to a workspace file opens it in the app's preview panel, or, where
-// the location provides `activateFile` (the workspace chat), through that
-// route, which may hand the file to the OS default app. It must never reach
-// the WebView, which would resolve it against the app origin. Without an
-// opener (no workspace UI around) it renders as plain text.
-const WorkspaceLink = ({ href, children }: { href: string; children: React.ReactNode }) => {
+// the location provides `activateFile` (the workspace chat) and the link wraps
+// no image, through that route, which may hand the file to the OS default
+// app. It must never reach the WebView, which would resolve it against the
+// app origin. Without an opener (no workspace UI around) it renders as plain
+// text.
+const WorkspaceLink = ({
+  href,
+  wrapsImage,
+  children,
+}: {
+  href: string;
+  wrapsImage: boolean;
+  children: React.ReactNode;
+}) => {
   const location = useWorkspaceFileLocation();
   const { path, line } = resolveWorkspaceFileLink(location, href);
-  const activateFile = location?.activateFile;
+  const activateFile = wrapsImage ? undefined : location?.activateFile;
   const previewFile = location?.openFile;
   if (!(activateFile ?? previewFile) || !path) {
     return <span title={href}>{children}</span>;
@@ -74,14 +92,13 @@ const WorkspaceLink = ({ href, children }: { href: string; children: React.React
       className={styles.link}
       title={path}
       onClick={(event) => {
+        // React bubbles events out of portals (an image's zoom overlay) along
+        // the component tree; they are not clicks on this link.
+        if (!(event.target instanceof Node && event.currentTarget.contains(event.target))) return;
         event.preventDefault();
-        // A click on an image inside the link is aimed at the image (it
-        // zooms), so it never takes the activation route.
-        const onImage = event.target instanceof Element && event.target.closest('img') !== null;
-        const openFile = onImage ? previewFile : (activateFile ?? previewFile);
-        if (!openFile) return;
-        if (line) openFile(path, line);
-        else openFile(path);
+        if (activateFile) activateFile({ path, line, href });
+        else if (line) previewFile?.(path, line);
+        else previewFile?.(path);
       }}
       onAuxClick={(event) => event.preventDefault()}
     >
@@ -181,7 +198,11 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     a: ({ href, children, node }) => {
       if (containsChartLink(node)) return <>{children}</>;
       if (href && isWorkspaceRelativeHref(href)) {
-        return <WorkspaceLink href={href}>{children}</WorkspaceLink>;
+        return (
+          <WorkspaceLink href={href} wrapsImage={containsImage(node)}>
+            {children}
+          </WorkspaceLink>
+        );
       }
       return (
         <a href={href} className={styles.link} target="_blank" rel="noopener noreferrer">
