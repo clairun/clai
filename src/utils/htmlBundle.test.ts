@@ -337,6 +337,39 @@ describe('bundleHtmlForPreview scripts', () => {
     expect(mod.getAttribute('src')).toMatch(/^data:text\/javascript;charset=utf-8;base64,/);
   });
 
+  it('gives each module URL its own opaque data: URL, so identical files at two paths both run', async () => {
+    const same = 'globalThis.runs = (globalThis.runs ?? 0) + 1;';
+    seedFiles({
+      'reports/a.js': { mime: 'text/javascript', text: same },
+      'reports/lib/b.js': { mime: 'text/javascript', text: same },
+    });
+    const html = [
+      '<script type="module" src="a.js" id="a"></script>',
+      '<script type="module" src="lib/b.js" id="b"></script>',
+      '<script type="module" src="./lib/../a.js" id="alias"></script>',
+      '<script type="module" src="a.js?v=2" id="query"></script>',
+      '<script type="module" src="a.js#x" id="hash"></script>',
+      '<script src="a.js" id="classic"></script>',
+    ].join('');
+
+    const { html: out } = await ready('ws', 'reports/page.html', html);
+
+    const doc = parse(out);
+    const src = (id: string) => doc.getElementById(id)!.getAttribute('src')!;
+    const code = `data:text/javascript;charset=utf-8;base64,${b64(same)}`;
+    expect(src('a')).toBe(`${code}#m1`);
+    expect(src('b')).toBe(`${code}#m2`);
+    // The same URL, written another way, is the same module and runs once.
+    expect(src('alias')).toBe(src('a'));
+    // A query or fragment makes another module, as it does for the browser.
+    expect(src('query')).toBe(`${code}#m3`);
+    expect(src('hash')).toBe(`${code}#m4`);
+    // Classic scripts run once per element whatever their URL.
+    expect(src('classic')).toBe(code);
+    expect(out).not.toContain('a.js');
+    expect([...requested()].sort()).toEqual(['reports/a.js', 'reports/lib/b.js']);
+  });
+
   it('keeps a script containing a closing script tag inside its element', async () => {
     seedFiles({
       'reports/tricky.js': { mime: 'text/javascript', text: 'var s = "</script><h2 id=leak>leaked</h2>";' },

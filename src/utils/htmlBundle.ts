@@ -793,15 +793,29 @@ export async function bundleHtmlForPreview(
     // schedules it exactly as authored. The code never enters the markup, so
     // a `</script>` inside it can't end the element early.
     const importsLocalModules = new Map<string, boolean>();
+    // A module runs once per URL, so two files with the same bytes would
+    // share one data: URL and the second would never run. Each module URL,
+    // resolved with its query and fragment, gets its own fragment, `#m1`,
+    // `#m2`, …, numbered in page order and saying nothing about the path;
+    // references to the same URL share it and still run once.
+    const moduleIds = new Map<string, string>();
     const scripts = operations(ctx);
     for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
       const src = script.getAttribute('src');
       if (!isInlinableUrl(src)) continue;
       const path = joinPath(baseDir, stripQuery(src));
+      let fragment = '';
+      if (isModuleScript(script)) {
+        const url = src.trim();
+        const moduleUrl = joinPath(baseDir, stripQuery(url)) + url.slice(stripQuery(url).length);
+        fragment = moduleIds.get(moduleUrl) ?? `#m${moduleIds.size + 1}`;
+        moduleIds.set(moduleUrl, fragment);
+      }
       await scripts.start(async () => {
         try {
           const { base64 } = await ctx.read(path);
-          script.setAttribute('src', ctx.embed('data:text/javascript;charset=utf-8;base64,', base64));
+          // The fragment is charged with the code it labels.
+          script.setAttribute('src', ctx.embed('data:text/javascript;charset=utf-8;base64,', base64 + fragment));
           if (isModuleScript(script)) {
             let imports = importsLocalModules.get(path);
             if (imports === undefined) {
