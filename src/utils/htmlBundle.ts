@@ -138,6 +138,15 @@ export const MAX_REFERENCES = 50_000;
  */
 export const MAX_ELEMENTS = 100_000;
 /**
+ * Most characters of attribute names and values in the parsed page,
+ * template contents included, counted before anything changes. The parser
+ * copies a formatting element with its attributes into each later
+ * paragraph it reopens in, so a short page can hold, and serialize to,
+ * many times its own length. A page past this isn't previewed; its source
+ * is shown instead. Parsing itself happens before this check.
+ */
+export const MAX_ATTRIBUTE_CHARS = 32 * 1024 * 1024;
+/**
  * Reference operations pending at once across the whole build: one per
  * embedded reference, plus a stylesheet being read. Nested stylesheets
  * share these; the next operation starts when one settles.
@@ -154,6 +163,9 @@ class TooManyReferences extends Error {}
 
 /** The page has more elements than MAX_ELEMENTS; ends the build. */
 class TooManyElements extends Error {}
+
+/** The page has more attribute characters than MAX_ATTRIBUTE_CHARS; ends the build. */
+class TooMuchAttributeText extends Error {}
 
 const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
 
@@ -632,18 +644,24 @@ const checkApparentTags = (html: string): void => {
  * without changing the count, and each pass's element list holds no more
  * than the budget. Each `imagesrcset` candidate of a preload hint counts as
  * one more: no pass rewrites them, but deferral compares each with the
- * deferred media. Every element counts against MAX_ELEMENTS, including
- * those in template contents, nested ones too, which are only counted:
- * they're inert, and no pass visits them. Returns whether an inline module
- * script appears to import local files.
+ * deferred media. Every element counts against MAX_ELEMENTS, and its
+ * attributes against MAX_ATTRIBUTE_CHARS, including those in template
+ * contents, nested ones too, which are only counted: they're inert, and no
+ * pass visits them. Returns whether an inline module script appears to
+ * import local files.
  */
 const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   let importsLocal = false;
   let elements = 0;
+  let attributeChars = 0;
   // Template contents still to count; each entry is a counted element's.
   const templates: DocumentFragment[] = [];
   const count = (el: Element) => {
     if (++elements > MAX_ELEMENTS) throw new TooManyElements();
+    for (const attr of el.attributes) {
+      attributeChars += attr.name.length + attr.value.length;
+      if (attributeChars > MAX_ATTRIBUTE_CHARS) throw new TooMuchAttributeText();
+    }
     if (el instanceof HTMLTemplateElement) templates.push(el.content);
   };
   for (const el of elementsIn(doc)) {
@@ -1160,6 +1178,12 @@ export async function bundleHtmlForPreview(
       return {
         status: 'unavailable',
         error: `This page has more than ${MAX_ELEMENTS.toLocaleString('en-US')} elements, too many to preview.`,
+      };
+    }
+    if (error instanceof TooMuchAttributeText) {
+      return {
+        status: 'unavailable',
+        error: `This page’s attributes hold more than ${MAX_ATTRIBUTE_CHARS.toLocaleString('en-US')} characters, too many to preview.`,
       };
     }
     if (error instanceof TooManyReferences) {

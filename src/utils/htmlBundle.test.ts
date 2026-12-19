@@ -9,6 +9,7 @@ vi.mock('../workspace/client', () => ({ readWorkspaceFileBase64: mockRead }));
 import {
   bundleHtmlForPreview,
   isWorkspaceRelativeHref,
+  MAX_ATTRIBUTE_CHARS,
   MAX_CONCURRENT_READS,
   MAX_ELEMENTS,
   MAX_EMBEDDED_CHARS,
@@ -748,6 +749,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
   it.each([
     { kind: 'data:', href: 'data:text/html,x' },
     { kind: 'javascript:', href: 'javascript:void(0)' },
+    { kind: 'spaced upper-case data:', href: ' DATA:,foo' },
+    { kind: 'tab-led mixed-case javascript:', href: '\tJavaScript:void(0)' },
   ])('ignores a $kind <base href> and every later <base>, as the frame does', async ({ href }) => {
     seedFiles(files);
     const parent = new URL(document.baseURI);
@@ -1591,6 +1594,79 @@ describe('bundleHtmlForPreview element budget', () => {
     const result = await bundleHtmlForPreview('ws', 'reports/page.html', page(MAX_ELEMENTS + 1), { includeOnDemandMedia });
 
     expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
+    expect(mockRead).not.toHaveBeenCalled();
+  }, timeout);
+});
+
+describe('bundleHtmlForPreview attribute budget', () => {
+  const modes = [
+    { mode: 'deferred', includeOnDemandMedia: false },
+    { mode: 'embedded', includeOnDemandMedia: true },
+  ];
+  const image = { 'reports/b.png': { mime: 'image/png', base64: 'QkJC' } };
+  // Parsing and serializing tens of MB takes seconds in jsdom.
+  const timeout = 60_000;
+  const tooMuch = 'attributes hold more than';
+
+  // The parser copies an open <b>, attributes and all, into each later
+  // paragraph: 128 elements from one written <b> and 127 `<p>x`.
+  const copies = 128;
+  const value = 262_000;
+  const formatted = `<p><b data-x="${'a'.repeat(value)}">x${'<p>x'.repeat(copies - 1)}`;
+  const copied = copies * ('data-x'.length + value);
+  const shapes = [
+    { shape: 'the page', wrap: (html: string) => html },
+    { shape: 'a template', wrap: (html: string) => `<template>${html}</template>` },
+    { shape: 'nested templates', wrap: (html: string) => `<template><template>${html}</template></template>` },
+  ];
+  // `total` attribute characters: the copies, plus an <img> whose `alt`
+  // makes up the rest. The image is outside any template, so it's read.
+  const page = (wrap: (html: string) => string, total: number) =>
+    `<img src="b.png" alt="${'a'.repeat(total - copied - 'srcb.pngalt'.length)}">${wrap(formatted)}`;
+  const withModes = shapes.flatMap((s) => modes.map((m) => ({ ...s, ...m })));
+
+  // Counted here with querySelectorAll, independently of the bundler's walk.
+  const all = (root: ParentNode): Element[] => [...root.querySelectorAll('*')]
+    .flatMap((el) => [el, ...(el instanceof HTMLTemplateElement ? all(el.content) : [])]);
+  const attributeChars = (root: ParentNode): number => all(root)
+    .reduce((sum, el) => sum + [...el.attributes].reduce((n, a) => n + a.name.length + a.value.length, 0), 0);
+
+  it.each(shapes)('builds $shape with as many attribute characters as it claims, mostly parser copies', ({ wrap }) => {
+    const html = page(wrap, MAX_ATTRIBUTE_CHARS);
+    const doc = parse(html);
+
+    expect(attributeChars(doc)).toBe(MAX_ATTRIBUTE_CHARS);
+    expect(all(doc).filter((el) => el.localName === 'b')).toHaveLength(copies);
+    expect(html.length).toBeLessThan(300_000);
+  }, timeout);
+
+  it.each(shapes)('previews $shape with exactly the most attribute characters', async ({ wrap }) => {
+    seedFiles(image);
+
+    const result = await ready('ws', 'reports/page.html', page(wrap, MAX_ATTRIBUTE_CHARS));
+
+    expect(requested()).toEqual(['reports/b.png']);
+    expect(result.html).toContain('data:image/png;base64,QkJC');
+    expect(result.html.length).toBeGreaterThan(MAX_ATTRIBUTE_CHARS);
+  }, timeout);
+
+  it.each(withModes)('shows no preview for $shape, $mode, one attribute character too many, before reading', async ({ wrap, includeOnDemandMedia }) => {
+    seedFiles(image);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', page(wrap, MAX_ATTRIBUTE_CHARS + 1), { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining(tooMuch) });
+    expect(mockRead).not.toHaveBeenCalled();
+  }, timeout);
+
+  it.each(modes)('shows no preview, $mode, for a short page the parser copies into 35 MB', async ({ includeOnDemandMedia }) => {
+    seedFiles(image);
+    const html = `<img src="b.png"><p><b data-x="${'a'.repeat(250_000)}">x${'<p>x'.repeat(140)}`;
+    expect(attributeChars(parse(html))).toBeGreaterThan(MAX_ATTRIBUTE_CHARS);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html, { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining(tooMuch) });
     expect(mockRead).not.toHaveBeenCalled();
   }, timeout);
 });
