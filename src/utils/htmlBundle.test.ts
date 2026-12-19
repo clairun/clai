@@ -1920,6 +1920,72 @@ describe('bundleHtmlForPreview with properties replaced by named elements', () =
   });
 });
 
+describe('bundleHtmlForPreview declarative shadow DOM', () => {
+  const files = {
+    'reports/a.css': { mime: 'text/css', text: '.a{}' },
+    'reports/a.png': { mime: 'image/png', base64: 'QUJD' },
+    'reports/app.js': { mime: 'text/javascript', text: 'void 0;' },
+    'reports/clip.webm': { mime: 'video/webm', base64: 'V0VCTQ==' },
+  };
+  // Local files each mode would read, ahead of the shadow root.
+  const before = '<link rel="stylesheet" href="a.css"><img src="a.png" alt="">';
+  // As the serializer writes it, so ordinary template contents compare equal.
+  const mixed = '<video preload="none" controls=""><source src="clip.webm"><source src="https://cdn.example/movie"></video>';
+  const script = '<script src="app.js"></script>';
+  const modes = [
+    { mode: 'deferred', includeOnDemandMedia: false },
+    { mode: 'embedded', includeOnDemandMedia: true },
+  ];
+  const cases = [
+    { root: 'an open root of media', html: `<div><template shadowrootmode="open">${mixed}</template></div>` },
+    { root: 'a closed root of media', html: `<div><template shadowrootmode="closed">${mixed}</template></div>` },
+    { root: 'an open root of a local script', html: `<div><template shadowrootmode="open">${script}</template></div>` },
+    { root: 'a root of plain text', html: '<div><template shadowrootmode="open"><p>text</p></template></div>' },
+    { root: 'a root spelled in upper case', html: `<div><template SHADOWROOTMODE="Closed">${mixed}</template></div>` },
+    // The frame would leave these inert; they're refused all the same.
+    { root: 'a root with an invalid mode', html: `<div><template shadowrootmode="none">${mixed}</template></div>` },
+    { root: 'a root with the older attribute', html: `<div><template shadowroot="open">${mixed}</template></div>` },
+    { root: 'a root in a root', html: `<div><template shadowrootmode="open"><p><template shadowrootmode="closed">${mixed}</template></p></template></div>` },
+    { root: 'a root in an ordinary template', html: `<template><div><template shadowrootmode="open">${mixed}</template></div></template>` },
+    { root: 'a root two ordinary templates deep', html: `<template><template><b><template shadowrootmode="closed">${script}</template></b></template></template>` },
+    { root: 'an SVG template', html: '<svg><template shadowrootmode="open"><circle r="1"></circle></template></svg>' },
+    { root: 'a MathML template', html: '<math><template shadowrootmode="open"><mi>x</mi></template></math>' },
+  ].flatMap((item) => modes.map((mode) => ({ ...item, ...mode })));
+
+  it.each(cases)('shows the source, reading nothing, for $root ($mode)', async ({ html, includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', before + html, { includeOnDemandMedia });
+
+    expect(result).toEqual({
+      status: 'unavailable',
+      error: 'This page uses declarative shadow DOM (<template shadowrootmode>), whose contents the preview can’t prepare.',
+    });
+    expect(mockRead).not.toHaveBeenCalled();
+  });
+
+  it.each(modes)('leaves ordinary templates and lookalike attributes as before ($mode)', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+    const html = [
+      `<template id="plain">${mixed}${script}</template>`,
+      `<template id="data" data-shadowrootmode="open">${mixed}</template>`,
+      '<div id="host" shadowrootmode="open" shadowroot="open"></div>',
+      '<img src="a.png" alt="">',
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia });
+    const doc = parse(result.html);
+    const contents = (id: string) => (doc.getElementById(id) as HTMLTemplateElement).innerHTML;
+
+    expect(contents('plain')).toBe(mixed + script);
+    expect(contents('data')).toBe(mixed);
+    expect(doc.getElementById('host')!.getAttribute('shadowrootmode')).toBe('open');
+    expect(doc.querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,QUJD');
+    expect(result.onDemandMediaCount).toBe(0);
+    expect(requested()).toEqual(['reports/a.png']);
+  });
+});
+
 describe('bundleHtmlForPreview malformed input', () => {
   // Each takes at least quadratic time where a failed match rescans what
   // an earlier one already read.

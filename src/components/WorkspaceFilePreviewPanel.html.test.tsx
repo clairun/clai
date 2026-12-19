@@ -161,6 +161,20 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(screen.getByText(/too long to highlight/)).toBeInTheDocument();
   });
 
+  it('shows the source with the reason, reading no files, when a page uses declarative shadow DOM', async () => {
+    files['site/shadow.html'] = '<img src="a.png" alt=""><div><template shadowrootmode="open">'
+      + '<video preload="none" controls><source src="clip.webm"><source src="https://cdn.example/movie"></video>'
+      + '</template></div>';
+    assets['site/a.png'] = { mime: 'image/png', base64: 'QUJD' };
+    assets['site/clip.webm'] = { mime: 'video/webm', base64: 'V0VCTQ==' };
+    const { container } = render(renderPanel('site/shadow.html'));
+
+    expect(await screen.findByText(/declarative shadow DOM .*Its source is shown instead\./)).toBeInTheDocument();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
+    expect(mockInvoke.mock.calls.filter(([command]) => command === 'workspace_read_file_base64')).toEqual([]);
+  });
+
   it('keeps an HTML name that resolves to another file in the HTML views', async () => {
     const user = userEvent.setup();
     files['site/page.html'] = 'Plain notes <b>bold</b>';

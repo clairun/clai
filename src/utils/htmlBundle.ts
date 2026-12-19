@@ -167,6 +167,9 @@ class TooManyElements extends Error {}
 /** The page has more attribute characters than MAX_ATTRIBUTE_CHARS; ends the build. */
 class TooMuchAttributeText extends Error {}
 
+/** The page has a declarative shadow root template; ends the build. */
+class DeclarativeShadowRoot extends Error {}
+
 const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
 
 const throwIfAborted = (signal: AbortSignal | undefined): void => {
@@ -635,6 +638,13 @@ const childElements = (parent: Element): Element[] => {
   return children;
 };
 
+// DOMParser leaves a <template shadowrootmode> as an inert template, which
+// no pass visits; the frame's parser attaches its content as a live shadow
+// root. Any template with the attribute, or the older `shadowroot`, in any
+// namespace or template, whatever its value, ends the build: checking
+// what the frame would accept could disagree with it.
+const SHADOW_ROOT_ATTRIBUTES = new Set(['shadowrootmode', 'shadowroot']);
+
 const matches = (el: Element, selector: string): boolean => Element.prototype.matches.call(el, selector);
 const attributesOf = (el: Element): NamedNodeMap => Reflect.get(Element.prototype, 'attributes', el) as NamedNodeMap;
 
@@ -660,7 +670,9 @@ const checkApparentTags = (html: string): void => {
  * Every element counts against MAX_ELEMENTS, and its attributes against
  * MAX_ATTRIBUTE_CHARS, including those in template contents, nested ones
  * too, which are only counted: they're inert, and no pass visits them.
- * Returns whether an inline module script appears to import local files.
+ * A declarative shadow root template, which wouldn't be inert, throws
+ * DeclarativeShadowRoot. Returns whether an inline module script appears
+ * to import local files.
  */
 const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   let importsLocal = false;
@@ -670,9 +682,11 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   const templates: DocumentFragment[] = [];
   const count = (el: Element) => {
     if (++elements > MAX_ELEMENTS) throw new TooManyElements();
+    const isTemplate = el.localName === 'template';
     for (const attr of attributesOf(el)) {
       attributeChars += attr.name.length + attr.value.length;
       if (attributeChars > MAX_ATTRIBUTE_CHARS) throw new TooMuchAttributeText();
+      if (isTemplate && SHADOW_ROOT_ATTRIBUTES.has(attr.localName)) throw new DeclarativeShadowRoot();
     }
     if (el instanceof HTMLTemplateElement) templates.push(el.content);
   };
@@ -1229,6 +1243,12 @@ export async function bundleHtmlForPreview(
       return {
         status: 'unavailable',
         error: `This page’s attributes hold more than ${MAX_ATTRIBUTE_CHARS.toLocaleString('en-US')} characters, too many to preview.`,
+      };
+    }
+    if (error instanceof DeclarativeShadowRoot) {
+      return {
+        status: 'unavailable',
+        error: 'This page uses declarative shadow DOM (<template shadowrootmode>), whose contents the preview can’t prepare.',
       };
     }
     if (error instanceof TooManyReferences) {
