@@ -866,6 +866,40 @@ describe('bundleHtmlForPreview on-demand media', () => {
     ]);
   });
 
+  // Each hint alone in a page, under a <base> on the deferred source's host.
+  it.each([
+    { rel: 'prefetch', href: 'https://cdn.example/movie', dropped: true },
+    { rel: 'modulepreload', href: '//cdn.example/movie#t=1', dropped: true },
+    { rel: 'prefetch next', href: 'movie', dropped: true },
+    { rel: 'icon modulepreload', href: '/movie', dropped: true },
+    // Fetched as written: it names the deferred local file.
+    { rel: 'prefetch', href: 'clip.webm', dropped: true },
+    { rel: 'prefetch', href: 'https://cdn.example/other', dropped: false },
+    { rel: 'modulepreload', href: 'app.js', dropped: false },
+    { rel: 'preconnect', href: 'https://cdn.example/movie', dropped: false },
+    { rel: 'dns-prefetch', href: 'https://cdn.example/movie', dropped: false },
+  ])('drops a rel="$rel" hint for $href only if it fetches a deferred source', async ({ rel, href, dropped }) => {
+    seedFiles(files);
+    const html = [
+      '<base href="https://cdn.example/">',
+      `<link rel="${rel}" id="hint" href="${href}">`,
+      deferredList('https://cdn.example/movie'),
+    ].join('');
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(parse(deferred.html).getElementById('hint')!.getAttribute('href')).toBe(dropped ? null : href);
+    expect(parse(deferred.html).querySelectorAll('.list source')).toHaveLength(0);
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe(href);
+    expect([...parse(loaded.html).querySelectorAll('.list source')].map((el) => el.getAttribute('src'))).toEqual([
+      'data:video/webm;base64,V0VCTQ==',
+      'https://cdn.example/movie',
+    ]);
+  });
+
   it('resolves forms that need the base path against a short <base href>', async () => {
     seedFiles(files);
     // `http:x` on an http base resolves against the base's directory.
@@ -1477,6 +1511,28 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
 
     expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 2 });
     expect(pastLimit.status).toBe('unavailable');
+  });
+
+  // The href of each prefetch or modulepreload hint is one reference; a
+  // hint that also preloads is counted once, by its pass.
+  const fetchHints = (count: number) => [
+    '<link rel="preload prefetch" as="video" href="https://cdn.example/a.mp4">', // 1
+    '<link rel="modulepreload" href="m.js">', // 1
+    '<link rel="prefetch">', // 0: no href
+    '<video preload="none" src="clip.mp4"></video>', // 1
+    '<link rel="prefetch" href="https://cdn.example/b.mp4">'.repeat(count),
+  ].join('');
+
+  it.each(modes)('counts $mode prefetch and modulepreload hints at the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', fetchHints(MAX_REFERENCES - 3), { includeOnDemandMedia });
+    mockRead.mockClear();
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', fetchHints(MAX_REFERENCES - 2), { includeOnDemandMedia });
+
+    expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 1 });
+    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
+    expect(mockRead).not.toHaveBeenCalled();
   });
 
   // Every imagesrcset candidate of a preload hint is one reference, with or

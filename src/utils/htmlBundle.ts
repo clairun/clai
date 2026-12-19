@@ -592,6 +592,8 @@ const MEDIA_SELECTOR = 'img[src], source[src], video[src], audio[src], video[pos
 const SRCSET_SELECTOR = '[srcset]';
 const HINT_SELECTOR = 'link[rel~="preload"]';
 const PRELOAD_SELECTOR = `${HINT_SELECTOR}[href]`;
+// Hints that fetch their href as written: no pass rewrites them.
+const OTHER_FETCH_HINT_SELECTOR = 'link[rel~="prefetch"], link[rel~="modulepreload"]';
 const ASSET_SELECTOR = `link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], ${PRELOAD_SELECTOR}`;
 // `URL(` is as much a url() as `url(`.
 const INLINE_STYLE_SELECTOR = '[style*="url(" i]';
@@ -642,13 +644,13 @@ const checkApparentTags = (html: string): void => {
  * one for each inline module script, whose text is checked here for local
  * imports. Media deferral then takes elements away from later passes
  * without changing the count, and each pass's element list holds no more
- * than the budget. Each `imagesrcset` candidate of a preload hint counts as
- * one more: no pass rewrites them, but deferral compares each with the
- * deferred media. Every element counts against MAX_ELEMENTS, and its
- * attributes against MAX_ATTRIBUTE_CHARS, including those in template
- * contents, nested ones too, which are only counted: they're inert, and no
- * pass visits them. Returns whether an inline module script appears to
- * import local files.
+ * than the budget. Each `imagesrcset` candidate of a preload hint, and the
+ * href of a prefetch or modulepreload hint, counts as one more: no pass
+ * rewrites them, but deferral compares each with the deferred media.
+ * Every element counts against MAX_ELEMENTS, and its attributes against
+ * MAX_ATTRIBUTE_CHARS, including those in template contents, nested ones
+ * too, which are only counted: they're inert, and no pass visits them.
+ * Returns whether an inline module script appears to import local files.
  */
 const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   let importsLocal = false;
@@ -667,7 +669,10 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   for (const el of elementsIn(doc)) {
     count(el);
     if (el.matches(ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => el.matches(selector)).length);
-    const imagesrcset = el.localName === 'link' && el.matches(HINT_SELECTOR) ? el.getAttribute('imagesrcset') : null;
+    const isHint = el.localName === 'link' && el.matches(HINT_SELECTOR);
+    // Deferral compares the href of each other fetching hint once.
+    if (el.localName === 'link' && !isHint && el.hasAttribute('href') && el.matches(OTHER_FETCH_HINT_SELECTOR)) ctx.examine();
+    const imagesrcset = isHint ? el.getAttribute('imagesrcset') : null;
     if (imagesrcset) {
       for (const _candidate of srcsetCandidates(imagesrcset)) ctx.examine();
     }
@@ -884,9 +889,9 @@ const remoteKeys = (base: URL): {
  * `src` and every `<source>` child, remote ones too. Otherwise playing it
  * would fall through to a remote source before the local one is embedded.
  * The poster still renders; the viewer offers to embed them on request,
- * which keeps the list as written. A preload hint that may fetch one of
- * those sources goes too, or it would fetch it anyway. Returns how many
- * elements were deferred.
+ * which keeps the list as written. A preload, prefetch or modulepreload
+ * hint that may fetch one of those sources goes too, or it would fetch it
+ * anyway. Returns how many elements were deferred.
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   const { fallback, element: baseElement, base } = frameBase(doc);
@@ -950,21 +955,28 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   const fetchesDeferred = (ref: string): boolean =>
     urlKeys(ref, beforeBase, reachMatters).some((key) => key === UNKNOWN
       || (key !== null && (deferredKeys.has(key) || (unknownDeferred && mayBe(key)))));
-  // A candidate is fetched as written, so a relative one naming a deferred
-  // local file asks for that media too, wherever it resolves.
+  // A candidate, like the href of a hint no pass rewrites, is fetched as
+  // written, so a relative one naming a deferred local file asks for that
+  // media too, wherever it resolves.
   const candidateFetchesDeferred = (ref: string): boolean =>
     (isInlinableUrl(ref) && deferredKeys.has(localKey(ref))) || fetchesDeferred(ref);
   beforeBase = baseElement !== null;
   for (const link of elementsIn(doc)) {
     if (link === baseElement) beforeBase = false;
-    if (link.localName !== 'link' || !link.matches(HINT_SELECTOR)) continue;
-    // A responsive hint fetches one candidate of `imagesrcset`, with href
-    // among them as the default, and is never rewritten, so each candidate
-    // resolves as written. Taking out only the deferred ones would let
-    // another, or href, be chosen instead, so the hint loses all three.
+    if (link.localName !== 'link') continue;
+    const isPreload = link.matches(HINT_SELECTOR);
+    if (!isPreload && !link.matches(OTHER_FETCH_HINT_SELECTOR)) continue;
+    // A preload hint's local href is embedded or removed; any other is
+    // fetched. A responsive preload hint fetches one candidate of
+    // `imagesrcset`, with href among them as the default, and is never
+    // rewritten, so each candidate resolves as written. Taking out only the
+    // deferred ones would let another, or href, be chosen instead, so the
+    // hint loses all three.
     const href = link.getAttribute('href');
-    let drop = !!href && (isInlinableUrl(href) ? deferredKeys.has(localKey(href)) : fetchesDeferred(href));
-    const imagesrcset = link.getAttribute('imagesrcset');
+    let drop = !!href && (isPreload && isInlinableUrl(href)
+      ? deferredKeys.has(localKey(href))
+      : candidateFetchesDeferred(href));
+    const imagesrcset = isPreload ? link.getAttribute('imagesrcset') : null;
     if (!drop && imagesrcset) {
       for (const { url } of srcsetCandidates(imagesrcset)) {
         if (candidateFetchesDeferred(url)) {
