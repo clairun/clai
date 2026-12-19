@@ -313,6 +313,8 @@ const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
     "xapk", "snap", "flatpak", "crx", "xpi", "oxt", "vsix", "ops", "prf", "udl", "webpnp",
     // A WSL distribution: a root file system tar that Windows installs
     "wsl",
+    // WebAssembly modules and components, which wasm runtimes execute
+    "wasm",
     // Shortcuts, location files, program groups and workspaces
     "lnk", "webloc", "inetloc", "afploc", "ftploc", "fileloc", "mailloc", "newsloc", "vncloc",
     "atloc", "shb", "shs", "xnk", "grp", "vsw",
@@ -398,6 +400,7 @@ const LAUNCHABLE_MAGIC: &[&[u8]] = &[
     b"book\0\0\0\0mark\0\0\0\0", // macOS Finder alias (bookmark data)
     b"!<arch>\ndebian-binary",   // Debian package: `ar` archive led by its version
     b"\xed\xab\xee\xdb",         // RPM package lead
+    b"\0asm",                    // WebAssembly module or component
 ];
 
 fn has_launchable_header(head: &[u8]) -> bool {
@@ -695,6 +698,7 @@ mod tests {
             "Tool.app",
             "pkg.rpm",
             "Ubuntu-24.04.WSL",
+            "Module.WASM",
         ];
         for rel in binaries {
             write(workspace.path(), rel, b"plain bytes");
@@ -746,7 +750,7 @@ mod tests {
         let deb: &[u8] =
             b"!<arch>\ndebian-binary   1797159782  1001  1001  100644  4         `\n2.0\n";
         let rpm: &[u8] = b"\xed\xab\xee\xdb\x03\x00\x00\x00\x00\x01hello-1.0-1";
-        let payloads: [(&str, &[u8]); 11] = [
+        let payloads: [(&str, &[u8]); 13] = [
             ("elf.png", b"\x7fELF\x02\x01\x01"),
             ("pe.png", b"MZ\x90\x00"),
             ("script.png", b"#!/bin/sh\nrm -rf ~\n"),
@@ -758,6 +762,8 @@ mod tests {
             ("alias.pdf", &alias),
             ("package.png", deb),
             ("package.zip", rpm),
+            ("module.png", b"\0asm\x01\0\0\0"),
+            ("component.dat", b"\0asm\x0d\0\x01\0"),
         ];
         for (rel, body) in payloads {
             write(workspace.path(), rel, body);
@@ -867,7 +873,7 @@ mod tests {
         let root = workspace.path();
         // (target, contents, link): each target is a program by its name or
         // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 14] = [
+        let programs: [(&str, &[u8], &str); 16] = [
             ("payload.sh", b"echo hi\n", "plot.png"),
             ("setup.exe", b"plain bytes", "chart.png"),
             ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
@@ -894,6 +900,8 @@ mod tests {
                 b"./etc/wsl-distribution.conf\0",
                 "distro.png",
             ),
+            ("lib/module.wasm", b"plain bytes", "wasm.png"),
+            ("lib/module.dat", b"\0asm\x01\0\0\0", "module.png"),
         ];
         for (target, contents, link) in programs {
             write(root, target, contents);
@@ -925,6 +933,7 @@ mod tests {
             "latest.pkg.tar.xz",
             "rootfs.wsl",
             "go.shortcut",
+            "app.wasm",
         ];
         for link in links {
             symlink(&image, root.join(link)).unwrap();
