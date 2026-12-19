@@ -598,6 +598,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
     '<link id="prefetch" rel="Prefetch" href="https://other.example/next.html">',
     '<link id="style" rel=" PreLoad  stylesheet " as="style" href="style.css">',
     '<link id="icon" rel="icon" href="poster.png">',
+    '<link id="nbsp" rel="prefetch &nbsp;preload" href="clip.mp4">',
   ].join('');
   const withStyle = { ...files, 'reports/style.css': { mime: 'text/css', text: '.s{color:red}' } };
   const rels = (html: string) => {
@@ -613,6 +614,8 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const doc = parse(result.html);
     expect(rels(result.html)).toEqual(['', '', '', '']);
     expect(doc.getElementById('local')!.getAttribute('href')).toBe('clip.mp4');
+    // The no-break space is part of the token, so it stays no preload.
+    expect(doc.getElementById('nbsp')!.getAttribute('rel')).toBe('\u00a0preload');
     expect(['imagesrcset', 'imagesizes'].filter((name) => doc.getElementById('responsive')!.hasAttribute(name))).toEqual([]);
     expect(doc.querySelector('style')!.textContent).toBe('.s{color:red}');
     expect(doc.getElementById('icon')!.getAttribute('href')).toBe('data:image/png;base64,UE5H');

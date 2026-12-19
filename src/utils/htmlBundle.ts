@@ -834,10 +834,12 @@ const deferOnDemandMedia = (doc: Document): number => {
   }
   if (deferred === 0) return deferred;
   for (const link of doc.getElementsByTagName('link')) {
-    const tokens = (link.getAttribute('rel') ?? '').split(/[\t\n\f\r ]+/);
+    // Split on ASCII whitespace only, as the browser does: a token such as
+    // "\u00a0preload" is not a preload and must not become one.
+    const tokens = (link.getAttribute('rel') ?? '').split(/[\t\n\f\r ]+/).filter(Boolean);
     const kept = tokens.filter((token) => !FETCH_HINTS.has(token.toLowerCase()));
     if (kept.length === tokens.length) continue;
-    link.setAttribute('rel', kept.join(' ').trim());
+    link.setAttribute('rel', kept.join(' '));
     // Only a preload reads these.
     link.removeAttribute('imagesrcset');
     link.removeAttribute('imagesizes');
