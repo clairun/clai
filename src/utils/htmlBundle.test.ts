@@ -866,6 +866,11 @@ describe('bundleHtmlForPreview reference budget', () => {
   });
 });
 
+// `count` references in one style block, its url()s filling the budget
+// cheaply: one count too many for any other element moves the boundary.
+// Remote, so they are counted but never read.
+const fill = (count: number) => `<style>${'.x{background:url(https://cdn.example/a.png)}'.repeat(count - 1)}</style>`;
+
 describe('bundleHtmlForPreview reference budget with deferred media', () => {
   const files = {
     'reports/a.png': { mime: 'image/png', base64: 'QUJD' },
@@ -876,11 +881,8 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
     { mode: 'deferred', includeOnDemandMedia: false },
     { mode: 'embedded', includeOnDemandMedia: true },
   ];
-  // `count` references in one style block, its url()s filling the budget
-  // cheaply: one count too many for any other element moves the boundary.
-  // Remote, so they are counted but never read: a local poster, read after
-  // style blocks, shows whether a build read anything before rejecting.
-  const fill = (count: number) => `<style>${'.x{background:url(https://cdn.example/a.png)}'.repeat(count - 1)}</style>`;
+  // A local poster, read after style blocks, shows whether a build read
+  // anything before rejecting the page.
   // Eight references besides the style block's url()s.
   const mixed = (urls: number) => [
     '<link rel="preload prefetch" as="video" href="clip.mp4">', // 1, however many rel tokens
@@ -1111,14 +1113,14 @@ describe('bundleHtmlForPreview attribute budget', () => {
 
 describe('bundleHtmlForPreview reference budget for scripts and nested CSS', () => {
   it('counts each inline module script, not classic ones, at the budget', async () => {
-    const modules = (count: number) => '<script type="module"></script>'.repeat(count);
-    const classic = '<script>var x = 1;</script>';
+    const moduleScript = '<script type="module"></script>';
+    const classicScript = '<script>var x = 1;</script>';
 
-    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', modules(MAX_REFERENCES) + classic);
-    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', modules(MAX_REFERENCES + 1));
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', moduleScript + classicScript + fill(MAX_REFERENCES - 1));
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', moduleScript + moduleScript + fill(MAX_REFERENCES - 1));
 
     expect(atLimit.status).toBe('ready');
-    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
   });
 
   it('examines each url() of an imported stylesheet once', async () => {
