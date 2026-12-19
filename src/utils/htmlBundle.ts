@@ -11,15 +11,19 @@
  * (fragile on WebKitGTK/Flatpak), this module turns a multi-file report into
  * a single self-contained HTML string: it walks the parsed document, pulls
  * every local sibling through `readWorkspaceFileBase64`, and inlines it
- * (CSS/JS as text, binaries as `data:` URIs). The result drops straight into
+ * (CSS as text; scripts, images, fonts and media as `data:` URIs). Local
+ * `preload="none"` media waits until the viewer asks for it, and a size
+ * budget bounds the whole document. The result drops straight into
  * the existing `srcDoc` with the security model unchanged.
  *
  * Absolute and remote references (`http(s):`, protocol-relative `//`,
  * `data:`, `blob:`, root-absolute `/…`, in-page `#…`) are left untouched.
  * Anything that fails to load is left as-is so a single missing asset never
- * breaks the rest of the preview.
+ * breaks the rest of the preview; the result lists what was left out so the
+ * viewer can say so.
  */
 
+import type { WorkspaceFileBytes } from '../generated/bindings';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 
 // ── Path helpers ───────────────────────────────────────────────────────────
@@ -98,12 +102,30 @@ export function resolveWorkspacePath(baseFilePath: string, href: string): string
   return joinPath(baseDir, cleaned);
 }
 
-// ── Resource reader (deduplicated per bundle) ────────────────────────────────
+// ── Limits ───────────────────────────────────────────────────────────────────
 
-interface ResourceReader {
-  readText: (path: string) => Promise<string>;
-  readDataUri: (path: string) => Promise<string>;
-}
+/**
+ * Most characters of local content embedded into one preview, counted at
+ * each place it lands (a file referenced three times counts three times).
+ * Room for two of the largest assets the backend serves (10 MB, ~13.3 MB as
+ * base64) plus the rest of a page.
+ */
+export const MAX_EMBEDDED_CHARS = 32 * 1024 * 1024;
+/** Most distinct local files one preview reads. */
+export const MAX_LOCAL_FILES = 256;
+/** Reads in flight at once, so a page with many assets can't pile them up. */
+export const MAX_CONCURRENT_READS = 4;
+
+// ── Bundle context ───────────────────────────────────────────────────────────
+
+/** A reference left as written because embedding it would pass a limit. */
+class OverLimit extends Error {}
+
+const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
+
+const throwIfAborted = (signal: AbortSignal | undefined): void => {
+  if (signal?.aborted) throw abortError();
+};
 
 /** Decode a base64 payload from `readWorkspaceFileBase64` as UTF-8 text. */
 export const base64ToText = (base64: string): string => {
@@ -113,23 +135,90 @@ export const base64ToText = (base64: string): string => {
   return new TextDecoder('utf-8').decode(bytes);
 };
 
-const makeReader = (workspaceId: string): ResourceReader => {
-  // One read per distinct path, even when several elements reference it.
-  const cache = new Map<string, ReturnType<typeof readWorkspaceFileBase64>>();
-  const read = (path: string) => {
-    let pending = cache.get(path);
-    if (!pending) {
-      pending = readWorkspaceFileBase64(workspaceId, path);
-      cache.set(path, pending);
+interface BundleContext {
+  /** Bytes of a local file: one read per path, at most MAX_CONCURRENT_READS at once. */
+  read: (path: string) => Promise<WorkspaceFileBytes>;
+  /** Text of a local file, charged against the embedding budget. */
+  readText: (path: string) => Promise<string>;
+  /** A `data:` URI for a local file, charged against the embedding budget. */
+  readDataUri: (path: string) => Promise<string>;
+  /** Charge `payload` against the budget and return it, or throw OverLimit. */
+  charge: (payload: string) => string;
+  /**
+   * Called by every site that leaves a reference as written after a failure.
+   * Rethrows when the build was cancelled; read failures and limits were
+   * already recorded where they happened.
+   */
+  recover: () => void;
+  failedPaths: () => string[];
+  omittedCount: () => number;
+}
+
+const createContext = (workspaceId: string, signal: AbortSignal | undefined): BundleContext => {
+  const cache = new Map<string, Promise<WorkspaceFileBytes>>();
+  const failed = new Set<string>();
+  let omitted = 0;
+  let embedded = 0;
+  let active = 0;
+  const waiting: (() => void)[] = [];
+
+  const acquire = async (): Promise<void> => {
+    while (active >= MAX_CONCURRENT_READS) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
     }
+    active += 1;
+  };
+  const release = (): void => {
+    active -= 1;
+    waiting.shift()?.();
+  };
+
+  const read = (path: string): Promise<WorkspaceFileBytes> => {
+    const cached = cache.get(path);
+    if (cached) return cached;
+    if (cache.size >= MAX_LOCAL_FILES) {
+      omitted += 1;
+      return Promise.reject(new OverLimit());
+    }
+    const pending = (async () => {
+      await acquire();
+      try {
+        // Checked after the wait so queued reads never start once cancelled.
+        throwIfAborted(signal);
+        return await readWorkspaceFileBase64(workspaceId, path);
+      } catch (error) {
+        if (!signal?.aborted) failed.add(path);
+        throw error;
+      } finally {
+        release();
+      }
+    })();
+    cache.set(path, pending);
     return pending;
   };
+
+  const charge = (payload: string): string => {
+    if (embedded + payload.length > MAX_EMBEDDED_CHARS) {
+      omitted += 1;
+      throw new OverLimit();
+    }
+    embedded += payload.length;
+    return payload;
+  };
+
   return {
-    readText: async (path) => base64ToText((await read(path)).base64),
+    read,
+    readText: async (path) => charge(base64ToText((await read(path)).base64)),
     readDataUri: async (path) => {
       const { mime, base64 } = await read(path);
-      return `data:${mime};base64,${base64}`;
+      return charge(`data:${mime};base64,${base64}`);
     },
+    charge,
+    recover: () => {
+      throwIfAborted(signal);
+    },
+    failedPaths: () => [...failed],
+    omittedCount: () => omitted,
   };
 };
 
@@ -164,7 +253,7 @@ const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
 const MAX_CSS_DEPTH = 8;
 
 const inlineCss = async (
-  reader: ResourceReader,
+  ctx: BundleContext,
   cssText: string,
   cssDir: string,
   depth: number,
@@ -178,9 +267,10 @@ const inlineCss = async (
     if (!isInlinableUrl(url)) return match[0];
     const path = joinPath(cssDir, stripQuery(url));
     try {
-      const imported = await reader.readText(path);
-      return inlineCss(reader, imported, dirname(path), depth + 1);
+      const imported = await ctx.readText(path);
+      return await inlineCss(ctx, imported, dirname(path), depth + 1);
     } catch {
+      ctx.recover();
       return match[0];
     }
   });
@@ -190,8 +280,9 @@ const inlineCss = async (
     if (!isInlinableUrl(url)) return match[0];
     const path = joinPath(cssDir, stripQuery(url));
     try {
-      return `url("${await reader.readDataUri(path)}")`;
+      return `url("${await ctx.readDataUri(path)}")`;
     } catch {
+      ctx.recover();
       return match[0];
     }
   });
@@ -202,7 +293,7 @@ const inlineCss = async (
 // ── srcset rewriting ─────────────────────────────────────────────────────────
 
 const rewriteSrcset = async (
-  reader: ResourceReader,
+  ctx: BundleContext,
   srcset: string,
   baseDir: string,
 ): Promise<string> => {
@@ -215,9 +306,10 @@ const rewriteSrcset = async (
         const [url, ...descriptor] = candidate.split(/\s+/);
         if (!isInlinableUrl(url)) return candidate;
         try {
-          const dataUri = await reader.readDataUri(joinPath(baseDir, stripQuery(url)));
+          const dataUri = await ctx.readDataUri(joinPath(baseDir, stripQuery(url)));
           return descriptor.length ? `${dataUri} ${descriptor.join(' ')}` : dataUri;
         } catch {
+          ctx.recover();
           return candidate;
         }
       }),
@@ -225,26 +317,105 @@ const rewriteSrcset = async (
   return rewritten.join(', ');
 };
 
+// ── Scripts and media ────────────────────────────────────────────────────────
+
+const isModuleScript = (script: Element): boolean =>
+  (script.getAttribute('type') ?? '').trim().toLowerCase() === 'module';
+
+// A module script resolves `import … from './x.js'` and `import('./x.js')`
+// against its own URL, which in the preview is a `data:` URL or
+// `about:srcdoc`, so local imports can't load. This only decides whether to
+// tell the user so; it never rewrites code, and a match inside a string or
+// comment just shows the hint needlessly.
+const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*\(?\s*['"`](?:\.{1,2})?\//;
+
+/**
+ * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) whose
+ * sources are local files: the author asked not to fetch them up front, so
+ * drop their local `src` instead of embedding megabytes of base64. The
+ * poster still renders; the viewer offers to embed them on request.
+ * Returns how many elements were deferred.
+ */
+const deferOnDemandMedia = (doc: Document): number => {
+  let deferred = 0;
+  for (const media of doc.querySelectorAll('video[preload], audio[preload]')) {
+    const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
+    if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
+    const sources = [media, ...[...media.children].filter((child) => child.localName === 'source')]
+      .filter((el) => isInlinableUrl(el.getAttribute('src')));
+    if (sources.length === 0) continue;
+    for (const el of sources) el.removeAttribute('src');
+    deferred += 1;
+  }
+  return deferred;
+};
+
 // ── Main entry point ─────────────────────────────────────────────────────────
+
+export interface HtmlBundleOptions {
+  /** Embed `preload="none"` local media too (default false: defer it). */
+  includeOnDemandMedia?: boolean;
+  /** Abort to stop starting reads; the promise then rejects with AbortError. */
+  signal?: AbortSignal;
+  /**
+   * JavaScript appended as the last element of `<body>`. Added through the
+   * DOM, so text inside the page can't change where it lands. Must not
+   * contain `</script`.
+   */
+  bodyScript?: string;
+}
+
+export interface HtmlBundle {
+  /** The self-contained document for `srcDoc`. */
+  html: string;
+  /** Workspace paths that are referenced but couldn't be read. */
+  failedPaths: string[];
+  /** References left as written because a size or file-count limit was hit. */
+  omittedCount: number;
+  /** `preload="none"` media elements whose local sources weren't embedded. */
+  onDemandMediaCount: number;
+  /** A module script appears to import other files, which can't load here. */
+  mayImportLocalModules: boolean;
+  /** Set when inlining failed as a whole and `html` is the page as written. */
+  error: string | null;
+}
+
+/** The page as written (plus `bodyScript`), for when inlining can't run. */
+export const unbundledHtml = (rawHtml: string, bodyScript: string | undefined, error: string | null): HtmlBundle => ({
+  html: bodyScript ? `${rawHtml}<script>${bodyScript}</script>` : rawHtml,
+  failedPaths: [],
+  omittedCount: 0,
+  onDemandMediaCount: 0,
+  mayImportLocalModules: false,
+  error,
+});
 
 /**
  * Inline every local resource an HTML artifact references and return a
  * single self-contained HTML string suitable for an isolated `srcDoc`
- * iframe. `htmlPath` is the artifact's workspace-relative path (e.g.
- * `reports/2026-05-31.html`); sibling resources resolve against its
- * directory. Never throws — on any failure the original markup is returned.
+ * iframe, plus what couldn't be embedded. `htmlPath` is the artifact's
+ * workspace-relative path (e.g. `reports/2026-05-31.html`); sibling
+ * resources resolve against its directory. Rejects only when `signal`
+ * aborts; any other failure returns the original markup with `error` set.
  */
 export async function bundleHtmlForPreview(
   workspaceId: string,
   htmlPath: string,
   rawHtml: string,
-): Promise<string> {
-  if (typeof rawHtml !== 'string' || rawHtml.length === 0) return rawHtml;
+  options: HtmlBundleOptions = {},
+): Promise<HtmlBundle> {
+  const { includeOnDemandMedia = false, signal, bodyScript } = options;
+  throwIfAborted(signal);
+  if (typeof rawHtml !== 'string' || rawHtml.length === 0) return unbundledHtml(rawHtml, undefined, null);
 
   try {
-    const reader = makeReader(workspaceId);
+    const ctx = createContext(workspaceId, signal);
     const baseDir = dirname(htmlPath);
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc);
+    let mayImportLocalModules = [...doc.querySelectorAll('script:not([src])')].some(
+      (script) => isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(script.textContent ?? ''),
+    );
 
     // Stylesheets: <link rel="stylesheet" href> → inlined <style>.
     const stylesheetLinks = [
@@ -254,9 +425,9 @@ export async function bundleHtmlForPreview(
       stylesheetLinks.map(async (link) => {
         const href = link.getAttribute('href');
         if (!isInlinableUrl(href)) return;
-        const path = joinPath(baseDir, stripQuery(href!));
+        const path = joinPath(baseDir, stripQuery(href));
         try {
-          const css = await inlineCss(reader, await reader.readText(path), dirname(path), 0);
+          const css = await inlineCss(ctx, await ctx.readText(path), dirname(path), 0);
           const style = doc.createElement('style');
           // Preserve a media constraint if the original <link> carried one.
           const media = link.getAttribute('media');
@@ -264,7 +435,7 @@ export async function bundleHtmlForPreview(
           style.textContent = css;
           link.replaceWith(style);
         } catch {
-          /* leave the <link> untouched */
+          ctx.recover();
         }
       }),
     );
@@ -275,29 +446,30 @@ export async function bundleHtmlForPreview(
       styleBlocks.map(async (style) => {
         if (!style.textContent) return;
         try {
-          style.textContent = await inlineCss(reader, style.textContent, baseDir, 0);
+          style.textContent = await inlineCss(ctx, style.textContent, baseDir, 0);
         } catch {
-          /* keep original */
+          ctx.recover();
         }
       }),
     );
 
-    // Scripts: <script src> → inlined <script> (type/defer preserved).
+    // Scripts: point `src` at a data: URL and keep the element with every
+    // attribute (defer, async, type, nomodule, integrity, …), so the browser
+    // schedules it exactly as authored. The code never enters the markup, so
+    // a `</script>` inside it can't end the element early.
     const scripts = [...doc.querySelectorAll<HTMLScriptElement>('script[src]')];
     await Promise.all(
       scripts.map(async (script) => {
         const src = script.getAttribute('src');
         if (!isInlinableUrl(src)) return;
-        const path = joinPath(baseDir, stripQuery(src!));
         try {
-          const js = await reader.readText(path);
-          const inline = doc.createElement('script');
-          const type = script.getAttribute('type');
-          if (type) inline.setAttribute('type', type);
-          inline.textContent = js;
-          script.replaceWith(inline);
+          const { base64 } = await ctx.read(joinPath(baseDir, stripQuery(src)));
+          script.setAttribute('src', ctx.charge(`data:text/javascript;charset=utf-8;base64,${base64}`));
+          if (isModuleScript(script) && LOCAL_IMPORT_HINT_RE.test(base64ToText(base64))) {
+            mayImportLocalModules = true;
+          }
         } catch {
-          /* leave the <script src> untouched */
+          ctx.recover();
         }
       }),
     );
@@ -314,9 +486,9 @@ export async function bundleHtmlForPreview(
           const value = el.getAttribute(attr);
           if (!isInlinableUrl(value)) continue;
           try {
-            el.setAttribute(attr, await reader.readDataUri(joinPath(baseDir, stripQuery(value!))));
+            el.setAttribute(attr, await ctx.readDataUri(joinPath(baseDir, stripQuery(value))));
           } catch {
-            /* keep original */
+            ctx.recover();
           }
         }
       }),
@@ -328,11 +500,7 @@ export async function bundleHtmlForPreview(
       srcsetEls.map(async (el) => {
         const srcset = el.getAttribute('srcset');
         if (!srcset) return;
-        try {
-          el.setAttribute('srcset', await rewriteSrcset(reader, srcset, baseDir));
-        } catch {
-          /* keep original */
-        }
+        el.setAttribute('srcset', await rewriteSrcset(ctx, srcset, baseDir));
       }),
     );
 
@@ -347,9 +515,9 @@ export async function bundleHtmlForPreview(
         const href = link.getAttribute('href');
         if (!isInlinableUrl(href)) return;
         try {
-          link.setAttribute('href', await reader.readDataUri(joinPath(baseDir, stripQuery(href!))));
+          link.setAttribute('href', await ctx.readDataUri(joinPath(baseDir, stripQuery(href))));
         } catch {
-          /* keep original */
+          ctx.recover();
         }
       }),
     );
@@ -360,19 +528,31 @@ export async function bundleHtmlForPreview(
       styledEls.map(async (el) => {
         const inlineStyle = el.getAttribute('style');
         if (!inlineStyle) return;
-        try {
-          el.setAttribute('style', await inlineCss(reader, inlineStyle, baseDir, 0));
-        } catch {
-          /* keep original */
-        }
+        el.setAttribute('style', await inlineCss(ctx, inlineStyle, baseDir, 0));
       }),
     );
 
+    // Reads already in flight finish after a cancel; skip serializing.
+    throwIfAborted(signal);
+    if (bodyScript) {
+      const script = doc.createElement('script');
+      script.textContent = bodyScript;
+      (doc.body ?? doc.documentElement).append(script);
+    }
+
     const doctype = doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>\n` : '<!DOCTYPE html>\n';
-    return doctype + doc.documentElement.outerHTML;
-  } catch {
+    return {
+      html: doctype + doc.documentElement.outerHTML,
+      failedPaths: ctx.failedPaths(),
+      omittedCount: ctx.omittedCount(),
+      onDemandMediaCount,
+      mayImportLocalModules,
+      error: null,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw abortError();
     // DOMParser/serialization should never fail on real input, but if it
-    // does, a styled-incorrectly preview beats no preview at all.
-    return rawHtml;
+    // does, the page as written beats no preview at all.
+    return unbundledHtml(rawHtml, bodyScript, error instanceof Error ? error.message : String(error));
   }
 }

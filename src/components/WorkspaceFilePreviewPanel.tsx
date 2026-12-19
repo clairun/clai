@@ -8,7 +8,8 @@ import { useAppTheme } from '../hooks/useAppTheme';
 import VegaChart, { isVegaLiteSpecPath } from './Chat/VegaChart';
 import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation } from './Chat/WorkspaceFileContext';
 import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
-import { bundleHtmlForPreview, resolveWorkspacePath } from '../utils/htmlBundle';
+import { resolveWorkspacePath } from '../utils/htmlBundle';
+import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
 import styles from './WorkspaceFilePreviewPanel.module.css';
@@ -161,6 +162,12 @@ interface CodeViewProps {
   navigationId?: number;
 }
 
+// Longest text that gets syntax highlighting and line numbers. Every file the
+// backend served before complete HTML reads fits (200,000 bytes is at most
+// 200,000 UTF-16 units); a multi-megabyte page would stall the webview, so
+// beyond this the Source view shows plain text.
+export const MAX_HIGHLIGHT_CHARS = 200_000;
+
 // Memoized: highlighting a whole file is expensive, and the panel re-renders
 // on every workspace poll while the file is unchanged.
 export const CodeView = memo(({ content, language, line, navigationId }: CodeViewProps) => {
@@ -169,6 +176,18 @@ export const CodeView = memo(({ content, language, line, navigationId }: CodeVie
   useEffect(() => {
     if (line) containerRef.current?.querySelector(`[data-preview-line="${line}"]`)?.scrollIntoView({ block: 'center' });
   }, [content, line, navigationId]);
+  if (content.length > MAX_HIGHLIGHT_CHARS) {
+    return (
+      <div>
+        <p className={styles.sourceNotice}>
+          This file is too long to highlight, so it&rsquo;s shown as plain text without line numbers.
+        </p>
+        <pre style={PREVIEW_CODE_STYLE}>
+          <code style={PREVIEW_CODE_TAG_STYLE}>{content}</code>
+        </pre>
+      </div>
+    );
+  }
   return (
     <div ref={containerRef}>
       <SyntaxHighlighter
@@ -208,109 +227,6 @@ const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'lan
 });
 JsonView.displayName = 'JsonView';
 
-// postMessage `type` used by the HTML-preview iframe to ask the parent
-// to open an external URL in the OS default browser. Keep in sync with
-// `EXTERNAL_LINK_INTERCEPTOR_SCRIPT` below.
-const EXTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-external';
-
-// postMessage `type` used when the iframe link points at another file in
-// the same workspace (e.g. an index page linking to a report). The parent
-// resolves the relative href against the current artifact's directory and
-// opens the target as an artifact instead of navigating the iframe (which a
-// sandboxed frame can't do) or leaking it to a browser tab.
-const INTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-artifact';
-
-// Script injected into the HTML preview iframe. Captures clicks on `<a>`
-// elements, suppresses the iframe's own (sandbox-broken) navigation, and
-// posts the target up to the parent, which routes it one of two ways:
-//   • external targets (http(s)/mailto/ftp/tel) → OS default browser;
-//   • everything else relative (another file in the workspace) → opened as
-//     an artifact in the preview panel.
-// In-page anchors (`#section`) and `javascript:` URIs are left to the
-// browser's native handling.
-//
-// The script needs `allow-scripts` in the iframe sandbox but deliberately
-// runs WITHOUT `allow-same-origin`, so the iframe stays in a unique-origin
-// sandbox — it can postMessage to the parent but cannot read the parent's
-// DOM, cookies, or storage.
-const EXTERNAL_LINK_INTERCEPTOR_SCRIPT = `
-<script>
-(function () {
-  var EXTERNAL_TYPE = ${JSON.stringify(EXTERNAL_LINK_MESSAGE_TYPE)};
-  var INTERNAL_TYPE = ${JSON.stringify(INTERNAL_LINK_MESSAGE_TYPE)};
-  var EXTERNAL_PROTOCOLS = ['http:', 'https:', 'mailto:', 'ftp:', 'tel:'];
-
-  // Decide how a clicked anchor should be routed, based on the RAW href.
-  // We must NOT resolve against document.baseURI: in an about:srcdoc frame
-  // the spec resolves relative URLs against the *parent* document, so a
-  // sibling link like "report.html" comes back as "http://localhost/report.html"
-  // and would look external. The author's raw href is the real intent.
-  // Returns null to let the browser handle it natively.
-  function classify(anchor) {
-    if (!anchor) return null;
-    var raw = anchor.getAttribute('href');
-    if (!raw) return null;
-    raw = raw.trim();
-    if (!raw || raw.charAt(0) === '#') return null; // empty or in-page anchor
-
-    // Protocol-relative ("//host/…") is always external.
-    if (raw.indexOf('//') === 0) {
-      return { type: EXTERNAL_TYPE, url: anchor.href };
-    }
-    // An explicit URL scheme ("https:", "mailto:", "javascript:", …).
-    var scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
-    if (scheme) {
-      var proto = scheme[1].toLowerCase() + ':';
-      if (EXTERNAL_PROTOCOLS.indexOf(proto) !== -1) {
-        return { type: EXTERNAL_TYPE, url: anchor.href };
-      }
-      // javascript:, data:, blob:, file:, unknown — leave to the browser.
-      return null;
-    }
-    // No scheme and not protocol-relative → a relative (or root-absolute)
-    // path inside the workspace. Send the RAW href so the parent can resolve
-    // it against the current artifact's directory.
-    return { type: INTERNAL_TYPE, href: raw };
-  }
-
-  function handler(event) {
-    var target = event.target;
-    if (!target || typeof target.closest !== 'function') return;
-    var anchor = target.closest('a');
-    var routed = classify(anchor);
-    if (!routed) return;
-    event.preventDefault();
-    try {
-      window.parent.postMessage(routed, '*');
-    } catch (_) {
-      // postMessage shouldn't throw, but the parent might be gone (e.g.
-      // the panel was unmounted while the click was in flight). Nothing
-      // useful we can do here.
-    }
-  }
-
-  // Capture phase so we run before any in-document handlers, and so a
-  // click on a descendant of <a> still hits us.
-  document.addEventListener('click', handler, true);
-  document.addEventListener('auxclick', handler, true);
-})();
-</script>
-`;
-
-const augmentHtmlForPreview = (rawHtml: string): string => {
-  if (typeof rawHtml !== 'string' || rawHtml.length === 0) return rawHtml;
-  // Inject the interceptor just before </body> when present, so the
-  // listener attaches after the rest of the document parses. If there's
-  // no </body>, append at the end — browsers tolerate the unbalanced
-  // body and the script still runs.
-  const insertion = `${EXTERNAL_LINK_INTERCEPTOR_SCRIPT}`;
-  const bodyClose = rawHtml.lastIndexOf('</body>');
-  if (bodyClose !== -1) {
-    return rawHtml.slice(0, bodyClose) + insertion + rawHtml.slice(bodyClose);
-  }
-  return rawHtml + insertion;
-};
-
 const formatTimestamp = (timestamp: number | bigint | null | undefined): string => {
   if (!timestamp) return '';
   return new Date(Number(timestamp)).toLocaleString([], {
@@ -345,11 +261,10 @@ const looksLikeHtml = (viewer: string | undefined, path: string | undefined): bo
 };
 
 const renderBody = (
+  workspaceId: string,
   file: LoadedFile | null,
   fileLocation: WorkspaceFileLocation | null,
   viewMode: ViewMode,
-  htmlBundle: string | null,
-  bundling: boolean,
   onOpenExternal: () => void,
   line?: number,
   navigationId?: number,
@@ -395,32 +310,15 @@ const renderBody = (
     );
   }
   if (looksLikeHtml(file.viewer, file.path) && viewMode === 'preview') {
-    // The bundler inlines any local siblings (stylesheets, scripts, images,
-    // fonts) the report references by relative path — `srcDoc` has no base
-    // URL, so without this they'd silently fail to load. We wait for it
-    // before mounting the iframe so the preview never flashes unstyled.
-    if (bundling || htmlBundle === null) {
-      return (
-        <div className={styles.htmlBody}>
-          <div className={styles.empty}>Loading preview…</div>
-        </div>
-      );
-    }
-    // `allow-scripts` is required for the injected link-interceptor to
-    // run. We intentionally do NOT add `allow-same-origin` — the iframe
-    // stays in a unique-origin sandbox, so any artifact JS is isolated
-    // from the host app's DOM/storage and can only reach the parent
-    // through postMessage (which we filter by `type` below).
+    // Keyed by file so the media choice and the bundle start fresh for each.
     return (
-      <div className={styles.htmlBody}>
-        <iframe
-          className={styles.htmlFrame}
-          title={`${file.path} preview`}
-          srcDoc={augmentHtmlForPreview(htmlBundle)}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-        />
-      </div>
+      <HtmlPreviewFrame
+        key={`${workspaceId}\u0000${file.path}`}
+        workspaceId={workspaceId}
+        path={file.path}
+        content={file.content}
+        onOpenExternal={onOpenExternal}
+      />
     );
   }
   if (looksLikeHtml(file.viewer, file.path)) {
@@ -470,11 +368,6 @@ export default function WorkspaceFilePreviewPanel({
   const selectView = (mode: ViewMode) => {
     setViewSelection({ workspaceId, path: entry?.path, line, navigationId, mode });
   };
-  // Self-contained HTML for the preview iframe: the raw markup with every
-  // local resource inlined. Null until the bundler resolves for the current
-  // file; `bundling` gates the iframe so it never mounts mid-inline.
-  const [htmlBundle, setHtmlBundle] = useState<string | null>(null);
-  const [bundling, setBundling] = useState(false);
   // `justCopied` flips for ~1.2s after a successful copy so the button can
   // swap its icon/label to a checkmark — purely a visual confirmation, not
   // gating the action. Cleared on file change so reopening a preview
@@ -519,11 +412,13 @@ export default function WorkspaceFilePreviewPanel({
     setLoading(true);
     setError('');
     setFile(null);
-    setHtmlBundle(null);
+    // HTML is read whole so the preview gets every script and closing tag;
+    // other files keep the backend's 200,000-byte cut.
+    const isHtml = looksLikeHtml(undefined, path);
 
     const load = async () => {
       try {
-        const result = (await readWorkspaceFile(workspaceId, path)) as WorkspaceFileContent | null;
+        const result = (await readWorkspaceFile(workspaceId, path, { completeHtml: isHtml })) as WorkspaceFileContent | null;
         if (cancelled) return;
         setFile({
           content: result?.content || '',
@@ -532,7 +427,14 @@ export default function WorkspaceFilePreviewPanel({
         });
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : 'Failed to read file.');
+        if (isHtml) {
+          // An HTML page too large or not UTF-8 can still open in the system
+          // app, so show the backend's reason with that action.
+          const message = typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to read file.';
+          setFile({ content: '', viewer: 'html', path, error: message });
+        } else {
+          setError(err instanceof Error ? err.message : 'Failed to read file.');
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -548,33 +450,6 @@ export default function WorkspaceFilePreviewPanel({
     setJustCopied(false);
     setCopiedField(null);
   }, [entry?.path, line, navigationId]);
-
-  // Build the self-contained preview bundle once a loaded file turns out to
-  // be HTML and the user is in preview mode. Runs off the main load so the
-  // panel can paint immediately; falls back to the raw markup if inlining
-  // fails so a broken asset never blanks the preview.
-  useEffect(() => {
-    if (!file || file.error || viewMode !== 'preview' || !looksLikeHtml(file.viewer, file.path)) {
-      return undefined;
-    }
-    let cancelled = false;
-// eslint-disable-next-line react-hooks/set-state-in-effect -- Async HTML bundle build (fire-and-forget invoke with cancellation); the lint cannot model the 'loaded file + html mode + looks-like-html' gating that decides whether to build at all.
-    setBundling(true);
-    setHtmlBundle(null);
-    bundleHtmlForPreview(workspaceId, file.path, file.content)
-      .then((bundled) => {
-        if (!cancelled) setHtmlBundle(bundled);
-      })
-      .catch(() => {
-        if (!cancelled) setHtmlBundle(file.content);
-      })
-      .finally(() => {
-        if (!cancelled) setBundling(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceId, file, viewMode]);
 
   const canAct = Boolean(
     !loading && !error && file && typeof file.content === 'string' && file.content.length > 0,
@@ -860,7 +735,7 @@ export default function WorkspaceFilePreviewPanel({
         )}
         {loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
-        {!loading && !error && renderBody(file, fileLocation, viewMode, htmlBundle, bundling, handleOpenExternal, line, navigationId)}
+        {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, line, navigationId)}
       </div>
     </aside>
   );
