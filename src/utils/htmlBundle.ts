@@ -904,7 +904,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   // it's inserted, before the base exists.
   const urlKeys = (ref: string, beforeBase: boolean, reachMatters = true): RemoteKey[] => {
     if (!baseElement) return [fallbackKey(ref)];
-    const keys = [baseKey(ref, reachMatters)];
+    const keys: RemoteKey[] = [baseKey(ref, reachMatters)];
     return beforeBase ? [...keys, fallbackKey(ref)] : keys;
   };
   // A local `src` or `href` is embedded or removed, never fetched as a URL.
