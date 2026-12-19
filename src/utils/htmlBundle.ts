@@ -13,9 +13,9 @@
  * every local sibling through `readWorkspaceFileBase64`, and inlines it
  * (CSS as text; scripts, images, fonts and media as `data:` URIs). Local
  * `preload="none"` media waits until the viewer asks for it, a size budget
- * bounds the whole document and a reference budget bounds the work; a page
- * past it gets no preview. The result drops straight into the existing
- * `srcDoc` with the security model unchanged.
+ * bounds the whole document, and element and reference budgets bound the
+ * work; a page past either gets no preview. The result drops straight into
+ * the existing `srcDoc` with the security model unchanged.
  *
  * Absolute and remote references (`http(s):`, protocol-relative `//`,
  * `data:`, `blob:`, root-absolute `/…`, in-page `#…`) are left untouched.
@@ -129,6 +129,15 @@ export const MAX_CONCURRENT_READS = 4;
  */
 export const MAX_REFERENCES = 50_000;
 /**
+ * Most elements one preview handles, checked twice: in the text as written,
+ * counting each `<` followed by an ASCII letter, before it's parsed, then
+ * in the parsed page, counting elements the parser added (`<html>`,
+ * `<tbody>`, …). Parsing and rendering a page this dense can already take
+ * hundreds of MB in the webview. A page past either count isn't
+ * previewed; its source is shown instead.
+ */
+export const MAX_ELEMENTS = 100_000;
+/**
  * Reference operations pending at once across the whole build: one per
  * embedded reference, plus a stylesheet being read. Nested stylesheets
  * share these; the next operation starts when one settles.
@@ -142,6 +151,9 @@ class OverLimit extends Error {}
 
 /** The page has more references than MAX_REFERENCES; ends the build. */
 class TooManyReferences extends Error {}
+
+/** The page has more elements than MAX_ELEMENTS; ends the build. */
+class TooManyElements extends Error {}
 
 const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
 
@@ -567,18 +579,30 @@ function* elementsIn(root: Element): Generator<Element> {
   }
 }
 
+const isAsciiLetter = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+/** Throw TooManyElements if `html` has more than MAX_ELEMENTS apparent opening tags. */
+const checkApparentTags = (html: string): void => {
+  let tags = 0;
+  for (let at = html.indexOf('<'); at !== -1; at = html.indexOf('<', at + 1)) {
+    if (isAsciiLetter(html.charCodeAt(at + 1)) && ++tags > MAX_ELEMENTS) throw new TooManyElements();
+  }
+};
+
 /**
  * Examine, in the page as written and before anything changes or is read,
  * one reference for each element pass that will visit each element, and
  * one for each inline module script, whose text is checked here for local
  * imports. Media deferral then takes elements away from later passes
  * without changing the count, and each pass's element list holds no more
- * than the budget. Returns whether an inline module script appears to
- * import local files.
+ * than the budget. Every element counts against MAX_ELEMENTS. Returns
+ * whether an inline module script appears to import local files.
  */
 const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   let importsLocal = false;
+  let elements = 0;
   for (const el of elementsIn(doc.documentElement)) {
+    if (++elements > MAX_ELEMENTS) throw new TooManyElements();
     if (el.matches(ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => el.matches(selector)).length);
     if (el.localName === 'script' && !el.hasAttribute('src') && isModuleScript(el)) {
       ctx.examine();
@@ -697,6 +721,7 @@ export async function bundleHtmlForPreview(
   try {
     const ctx = createContext(workspaceId, signal);
     const baseDir = dirname(htmlPath);
+    checkApparentTags(rawHtml);
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
     // Every element list below is examined here first, whatever the mode.
     let mayImportLocalModules = examineElements(ctx, doc);
@@ -836,6 +861,12 @@ export async function bundleHtmlForPreview(
     };
   } catch (error) {
     if (signal?.aborted) throw abortError();
+    if (error instanceof TooManyElements) {
+      return {
+        status: 'unavailable',
+        error: `This page has more than ${MAX_ELEMENTS.toLocaleString('en-US')} elements, too many to preview.`,
+      };
+    }
     if (error instanceof TooManyReferences) {
       return {
         status: 'unavailable',

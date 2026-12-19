@@ -10,6 +10,7 @@ import {
   bundleHtmlForPreview,
   isWorkspaceRelativeHref,
   MAX_CONCURRENT_READS,
+  MAX_ELEMENTS,
   MAX_EMBEDDED_CHARS,
   MAX_REFERENCES,
   resolveWorkspacePath,
@@ -869,6 +870,72 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
     expect(atLimit.status).toBe('ready');
     expect(pastLimit.status).toBe('unavailable');
   });
+});
+
+describe('bundleHtmlForPreview element budget', () => {
+  const modes = [
+    { mode: 'deferred', includeOnDemandMedia: false },
+    { mode: 'embedded', includeOnDemandMedia: true },
+  ];
+  const image = { 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } };
+  // Parsing these takes seconds in jsdom.
+  const timeout = 60_000;
+  // Apparent opening tags the parser never makes elements: inside a comment.
+  // The <img> is the one more.
+  const apparent = (count: number) => `<img src="a.png"><!--${'<a'.repeat(count - 1)}-->`;
+  // Elements without as many apparent tags: the parser adds <html>, <head>
+  // and <body>, three elements besides the <img> and the paragraphs.
+  const parsed = (count: number) => `<img src="a.png">${'<p>'.repeat(count - 4)}`;
+
+  it.each(modes)('previews $mode text with exactly the most apparent tags', async ({ includeOnDemandMedia }) => {
+    seedFiles(image);
+
+    const result = await ready('ws', 'reports/page.html', apparent(MAX_ELEMENTS), { includeOnDemandMedia });
+
+    expect(result.html).toContain('data:image/png;base64,QUJD');
+  }, timeout);
+
+  it.each(modes)('shows no preview for one $mode apparent tag too many, before parsing or reading', async ({ includeOnDemandMedia }) => {
+    seedFiles(image);
+    const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString');
+
+    try {
+      const result = await bundleHtmlForPreview('ws', 'reports/page.html', apparent(MAX_ELEMENTS + 1), { includeOnDemandMedia });
+
+      expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(mockRead).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+  }, timeout);
+
+  it('counts < followed by an ASCII letter only', async () => {
+    // Closing tags, bogus comments and `<` before a digit, a space or a
+    // non-ASCII letter open no element.
+    const others = '</a><!x><?x><1<  <\u00e9'.repeat(Math.ceil(MAX_ELEMENTS / 6));
+
+    const result = await ready('ws', 'reports/page.html', `<p>${others}`);
+
+    expect(result.html).toContain('<p>');
+  }, timeout);
+
+  it.each(modes)('previews a $mode page with exactly the most parsed elements', async ({ includeOnDemandMedia }) => {
+    seedFiles(image);
+
+    const result = await ready('ws', 'reports/page.html', parsed(MAX_ELEMENTS), { includeOnDemandMedia });
+
+    expect(result.html).toContain('data:image/png;base64,QUJD');
+  }, timeout);
+
+  it.each(modes)('shows no preview for one $mode parser-added element too many, before reading', async ({ includeOnDemandMedia }) => {
+    seedFiles(image);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', parsed(MAX_ELEMENTS + 1), { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
+    expect(mockRead).not.toHaveBeenCalled();
+  }, timeout);
 });
 
 describe('bundleHtmlForPreview reference budget for scripts and nested CSS', () => {

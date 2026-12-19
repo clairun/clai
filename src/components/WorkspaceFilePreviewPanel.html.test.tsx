@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkspaceFilePreviewPanel, { CodeView, MAX_HIGHLIGHT_CHARS } from './WorkspaceFilePreviewPanel';
-import { MAX_REFERENCES } from '../utils/htmlBundle';
+import { MAX_ELEMENTS, MAX_REFERENCES } from '../utils/htmlBundle';
 import styles from './WorkspaceFilePreviewPanel.module.css';
 import type { WorkspaceFileEntry } from '../generated/bindings';
 
@@ -149,6 +149,16 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(screen.queryByTitle('site/big.html preview')).not.toBeInTheDocument();
     expect(screen.getByText(/too long to highlight/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
+  });
+
+  it('shows the source with the reason when a page has too many elements to preview', async () => {
+    files['site/dense.html'] = `<h1>Dense</h1><!--${'<a'.repeat(MAX_ELEMENTS)}-->`;
+    render(renderPanel('site/dense.html'));
+
+    expect(await screen.findByText(/elements, too many to preview\. Its source is shown instead\./))
+      .toBeInTheDocument();
+    expect(screen.queryByTitle('site/dense.html preview')).not.toBeInTheDocument();
+    expect(screen.getByText(/too long to highlight/)).toBeInTheDocument();
   });
 
   it('keeps an HTML name that resolves to another file in the HTML views', async () => {
