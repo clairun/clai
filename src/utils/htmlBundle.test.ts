@@ -529,6 +529,28 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(result.onDemandMediaCount).toBe(0);
   });
 
+  it('drops preload hints for a deferred remote source however its URL is written, but not for another resource', async () => {
+    seedFiles(files);
+    const hint = (id: string, href: string) => `<link rel="preload" as="video" id="${id}" href="${href}">`;
+    const html = [
+      hint('fragment', 'http://example.com/a/clip.mp4?v=2#t=10'),
+      hint('host', 'HTTP://EXAMPLE.com:80/a/clip.mp4?v=2'),
+      hint('dots', 'http://example.com/a/b/../clip.mp4?v=2'),
+      hint('other-query', 'http://example.com/a/clip.mp4?v=3'),
+      hint('other-scheme', 'https://example.com/a/clip.mp4?v=2'),
+      hint('other-port', 'http://example.com:8080/a/clip.mp4?v=2'),
+      '<video preload="none"><source src="clip.webm">',
+      '<source src="http://Example.COM:80/a/./clip.mp4?v=2#t=5"></video>',
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    const doc = parse(result.html);
+    const kept = (id: string) => doc.getElementById(id)!.hasAttribute('href');
+    expect(['fragment', 'host', 'dots'].map(kept)).toEqual([false, false, false]);
+    expect(['other-query', 'other-scheme', 'other-port'].map(kept)).toEqual([true, true, true]);
+  });
+
   it('treats a preload hint with several rel tokens like a plain one', async () => {
     seedFiles(files);
     const withHint = `<link rel="preload prefetch" as="video" href="clip.mp4" id="hint">${page}`;

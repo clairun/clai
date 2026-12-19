@@ -612,6 +612,25 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   return importsLocal;
 };
 
+// Any fixed base resolves root- and protocol-relative URLs alike for both
+// sides of a comparison; the frame's real base is the app's address.
+const REMOTE_KEY_BASE = 'https://preview.invalid/';
+
+/**
+ * A remote URL as the browser would fetch it: host case, `.` segments and
+ * default ports normalized and the fragment dropped (it's never sent), the
+ * query kept. Text that isn't a URL is compared as written.
+ */
+const remoteKey = (url: string): string => {
+  try {
+    const parsed = new URL(url.trim(), REMOTE_KEY_BASE);
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return url.trim();
+  }
+};
+
 /**
  * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) with any
  * local source: the author asked not to fetch them up front, so instead of
@@ -625,9 +644,9 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   let deferred = 0;
-  // Local sources by workspace path, remote ones as written.
+  // Local sources by workspace path, remote ones by remoteKey.
   const deferredUrls = new Set<string>();
-  const key = (url: string): string => (isInlinableUrl(url) ? joinPath(baseDir, stripQuery(url)) : url.trim());
+  const key = (url: string): string => (isInlinableUrl(url) ? joinPath(baseDir, stripQuery(url)) : remoteKey(url));
   for (const media of elementsIn(doc.documentElement)) {
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
