@@ -9,11 +9,13 @@
 //! the other: every failure is the caller's error.
 //!
 //! Both modes open only readable regular files inside the workspace, never
-//! CLAI's private `.clai` state, and refuse anything the OS would run,
-//! install or follow as a shortcut, judged by the requested name, the name it
-//! resolves to and its leading bytes, so neither a rename nor a link can
-//! disguise one. What the OS does with an accepted file (its associations, a
-//! file replaced after the check) is outside CLAI's control.
+//! CLAI's private `.clai` state. Before handing a file to the OS they refuse
+//! anything it would run, install or follow as a shortcut, judged by the
+//! requested name, the name it resolves to, its leading bytes and, where the
+//! platform has them, its execute bits and Finder alias flag, so neither a
+//! rename nor a link can disguise one. What the OS does with an accepted file
+//! (its associations, a file replaced after the check) is outside CLAI's
+//! control.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -23,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use tauri::State;
 
-use crate::commands::workspace::{resolve_workspace_descriptor, viewer_for_path};
+use crate::commands::workspace::viewer_for_path;
 use crate::system_apps;
 use crate::AppState;
 
@@ -54,13 +56,10 @@ pub async fn open_workspace_artifact(
     mode: ArtifactOpenMode,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // An empty id would otherwise resolve to whichever workspace sorts first.
-    if workspace_id.trim().is_empty() {
-        return Err("No workspace was given.".to_string());
-    }
-    let root = resolve_workspace_descriptor(state.inner(), Some(workspace_id))?
-        .root_path
-        .ok_or_else(|| "This workspace has no filesystem root.".to_string())?;
+    // Exactly the requested workspace: never a fallback to another one.
+    let root = state
+        .workspace_root(&workspace_id)
+        .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
     open_artifact(&root, &path, mode, system_apps::open_with_system).map(str::to_string)
 }
 
@@ -74,7 +73,14 @@ fn open_artifact(
     if mode == ArtifactOpenMode::Chat && previews_in_app(Path::new(rel)) {
         return Ok(PREVIEW);
     }
-    refuse_launchable(rel, &path, file)?;
+    // The system opener receives the path as a string: a name that string
+    // cannot carry exactly would reach the OS as a different file.
+    if path.to_str().is_none() {
+        return Err(format!(
+            "{rel} resolves to a file name CLAI cannot pass to other apps."
+        ));
+    }
+    refuse_launchable(rel, &path, &file)?;
     dispatch(&path)?;
     Ok(OPENED)
 }
@@ -152,7 +158,8 @@ fn previews_in_app(path: &Path) -> bool {
 }
 
 /// Text and source the preview shows, scripts included: chat previews a
-/// script rather than handing it to the OS.
+/// script rather than handing it to the OS. Covers every name and extension
+/// the preview panel highlights, plus common text it shows plain.
 fn is_known_text(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -160,6 +167,13 @@ fn is_known_text(path: &Path) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     if is_text_file_name(&name) {
+        return true;
+    }
+    // Variants such as `Dockerfile.dev` or `Makefile.am`.
+    if name
+        .split_once('.')
+        .is_some_and(|(base, _)| matches!(base, "dockerfile" | "containerfile" | "makefile"))
+    {
         return true;
     }
     match Path::new(&name).extension().and_then(OsStr::to_str) {
@@ -181,6 +195,10 @@ fn is_text_file_name(name: &str) -> bool {
             | "dockerfile"
             | "gemfile"
             | "gnumakefile"
+            | "go.mod"
+            | "go.sum"
+            | "go.work"
+            | "go.work.sum"
             | "jenkinsfile"
             | "justfile"
             | "license"
@@ -199,30 +217,47 @@ fn is_text_extension(ext: &str) -> bool {
     matches!(
         ext,
         // Plain text and documents
-        "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "adoc" | "org" | "tex" | "bib"
+        "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "adoc" | "org" | "tex" | "bib" | "mdx"
         // Web
             | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "css" | "scss"
             | "sass" | "less" | "xml" | "svg" | "xsl" | "xsd" | "vue" | "svelte"
         // Source
             | "go" | "rs" | "py" | "pyi" | "rb" | "java" | "kt" | "kts" | "swift" | "c" | "h"
             | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "cs" | "php" | "lua" | "ex" | "exs" | "hs"
-            | "scala" | "dart" | "zig" | "r" | "jl" | "clj" | "erl" | "ml"
-        // Shell and scripts
-            | "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "ps1" | "psm1" | "psd1" | "bat"
-            | "cmd" | "vbs" | "pl" | "pm" | "tcl" | "awk" | "applescript" | "command"
-        // Configuration and build
+            | "scala" | "dart" | "zig" | "r" | "jl" | "clj" | "erl" | "ml" | "fs" | "vb" | "xaml"
+        // Shell and scripts, shown as text in chat but never launched
+            | "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "ps1" | "psm1" | "psd1"
+            | "ps1xml" | "bat" | "cmd" | "vbs" | "wsf" | "pyw" | "pl" | "pm" | "tcl" | "awk"
+            | "ahk" | "applescript" | "command"
+        // Configuration, projects and build
             | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties" | "jsonc"
-            | "json5" | "jsonl" | "ndjson" | "lock" | "gradle" | "cmake" | "mk" | "tf" | "hcl"
-            | "nix" | "bzl"
+            | "json5" | "jsonl" | "ndjson" | "lock" | "gradle" | "sbt" | "cmake" | "mk" | "tf"
+            | "hcl" | "nix" | "bzl" | "csproj" | "fsproj" | "vbproj" | "props" | "targets"
+            | "sln" | "resx" | "plist"
         // Data, queries and patches
             | "proto" | "sql" | "graphql" | "gql" | "diff" | "patch"
     )
 }
 
 /// Refuses a file the OS would run, install or follow as a shortcut rather
-/// than show: by the requested name, the name it resolves to and its
-/// leading bytes.
-fn refuse_launchable(rel: &str, path: &Path, file: File) -> Result<(), String> {
+/// than show: by the requested name, the name it resolves to, its leading
+/// bytes and, where the platform has them, its execute bits and Finder flags.
+fn refuse_launchable(rel: &str, path: &Path, file: &File) -> Result<(), String> {
+    let refusal = format!("CLAI does not open programs, scripts, installers or shortcuts: {rel}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|error| format!("Cannot read {rel}: {error}"))?
+            .permissions()
+            .mode();
+        // `open` on macOS runs an executable file in Terminal, whatever its
+        // name or content.
+        if mode & 0o111 != 0 {
+            return Err(format!("{refusal} (it is marked executable)"));
+        }
+    }
     let mut head = Vec::new();
     file.take(HEADER_BYTES)
         .read_to_end(&mut head)
@@ -230,10 +265,9 @@ fn refuse_launchable(rel: &str, path: &Path, file: File) -> Result<(), String> {
     if has_launchable_extension(Path::new(rel))
         || has_launchable_extension(path)
         || has_launchable_header(&head)
+        || is_finder_alias(file)
     {
-        return Err(format!(
-            "CLAI does not open programs, scripts, installers or shortcuts: {rel}"
-        ));
+        return Err(refusal);
     }
     Ok(())
 }
@@ -250,32 +284,42 @@ fn has_launchable_extension(path: &Path) -> bool {
         .is_some_and(|(_, ext)| is_launchable_extension(ext))
 }
 
+/// Types the OS runs, installs or follows rather than shows. Includes the
+/// programs, scripts, installers and shortcuts of Microsoft's blocked
+/// Outlook attachment list; its documents, databases, certificates, archives
+/// and disk images open like any other file.
 fn is_launchable_extension(ext: &str) -> bool {
     matches!(
         ext,
-        // Executables and libraries
+        // Executables, libraries and add-ins
         "exe" | "com" | "scr" | "pif" | "cpl" | "msc" | "dll" | "ocx" | "sys" | "so" | "dylib"
             | "bin" | "run" | "out" | "elf" | "appimage" | "jar" | "class" | "jnlp" | "xbap"
-            | "application" | "appref-ms" | "gadget"
+            | "application" | "appref-ms" | "gadget" | "xll" | "vsto" | "chm" | "hlp"
         // Installers, packages and system settings
-            | "msi" | "msp" | "mst" | "msix" | "msixbundle" | "appx" | "appxbundle" | "pkg"
-            | "mpkg" | "dmg" | "deb" | "rpm" | "apk" | "xapk" | "snap" | "flatpak"
-            | "flatpakref" | "flatpakrepo" | "crx" | "xpi" | "vsix" | "mobileconfig" | "reg"
-            | "inf"
-        // Shortcuts
-            | "desktop" | "lnk" | "url" | "webloc" | "inetloc" | "website" | "scf" | "fileloc"
-            | "settingcontent-ms" | "searchconnector-ms" | "library-ms"
+            | "msi" | "msp" | "mst" | "msu" | "msix" | "msixbundle" | "appx" | "appxbundle"
+            | "appinstaller" | "diagcab" | "printerexport" | "theme" | "themepack"
+            | "deskthemepack" | "pkg" | "mpkg" | "dmg" | "deb" | "rpm" | "apk" | "xapk"
+            | "snap" | "flatpak" | "flatpakref" | "flatpakrepo" | "ymp" | "crx" | "xpi" | "oxt"
+            | "vsix" | "mobileconfig" | "reg" | "inf"
+        // Shortcuts, links and session files
+            | "desktop" | "kdelnk" | "lnk" | "url" | "webloc" | "inetloc" | "afploc" | "ftploc"
+            | "website" | "scf" | "shb" | "shs" | "xnk" | "fileloc" | "settingcontent-ms"
+            | "searchconnector-ms" | "search-ms" | "library-ms" | "appcontent-ms" | "rdp" | "wsb"
+            | "mad" | "mag" | "mam" | "maq" | "mar" | "mat" | "mav"
         // Scripts
             | "sh" | "bash" | "zsh" | "ksh" | "csh" | "tcsh" | "fish" | "command" | "tool"
-            | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "ps1xml" | "vb" | "vbs" | "vbe" | "js"
-            | "mjs" | "cjs" | "jse" | "wsf" | "wsh" | "wsc" | "sct" | "hta" | "py" | "pyw"
-            | "pyc" | "pyz" | "pl" | "pm" | "rb" | "php" | "lua" | "tcl" | "awk" | "ahk" | "au3"
-            | "applescript" | "scpt" | "scptd" | "workflow" | "action" | "terminal"
+            | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "ps1xml" | "ps2" | "ps2xml" | "psc1"
+            | "psc2" | "psdm1" | "pssc" | "msh" | "msh1" | "msh2" | "mshxml" | "msh1xml"
+            | "msh2xml" | "vb" | "vbs" | "vbe" | "js" | "mjs" | "cjs" | "jse" | "ws" | "wsf"
+            | "wsh" | "wsc" | "sct" | "hta" | "py" | "pyw" | "pyc" | "pyo" | "pyz" | "pyzw" | "pl"
+            | "pm" | "rb" | "rbw" | "php" | "lua" | "tcl" | "awk" | "ahk" | "au3" | "applescript"
+            | "scpt" | "scptd" | "workflow" | "action" | "terminal"
     )
 }
 
-/// Leading bytes of executables and scripts the OS can run whatever their
-/// name, since content sniffing (`file`, GIO) can outrank the extension.
+/// Leading bytes of executables, scripts and shortcuts the OS can run or
+/// follow whatever their name, since content sniffing (`file`, GIO) can
+/// outrank the extension.
 const LAUNCHABLE_MAGIC: &[&[u8]] = &[
     b"\x7fELF",          // Linux and BSD executables, AppImages
     b"MZ",               // Windows executables and installers
@@ -285,6 +329,9 @@ const LAUNCHABLE_MAGIC: &[&[u8]] = &[
     b"\xce\xfa\xed\xfe", // Mach-O, 32-bit little-endian
     b"\xcf\xfa\xed\xfe", // Mach-O, 64-bit little-endian
     b"\xca\xfe\xba\xbe", // universal Mach-O and Java classes
+    // Windows shortcut: header size, then the ShellLink class id.
+    b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+    b"book\0\0\0\0mark\0\0\0\0", // macOS Finder alias (bookmark data)
 ];
 
 fn has_launchable_header(head: &[u8]) -> bool {
@@ -304,6 +351,38 @@ fn is_java_archive(head: &[u8]) -> bool {
         && head
             .get(30..)
             .is_some_and(|name| name.starts_with(b"META-INF/"))
+}
+
+/// Finder follows a file whose `kIsAlias` Finder flag is set, whatever its
+/// content: legacy aliases keep their target in the resource fork.
+#[cfg(target_os = "macos")]
+fn is_finder_alias(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    const K_IS_ALIAS: u16 = 0x8000;
+    // FinderInfo is 32 bytes; the Finder flags are big-endian at offset 8.
+    let mut info = [0u8; 32];
+    // SAFETY: `info` is writable for its whole length and the attribute name
+    // is NUL-terminated; the descriptor stays open for the call.
+    let read = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"com.apple.FinderInfo".as_ptr(),
+            info.as_mut_ptr().cast(),
+            info.len(),
+            0,
+            0,
+        )
+    };
+    if read < 0 {
+        // No attribute is the common case; one too large to check is refused.
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE);
+    }
+    read >= 10 && u16::from_be_bytes([info[8], info[9]]) & K_IS_ALIAS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_finder_alias(_file: &File) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -408,8 +487,16 @@ mod tests {
             "setup.ps1",
             "build.bat",
             "Makefile",
+            "Dockerfile.dev",
             ".env",
             "Image.SVG",
+            "go.mod",
+            "go.sum",
+            "docs/intro.mdx",
+            "App/App.csproj",
+            "App/MainWindow.xaml",
+            "tool.pyw",
+            "job.wsf",
         ];
         for rel in rels {
             write(workspace.path(), rel, b"#!/bin/sh\nexec something\n");
@@ -422,6 +509,45 @@ mod tests {
 
         for rel in rels.into_iter().chain(["broken.json", "huge.txt"]) {
             let (outcome, dispatched) = open(workspace.path(), rel, ArtifactOpenMode::Chat);
+            assert_eq!(outcome.unwrap(), PREVIEW, "{rel}");
+            assert!(dispatched.is_empty(), "{rel} dispatched {dispatched:?}");
+        }
+    }
+
+    /// Keys of a `const <table>: Record<string, string> = { ... };` literal
+    /// in the preview panel's source.
+    fn panel_table(source: &str, table: &str) -> Vec<String> {
+        let start = source
+            .find(&format!("const {table}"))
+            .unwrap_or_else(|| panic!("{table} not found"));
+        let rest = &source[start..];
+        let body = &rest[rest.find('{').unwrap() + 1..rest.find("};").unwrap()];
+        body.lines()
+            .map(|line| line.split("//").next().unwrap())
+            .flat_map(|line| line.split(','))
+            .filter_map(|entry| entry.split_once(':'))
+            .map(|(key, _)| key.trim().trim_matches('\'').to_string())
+            .collect()
+    }
+
+    #[test]
+    fn chat_previews_everything_the_preview_panel_highlights() {
+        let panel = include_str!("../../../src/components/WorkspaceFilePreviewPanel.tsx");
+        let extensions = panel_table(panel, "EXT_TO_LANG");
+        let names = panel_table(panel, "FILENAME_TO_LANG");
+        assert!(
+            extensions.len() > 40 && names.len() > 10,
+            "{extensions:?} {names:?}"
+        );
+
+        let workspace = tempfile::tempdir().unwrap();
+        let rels = extensions
+            .iter()
+            .map(|ext| format!("file.{ext}"))
+            .chain(names.iter().cloned());
+        for rel in rels {
+            write(workspace.path(), &rel, b"text\n");
+            let (outcome, dispatched) = open(workspace.path(), &rel, ArtifactOpenMode::Chat);
             assert_eq!(outcome.unwrap(), PREVIEW, "{rel}");
             assert!(dispatched.is_empty(), "{rel} dispatched {dispatched:?}");
         }
@@ -455,6 +581,25 @@ mod tests {
             "lib.jar",
             "trailing.exe.",
             "trailing.exe ",
+            "App.appinstaller",
+            "tool.pyzw",
+            "update.msu",
+            "addin.vsto",
+            "box.wsb",
+            "calc.xll",
+            "scrap.shs",
+            "doc.shb",
+            "shell.msh",
+            "shell.msh2xml",
+            "types.ps2xml",
+            "console.psc1",
+            "fix.diagcab",
+            "office.oxt",
+            "one-click.ymp",
+            "host.rdp",
+            "help.chm",
+            "plug.xpi",
+            "Folder.afploc",
         ];
         for rel in binaries {
             write(workspace.path(), rel, b"plain bytes");
@@ -472,7 +617,15 @@ mod tests {
             );
         }
         // Scripts preview in chat, but are never handed to the OS.
-        for rel in ["run.sh", "tool.py", "build.BAT", "setup.ps1", "app.js"] {
+        for rel in [
+            "run.sh",
+            "tool.py",
+            "tool.pyw",
+            "build.BAT",
+            "setup.ps1",
+            "app.js",
+            "job.wsf",
+        ] {
             write(workspace.path(), rel, b"echo hi\n");
             assert_refused(
                 workspace.path(),
@@ -489,7 +642,11 @@ mod tests {
         let mut jar = b"PK\x03\x04".to_vec();
         jar.extend([0u8; 26]);
         jar.extend(b"META-INF/MANIFEST.MF");
-        let payloads: [(&str, &[u8]); 7] = [
+        let mut shortcut = b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46".to_vec();
+        shortcut.extend([0u8; 56]);
+        let mut alias = b"book\0\0\0\0mark\0\0\0\0".to_vec();
+        alias.extend(b"book\x30\0\0\0");
+        let payloads: [(&str, &[u8]); 9] = [
             ("elf.png", b"\x7fELF\x02\x01\x01"),
             ("pe.png", b"MZ\x90\x00"),
             ("script.png", b"#!/bin/sh\nrm -rf ~\n"),
@@ -497,6 +654,8 @@ mod tests {
             ("macho.pdf", b"\xcf\xfa\xed\xfe\x07"),
             ("fat.zip", b"\xca\xfe\xba\xbe\0\0\0\x02"),
             ("archive.zip", &jar),
+            ("shortcut.png", &shortcut),
+            ("alias.pdf", &alias),
         ];
         for (rel, body) in payloads {
             write(workspace.path(), rel, body);
@@ -569,7 +728,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinks_are_judged_by_their_target() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -579,7 +738,19 @@ mod tests {
         write(root, "payload.sh", b"echo hi\n");
         write(root, "setup.exe", b"plain bytes");
         write(root, ".clai/memory/shot.png", PNG);
+        write(root, "App.appinstaller", b"<AppInstaller/>");
+        write(
+            root,
+            "data/link.dat",
+            b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+        );
+        let tool = write(root, "bin/tool", b"plain bytes");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         symlink(root.join("images/real plot.png"), root.join("alias.png")).unwrap();
+        symlink(root.join("App.appinstaller"), root.join("photo.png")).unwrap();
+        symlink(root.join("data/link.dat"), root.join("thumb.png")).unwrap();
+        symlink(&tool, root.join("image.png")).unwrap();
+        symlink(root.join("images/real plot.png"), root.join("tool.pyzw")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
         symlink(root.join("setup.exe"), root.join("chart.png")).unwrap();
         symlink(outside.path().join("secret.png"), root.join("escape.png")).unwrap();
@@ -607,6 +778,10 @@ mod tests {
             ("plot.png", "does not open programs"),
             ("chart.png", "does not open programs"),
             ("installer.msi", "does not open programs"),
+            ("photo.png", "does not open programs"),
+            ("thumb.png", "does not open programs"),
+            ("image.png", "marked executable"),
+            ("tool.pyzw", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
             ("memory.png", "private workspace state"),
@@ -643,6 +818,109 @@ mod tests {
                 assert_refused(root, "locked.png", mode, "Cannot read");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_files_preview_in_chat_but_are_never_handed_to_the_os() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        for rel in ["plot.png", "run.sh", "notes"] {
+            let path = write(root, rel, b"echo hi\n");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o744)).unwrap();
+        }
+
+        let (outcome, dispatched) = open(root, "run.sh", ArtifactOpenMode::Chat);
+        assert_eq!(outcome.unwrap(), PREVIEW);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        for (rel, mode) in [
+            ("plot.png", ArtifactOpenMode::Chat),
+            ("notes", ArtifactOpenMode::Chat),
+            ("plot.png", ArtifactOpenMode::Manual),
+            ("run.sh", ArtifactOpenMode::Manual),
+        ] {
+            assert_refused(root, rel, mode, "marked executable");
+        }
+
+        // Without execute bits the same file opens once.
+        fs::set_permissions(root.join("plot.png"), fs::Permissions::from_mode(0o644)).unwrap();
+        let (outcome, dispatched) = open(root, "plot.png", ArtifactOpenMode::Chat);
+        assert_eq!(outcome.unwrap(), OPENED);
+        assert_eq!(dispatched, vec![canonical(root, "plot.png")]);
+    }
+
+    /// Linux file names are bytes; macOS and Windows file systems refuse
+    /// names that are not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_the_system_opener_cannot_carry_exactly_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let file = root.join(OsStr::from_bytes(b"caf\xe9.png"));
+        fs::write(&file, PNG).unwrap();
+        let dir = root.join(OsStr::from_bytes(b"pl\xf6ts"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.png"), PNG).unwrap();
+        symlink(&file, root.join("cafe.png")).unwrap();
+        symlink(&dir, root.join("plots")).unwrap();
+        symlink(&file, root.join("notes.md")).unwrap();
+
+        for rel in ["cafe.png", "plots/a.png"] {
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, rel, mode, "cannot pass to other apps");
+            }
+        }
+        // A chat preview hands nothing to another app.
+        let (outcome, dispatched) = open(root, "notes.md", ArtifactOpenMode::Chat);
+        assert_eq!(outcome.unwrap(), PREVIEW);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_aliases_are_refused_by_their_finder_flag() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let set_flags = |rel: &str, flags: u16| {
+            let path = CString::new(root.join(rel).as_os_str().as_bytes()).unwrap();
+            let mut info = [0u8; 32];
+            info[8..10].copy_from_slice(&flags.to_be_bytes());
+            // SAFETY: valid NUL-terminated strings and a 32-byte buffer.
+            let status = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.FinderInfo".as_ptr(),
+                    info.as_ptr().cast(),
+                    info.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        };
+        // A legacy alias: empty data fork, target in the resource fork.
+        write(root, "Report.png", b"");
+        set_flags("Report.png", 0x8000);
+        write(root, "plot.png", PNG);
+        set_flags("plot.png", 0x0400); // only the custom-icon flag
+        std::os::unix::fs::symlink(root.join("Report.png"), root.join("link.png")).unwrap();
+
+        for rel in ["Report.png", "link.png"] {
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, rel, mode, "does not open programs");
+            }
+        }
+        let (outcome, dispatched) = open(root, "plot.png", ArtifactOpenMode::Chat);
+        assert_eq!(outcome.unwrap(), OPENED);
+        assert_eq!(dispatched, vec![canonical(root, "plot.png")]);
     }
 
     #[test]
