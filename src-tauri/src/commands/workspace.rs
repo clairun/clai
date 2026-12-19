@@ -355,7 +355,8 @@ pub struct WorkspaceReadFileRequest {
     /// `workspace_read_file` only: return an `.html`/`.htm` file whole, up
     /// to [`MAX_PREVIEW_ASSET_BYTES`], instead of its first
     /// [`MAX_FILE_CONTENT_BYTES`]. A truncated document can lose the scripts
-    /// and markup the preview needs to render it.
+    /// and markup the preview needs to render it. Any other file is read as
+    /// if the flag were absent, so a caller can set it on every request.
     #[serde(default)]
     pub complete_html: bool,
 }
@@ -1707,19 +1708,15 @@ fn read_workspace_text(
     let viewer = viewer_for_path(&resolved);
     // The file list and the preview classify a symlink by its own name, so a
     // `.html` link to another extension still counts, as does the reverse.
-    let is_html = viewer == "html" || viewer_for_path(Path::new(&request.path)) == "html";
-    let limit = if !request.complete_html {
-        MAX_FILE_CONTENT_BYTES
-    } else if is_html {
+    let complete = request.complete_html
+        && (viewer == "html" || viewer_for_path(Path::new(&request.path)) == "html");
+    let limit = if complete {
         MAX_PREVIEW_ASSET_BYTES
     } else {
-        return Err(format!(
-            "completeHtml applies only to .html and .htm files: {}",
-            request.path
-        ));
+        MAX_FILE_CONTENT_BYTES
     };
     let read = read_file_bounded(&resolved, limit)?;
-    if request.complete_html && read.exceeded {
+    if complete && read.exceeded {
         return Err(format!(
             "{} is too large to preview completely (more than {} bytes)",
             resolved.display(),
@@ -4494,15 +4491,34 @@ mod tests {
     }
 
     #[test]
-    fn complete_html_rejects_other_files_and_keeps_read_errors() {
+    fn complete_html_reads_other_files_like_the_default() {
         let workspace = tempfile::tempdir().unwrap();
-        write_bytes(workspace.path(), "notes.txt", b"plain");
+        let mut long = vec![b'a'; MAX_FILE_CONTENT_BYTES + 1];
+        for path in ["notes.txt", "notes.md", "data.json", "chart.vl.json"] {
+            write_bytes(workspace.path(), path, &long);
+            let file = read_workspace_text(workspace.path(), read_request(path, true)).unwrap();
+            assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES, "{path}");
+            assert_eq!(file.viewer, viewer_for_path(Path::new(path)));
+        }
+        write_bytes(workspace.path(), "short.txt", b"plain");
+        let file = read_workspace_text(workspace.path(), read_request("short.txt", true)).unwrap();
+        assert_eq!(file.content, "plain");
+
+        // The default's errors too: a character split at the prefix end.
+        long.truncate(MAX_FILE_CONTENT_BYTES - 1);
+        long.extend_from_slice("é tail".as_bytes());
+        write_bytes(workspace.path(), "split.txt", &long);
         let error =
-            read_workspace_text(workspace.path(), read_request("notes.txt", true)).unwrap_err();
-        assert_eq!(
-            error,
-            "completeHtml applies only to .html and .htm files: notes.txt"
+            read_workspace_text(workspace.path(), read_request("split.txt", true)).unwrap_err();
+        assert!(
+            error.ends_with("split.txt does not contain UTF-8 text"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn complete_html_keeps_read_errors() {
+        let workspace = tempfile::tempdir().unwrap();
 
         write_bytes(workspace.path(), "bad.html", b"<p>\xff</p>");
         let error =
@@ -4542,12 +4558,25 @@ mod tests {
         )
         .unwrap();
 
+        symlink(
+            workspace.path().join("real/page.txt"),
+            workspace.path().join("link.md"),
+        )
+        .unwrap();
+
         for (path, viewer) in [("link.html", "text"), ("link.txt", "html")] {
             let file = read_workspace_text(workspace.path(), read_request(path, true)).unwrap();
             assert_eq!(file.content, page, "{path}");
             assert_eq!(file.viewer, viewer, "{path}");
             assert_eq!(file.path, path);
+
+            let file = read_workspace_text(workspace.path(), read_request(path, false)).unwrap();
+            assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES, "{path}");
         }
+        // Neither side is HTML: the 200 KB prefix, as without the flag.
+        let file = read_workspace_text(workspace.path(), read_request("link.md", true)).unwrap();
+        assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES);
+        assert_eq!(file.viewer, "text");
 
         let outside = tempfile::tempdir().unwrap();
         write_bytes(outside.path(), "secret.html", b"classified");
