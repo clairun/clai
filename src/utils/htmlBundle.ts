@@ -664,17 +664,13 @@ const moduleKeys = (dir: string): ((url: URL) => string) => {
 const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*(?:\(\s*)?['"`](?:\.{1,2})?\//;
 
 // What each element pass below visits. Every rel is matched as a token,
-// so `rel="preload prefetch"` is embedded or deferred like `rel="preload"`.
+// so `rel="preload prefetch"` is embedded like `rel="preload"`.
 const STYLESHEET_SELECTOR = 'link[rel~="stylesheet"][href]';
 const STYLE_SELECTOR = 'style';
 const SCRIPT_SELECTOR = 'script[src]';
 const MEDIA_SELECTOR = 'img[src], source[src], video[src], audio[src], video[poster], input[type="image"][src]';
 const SRCSET_SELECTOR = '[srcset]';
-const HINT_SELECTOR = 'link[rel~="preload"]';
-const PRELOAD_SELECTOR = `${HINT_SELECTOR}[href]`;
-// Hints that fetch their href as written: no pass rewrites them.
-const OTHER_FETCH_HINT_SELECTOR = 'link[rel~="prefetch"], link[rel~="modulepreload"]';
-const ASSET_SELECTOR = `link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], ${PRELOAD_SELECTOR}`;
+const ASSET_SELECTOR = 'link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], link[rel~="preload"][href]';
 // `URL(` is as much a url() as `url(`.
 const INLINE_STYLE_SELECTOR = '[style*="url(" i]';
 const ELEMENT_PASSES = [
@@ -741,10 +737,7 @@ const checkApparentTags = (html: string): void => {
  * one for each inline module script, whose text is checked here for local
  * imports. Media deferral then takes elements away from later passes
  * without changing the count, and each pass's element list holds no more
- * than the budget. Each `imagesrcset` candidate of a preload hint, and the
- * href of a prefetch or modulepreload hint, counts as one more: no pass
- * rewrites them, but deferral compares each with the deferred media.
- * Every element counts against MAX_ELEMENTS, and its attributes against
+ * than the budget. Every element counts against MAX_ELEMENTS, and its attributes against
  * MAX_ATTRIBUTE_CHARS, including those in template contents, nested ones
  * too, which are only counted: they're inert, and no pass visits them.
  * A declarative shadow root template, which wouldn't be inert, throws
@@ -770,13 +763,6 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   for (const el of elementsIn(doc)) {
     count(el);
     if (matches(el, ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => matches(el, selector)).length);
-    const isHint = el.localName === 'link' && matches(el, HINT_SELECTOR);
-    // Deferral compares the href of each other fetching hint once.
-    if (el.localName === 'link' && !isHint && el.hasAttribute('href') && matches(el, OTHER_FETCH_HINT_SELECTOR)) ctx.examine();
-    const imagesrcset = isHint ? el.getAttribute('imagesrcset') : null;
-    if (imagesrcset) {
-      for (const _candidate of srcsetCandidates(imagesrcset)) ctx.examine();
-    }
     if (el.localName === 'script' && !el.hasAttribute('src') && isModuleScript(el)) {
       ctx.examine();
       importsLocal ||= LOCAL_IMPORT_HINT_RE.test(el.textContent ?? '');
@@ -793,8 +779,8 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
  * parses the tree this build examines. DOMParser runs without scripting
  * and reads their content as markup; the frame runs scripts, so it reads
  * that content as text up to the first `</noscript>` and whatever follows
- * as markup, which can hide a `<base>` from it or show it a `<base>`,
- * preload hint or media this build never saw. With scripts running, the
+ * as markup, which can show it a hint, media or local reference this
+ * build never saw. With scripts running, the
  * frame never shows noscript content. Run after examineElements, which
  * bounds the walk.
  */
@@ -810,186 +796,9 @@ const removeNoscript = (doc: Document): void => {
   for (const el of found) el.remove();
 };
 
-const SPECIAL_SCHEMES = new Set(['ftp:', 'file:', 'http:', 'https:', 'ws:', 'wss:']);
-const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
-
-interface FrameBase {
-  /** This document's base, which a `srcDoc` frame falls back to. */
-  fallback: URL;
-  /** The page's first `<base>` with an href, if that sets the base. */
-  element: Element | null;
-  /** The base the frame resolves remote URLs against once `element` is in. */
-  base: URL;
-}
-
-/**
- * The bases the preview frame resolves remote URLs against: the first
- * `<base href>` in the page, resolved against the fallback, which for a
- * `srcDoc` frame is this document's base (the app's address). The page
- * holds no `<noscript>` by now, so it's the `<base>` the frame sees.
- */
-const frameBase = (doc: Document): FrameBase => {
-  let fallback: URL;
-  try {
-    fallback = new URL(document.baseURI);
-  } catch {
-    fallback = new URL('about:blank');
-  }
-  fallback.hash = '';
-  for (const el of doc.getElementsByTagName('base')) {
-    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !el.hasAttribute('href')) continue;
-    let base: URL;
-    try {
-      base = new URL(el.getAttribute('href') ?? '', fallback);
-    } catch {
-      break;
-    }
-    // As the HTML standard sets a frozen base URL: an href that isn't a
-    // URL, or is a data: or javascript: one, leaves the fallback in place,
-    // and later <base> elements stay ignored.
-    if (base.protocol === 'data:' || base.protocol === 'javascript:') break;
-    base.hash = '';
-    return { fallback, element: el, base };
-  }
-  return { fallback, element: null, base: fallback };
-};
-
-/** A remote URL whose resolution depends on more of the base than remoteKeys compares. */
-const UNKNOWN = Symbol('unknown');
-/** What remoteKeys returns: a key, null for a URL that's never fetched, or UNKNOWN. */
-type RemoteKey = string | null | typeof UNKNOWN;
-// Keys on the base's own scheme and authority start with ON_BASE and leave
-// those out; the base's own address is SELF. Other keys on the base's
-// scheme start with SAME_SCHEME and leave the scheme out. Serialized URLs
-// hold none of these.
-const ON_BASE = '\u0000';
-const SELF = '\u0001';
-const SAME_SCHEME = '\u0003';
-const SYNTHETIC_HOST = 'h.invalid';
-// Non-special schemes all parse alike, so a short one stands in for the
-// base's, which may be as long as the author wrote it.
-const SYNTHETIC_SCHEME = 'x:';
-// Keys of local references, by workspace path.
-const LOCAL_KEY = '\u0002';
-// A URL that needs the base's path is resolved against the whole base only
-// while the base is this short, and only for this many base characters per
-// build, so a long or repeated base can't multiply the work.
-const MAX_RESOLVED_BASE = 2048;
-const RESOLVED_BASE_BUDGET = 1 << 22;
-
-/**
- * The scheme an `http:` fetch may become: an `upgrade-insecure-requests`
- * policy, or a browser's own mixed-content upgrade, fetches it as
- * `https:`, port 80 as 443 and any other port kept.
- */
-const upgradedScheme = (scheme: string): string => (scheme === 'http:' ? 'https:' : scheme);
-
-/**
- * Keys for remote URLs, equal when the frame would fetch the same URL from
- * `base`, or might once `http:` is upgraded: browser serialization with
- * the fragment dropped (it's never sent), the query kept, and `http:`
- * keyed as the `https:` URL it may become, so an http hint matches an
- * https source and the reverse. The base is parsed once here; a reference is
- * parsed on its own or against a short base standing in for this one, and
- * its key never copies the base, not even its scheme, so a long
- * `<base href>` costs nothing per reference. The forms that need the base's
- * path (`x`, `?q`, `http:x` on an http base) are resolved against the
- * whole base within the budget above, and are UNKNOWN past it.
- *
- * Such a form always lands on the base's scheme, and on its authority too
- * when keys leave that out, so `mayBe(key)` tells whether an UNKNOWN could
- * be `key`. `key(ref, reachMatters)`: with `reachMatters` false, such a
- * form returns null unresolved; the caller knows nothing it could be
- * matters.
- */
-const remoteKeys = (base: URL): {
-  key: (ref: string, reachMatters?: boolean) => RemoteKey;
-  keyOf: (url: URL) => string;
-  mayBe: (key: string) => boolean;
-} => {
-  // References resolve against the base as written; keys are of the
-  // upgraded URL, which differs from it only in scheme and an explicit
-  // port 443.
-  const scheme = base.protocol;
-  const keyScheme = upgradedScheme(scheme);
-  const special = SPECIAL_SCHEMES.has(scheme);
-  const hasAuthority = base.href.startsWith(`${scheme}//`);
-  const userinfo = base.username || base.password
-    ? `${base.username}${base.password ? `:${base.password}` : ''}@`
-    : '';
-  const writtenAuthority = hasAuthority ? `//${userinfo}${base.host}` : '';
-  const host = keyScheme !== scheme && base.port === '443' ? base.hostname : base.host;
-  // Everything after the scheme that ON_BASE leaves out.
-  const authority = hasAuthority ? `//${userinfo}${host}` : '';
-  const baseRest = base.href.slice(scheme.length);
-  const baseTail = baseRest.slice(writtenAuthority.length);
-  // A file: base keeps its drive letter for root paths; don't model that.
-  const comparable = baseRest.startsWith(writtenAuthority) && scheme !== 'file:';
-  // Only a base without an authority can have an opaque path; one with an
-  // authority and an empty path (`custom://host`) still takes `/x`.
-  const hierarchical = hasAuthority || base.pathname.startsWith('/');
-  const pathScheme = special ? scheme : SYNTHETIC_SCHEME;
-  const pathBasePrefix = hasAuthority ? `${pathScheme}//${SYNTHETIC_HOST}` : pathScheme;
-
-  const tailKey = (tail: string): string => (tail === baseTail ? SELF : ON_BASE + tail);
-  // `url` as parsed, its scheme `carried`: the base's, or the stand-in for it.
-  const keyFor = (url: URL, carried: string): string => {
-    url.hash = '';
-    if (url.protocol === 'http:') url.protocol = 'https:';
-    const { href } = url;
-    const prefix = upgradedScheme(carried);
-    if (!href.startsWith(prefix)) return href;
-    const rest = href.slice(prefix.length);
-    const onBase = comparable && rest.startsWith(authority) && (hasAuthority
-      ? rest.length === authority.length || rest[authority.length] === '/' || rest[authority.length] === '?'
-      : !rest.startsWith('//'));
-    return onBase ? tailKey(rest.slice(authority.length)) : SAME_SCHEME + rest;
-  };
-  const keyOf = (url: URL): string => keyFor(url, scheme);
-  const mayBe = (k: string): boolean =>
-    k === SELF || k.startsWith(ON_BASE) || (!comparable && k.startsWith(SAME_SCHEME));
-
-  let budget = RESOLVED_BASE_BUDGET;
-  const resolved = (text: string): RemoteKey => {
-    if (base.href.length > MAX_RESOLVED_BASE || budget < base.href.length) return UNKNOWN;
-    budget -= base.href.length;
-    try {
-      return keyOf(new URL(text, base));
-    } catch {
-      return null;
-    }
-  };
-
-  const key = (ref: string, reachMatters = true): RemoteKey => {
-    const full = urlText(ref);
-    let text = full;
-    const refScheme = SCHEME_RE.exec(text)?.[0].toLowerCase();
-    if (refScheme && !(special && refScheme === scheme)) {
-      try {
-        return keyOf(new URL(text));
-      } catch {
-        return null;
-      }
-    }
-    // On a special base, `http:/x` is `/x` and `http://h/x` is `//h/x`.
-    if (refScheme) text = text.slice(refScheme.length);
-    if (text === '' || text.startsWith('#')) return SELF;
-    const isSlash = (at: number) => text[at] === '/' || (special && text[at] === '\\');
-    if (!isSlash(0)) return reachMatters ? resolved(full) : null;
-    if (!hierarchical) return null;
-    try {
-      const url = new URL(text, `${pathBasePrefix}/`);
-      // `//host/x` takes only the scheme from the base.
-      if (isSlash(1)) return keyFor(url, pathScheme);
-      if (!comparable) return reachMatters ? resolved(full) : null;
-      url.hash = '';
-      return tailKey(url.href.slice(pathBasePrefix.length));
-    } catch {
-      return null;
-    }
-  };
-  return { key, keyOf, mayBe };
-};
+// Link roles that fetch ahead of use: the href, or a responsive preload's
+// `imagesrcset` candidate.
+const FETCH_HINTS = new Set(['preload', 'modulepreload', 'prefetch']);
 
 /**
  * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) with any
@@ -998,41 +807,15 @@ const remoteKeys = (base: URL): {
  * `src` and every `<source>` child, remote ones too. Otherwise playing it
  * would fall through to a remote source before the local one is embedded.
  * The poster still renders; the viewer offers to embed them on request,
- * which keeps the list as written. A preload, prefetch or modulepreload
- * hint that may fetch one of those sources goes too, or it would fetch it
- * anyway. Returns how many elements were deferred.
+ * which keeps the page as written. While any media waits, every link
+ * loses its preload, modulepreload and prefetch roles, whatever it names:
+ * which hints the frame would resolve to a deferred source depends on
+ * bases, policies and responsive choices this build doesn't model. Other
+ * roles, such as stylesheet or icon, stay. Returns how many elements
+ * were deferred.
  */
-const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
-  const { fallback, element: baseElement, base } = frameBase(doc);
-  const { key: baseKey, keyOf, mayBe } = remoteKeys(base);
-  // The fallback is the app's short address, so it's resolved against whole.
-  const fallbackKey = (ref: string): RemoteKey => {
-    try {
-      return keyOf(new URL(ref, fallback));
-    } catch {
-      return null;
-    }
-  };
-  // Where the frame may fetch `ref` as a URL. With a <base>, against the
-  // fallback too: a hint is fetched as it's inserted, before the base
-  // exists, and the frame ignores the base under a `base-uri` policy, the
-  // page's or one the frame inherits, which this build can't fully know.
-  const urlKeys = (ref: string, reachMatters = true): RemoteKey[] =>
-    baseElement ? [baseKey(ref, reachMatters), fallbackKey(ref)] : [fallbackKey(ref)];
-
+const deferOnDemandMedia = (doc: Document): number => {
   let deferred = 0;
-  const deferredKeys = new Set<string>();
-  let unknownDeferred = false;
-  // A local `src` or `href` is embedded or removed, never fetched as a URL;
-  // one that names no file is removed and has no key.
-  const localKey = (ref: string): string | null => {
-    const target = resolveLocal(baseDir, ref);
-    return target && LOCAL_KEY + target.path;
-  };
-  const isDeferredFile = (ref: string): boolean => {
-    const key = localKey(ref);
-    return key !== null && deferredKeys.has(key);
-  };
   for (const media of elementsIn(doc)) {
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
@@ -1043,13 +826,6 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
       if (child.localName === 'source') sources.push(child.getAttribute('src'));
     }
     if (!sources.some(isInlinableUrl)) continue;
-    for (const src of sources) {
-      if (!src) continue;
-      for (const key of isInlinableUrl(src) ? [localKey(src)] : urlKeys(src)) {
-        if (key === UNKNOWN) unknownDeferred = true;
-        else if (key !== null) deferredKeys.add(key);
-      }
-    }
     media.removeAttribute('src');
     for (const child of children) {
       if (child.localName === 'source') child.remove();
@@ -1057,47 +833,14 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     deferred += 1;
   }
   if (deferred === 0) return deferred;
-
-  // A URL that can't be compared counts as any it may be: an UNKNOWN hint
-  // as each deferred key it may be, an UNKNOWN deferred source as each
-  // hint. When none of those is deferred, such a hint needs no resolving.
-  const reachMatters = unknownDeferred || [...deferredKeys].some(mayBe);
-  const fetchesDeferred = (ref: string): boolean =>
-    urlKeys(ref, reachMatters).some((key) => key === UNKNOWN
-      || (key !== null && (deferredKeys.has(key) || (unknownDeferred && mayBe(key)))));
-  // A candidate, like the href of a hint no pass rewrites, is fetched as
-  // written, so a relative one naming a deferred local file asks for that
-  // media too, wherever it resolves.
-  const candidateFetchesDeferred = (ref: string): boolean =>
-    (isInlinableUrl(ref) && isDeferredFile(ref)) || fetchesDeferred(ref);
-  for (const link of elementsIn(doc)) {
-    if (link.localName !== 'link') continue;
-    const isPreload = link.matches(HINT_SELECTOR);
-    if (!isPreload && !link.matches(OTHER_FETCH_HINT_SELECTOR)) continue;
-    // A preload hint's local href is embedded or removed; any other is
-    // fetched. A responsive preload hint fetches one candidate of
-    // `imagesrcset`, with href among them as the default, and is never
-    // rewritten, so each candidate resolves as written. Taking out only the
-    // deferred ones would let another, or href, be chosen instead, so the
-    // hint loses all three.
-    const href = link.getAttribute('href');
-    let drop = !!href && (isPreload && isInlinableUrl(href)
-      ? isDeferredFile(href)
-      : candidateFetchesDeferred(href));
-    const imagesrcset = isPreload ? link.getAttribute('imagesrcset') : null;
-    if (!drop && imagesrcset) {
-      for (const { url } of srcsetCandidates(imagesrcset)) {
-        if (candidateFetchesDeferred(url)) {
-          drop = true;
-          break;
-        }
-      }
-    }
-    if (drop) {
-      link.removeAttribute('href');
-      link.removeAttribute('imagesrcset');
-      link.removeAttribute('imagesizes');
-    }
+  for (const link of doc.getElementsByTagName('link')) {
+    const tokens = (link.getAttribute('rel') ?? '').split(/[\t\n\f\r ]+/);
+    const kept = tokens.filter((token) => !FETCH_HINTS.has(token.toLowerCase()));
+    if (kept.length === tokens.length) continue;
+    link.setAttribute('rel', kept.join(' ').trim());
+    // Only a preload reads these.
+    link.removeAttribute('imagesrcset');
+    link.removeAttribute('imagesizes');
   }
   return deferred;
 };
@@ -1170,7 +913,7 @@ export async function bundleHtmlForPreview(
     // Every element list below is examined here first, whatever the mode.
     let mayImportLocalModules = examineElements(ctx, doc);
     removeNoscript(doc);
-    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc, baseDir);
+    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc);
     // Taken before stylesheets become <style> elements, whose CSS is
     // already resolved against its own file.
     const styleBlocks = doc.querySelectorAll<HTMLStyleElement>(STYLE_SELECTOR);
