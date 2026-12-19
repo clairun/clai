@@ -584,6 +584,175 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(['other-query', 'other-scheme', 'other-port'].map(kept)).toEqual([true, true, true]);
   });
 
+  // The frame resolves remote URLs against the page's first <base href>,
+  // or, without one, against this document's base, as a srcDoc frame does.
+  const preloadHint = (id: string, href: string) => `<link rel="preload" as="video" id="${id}" href="${href}">`;
+  const deferredList = (...remote: string[]) =>
+    `<video class="list" preload="none"><source src="clip.webm">${remote.map((src) => `<source src="${src}">`).join('')}</video>`;
+  const hrefsKept = (html: string, ids: string[]) => {
+    const doc = parse(html);
+    return Object.fromEntries(ids.map((id) => [id, doc.getElementById(id)!.hasAttribute('href')]));
+  };
+
+  it('drops hints for a deferred http source however they spell it under an http <base href>', async () => {
+    seedFiles(files);
+    const html = [
+      '<base href="http://cdn.example/media/">',
+      preloadHint('scheme-relative', '//cdn.example/clip.mp4'),
+      preloadHint('root-relative', '/clip.mp4'),
+      preloadHint('same-scheme', 'http:/clip.mp4'),
+      preloadHint('backslashes', 'http:\\\\cdn.example\\clip.mp4'),
+      preloadHint('spelled', 'HTTP://CDN.example:80/media/../clip.mp4#t=1'),
+      preloadHint('https', 'https://cdn.example/clip.mp4'),
+      preloadHint('query', '//cdn.example/clip.mp4?v=2'),
+      preloadHint('other', '/other.mp4'),
+      deferredList('http://cdn.example/clip.mp4'),
+    ].join('');
+    const ids = ['scheme-relative', 'root-relative', 'same-scheme', 'backslashes', 'spelled', 'https', 'query', 'other'];
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(deferred.html, ids)).toEqual({
+      'scheme-relative': false,
+      'root-relative': false,
+      'same-scheme': false,
+      backslashes: false,
+      spelled: false,
+      https: true,
+      query: true,
+      other: true,
+    });
+    expect(parse(deferred.html).querySelectorAll('.list source')).toHaveLength(0);
+    expect(mockRead).not.toHaveBeenCalled();
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(Object.values(hrefsKept(loaded.html, ids))).toEqual(ids.map(() => true));
+    expect([...parse(loaded.html).querySelectorAll('.list source')].map((s) => s.getAttribute('src'))).toEqual([
+      'data:video/webm;base64,V0VCTQ==',
+      'http://cdn.example/clip.mp4',
+    ]);
+  });
+
+  it('drops explicit http hints for protocol- and root-relative deferred sources under an http <base href>', async () => {
+    seedFiles(files);
+    const html = [
+      '<base href="http://cdn.example/media/">',
+      preloadHint('a', 'http://cdn.example/a.mp4'),
+      preloadHint('b', 'http://cdn.example/b.mp4?v=1#t=2'),
+      preloadHint('https', 'https://cdn.example/a.mp4'),
+      preloadHint('other-query', 'http://cdn.example/b.mp4?v=2'),
+      deferredList('//cdn.example/a.mp4', '/b.mp4?v=1'),
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(result.html, ['a', 'b', 'https', 'other-query'])).toEqual({
+      a: false,
+      b: false,
+      https: true,
+      'other-query': true,
+    });
+  });
+
+  it("resolves remote URLs against this document's base when the page has no <base href>", async () => {
+    seedFiles(files);
+    // The frame's parent is the app's http address in development, and the
+    // test document is http too.
+    const parent = new URL(document.baseURI);
+    expect(parent.protocol).toBe('http:');
+    const html = [
+      preloadHint('explicit', `http://${parent.host}/clip.mp4`),
+      preloadHint('root', '/clip.mp4'),
+      preloadHint('https', `https://${parent.host}/clip.mp4`),
+      deferredList(`//${parent.host}/clip.mp4`),
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(result.html, ['explicit', 'root', 'https'])).toEqual({ explicit: false, root: false, https: true });
+  });
+
+  it('uses the first <base> with an href, resolved against the fallback, and keys the base itself', async () => {
+    seedFiles(files);
+    const html = [
+      '<base target="_blank">',
+      '<base href="//first.example/media/clip.mp4?v=1">',
+      '<base href="http://second.example/">',
+      preloadHint('first', 'http://first.example/x.mp4'),
+      preloadHint('second', 'http://second.example/x.mp4'),
+      preloadHint('self', 'http://first.example/media/clip.mp4?v=1#t=3'),
+      preloadHint('self-other-query', 'http://first.example/media/clip.mp4?v=2'),
+      // `#t=2` fetches the base's own address.
+      deferredList('/x.mp4', '#t=2'),
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(result.html, ['first', 'second', 'self', 'self-other-query'])).toEqual({
+      first: false,
+      second: true,
+      self: false,
+      'self-other-query': true,
+    });
+  });
+
+  it('drops a remote hint it cannot compare, and every remote hint when a deferred source is such', async () => {
+    seedFiles(files);
+    // `http:x` on an http base resolves against the base's directory.
+    const unknownSource = [
+      '<base href="http://cdn.example/media/">',
+      preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
+      deferredList('http:clip.mp4'),
+    ].join('');
+    const unknownHint = [
+      '<base href="http://cdn.example/media/">',
+      preloadHint('relative', 'http:clip.mp4'),
+      preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
+      deferredList('http://cdn.example/media/other.mp4'),
+    ].join('');
+
+    const fromSource = await ready('ws', 'reports/page.html', unknownSource);
+    const fromHint = await ready('ws', 'reports/page.html', unknownHint);
+
+    expect(hrefsKept(fromSource.html, ['elsewhere'])).toEqual({ elsewhere: false });
+    expect(hrefsKept(fromHint.html, ['relative', 'elsewhere'])).toEqual({ relative: false, elsewhere: true });
+  });
+
+  it('parses a long <base href> once, not once per reference', async () => {
+    seedFiles(files);
+    const long = `http://${'u'.repeat(100_000)}@cdn.example/${'a'.repeat(100_000)}/`;
+    const count = 200;
+    const html = [
+      `<base href="${long}">`,
+      ...Array.from({ length: count }, (_, i) => preloadHint(`h${i}`, `/x${i}.mp4`)),
+      preloadHint('self', long),
+      preloadHint('kept', '/kept.mp4'),
+      ...Array.from({ length: count }, (_, i) => deferredList(`/x${i}.mp4`, `#t=${i}`)),
+    ].join('');
+    let parsedChars = 0;
+    const RealURL = URL;
+    vi.stubGlobal('URL', class extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        parsedChars += String(url).length + (base === undefined ? 0 : String(base).length);
+        super(url, base);
+      }
+    });
+    let result: Awaited<ReturnType<typeof ready>>;
+    try {
+      result = await ready('ws', 'reports/page.html', html);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const ids = Array.from({ length: count }, (_, i) => `h${i}`);
+    expect(Object.values(hrefsKept(result.html, ids))).toEqual(ids.map(() => false));
+    expect(hrefsKept(result.html, ['self', 'kept'])).toEqual({ self: false, kept: true });
+    // The base once where it's found and once in the hint that spells it
+    // out; resolving each of 400 references against it would be 400 times.
+    expect(parsedChars).toBeLessThan(3 * long.length);
+  });
+
   it('treats a preload hint with several rel tokens like a plain one', async () => {
     seedFiles(files);
     const withHint = `<link rel="preload prefetch" as="video" href="clip.mp4" id="hint">${page}`;

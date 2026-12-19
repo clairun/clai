@@ -625,23 +625,113 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   return importsLocal;
 };
 
-// Any fixed base resolves root- and protocol-relative URLs alike for both
-// sides of a comparison; the frame's real base is the app's address.
-const REMOTE_KEY_BASE = 'https://preview.invalid/';
+const SPECIAL_SCHEMES = new Set(['ftp:', 'file:', 'http:', 'https:', 'ws:', 'wss:']);
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/** `text` as the URL parser reads it: outer controls and spaces dropped, tabs and newlines removed. */
+const urlText = (text: string): string => {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text.charCodeAt(start) <= 0x20) start += 1;
+  while (end > start && text.charCodeAt(end - 1) <= 0x20) end -= 1;
+  return text.slice(start, end).replace(/[\t\n\r]/g, '');
+};
 
 /**
- * A remote URL as the browser would fetch it: host case, `.` segments and
- * default ports normalized and the fragment dropped (it's never sent), the
- * query kept. Text that isn't a URL is compared as written.
+ * The base the preview frame resolves remote URLs against: the first
+ * `<base href>` in the page, resolved against the frame's fallback, which
+ * for a `srcDoc` frame is this document's base (the app's address).
  */
-const remoteKey = (url: string): string => {
+const frameBase = (doc: Document): URL => {
+  let base: URL;
   try {
-    const parsed = new URL(url.trim(), REMOTE_KEY_BASE);
-    parsed.hash = '';
-    return parsed.href;
+    base = new URL(document.baseURI);
   } catch {
-    return url.trim();
+    base = new URL('about:blank');
   }
+  for (const el of doc.getElementsByTagName('base')) {
+    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !el.hasAttribute('href')) continue;
+    try {
+      base = new URL(el.getAttribute('href') ?? '', base);
+    } catch {
+      // An href that isn't a URL leaves the fallback in place.
+    }
+    break;
+  }
+  base.hash = '';
+  return base;
+};
+
+/** A remote URL whose resolution depends on more of the base than remoteKeys compares. */
+const UNKNOWN = Symbol('unknown');
+/** What remoteKeys returns: a key, null for a URL that's never fetched, or UNKNOWN. */
+type RemoteKey = string | null | typeof UNKNOWN;
+// Keys on the base's own scheme and authority start with ON_BASE and leave
+// those out; the base's own address is SELF. Serialized URLs hold neither.
+const ON_BASE = '\u0000';
+const SELF = '\u0001';
+const SYNTHETIC_HOST = 'h.invalid';
+
+/**
+ * Keys for remote URLs, equal when the frame would fetch the same URL from
+ * `base`: browser serialization with the fragment dropped (it's never
+ * sent) and the query kept. The base is parsed once here; a reference is
+ * parsed on its own or against a short base of the same scheme, and its
+ * key never copies the base, so a long `<base href>` costs nothing per
+ * reference. The few forms that need the base's path (`http:x`,
+ * `http:?q` on an http base) are UNKNOWN.
+ */
+const remoteKeys = (base: URL): ((ref: string) => RemoteKey) => {
+  const scheme = base.protocol;
+  const special = SPECIAL_SCHEMES.has(scheme);
+  const hasAuthority = base.href.startsWith(`${scheme}//`);
+  const userinfo = base.username || base.password
+    ? `${base.username}${base.password ? `:${base.password}` : ''}@`
+    : '';
+  const prefix = hasAuthority ? `${scheme}//${userinfo}${base.host}` : scheme;
+  const baseTail = base.href.slice(prefix.length);
+  // A file: base keeps its drive letter for root paths; don't model that.
+  const comparable = base.href.startsWith(prefix) && scheme !== 'file:';
+  const hierarchical = base.pathname.startsWith('/');
+  const pathBasePrefix = hasAuthority ? `${scheme}//${SYNTHETIC_HOST}` : scheme;
+
+  const tailKey = (tail: string): string => (tail === baseTail ? SELF : ON_BASE + tail);
+  const keyOf = (url: URL): string => {
+    url.hash = '';
+    const { href } = url;
+    const onBase = comparable && href.startsWith(prefix) && (hasAuthority
+      ? href.length === prefix.length || href[prefix.length] === '/' || href[prefix.length] === '?'
+      : !href.startsWith(`${scheme}//`));
+    return onBase ? tailKey(href.slice(prefix.length)) : href;
+  };
+
+  return (ref) => {
+    let text = urlText(ref);
+    const refScheme = SCHEME_RE.exec(text)?.[0].toLowerCase();
+    if (refScheme && !(special && refScheme === scheme)) {
+      try {
+        return keyOf(new URL(text));
+      } catch {
+        return null;
+      }
+    }
+    // On a special base, `http:/x` is `/x` and `http://h/x` is `//h/x`.
+    if (refScheme) text = text.slice(refScheme.length);
+    if (text === '' || text.startsWith('#')) return SELF;
+    const isSlash = (at: number) => text[at] === '/' || (special && text[at] === '\\');
+    if (!isSlash(0)) return UNKNOWN;
+    if (!hierarchical) return null;
+    try {
+      const url = new URL(text, `${pathBasePrefix}/`);
+      // `//host/x` takes only the scheme from the base.
+      if (isSlash(1)) return keyOf(url);
+      if (!comparable) return UNKNOWN;
+      url.hash = '';
+      return tailKey(url.href.slice(pathBasePrefix.length));
+    } catch {
+      return null;
+    }
+  };
 };
 
 /**
@@ -657,9 +747,11 @@ const remoteKey = (url: string): string => {
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   let deferred = 0;
-  // Local sources by workspace path, remote ones by remoteKey.
-  const deferredUrls = new Set<string>();
-  const key = (url: string): string => (isInlinableUrl(url) ? joinPath(baseDir, stripQuery(url)) : remoteKey(url));
+  const localPath = (url: string): string => joinPath(baseDir, stripQuery(url));
+  const remoteKey = remoteKeys(frameBase(doc));
+  const localPaths = new Set<string>();
+  const remoteUrls = new Set<string>();
+  let unknownRemote = false;
   for (const media of elementsIn(doc)) {
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
@@ -670,7 +762,14 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     }
     if (!sources.some(isInlinableUrl)) continue;
     for (const src of sources) {
-      if (src) deferredUrls.add(key(src));
+      if (!src) continue;
+      if (isInlinableUrl(src)) {
+        localPaths.add(localPath(src));
+        continue;
+      }
+      const key = remoteKey(src);
+      if (key === UNKNOWN) unknownRemote = true;
+      else if (key !== null) remoteUrls.add(key);
     }
     media.removeAttribute('src');
     // Walked one sibling at a time: a removed child must not end the walk.
@@ -682,10 +781,19 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     }
     deferred += 1;
   }
-  if (deferredUrls.size === 0) return deferred;
+  if (deferred === 0) return deferred;
   for (const link of doc.querySelectorAll(PRELOAD_SELECTOR)) {
     const href = link.getAttribute('href');
-    if (href && deferredUrls.has(key(href))) link.removeAttribute('href');
+    if (!href) continue;
+    let fetchesDeferred: boolean;
+    if (isInlinableUrl(href)) {
+      fetchesDeferred = localPaths.has(localPath(href));
+    } else {
+      // When a deferred URL or this hint can't be compared, the hint goes.
+      const key = unknownRemote ? UNKNOWN : remoteKey(href);
+      fetchesDeferred = key === UNKNOWN || (key !== null && remoteUrls.has(key));
+    }
+    if (fetchesDeferred) link.removeAttribute('href');
   }
   return deferred;
 };
