@@ -12,26 +12,35 @@ interface ChatFileActivationOptions {
   openPreview: (path: string, line?: number) => void;
   /**
    * An activation of `path` that newer activations in its workspace followed
-   * answered with a preview, and the user still sees `view`, what
-   * `currentView` returned when it was asked. If `view` shows a preview of
-   * `path`, reload it at `line` in place: a newer link that opened in the
-   * default app, or has not answered yet, does not supersede it.
+   * answered with a preview, and the user has not moved on since it was
+   * asked. If `shown`, what `currentPreview` returned when it was asked, is
+   * a preview of `path` still shown, reload it at `line` in place: a newer
+   * link that opened in the default app, or has not answered yet, does not
+   * supersede it.
    */
-  refreshPreview?: (path: string, line: number | undefined, view: unknown) => void;
+  refreshPreview?: (path: string, line: number | undefined, shown: unknown) => void;
   /** Shows a failure to the user. */
   onError: (message: string) => void;
   /**
    * The backend failed to open `path`, in the workspace visit it was asked
-   * from, whether or not newer activations followed; `view` is what
-   * `currentView` returned when it was asked. Any preview of `path` shown
+   * from, whether or not newer activations followed; `shown` is what
+   * `currentPreview` returned when it was asked. Any preview of `path` shown
    * then is stale.
    */
-  onOpenFailed?: (path: string, view: unknown) => void;
+  onOpenFailed?: (path: string, shown: unknown) => void;
   /**
    * The workspace view the user is looking at, compared by identity: it must
-   * return a new value whenever they open another file, panel or task.
+   * return a new value whenever they open another file, panel or task, and
+   * keep it when the app refreshes or closes a preview on their behalf.
    */
   currentView: () => unknown;
+  /**
+   * The preview on screen, captured at each activation and handed back to
+   * `refreshPreview` and `onOpenFailed`. Unlike `currentView`, it changes
+   * when the app refreshes a preview in place, so the next activation names
+   * the preview actually shown.
+   */
+  currentPreview?: () => unknown;
 }
 
 // Memories are private app state the backend never opens externally; chat
@@ -84,11 +93,13 @@ export function useChatFileActivation({
   refreshPreview,
   onOpenFailed,
   currentView,
+  currentPreview,
 }: ChatFileActivationOptions) {
   // In-flight opens by workspace and path: the latest request for each, with
-  // its line and the workspace visit and view it was made from.
+  // its line, the workspace visit and view it was made from, and the preview
+  // shown then.
   const pending = useRef(
-    new Map<string, { request: number; line?: number; visit: number; view: unknown }>()
+    new Map<string, { request: number; line?: number; visit: number; view: unknown; shown: unknown }>()
   );
   const requests = useRef(0);
   // By workspace: the newest request, and the newest one that reported an
@@ -128,12 +139,18 @@ export function useChatFileActivation({
       }
       const key = `${workspaceId}\u0000${path}`;
       const inFlight = pending.current.has(key);
-      pending.current.set(key, { request, line, visit: visit.current, view: currentView() });
+      pending.current.set(key, {
+        request,
+        line,
+        visit: visit.current,
+        view: currentView(),
+        shown: currentPreview?.(),
+      });
       if (inFlight) return;
       const fail = (message: string) => {
         const asked = pending.current.get(key);
         if (!asked) return;
-        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
+        if (asked.visit === visit.current) onOpenFailed?.(path, asked.shown);
         if ((lastError.current.get(workspaceId) ?? 0) > asked.request) return;
         lastError.current.set(workspaceId, asked.request);
         onError(message);
@@ -148,11 +165,11 @@ export function useChatFileActivation({
           const asked = pending.current.get(key);
           if (!asked || asked.visit !== visit.current || !Object.is(currentView(), asked.view)) return;
           if (asked.request === latest.current.get(workspaceId)) openPreview(path, asked.line);
-          else refreshPreview?.(path, asked.line, asked.view);
+          else refreshPreview?.(path, asked.line, asked.shown);
         })
         .catch((err: unknown) => fail(errorText(err, path)))
         .finally(() => pending.current.delete(key));
     },
-    [workspaceId, openPreview, onError, refreshPreview, onOpenFailed, currentView]
+    [workspaceId, openPreview, onError, refreshPreview, onOpenFailed, currentView, currentPreview]
   );
 }

@@ -2049,6 +2049,94 @@ describe('Workspace file preview', () => {
         expect(await within(preview).findByText('other.md body', { exact: false })).toBeInTheDocument();
       });
 
+      it.each([
+        ['before', 'before', true, true],
+        ['before', 'after', true, false],
+        ['after', 'before', false, true],
+        ['after', 'after', false, false],
+        ['before', 'a failure alone', true, null],
+        ['after', 'a failure alone', false, null],
+      ] as const)(
+        'refreshes the previewed file on every overlap without remounting: a newer link opens in the default app %s it, then %s',
+        async (_first, _second, firstPngFirst, secondPngFirst) => {
+          chatLinks('See [notes](notes.md), [notes at 2](/tmp/a/notes.md:2) and [plot](plot.png)');
+          let disk = 'version one';
+          readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({
+            path,
+            viewer: 'markdown',
+            content: `${disk}\nsecond line`,
+          }));
+          renderWorkspace();
+          await openNotes();
+          const region = { name: 'Artifact: notes.md' };
+          const dispatches = openWorkspaceArtifact.mock.calls.length;
+          // Arms Delete, then activates the chat link to the previewed file,
+          // which disarms it at once and reads nothing before the answer.
+          const activate = async (name: string, version: string) => {
+            const preview = screen.getByRole('region', region);
+            await userEvent.click(within(preview).getByRole('button', { name: 'Delete file' }));
+            expect(within(preview).getByRole('button', { name: 'Click again to delete' })).toBeInTheDocument();
+            disk = version;
+            const reads = notesReads();
+            await userEvent.click(screen.getByRole('link', { name }));
+            expect(within(preview).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+            expect(notesReads()).toBe(reads);
+            return reads;
+          };
+          const overlap = async (name: string, pngFirst: boolean, version: string) => {
+            const notes = deferred<'preview'>();
+            const plot = deferred<'opened'>();
+            openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => plot.promise);
+            const reads = await activate(name, version);
+            await userEvent.click(screen.getByRole('link', { name: 'plot' }));
+            if (pngFirst) await act(async () => plot.resolve('opened'));
+            await act(async () => notes.resolve('preview'));
+            if (!pngFirst) await act(async () => plot.resolve('opened'));
+
+            const preview = screen.getByRole('region', region);
+            await waitFor(() => expect(preview).toHaveTextContent(version));
+            expect(notesReads()).toBe(reads + 1);
+            expect(within(preview).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+            expect(screen.queryByRole('alert')).toBeNull();
+            return preview;
+          };
+
+          // The first overlap reloads at the linked line.
+          const first = await overlap('notes at 2', firstPngFirst, 'version two');
+          expect(within(first).getByRole('button', { name: 'Source' })).toHaveAttribute('aria-pressed', 'true');
+          await waitFor(() => expect(first.querySelector('[data-preview-line="2"]')).toHaveClass(previewStyles.targetLine!));
+
+          if (secondPngFirst === null) {
+            // The file goes; the next open of it fails on its own.
+            const open = deferred<'preview'>();
+            openWorkspaceArtifact.mockImplementationOnce(() => open.promise);
+            const reads = await activate('notes', 'version one');
+            await act(async () => open.reject('File not found: notes.md'));
+
+            expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+            expect(screen.queryByRole('region', region)).toBeNull();
+            expect(screen.queryByText('version two', { exact: false })).toBeNull();
+            expect(notesReads()).toBe(reads);
+          } else {
+            // The second reloads again, at the line its link names: none.
+            const second = await overlap('notes', secondPngFirst, 'version three');
+            expect(second).not.toHaveTextContent('version two');
+            expect(within(second).getByRole('button', { name: 'Rendered' })).toHaveAttribute('aria-pressed', 'true');
+            expect(second.querySelector('[data-preview-line]')).toBeNull();
+          }
+
+          // One dispatch per activation, and the image is never read.
+          expect(openWorkspaceArtifact.mock.calls.slice(dispatches)).toEqual([
+            ['a', 'notes.md', 'chat'],
+            ['a', 'plot.png', 'chat'],
+            ['a', 'notes.md', 'chat'],
+            ...(secondPngFirst === null ? [] : [['a', 'plot.png', 'chat']]),
+          ]);
+          expect(readWorkspaceFile.mock.calls.some((call) => call[1] === 'plot.png')).toBe(false);
+          expect(deleteWorkspacePath).not.toHaveBeenCalled();
+        }
+      );
+
       it('does not refresh the previewed file once a newer link previewed another', async () => {
         renderWorkspace();
         await openNotes();

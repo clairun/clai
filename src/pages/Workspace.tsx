@@ -2140,11 +2140,15 @@ const Workspace = () => {
     const view = workspaceUiRef.current;
     return view && userView(view);
   }, [userView]);
-  // Replaces the preview the user saw in `view`, when it shows `path` and is
-  // still shown: compared in the updater, after any queued change.
+  // The preview on screen, including one the app refreshed in place: what a
+  // late answer may replace. The view above names only where the user went.
+  const currentChatPreview = useCallback(() => workspaceUiRef.current?.previewEntry, []);
+  // Replaces `shown`, the preview on screen when the link was activated, if
+  // it shows `path` and is still on screen: compared in the updater, after
+  // any queued change.
   const replaceChatPreview = useCallback(
-    (path: string, view: unknown, replace: (current: PreviewEntry) => PreviewEntry | null) => {
-      const asked = (view as WorkspaceUiState | undefined)?.previewEntry;
+    (path: string, shown: unknown, replace: (current: PreviewEntry) => PreviewEntry | null) => {
+      const asked = shown as PreviewEntry | null | undefined;
       if (asked?.entry.path !== path) return;
       setUiByWorkspace((prev) => {
         const current = prev[workspaceId];
@@ -2162,15 +2166,16 @@ const Workspace = () => {
   // user has opened another one or opened this file again since; it is never
   // read again, which could show a refused file.
   const closeFailedChatPreview = useCallback(
-    (path: string, view: unknown) => replaceChatPreview(path, view, () => null),
+    (path: string, shown: unknown) => replaceChatPreview(path, shown, () => null),
     [replaceChatPreview]
   );
   // An older chat link to the previewed file answered with a preview after
   // newer links that left the view as it was: read the file again, at the
-  // linked line, leaving the rest of the view alone.
+  // linked line, leaving the rest of the view alone. The navigation id
+  // follows the preview on screen, so every refresh is a new read.
   const refreshChatPreview = useCallback(
-    (path: string, line: number | undefined, view: unknown) =>
-      replaceChatPreview(path, view, (current) => ({
+    (path: string, line: number | undefined, shown: unknown) =>
+      replaceChatPreview(path, shown, (current) => ({
         ...previewEntryForPath(path),
         line,
         navigationId: (current.navigationId ?? 0) + 1,
@@ -2186,6 +2191,7 @@ const Workspace = () => {
     refreshPreview: refreshChatPreview,
     onOpenFailed: closeFailedChatPreview,
     currentView: currentChatView,
+    currentPreview: currentChatPreview,
   });
   // Bumped when a chat link to the previewed file is activated: the panel
   // drops an armed Delete at once, before the backend answers, without

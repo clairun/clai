@@ -14,18 +14,44 @@ const setup = (workspaceId = 'ws-1') => {
   const onError = vi.fn();
   const onOpenFailed = vi.fn();
   const refreshPreview = vi.fn();
-  // Stands in for the page's view state; replacing it is the user navigating.
+  // Stand in for the page's view state, where replacing the view is the user
+  // navigating, and for the preview on screen, which the page may replace in
+  // place without the user moving on.
   let view: object = {};
+  let preview: object = {};
   const currentView = () => view;
+  const currentPreview = () => preview;
   const hook = renderHook(
     (props: { workspaceId: string }) =>
-      useChatFileActivation({ ...props, openPreview, onError, refreshPreview, onOpenFailed, currentView }),
+      useChatFileActivation({
+        ...props,
+        openPreview,
+        onError,
+        refreshPreview,
+        onOpenFailed,
+        currentView,
+        currentPreview,
+      }),
     { initialProps: { workspaceId } },
   );
   const navigate = () => {
     view = {};
+    preview = {};
   };
-  return { ...hook, openPreview, onError, refreshPreview, onOpenFailed, navigate, currentView };
+  const replacePreview = () => {
+    preview = {};
+  };
+  return {
+    ...hook,
+    openPreview,
+    onError,
+    refreshPreview,
+    onOpenFailed,
+    navigate,
+    replacePreview,
+    currentView,
+    currentPreview,
+  };
 };
 
 // A link as the chat renders it: the resolved path and the target as written.
@@ -295,10 +321,10 @@ describe('useChatFileActivation', () => {
       async (_label, settleNewer) => {
         const answerFirst = deferredOpen();
         const answerNewer = deferredOpen();
-        const { result, openPreview, refreshPreview, currentView } = setup();
+        const { result, openPreview, refreshPreview, currentPreview } = setup();
 
         result.current(link('notes/first.md', 3));
-        const asked = currentView();
+        const asked = currentPreview();
         result.current(link('plots/q3.png'));
         await settleNewer(answerNewer);
         await answerFirst('preview');
@@ -307,6 +333,36 @@ describe('useChatFileActivation', () => {
         expect(refreshPreview.mock.calls).toEqual([['notes/first.md', 3, asked]]);
       }
     );
+
+    it('names the preview shown at each activation, after the page refreshed it in place', async () => {
+      const { result, refreshPreview, onOpenFailed, onError, openPreview, replacePreview, currentPreview } = setup();
+      const shown: unknown[] = [];
+
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        const answerNotes = deferredOpen();
+        openWorkspaceArtifact.mockResolvedValueOnce('opened');
+        result.current(link('notes.md', 2));
+        shown.push(currentPreview());
+        result.current(link('plot.png'));
+        await flush();
+        await answerNotes('preview');
+        // The page refreshed the preview: the view is the user's, unchanged.
+        replacePreview();
+      }
+      const failing = heldOpen();
+      result.current(link('notes.md'));
+      shown.push(currentPreview());
+      await failing.reject('File not found: notes.md');
+
+      expect(new Set(shown).size).toBe(3);
+      expect(refreshPreview.mock.calls).toEqual([
+        ['notes.md', 2, shown[0]],
+        ['notes.md', 2, shown[1]],
+      ]);
+      expect(onOpenFailed.mock.calls).toEqual([['notes.md', shown[2]]]);
+      expect(onError.mock.calls).toEqual([['File not found: notes.md']]);
+      expect(openPreview).not.toHaveBeenCalled();
+    });
 
     it('offers no refresh once the page left the workspace and came back', async () => {
       const answerFirst = deferredOpen();
@@ -385,12 +441,12 @@ describe('useChatFileActivation', () => {
     it.each([
       ['a rejection', (open: ReturnType<typeof heldOpen>) => open.reject('File not found: notes.md'), 'File not found: notes.md'],
       ['an unexpected answer', (open: ReturnType<typeof heldOpen>) => open.resolve('launched'), 'Unexpected response while opening notes.md.'],
-    ])('names the file and the view it was asked from, after %s', async (_label, settle, message) => {
+    ])('names the file and the preview shown when it was asked, after %s', async (_label, settle, message) => {
       const open = heldOpen();
-      const { result, onError, onOpenFailed, navigate, currentView } = setup();
+      const { result, onError, onOpenFailed, navigate, currentPreview } = setup();
 
       result.current(link('notes.md'));
-      const asked = currentView();
+      const asked = currentPreview();
       navigate();
       await settle(open);
 
