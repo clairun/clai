@@ -1958,6 +1958,110 @@ describe('Workspace file preview', () => {
       expect(screen.getByRole('region', { name: 'Artifact: notes.md' })).toBe(preview);
     });
 
+    describe('while newer chat links were activated', () => {
+      const LINKS = 'See [notes](notes.md), [plot](plot.png), [other](other.md) and [up](../plot.png)';
+      const REFUSAL = 'Not opening ../plot.png: links from chat cannot use "..".';
+      const notesReads = () => readWorkspaceFile.mock.calls.filter((call) => call[1] === 'notes.md').length;
+      beforeEach(() => {
+        deleteWorkspacePath.mockClear();
+        chatLinks(LINKS);
+        readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({
+          path,
+          viewer: 'text',
+          content: path === 'notes.md' ? 'version one' : `${path} body`,
+        }));
+      });
+
+      it('closes the stale preview and reports why, though a newer link opened in the default app', async () => {
+        renderWorkspace();
+        await openNotes();
+        const reads = notesReads();
+        const notes = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockResolvedValueOnce('opened');
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'plot' }));
+        await waitFor(() => expect(openWorkspaceArtifact).toHaveBeenLastCalledWith('a', 'plot.png', 'chat'));
+        await act(async () => {});
+        expect(screen.getByRole('region', { name: 'Artifact: notes.md' })).toBeInTheDocument();
+
+        await act(async () => notes.reject('File not found: notes.md'));
+        expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+        expect(notesReads()).toBe(reads);
+        expect(deleteWorkspacePath).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['failed to open', false, 'plot', 'No application is associated with plot.png'],
+        ['failed to open', true, 'plot', 'No application is associated with plot.png'],
+        ['was refused', false, 'up', REFUSAL],
+        ['was refused', true, 'up', REFUSAL],
+      ])(
+        'closes the stale preview but leaves the banner as it was once a newer link %s (dismissed: %s)',
+        async (_label, dismissed, newer, message) => {
+          renderWorkspace();
+          await openNotes();
+          const reads = notesReads();
+          const notes = deferred<'preview'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => notes.promise);
+          if (newer === 'plot') openWorkspaceArtifact.mockRejectedValueOnce(message);
+
+          await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+          await userEvent.click(screen.getByRole('link', { name: newer }));
+          expect(await screen.findByText(message)).toBeInTheDocument();
+          if (dismissed) await userEvent.click(screen.getByRole('button', { name: 'Dismiss file error' }));
+
+          await act(async () => notes.reject('File not found: notes.md'));
+          expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+          expect(screen.queryByText('File not found: notes.md')).toBeNull();
+          if (dismissed) expect(screen.queryByRole('button', { name: 'Dismiss file error' })).toBeNull();
+          else expect(screen.getByText(message)).toBeInTheDocument();
+          expect(notesReads()).toBe(reads);
+          expect(deleteWorkspacePath).not.toHaveBeenCalled();
+        }
+      );
+
+      it('closes the stale preview and still opens a newer link whose answer was pending', async () => {
+        renderWorkspace();
+        await openNotes();
+        const reads = notesReads();
+        const notes = deferred<'preview'>();
+        const other = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => other.promise);
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        await act(async () => notes.reject('File not found: notes.md'));
+        expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+
+        await act(async () => other.resolve('preview'));
+        const preview = await screen.findByRole('region', { name: 'Artifact: other.md' });
+        expect(await within(preview).findByText('other.md body', { exact: false })).toBeInTheDocument();
+        expect(screen.getByText('File not found: notes.md')).toBeInTheDocument();
+        expect(notesReads()).toBe(reads);
+      });
+
+      it('does not open a newer pending link once the user moved on after the stale preview closed', async () => {
+        renderWorkspace();
+        await openNotes();
+        const notes = deferred<'preview'>();
+        const other = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => other.promise);
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        await act(async () => notes.reject('File not found: notes.md'));
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+        await userEvent.click(screen.getByRole('button', { name: /artifacts/ }));
+
+        await act(async () => other.resolve('preview'));
+        expect(screen.queryByRole('region', { name: 'Artifact: other.md' })).toBeNull();
+        expect(readWorkspaceFile.mock.calls.map((call) => call[1])).not.toContain('other.md');
+      });
+    });
+
     it('leaves the preview shown after leaving the workspace and coming back', async () => {
       chatLinks('See [notes](notes.md)');
       readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: 'version one' }));

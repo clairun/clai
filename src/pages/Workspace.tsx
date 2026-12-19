@@ -2127,21 +2127,28 @@ const Workspace = () => {
   useLayoutEffect(() => {
     workspaceUiRef.current = uiByWorkspace[workspaceId];
   });
-  const currentChatView = useCallback(() => workspaceUiRef.current, []);
+  // A view the app reached by closing a stale preview itself maps to the view
+  // the user had: the close is not the user moving on, so a newer chat link
+  // still pending opens when it answers.
+  const autoClosedViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
+  const currentChatView = useCallback(() => {
+    const view = workspaceUiRef.current;
+    return (view && autoClosedViews.current.get(view)) ?? view;
+  }, []);
   // The backend failed to open a chat link to the file the preview showed
   // when the link was activated: the file is gone, unreadable or refused, so
   // what the preview shows of it is stale. Close that preview, unless the
   // user has opened another one or opened this file again since; it is never
   // read again, which could show a refused file.
   const closeFailedChatPreview = useCallback(
-    (path: string, view: unknown) => {
+    (path: string, view: unknown): boolean => {
       const asked = (view as WorkspaceUiState | undefined)?.previewEntry;
-      if (asked?.entry.path !== path) return;
-      setUiByWorkspace((prev) => {
-        const current = prev[workspaceId];
-        if (!current || current.previewEntry !== asked) return prev;
-        return { ...prev, [workspaceId]: { ...current, previewEntry: null } };
-      });
+      const current = workspaceUiRef.current;
+      if (!asked || asked.entry.path !== path || !current || current.previewEntry !== asked) return false;
+      const next: WorkspaceUiState = { ...current, previewEntry: null };
+      autoClosedViews.current.set(next, autoClosedViews.current.get(current) ?? current);
+      setUiByWorkspace((prev) => (prev[workspaceId] === current ? { ...prev, [workspaceId]: next } : prev));
+      return true;
     },
     [workspaceId]
   );

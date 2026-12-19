@@ -370,21 +370,28 @@ describe('useChatFileActivation', () => {
     it.each([
       ['a rejection', (open: ReturnType<typeof heldOpen>) => open.reject('first failed')],
       ['an unexpected answer', (open: ReturnType<typeof heldOpen>) => open.resolve('launched')],
-    ])('is dropped after %s once a newer link failed', async (_label, settle) => {
-      const first = heldOpen();
-      openWorkspaceArtifact.mockRejectedValueOnce('second failed');
-      const { result, onError, onOpenFailed } = setup();
+    ])('is not reported after %s once a newer link failed, even when it closed a stale preview', async (_label, settle) => {
+      for (const closed of [false, true]) {
+        const first = heldOpen();
+        openWorkspaceArtifact.mockRejectedValueOnce('second failed');
+        const { result, onError, onOpenFailed, unmount } = setup();
+        onOpenFailed.mockImplementation((path: string) => closed && path === 'notes/first.md');
 
-      result.current(link('notes/first.md'));
-      result.current(link('notes/second.md'));
-      await flush();
-      await settle(first);
+        result.current(link('notes/first.md'));
+        result.current(link('notes/second.md'));
+        await flush();
+        await settle(first);
 
-      expect(onError.mock.calls).toEqual([['second failed']]);
-      expect(onOpenFailed.mock.calls).toEqual([['notes/second.md', expect.anything()]]);
+        expect(onError.mock.calls).toEqual([['second failed']]);
+        expect(onOpenFailed.mock.calls).toEqual([
+          ['notes/second.md', expect.anything()],
+          ['notes/first.md', expect.anything()],
+        ]);
+        unmount();
+      }
     });
 
-    it('is dropped once a newer link previewed', async () => {
+    it('is not reported once a newer link previewed, unless it closed a stale preview', async () => {
       const first = heldOpen();
       openWorkspaceArtifact.mockResolvedValueOnce('preview');
       const { result, onError, onOpenFailed, openPreview } = setup();
@@ -396,7 +403,38 @@ describe('useChatFileActivation', () => {
 
       expect(openPreview.mock.calls).toEqual([['notes/second.md', undefined]]);
       expect(onError).not.toHaveBeenCalled();
-      expect(onOpenFailed).not.toHaveBeenCalled();
+      expect(onOpenFailed.mock.calls).toEqual([['notes/first.md', expect.anything()]]);
+    });
+
+    it.each([
+      ['opened in the default app', 'opened'],
+      ['previewed', 'preview'],
+    ] as const)('is reported when it closed a stale preview, though a newer link since %s', async (_label, answer) => {
+      const first = heldOpen();
+      openWorkspaceArtifact.mockResolvedValueOnce(answer);
+      const { result, onError, onOpenFailed } = setup();
+      onOpenFailed.mockReturnValue(true);
+
+      result.current(link('notes.md'));
+      result.current(link('plot.png'));
+      await flush();
+      await first.reject('File not found: notes.md');
+
+      expect(onError.mock.calls).toEqual([['File not found: notes.md']]);
+      expect(onOpenFailed.mock.calls).toEqual([['notes.md', expect.anything()]]);
+    });
+
+    it('is not reported when it closed a stale preview after a newer link was refused', async () => {
+      const first = heldOpen();
+      const { result, onError, onOpenFailed } = setup();
+      onOpenFailed.mockReturnValue(true);
+
+      result.current(link('notes.md'));
+      result.current(link('plot.png', undefined, '../plot.png'));
+      await first.reject('File not found: notes.md');
+
+      expect(onError.mock.calls).toEqual([['Not opening ../plot.png: links from chat cannot use "..".']]);
+      expect(onOpenFailed.mock.calls).toEqual([['notes.md', expect.anything()]]);
     });
 
     it.each([

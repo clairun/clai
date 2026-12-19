@@ -13,11 +13,13 @@ interface ChatFileActivationOptions {
   /** Shows a failure to the user. */
   onError: (message: string) => void;
   /**
-   * The backend failed to open `path` for the latest activation, in the
-   * workspace visit it was asked from; `view` is what `currentView` returned
-   * when it was asked. Any preview of `path` shown then is stale.
+   * The backend failed to open `path`, in the workspace visit it was asked
+   * from, whether or not newer activations followed; `view` is what
+   * `currentView` returned when it was asked. Any preview of `path` shown
+   * then is stale. Returns whether that stale preview was still shown and is
+   * now closed.
    */
-  onOpenFailed?: (path: string, view: unknown) => void;
+  onOpenFailed?: (path: string, view: unknown) => boolean;
   /**
    * The workspace view the user is looking at, compared by identity: it must
    * return a new value whenever they open another file, panel or task.
@@ -59,10 +61,13 @@ const errorText = (err: unknown, path: string): string => {
  * - A preview answer is applied only for the latest request, in the
  *   workspace and view it was asked from: a slow answer never replaces where
  *   the user has gone since.
- * - A failed answer is reported only for the latest request, so an older
- *   failure never replaces a newer one or brings back one the user
- *   dismissed. In the workspace visit it was asked from, it also reaches
- *   `onOpenFailed`.
+ * - A failed answer in the workspace visit it was asked from reaches
+ *   `onOpenFailed`, even when newer activations followed: the preview it
+ *   shows to be stale must not stay up silently.
+ * - A failed answer is reported for the latest request. An older one is
+ *   reported only when it closed a stale preview and no newer activation
+ *   has reported an error, including a refusal: it never replaces a newer
+ *   error or brings back one the user dismissed.
  */
 export function useChatFileActivation({
   workspaceId,
@@ -77,6 +82,8 @@ export function useChatFileActivation({
     new Map<string, { request: number; line?: number; visit: number; view: unknown }>()
   );
   const latest = useRef(0);
+  // The newest request whose error was reported.
+  const lastError = useRef(0);
   // Counts the workspaces the page has shown, so a switch away and back still
   // tells an answer that it is late.
   const visit = useRef(0);
@@ -87,16 +94,20 @@ export function useChatFileActivation({
   return useCallback(
     ({ path, line, href, absolute }: FileActivation) => {
       const request = ++latest.current;
+      const refuse = (message: string) => {
+        lastError.current = request;
+        onError(message);
+      };
       if (hasParentReference(href)) {
-        onError(`Not opening ${href}: links from chat cannot use "..".`);
+        refuse(`Not opening ${href}: links from chat cannot use "..".`);
         return;
       }
       if (hasDirectorySyntax(href)) {
-        onError(`Not opening ${href}: links from chat must name a file, not a folder.`);
+        refuse(`Not opening ${href}: links from chat must name a file, not a folder.`);
         return;
       }
       if (absolute === 'unresolved') {
-        onError(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
+        refuse(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
         return;
       }
       if (absolute === 'outside' || isMemoryPath(path)) {
@@ -109,9 +120,12 @@ export function useChatFileActivation({
       if (inFlight) return;
       const fail = (message: string) => {
         const asked = pending.current.get(key);
-        if (asked?.request !== latest.current) return;
-        onError(message);
-        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
+        if (!asked) return;
+        const closed = asked.visit === visit.current && (onOpenFailed?.(path, asked.view) ?? false);
+        if (asked.request === latest.current || (closed && lastError.current < asked.request)) {
+          lastError.current = asked.request;
+          onError(message);
+        }
       };
       openWorkspaceArtifact(workspaceId, path, 'chat')
         .then((result) => {
