@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 const STDERR_TAIL_LINES: usize = 20;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -5306,18 +5306,32 @@ fn spawn_stderr_logger(
     stderr: tokio::process::ChildStderr,
     tail: Arc<Mutex<VecDeque<String>>>,
 ) {
-    tauri::async_runtime::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::warn!(run_id = %run_id, provider = %provider_name, stderr = %line, "CLI provider stderr");
-            if let Ok(mut buffer) = tail.lock() {
-                if buffer.len() == STDERR_TAIL_LINES {
-                    buffer.pop_front();
-                }
-                buffer.push_back(line);
+    tauri::async_runtime::spawn(log_stderr(run_id, provider_name, stderr, tail));
+}
+
+/// Keeps the last [`STDERR_TAIL_LINES`] lines of `stderr` in `tail` for the
+/// run's failure message. The lines can echo the prompt, the history or a
+/// credential, so the log records only how many there were.
+async fn log_stderr(
+    run_id: String,
+    provider_name: &'static str,
+    stderr: impl AsyncRead + Unpin,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut lines = BufReader::new(stderr).lines();
+    let mut count = 0_usize;
+    while let Ok(Some(line)) = lines.next_line().await {
+        count += 1;
+        if let Ok(mut buffer) = tail.lock() {
+            if buffer.len() == STDERR_TAIL_LINES {
+                buffer.pop_front();
             }
+            buffer.push_back(line);
         }
-    });
+    }
+    if count > 0 {
+        tracing::warn!(run_id = %run_id, provider = %provider_name, lines = count, "CLI provider wrote to stderr");
+    }
 }
 
 enum LocalAgentRunError {
@@ -5416,6 +5430,27 @@ mod cli_tool_call_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI stderr can echo the prompt or a credential: the log counts the
+    /// lines without their text, and the run keeps them for its failure
+    /// message.
+    #[tokio::test]
+    async fn cli_stderr_is_logged_without_its_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-5312";
+        let logs = crate::assistant::providers::failure::tests::CapturedLogs::default();
+        let _guard = logs.capture();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = format!("warning {SENTINEL}\nsecond line\n");
+
+        log_stderr("run-1".into(), "claude", stderr.as_bytes(), tail.clone()).await;
+
+        let logged = logs.text();
+        assert!(logged.contains("CLI provider wrote to stderr"), "{logged}");
+        assert!(logged.contains("lines=2"), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
+        let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(kept, [format!("warning {SENTINEL}"), "second line".into()]);
+    }
 
     /// `exec` and `exec resume` run isolated, like an app-server thread.
     #[test]

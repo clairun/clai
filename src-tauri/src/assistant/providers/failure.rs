@@ -422,7 +422,7 @@ fn error_fields(json: &Value) -> (Option<String>, Option<&str>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use FailureKind::*;
 
@@ -704,7 +704,7 @@ mod tests {
 
     /// Everything logged on this thread while the guard lives.
     #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for CapturedLogs {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -718,7 +718,7 @@ mod tests {
     }
 
     impl CapturedLogs {
-        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        pub(crate) fn capture(&self) -> tracing::subscriber::DefaultGuard {
             let logs = self.clone();
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -729,7 +729,7 @@ mod tests {
             )
         }
 
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
     }
