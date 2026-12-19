@@ -1797,9 +1797,12 @@ pub struct WorkspaceDeletePathRequest {
 ///
 /// The FINAL component is deliberately *not* dereferenced: deleting a symlink
 /// must stay possible, and must remove only the link, never its target.
+///
+/// `rel` is used exactly as given: file names may start or end with
+/// whitespace, and trimming would delete a sibling such as `notes.md` when
+/// ` notes.md` was asked for. A blank path is refused as the root.
 fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String> {
-    let rel = rel.trim();
-    if rel.is_empty() {
+    if rel.trim().is_empty() {
         return Err("Cannot delete the workspace root.".to_string());
     }
 
@@ -1878,7 +1881,10 @@ pub async fn workspace_delete_path(
         .ok_or_else(|| "This workspace does not expose a filesystem root".to_string())?;
     ensure_agent_workspace_root(root_path)?;
 
-    let rel = request.path.trim();
+    delete_artifact_within_workspace_root(root_path, &request.path)
+}
+
+fn delete_artifact_within_workspace_root(root_path: &Path, rel: &str) -> Result<(), String> {
     let target = resolve_deletable_path(root_path, rel)?;
 
     let metadata = fs::symlink_metadata(&target)
@@ -3969,6 +3975,76 @@ mod tests {
         remove_dir_all_forcing_permissions(&folder).unwrap();
         assert!(!root.join("sub/deep").exists());
         assert!(root.join("sub").exists(), "only the target is removed");
+    }
+
+    #[test]
+    fn delete_removes_exactly_the_named_path_not_a_trimmed_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("notes.md"), "keep");
+        write_file(&root.join(" notes.md"), "delete");
+        write_file(&root.join("docs/keep.md"), "keep");
+        write_file(&root.join(" docs/old.md"), "delete");
+        write_file(&root.join("sub/report.md"), "keep");
+        write_file(&root.join("sub/  report.md"), "delete");
+
+        for rel in [" notes.md", " docs", "sub/  report.md"] {
+            delete_artifact_within_workspace_root(&root, rel).expect(rel);
+            assert!(root.join(rel).symlink_metadata().is_err(), "{rel} remains");
+        }
+        for (rel, body) in [
+            ("notes.md", "keep"),
+            ("docs/keep.md", "keep"),
+            ("sub/report.md", "keep"),
+        ] {
+            assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), body, "{rel}");
+        }
+
+        // A missing exact name is not found, even when its trimmed form exists.
+        for rel in [" docs/keep.md", " sub"] {
+            let err = delete_artifact_within_workspace_root(&root, rel).unwrap_err();
+            assert!(err.contains("Path not found"), "{rel}: {err}");
+        }
+        assert!(root.join("docs/keep.md").exists() && root.join("sub/report.md").exists());
+
+        // A blank path still names the root and deletes nothing.
+        for rel in ["", "   ", "\t\n"] {
+            assert_eq!(
+                delete_artifact_within_workspace_root(&root, rel).unwrap_err(),
+                "Cannot delete the workspace root."
+            );
+        }
+        assert!(root.join("notes.md").exists() && root.join("docs").exists());
+    }
+
+    /// Windows drops trailing spaces from file names and forbids control
+    /// characters, so only Unix can hold both `notes.md` and `notes.md `.
+    #[cfg(unix)]
+    #[test]
+    fn delete_keeps_trailing_and_control_whitespace_in_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("notes.md"), "keep");
+        write_file(&root.join("notes.md "), "delete");
+        write_file(&root.join("\tnotes.md"), "delete");
+        write_file(&root.join("docs/keep.md"), "keep");
+        write_file(&root.join("docs\n/old.md"), "delete");
+
+        for rel in ["notes.md ", "\tnotes.md", "docs\n"] {
+            delete_artifact_within_workspace_root(&root, rel).expect(rel);
+            assert!(
+                root.join(rel).symlink_metadata().is_err(),
+                "{rel:?} remains"
+            );
+        }
+        for rel in ["notes.md", "docs/keep.md"] {
+            assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), "keep", "{rel}");
+        }
+
+        // A missing exact name is not found, even when its trimmed form exists.
+        let err = delete_artifact_within_workspace_root(&root, "docs ").unwrap_err();
+        assert!(err.contains("Path not found"), "{err}");
+        assert!(root.join("docs/keep.md").exists());
     }
 
     #[test]
