@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as workspaceClient from '../workspace/client';
 import WorkspaceFilePreviewPanel from './WorkspaceFilePreviewPanel';
+import { useDefaultAppOpens } from '../hooks/useDefaultAppOpens';
 import type { WorkspaceFileEntry } from '../generated/bindings';
 
 vi.mock('../workspace/client', async (importOriginal) => ({
@@ -26,14 +27,33 @@ const entryFor = (path: string): WorkspaceFileEntry => ({
   preview: null,
 });
 
-// The panel as the workspace page renders it: the page passes a new
+// The panel as the workspace page renders it. The page owns the requests,
+// so they outlive the panel (`shown={false}` closes it), and passes a new
 // workspace to the same panel instance on a switch.
-const panelIn = (workspaceId: string, path = 'notes/raw data.txt') => (
-  <WorkspaceFilePreviewPanel workspaceId={workspaceId} kind="artifact" entry={entryFor(path)} onClose={() => {}} />
-);
+const Page = ({ workspaceId = 'ws-1', kind = 'artifact', path = 'notes/raw data.txt', shown = true }: {
+  workspaceId?: string;
+  kind?: 'artifact' | 'memory';
+  path?: string;
+  shown?: boolean;
+}) => {
+  const opens = useDefaultAppOpens();
+  if (!shown) return null;
+  return (
+    <WorkspaceFilePreviewPanel
+      workspaceId={workspaceId}
+      kind={kind}
+      entry={entryFor(path)}
+      onClose={() => {}}
+      defaultAppOpen={opens.statusOf(workspaceId, path)}
+      onOpenInDefaultApp={() => void opens.open(workspaceId, path)}
+    />
+  );
+};
+
+const panelIn = (workspaceId: string) => <Page workspaceId={workspaceId} />;
 
 const renderPanel = (kind: 'artifact' | 'memory' = 'artifact', path = 'notes/raw data.txt') =>
-  render(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind={kind} entry={entryFor(path)} onClose={() => {}} />);
+  render(<Page kind={kind} path={path} />);
 
 describe('WorkspaceFilePreviewPanel — Open in default app', () => {
   beforeEach(() => {
@@ -111,7 +131,7 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
 
     // The new file's read settles inside act.
     await act(async () => {
-      rerender(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('other.txt')} onClose={() => {}} />);
+      rerender(<Page path="other.txt" />);
     });
 
     expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'other.txt');
@@ -138,7 +158,7 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
   it('dispatches nothing on mount or re-render', async () => {
     const { rerender } = renderPanel();
     await screen.findByText('marker-text', { exact: false });
-    rerender(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('notes/raw data.txt')} onClose={() => {}} />);
+    rerender(<Page />);
 
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
   });
@@ -171,6 +191,92 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     // A later, separate click is a new request.
     await user.click(button);
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+  });
+
+  it('is not offered without a handler from the page', async () => {
+    render(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('notes/raw data.txt')} onClose={() => {}} />);
+    await screen.findByText('marker-text', { exact: false });
+
+    expect(screen.queryByRole('button', { name: 'Open in default app' })).not.toBeInTheDocument();
+  });
+
+  describe('when the preview closes', () => {
+    it('keeps a pending open, and launches nothing more when reopened', async () => {
+      const user = userEvent.setup();
+      let settle: (value: 'opened') => void = () => {};
+      openWorkspaceArtifact.mockImplementation(() => new Promise((resolve) => { settle = resolve; }));
+      const { rerender } = render(<Page />);
+      await screen.findByText('marker-text', { exact: false });
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+
+      rerender(<Page shown={false} />);
+      expect(screen.queryByRole('region')).not.toBeInTheDocument();
+      rerender(<Page />);
+      const button = screen.getByRole('button', { name: 'Open in default app' });
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute('title', 'Opening…');
+
+      await act(async () => settle('opened'));
+      expect(button).toBeEnabled();
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('shows a failure that arrived while closed when that file is shown again, and retries', async () => {
+      const user = userEvent.setup();
+      let fail: (reason: string) => void = () => {};
+      openWorkspaceArtifact.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const { rerender } = render(<Page />);
+      await screen.findByText('marker-text', { exact: false });
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+
+      // Closed, then another workspace shown without a preview.
+      rerender(<Page shown={false} />);
+      rerender(<Page workspaceId="ws-2" shown={false} />);
+      await act(async () => fail('No application is associated with this file'));
+
+      // Not in another workspace's preview of the same path.
+      await act(async () => {
+        rerender(<Page workspaceId="ws-2" />);
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Open in default app' })).toBeEnabled();
+
+      await act(async () => {
+        rerender(<Page />);
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent('No application is associated with this file');
+      expect(screen.getByText('marker-text', { exact: false })).toBeInTheDocument();
+
+      openWorkspaceArtifact.mockResolvedValueOnce('opened');
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+      expect(openWorkspaceArtifact.mock.calls).toEqual([
+        ['ws-1', 'notes/raw data.txt', 'manual'],
+        ['ws-1', 'notes/raw data.txt', 'manual'],
+      ]);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+  });
+
+  it('launches once when the page asks twice before re-rendering', async () => {
+    let settleLast: (value: 'opened') => void = () => {};
+    openWorkspaceArtifact.mockImplementation(() => new Promise((resolve) => { settleLast = resolve; }));
+    const { result } = renderHook(() => useDefaultAppOpens());
+
+    act(() => {
+      void result.current.open('ws-1', 'a.txt');
+      void result.current.open('ws-1', 'a.txt');
+      void result.current.open('ws-2', 'a.txt');
+    });
+    expect(openWorkspaceArtifact.mock.calls).toEqual([
+      ['ws-1', 'a.txt', 'manual'],
+      ['ws-2', 'a.txt', 'manual'],
+    ]);
+    expect(result.current.statusOf('ws-1', 'a.txt')).toEqual({ status: 'opening' });
+
+    await act(async () => settleLast('opened'));
+    expect(result.current.statusOf('ws-2', 'a.txt')).toBeUndefined();
+    expect(result.current.statusOf('ws-1', 'a.txt')).toEqual({ status: 'opening' });
   });
 
   describe('the same path in another workspace', () => {

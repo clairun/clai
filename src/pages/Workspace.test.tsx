@@ -1662,6 +1662,60 @@ describe('Workspace file preview', () => {
     expect(deleteWorkspacePath).toHaveBeenCalledWith('a', 'data', { fileOnly: true });
   });
 
+  it('keeps an Open in default app request across closing the preview and switching workspace', async () => {
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [notes](notes.txt)' }] },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: 'notes body' }));
+    const answers: Array<{ resolve: (value: 'opened') => void; reject: (reason: string) => void }> = [];
+    openWorkspaceArtifact.mockImplementation((_workspaceId, _path, mode) =>
+      mode === 'manual' ? new Promise((resolve, reject) => { answers.push({ resolve, reject }); }) : Promise.resolve('preview')
+    );
+    const manualOpens = () => openWorkspaceArtifact.mock.calls.filter((call) => call[2] === 'manual');
+    const reopen = async () => {
+      await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+      const preview = await screen.findByRole('region', { name: 'Artifact: notes.txt' });
+      await within(preview).findByText('notes body', { exact: false });
+      return preview;
+    };
+    renderSwitchableWorkspace();
+
+    let preview = await reopen();
+    await userEvent.click(within(preview).getByRole('button', { name: 'Open in default app' }));
+    expect(manualOpens()).toEqual([['a', 'notes.txt', 'manual']]);
+
+    // Closed and opened again, the request is still in flight: no second launch.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Close preview' }));
+    preview = await reopen();
+    const button = within(preview).getByRole('button', { name: 'Open in default app' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('title', 'Opening…');
+    await userEvent.click(button);
+    expect(manualOpens()).toHaveLength(1);
+
+    // It fails while the preview is closed and another workspace is shown.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Close preview' }));
+    await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
+    expect(await screen.findByText('Beta', { selector: 'h1' })).toBeInTheDocument();
+    await act(async () => answers[0]?.reject('No application is associated with this file'));
+    expect(screen.queryByText('No application is associated with this file')).toBeNull();
+
+    // Back on the file, the failure shows above its preview.
+    await userEvent.click(screen.getByRole('button', { name: 'go to alpha' }));
+    preview = await reopen();
+    expect(within(preview).getByRole('alert')).toHaveTextContent('No application is associated with this file');
+
+    // A retry is a new launch, and its success clears the failure.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Open in default app' }));
+    expect(manualOpens()).toHaveLength(2);
+    expect(within(preview).queryByRole('alert')).toBeNull();
+    await act(async () => answers[1]?.resolve('opened'));
+    expect(within(preview).getByRole('button', { name: 'Open in default app' })).toBeEnabled();
+    expect(within(preview).queryByRole('alert')).toBeNull();
+  });
+
   it('deletes from the artifacts tree without the file-only restriction', async () => {
     deleteWorkspacePath.mockClear();
     onTestFinished(() => {

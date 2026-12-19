@@ -27,6 +27,7 @@ import {
   type WorkspaceFileLocation,
 } from '../components/Chat/WorkspaceFileContext';
 import { useChatFileActivation } from '../hooks/useChatFileActivation';
+import { useDefaultAppOpens } from '../hooks/useDefaultAppOpens';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
 import { runFailure, type RunFailure } from '../assistant/runErrors';
 import { mainIdentity } from '../components/Agents/agentIdentity';
@@ -2116,6 +2117,10 @@ const Workspace = () => {
     },
     [previewEntryForPath, workspaceId]
   );
+  // "Open in default app" from the preview, kept here so a request in flight
+  // or its failure survives closing the preview and switching workspace.
+  const defaultAppOpens = useDefaultAppOpens();
+  const previewPath = previewEntry?.entry.path;
   // Any change to this workspace's view state is the user moving on, which a
   // late preview answer for a chat link must not undo.
   const workspaceUiRef = useRef<WorkspaceUiState | undefined>(undefined);
@@ -2500,6 +2505,8 @@ const Workspace = () => {
             onClose={closePreview}
             onNavigate={navigatePreviewFile}
             onDelete={previewEntry.kind === 'artifact' ? handlePreviewDelete : undefined}
+            defaultAppOpen={previewPath ? defaultAppOpens.statusOf(workspaceId, previewPath) : undefined}
+            onOpenInDefaultApp={previewPath ? () => void defaultAppOpens.open(workspaceId, previewPath) : undefined}
           />
         )}
 
