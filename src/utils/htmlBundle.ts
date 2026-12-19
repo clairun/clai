@@ -530,6 +530,38 @@ const rewriteSrcset = async (
 const isModuleScript = (script: Element): boolean =>
   (script.getAttribute('type') ?? '').trim().toLowerCase() === 'module';
 
+/**
+ * Keys for a page's relative module URLs, equal when the browser would
+ * treat them as one module were the page served from the workspace root:
+ * resolved against the page's own path, so `..` stops where the workspace
+ * lookup stops, and serialized as the browser does (`?q=é` is
+ * `?q=%C3%A9`, `lib//a.js` isn't `lib/a.js`), whatever file each reads.
+ * Like the lookup, an authored `<base>` plays no part. A key holds how much
+ * of the page's directory the URL shares and the rest, so it's about as
+ * long as the reference, not the path.
+ */
+const moduleKeys = (htmlPath: string): ((src: string) => string) => {
+  // Escapes what the URL parser would read as something other than a name;
+  // `./` keeps a first name with a colon from reading as a scheme.
+  const name = htmlPath.replace(/[%?#\\\t\n\r]/g, encodeURIComponent);
+  const page = new URL(`./${name}`, 'https://page.invalid/');
+  const pageDir = new URL('.', page).href;
+  return (src) => {
+    let href: string;
+    try {
+      href = new URL(src, page).href;
+    } catch {
+      return src;
+    }
+    let shared = 0;
+    const end = Math.min(href.length, pageDir.length);
+    for (let at = 0; at < end && href[at] === pageDir[at]; at += 1) {
+      if (href[at] === '/') shared = at + 1;
+    }
+    return `${shared} ${href.slice(shared)}`;
+  };
+};
+
 // A module script resolves `import … from './x.js'` and `import('./x.js')`
 // against its own URL, which in the preview is a `data:` URL or
 // `about:srcdoc`, so local imports can't load. This only decides whether to
@@ -902,11 +934,12 @@ export async function bundleHtmlForPreview(
     // a `</script>` inside it can't end the element early.
     const importsLocalModules = new Map<string, boolean>();
     // A module runs once per URL, so two files with the same bytes would
-    // share one data: URL and the second would never run. Each module URL,
-    // resolved with its query and fragment, gets its own fragment, `#m1`,
-    // `#m2`, …, numbered in page order and saying nothing about the path;
-    // references to the same URL share it and still run once.
+    // share one data: URL and the second would never run. Each module URL
+    // gets its own fragment, `#m1`, `#m2`, …, numbered in page order and
+    // saying nothing about the path; references to the same URL share it
+    // and still run once.
     const moduleIds = new Map<string, string>();
+    const moduleKey = moduleKeys(htmlPath);
     const scripts = operations(ctx);
     for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
       const src = script.getAttribute('src');
@@ -914,10 +947,9 @@ export async function bundleHtmlForPreview(
       const path = joinPath(baseDir, stripQuery(src));
       let fragment = '';
       if (isModuleScript(script)) {
-        const url = src.trim();
-        const moduleUrl = joinPath(baseDir, stripQuery(url)) + url.slice(stripQuery(url).length);
-        fragment = moduleIds.get(moduleUrl) ?? `#m${moduleIds.size + 1}`;
-        moduleIds.set(moduleUrl, fragment);
+        const key = moduleKey(src);
+        fragment = moduleIds.get(key) ?? `#m${moduleIds.size + 1}`;
+        moduleIds.set(key, fragment);
       }
       await scripts.start(async () => {
         try {

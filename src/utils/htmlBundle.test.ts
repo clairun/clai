@@ -370,6 +370,47 @@ describe('bundleHtmlForPreview scripts', () => {
     expect([...requested()].sort()).toEqual(['reports/a.js', 'reports/lib/b.js']);
   });
 
+  it('identifies modules by browser URL, whatever file each reads', async () => {
+    const same = 'globalThis.runs = (globalThis.runs ?? 0) + 1;';
+    seedFiles({
+      'reports/a.js': { mime: 'text/javascript', text: same },
+      'reports/lib/a.js': { mime: 'text/javascript', text: same },
+    });
+    const html = [
+      '<script type="module" src="a.js?q=é" id="raw"></script>',
+      '<script type="module" src="a.js?q=%C3%A9" id="encoded"></script>',
+      '<script type="module" src="lib/a.js" id="single"></script>',
+      '<script type="module" src="lib//a.js" id="double"></script>',
+      '<script type="module" src="../reports/lib/a.js" id="climb"></script>',
+    ].join('');
+
+    const { html: out } = await ready('ws', 'reports/page.html', html);
+
+    const doc = parse(out);
+    const src = (id: string) => doc.getElementById(id)!.getAttribute('src')!;
+    const code = `data:text/javascript;charset=utf-8;base64,${b64(same)}`;
+    // The browser escapes é in a query, so both spell one URL: it runs once.
+    expect(src('raw')).toBe(`${code}#m1`);
+    expect(src('encoded')).toBe(src('raw'));
+    // An empty path segment makes another URL, so it runs again, though
+    // both read the same file.
+    expect(src('single')).toBe(`${code}#m2`);
+    expect(src('double')).toBe(`${code}#m3`);
+    expect(src('climb')).toBe(src('single'));
+    expect([...requested()].sort()).toEqual(['reports/a.js', 'reports/lib/a.js']);
+  });
+
+  it('identifies modules on a page whose first path name holds a colon', async () => {
+    seedFiles({ 'a:b/x.js': { mime: 'text/javascript', text: 'x' } });
+    const html = '<script type="module" src="x.js" id="a"></script><script type="module" src="./x.js" id="b"></script>';
+
+    const { html: out } = await ready('ws', 'a:b/page.html', html);
+
+    const doc = parse(out);
+    expect(doc.getElementById('a')!.getAttribute('src')).toBe(`data:text/javascript;charset=utf-8;base64,${b64('x')}#m1`);
+    expect(doc.getElementById('b')!.getAttribute('src')).toBe(doc.getElementById('a')!.getAttribute('src'));
+  });
+
   it('keeps a script containing a closing script tag inside its element', async () => {
     seedFiles({
       'reports/tricky.js': { mime: 'text/javascript', text: 'var s = "</script><h2 id=leak>leaked</h2>";' },
