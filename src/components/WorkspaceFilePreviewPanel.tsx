@@ -160,6 +160,11 @@ interface CodeViewProps {
   language: string | null;
   line?: number;
   navigationId?: number;
+  /**
+   * Highlight past MAX_HIGHLIGHT_CHARS: the text grew from a file the
+   * backend already read with its 200,000-byte limit, as pretty JSON does.
+   */
+  highlightAnySize?: boolean;
 }
 
 // Longest text that gets syntax highlighting and line numbers. Every file the
@@ -182,13 +187,13 @@ const lineBounds = (content: string, line: number): [number, number] | null => {
 
 // Memoized: highlighting a whole file is expensive, and the panel re-renders
 // on every workspace poll while the file is unchanged.
-export const CodeView = memo(({ content, language, line, navigationId }: CodeViewProps) => {
+export const CodeView = memo(({ content, language, line, navigationId, highlightAnySize = false }: CodeViewProps) => {
   const theme = useAppTheme();
   const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (line) containerRef.current?.querySelector(`[data-preview-line="${line}"]`)?.scrollIntoView({ block: 'center' });
   }, [content, line, navigationId]);
-  if (content.length > MAX_HIGHLIGHT_CHARS) {
+  if (!highlightAnySize && content.length > MAX_HIGHLIGHT_CHARS) {
     // Plain text still marks a linked line, numbered as the highlighter
     // numbers it, so the scroll above finds it.
     const bounds = line ? lineBounds(content, line) : null;
@@ -237,7 +242,7 @@ CodeView.displayName = 'CodeView';
 
 // JSON opens pretty-printed, except at a linked line, whose number refers to
 // the raw file.
-const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'language'>) => {
+const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'language' | 'highlightAnySize'>) => {
   const pretty = useMemo(() => {
     if (line) return content;
     try {
@@ -246,7 +251,7 @@ const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'lan
       return content;
     }
   }, [content, line]);
-  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} />;
+  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} highlightAnySize />;
 });
 JsonView.displayName = 'JsonView';
 

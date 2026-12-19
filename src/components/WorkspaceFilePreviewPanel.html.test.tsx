@@ -302,6 +302,19 @@ describe('CodeView size limit', () => {
     }
   });
 
+  it('highlights pretty JSON that grows past the limit from a file within it', async () => {
+    // Deep nesting: a small file whose indentation grows quadratically.
+    const depth = 400;
+    files['data/deep.json'] = `${'['.repeat(depth)}${']'.repeat(depth)}`;
+    const pretty = JSON.stringify(JSON.parse(files['data/deep.json']), null, 2);
+    expect(pretty.length).toBeGreaterThan(MAX_HIGHLIGHT_CHARS);
+
+    const { container } = render(renderPanel('data/deep.json'));
+
+    await waitFor(() => expect(container.querySelector('code')?.textContent).toContain(' '.repeat(2 * (depth - 1))));
+    expect(screen.queryByText(/too long to highlight/)).not.toBeInTheDocument();
+  }, 30_000);
+
   it('marks no line past the end of plain text', () => {
     const { container } = render(<CodeView content={content} language="markup" line={rows + 2} />);
 
