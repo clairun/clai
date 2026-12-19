@@ -878,7 +878,9 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
   ];
   // `count` references in one style block, its url()s filling the budget
   // cheaply: one count too many for any other element moves the boundary.
-  const fill = (count: number) => `<style>${'.x{background:url(a.png)}'.repeat(count - 1)}</style>`;
+  // Remote, so they are counted but never read: a local poster, read after
+  // style blocks, shows whether a build read anything before rejecting.
+  const fill = (count: number) => `<style>${'.x{background:url(https://cdn.example/a.png)}'.repeat(count - 1)}</style>`;
   // Eight references besides the style block's url()s.
   const mixed = (urls: number) => [
     '<link rel="preload prefetch" as="video" href="clip.mp4">', // 1, however many rel tokens
