@@ -1816,11 +1816,7 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
         match component {
             Component::Normal(name) => {
                 has_name = true;
-                if name
-                    .to_str()
-                    .map(|n| SKIPPED_ARTIFACT_DIRS.contains(&n))
-                    .unwrap_or(false)
-                {
+                if is_protected_from_deletion(name) {
                     return Err(format!("Refusing to delete a protected path: {}", rel));
                 }
             }
@@ -1859,12 +1855,7 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
         .strip_prefix(&canon_root)
         .map_err(|_| format!("Path {} is outside the workspace root", rel))?
         .components()
-        .any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(is_skipped_artifact_dir_name)
-        });
+        .any(|component| is_protected_from_deletion(component.as_os_str()));
     if protected_parent {
         return Err(format!("Refusing to delete a protected path: {}", rel));
     }
@@ -1878,6 +1869,13 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
     }
 
     Ok(target)
+}
+
+/// A path component that makes a delete refused: a skipped artifact directory
+/// by its exact name, or CLAI's private `.clai` in any letter case, since a
+/// case-insensitive filesystem resolves `.CLAI` to `.clai`.
+fn is_protected_from_deletion(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".clai") || name.to_str().is_some_and(is_skipped_artifact_dir_name)
 }
 
 /// Delete a single artifact file or folder (recursive) from the workspace.
@@ -4098,6 +4096,55 @@ mod tests {
         delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
         assert!(root.join("alias").symlink_metadata().is_err());
         assert_eq!(read(&root, ".clai/memory/notes.md"), "private");
+    }
+
+    #[test]
+    fn delete_refuses_private_state_in_any_letter_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join(".CLAI/memory/notes.md"), "private");
+        write_file(&root.join("sub/.cLaI"), "private");
+        write_file(&root.join("Target/old.md"), "delete");
+
+        for rel in [
+            ".CLAI",
+            ".CLAI/memory",
+            ".CLAI/memory/notes.md",
+            "sub/.cLaI",
+        ] {
+            for file_only in [false, true] {
+                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
+                assert!(err.contains("protected path"), "{rel}: {err}");
+            }
+        }
+        assert_eq!(read(&root, ".CLAI/memory/notes.md"), "private");
+        assert_eq!(read(&root, "sub/.cLaI"), "private");
+
+        // Other protected names stay exact: `Target` is not `target`.
+        delete_artifact_within_workspace_root(&root, "Target/old.md", true).unwrap();
+        assert!(!root.join("Target/old.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_symlink_into_mixed_case_private_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join(".Clai/memory/notes.md"), "private");
+        std::os::unix::fs::symlink(root.join(".Clai"), root.join("alias")).unwrap();
+
+        for rel in ["alias/memory", "alias/memory/notes.md"] {
+            for file_only in [false, true] {
+                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
+                assert!(err.contains("protected path"), "{rel}: {err}");
+            }
+        }
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
+
+        // The link itself is not protected: deleting it leaves `.Clai` alone.
+        delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
+        assert!(root.join("alias").symlink_metadata().is_err());
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
     }
 
     #[test]
