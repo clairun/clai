@@ -21,7 +21,7 @@ use super::failure::{classify_stream_finish, read_failure};
 use super::sse::{sse_events, SseEvent};
 use super::types::{
     handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
-    ProviderStream,
+    ProviderStream, SessionlessSend,
 };
 use super::ModelsSource;
 
@@ -152,17 +152,18 @@ impl ProviderAdapter for OpenAiAdapter {
         stream_chat_completion(connection, api_key, request, MalformedFrames::Skip).await
     }
 
-    async fn stream_sessionless_completion(
+    async fn prepare_sessionless_completion(
         &self,
         connection: &ProviderConnection,
         request: CompletionRequest,
         _working_dir: Option<&std::path::Path>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
-        ProviderError,
-    > {
-        let api_key = read_off_worker(connection, get_api_key).await?;
-        stream_chat_completion(connection, api_key, request, MalformedFrames::Fail).await
+    ) -> Result<SessionlessSend, ProviderError> {
+        let connection = connection.clone();
+        let reading = connection.clone();
+        let api_key = read_off_worker(move || get_api_key(&reading)).await?;
+        Ok(Box::pin(async move {
+            stream_chat_completion(&connection, api_key, request, MalformedFrames::Fail).await
+        }))
     }
 }
 

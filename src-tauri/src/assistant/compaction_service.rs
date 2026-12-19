@@ -1989,7 +1989,6 @@ mod tests {
     /// one summary and finishes with `stop_reason`.
     #[cfg(unix)]
     async fn fake_claude(dir: &std::path::Path, stop_reason: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("claude");
         let requests = dir.join("requests");
         std::fs::write(
@@ -2002,11 +2001,20 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // A freshly written script can be briefly busy (ETXTBSY) while
-        // another test's fork still holds the write descriptor.
+        install_script(&script).await;
+        let _ = std::fs::remove_file(&requests);
+        script
+    }
+
+    /// Makes the stand-in CLI at `script` executable and runs it once with
+    /// no arguments: a freshly written script can be briefly busy (ETXTBSY)
+    /// while another test's fork still holds the write descriptor.
+    #[cfg(unix)]
+    async fn install_script(script: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
         for _ in 0..40 {
-            match std::process::Command::new(&script)
+            match std::process::Command::new(script)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .status()
@@ -2020,8 +2028,6 @@ mod tests {
                 }
             }
         }
-        let _ = std::fs::remove_file(&requests);
-        script
     }
 
     /// A CLI session that holds a native session id.
@@ -2356,5 +2362,115 @@ mod tests {
             assert_eq!(h.pause().await, None, "{ends:?}");
             h.assert_history_untouched(ROWS.len()).await;
         }
+    }
+
+    /// Codex probes its version before each summary. The owning run ending
+    /// during the probe is found just before the summary would launch: the
+    /// history reaches no summarizer, and nothing pauses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_ended_during_the_codex_version_probe_launches_nothing() {
+        let mut h = harness("unused", &ROWS).await;
+        let root = h.dir.path().to_owned();
+        let script = root.join("codex");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")"
+echo "$1" >> args
+if [ "$1" = --version ]; then
+  touch probing
+  while [ ! -e go ]; do sleep 0.02; done
+  echo 'codex-cli 0.147.0'
+  exit 0
+fi
+cat > payload
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex summary"}}'
+echo '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        install_script(&script).await;
+        for file in ["args", "payload"] {
+            let _ = std::fs::remove_file(root.join(file));
+        }
+        let mut connection = h.connection.clone();
+        connection.protocol_id = "codex".into();
+        connection.provider_id = "codex".into();
+        connection.auth_mode = AuthMode::SubscriptionLogin;
+        connection.base_url = Some(script.to_string_lossy().into_owned());
+        h.set_connection(connection);
+        let owner = repository::create_run(
+            &h.pool,
+            repository::CreateRunParams {
+                session_id: h.session.id.clone(),
+                status: crate::assistant::types::RunStatus::Running,
+                trigger: crate::assistant::types::RunTrigger::UserMessage,
+                connection_id: "conn".into(),
+                protocol_id: "codex".into(),
+                model_id: "model".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
+        let current = h.current.clone();
+        let current_connection = move || current.lock().unwrap().clone();
+        let route = AttemptRoute {
+            pool: &h.pool,
+            connection: &h.connection,
+            summary_working_dir: Some(&root),
+            run_id: Some(owner.id.as_str()),
+            summary_order_key: None,
+            emit: &|_, _| {},
+            current_connection: &current_connection,
+        };
+        let end_run = async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !root.join("probing").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the version probe starts");
+            sqlx::query("UPDATE assistant_runs SET status = 'cancelled' WHERE id = ?")
+                .bind(&owner.id)
+                .execute(&h.pool)
+                .await
+                .unwrap();
+            std::fs::write(root.join("go"), "").unwrap();
+        };
+        let cancel = CancellationToken::new();
+        let hooks = RetryHooks::silent(&cancel);
+        let mut attempts = RunAttempts::default();
+        let (outcome, ()) = tokio::join!(
+            run_compaction(
+                &route,
+                &mut session,
+                CompactionTrigger::Automatic,
+                due(),
+                &mut conversation,
+                &hooks,
+                &mut attempts,
+            ),
+            end_run
+        );
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("args")).unwrap(),
+            "--version\n"
+        );
+        assert!(!root.join("payload").exists());
+        assert_eq!(h.pause().await, None);
+        h.assert_history_untouched(ROWS.len()).await;
     }
 }

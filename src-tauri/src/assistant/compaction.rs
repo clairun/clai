@@ -604,8 +604,9 @@ fn checked_summary_body(summary: &str) -> Result<String, CompactionError> {
 
 /// Send one summary request to the connection's own provider and model,
 /// without tools or a session, retrying transient failures. Each send,
-/// retries included, first awaits `still_current`; its error ends the
-/// request unsent.
+/// retries included, is prepared first (credential reads, version probes)
+/// and then awaits `still_current`; its error ends the request unsent.
+/// Checking after the setup sees what changed while it waited.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn summarize_chunk<G, GFut>(
     session: &AssistantSession,
@@ -627,13 +628,13 @@ where
     let (adapter, request, still_current) = (&adapter, &request, &still_current);
     // A stale check ends the retries as a value, not a provider error.
     let sent = retry_transient(retry, || async move {
+        let send = adapter
+            .prepare_sessionless_completion(connection, request.clone(), summary_working_dir)
+            .await?;
         if let Err(stale) = still_current().await {
             return Ok(Err(stale));
         }
-        let stream = adapter
-            .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
-            .await?;
-        collect_summary(stream).await.map(Ok)
+        collect_summary(send.await?).await.map(Ok)
     })
     .await
     .map_err(|stop| match stop {

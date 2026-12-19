@@ -11,7 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::assistant::auth::env_vars::{resolve_env_value, EnvSecrets};
 use crate::assistant::auth::Vault;
 use crate::assistant::codex_app_server;
-use crate::assistant::providers::types::{ProviderAdapter, ProviderError, ProviderStream};
+use crate::assistant::providers::types::{
+    read_off_worker, ProviderAdapter, ProviderError, ProviderStream, SessionlessSend,
+};
 use crate::assistant::types::{
     AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
     ProviderConnection, ProviderDescriptor, ProviderEvent, ProviderInputMessage,
@@ -167,25 +169,24 @@ impl ProviderAdapter for CliAdapter {
         Err(ProviderError::NotImplemented)
     }
 
-    async fn stream_sessionless_completion(
+    async fn prepare_sessionless_completion(
         &self,
         connection: &ProviderConnection,
         request: CompletionRequest,
         working_dir: Option<&Path>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
-        ProviderError,
-    > {
-        stream_cli_summary(self.runtime, connection, request, working_dir).await
+    ) -> Result<SessionlessSend, ProviderError> {
+        prepare_cli_summary(self.runtime, connection, request, working_dir).await
     }
 }
 
-async fn stream_cli_summary(
+/// Builds the summarizer's command, reading the vault off the async worker,
+/// and returns its launch unsent: no process starts on the blocking pool.
+async fn prepare_cli_summary(
     runtime: CliRuntime,
     connection: &ProviderConnection,
     request: CompletionRequest,
     working_dir: Option<&Path>,
-) -> Result<ProviderStream, ProviderError> {
+) -> Result<SessionlessSend, ProviderError> {
     if !request.tools.is_empty() {
         return Err(ProviderError::NotImplemented);
     }
@@ -194,35 +195,46 @@ async fn stream_cli_summary(
     }
 
     let (system_prompt, prompt) = sessionless_prompt_parts(&request);
+    let connection = connection.clone();
+    let working_dir = working_dir.map(Path::to_path_buf);
     let (command, prompt) = match runtime {
-        CliRuntime::ClaudeCode => (
-            claude_summary_command(connection, working_dir, &system_prompt)?,
-            prompt,
-        ),
+        CliRuntime::ClaudeCode => {
+            let command = read_off_worker(move || {
+                claude_summary_command(&connection, working_dir.as_deref(), &system_prompt)
+            })
+            .await?;
+            (command, prompt)
+        }
         CliRuntime::Codex => (
-            codex_summary_command(connection, working_dir, &system_prompt).await?,
+            codex_summary_command(&connection, working_dir.as_deref(), &system_prompt).await?,
             prompt,
         ),
         CliRuntime::OpenCode => {
-            opencode_summary_command(connection, working_dir, &system_prompt, &prompt)?
+            read_off_worker(move || {
+                opencode_summary_command(
+                    &connection,
+                    working_dir.as_deref(),
+                    &system_prompt,
+                    &prompt,
+                )
+            })
+            .await?
         }
     };
-    // The preparation above can block on the vault. Yield once, so the
-    // caller's Stop and deadline checks run before the summarizer launches.
-    tokio::task::yield_now().await;
-    let output = run_cli_json_command(runtime, command, &prompt).await?;
-    let summary = match runtime {
-        CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
-        CliRuntime::Codex => parse_codex_summary(&output)?,
-        CliRuntime::OpenCode => parse_opencode_summary(&output)?,
-    };
-
-    let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
-    if let Some(reason) = summary.stop_reason {
-        events.push(Ok(ProviderEvent::StopReason { reason }));
-    }
-    events.push(Ok(ProviderEvent::MessageComplete));
-    Ok(Box::pin(stream::iter(events)))
+    Ok(Box::pin(async move {
+        let output = run_cli_json_command(runtime, command, &prompt).await?;
+        let summary = match runtime {
+            CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
+            CliRuntime::Codex => parse_codex_summary(&output)?,
+            CliRuntime::OpenCode => parse_opencode_summary(&output)?,
+        };
+        let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
+        if let Some(reason) = summary.stop_reason {
+            events.push(Ok(ProviderEvent::StopReason { reason }));
+        }
+        events.push(Ok(ProviderEvent::MessageComplete));
+        Ok::<ProviderStream, ProviderError>(Box::pin(stream::iter(events)))
+    }))
 }
 
 fn claude_summary_command(
@@ -256,6 +268,8 @@ fn claude_summary_command(
     Ok(command)
 }
 
+/// Both commands read the vault, so they are built off the worker; the
+/// version probe between them decides the isolation flags of the second.
 async fn codex_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
@@ -265,13 +279,19 @@ async fn codex_summary_command(
     let cwd = working_dir.ok_or_else(|| {
         ProviderError::RequestFailed("Codex summaries need the workspace folder".to_string())
     })?;
-    let (version_command, _) =
-        cli_command(connection, &[], Some(cwd)).map_err(ProviderError::RequestFailed)?;
+    let (reading, blocking_cwd) = (connection.clone(), cwd.to_path_buf());
+    let (version_command, mut command) = read_off_worker(move || {
+        let build = || {
+            cli_command(&reading, &[], Some(&blocking_cwd))
+                .map(|(command, _)| command)
+                .map_err(ProviderError::RequestFailed)
+        };
+        Ok((build()?, build()?))
+    })
+    .await?;
     let codex = codex_app_server::check_codex_cli(version_command)
         .await
         .map_err(ProviderError::RequestFailed)?;
-    let (mut command, _) =
-        cli_command(connection, &[], Some(cwd)).map_err(ProviderError::RequestFailed)?;
     command
         .arg("exec")
         .arg("--json")
@@ -1123,7 +1143,7 @@ mod tests {
         });
 
         let result = adapter
-            .stream_sessionless_completion(&connection, request, None)
+            .prepare_sessionless_completion(&connection, request, None)
             .await;
 
         assert!(matches!(result, Err(ProviderError::NotImplemented)));
@@ -1143,7 +1163,7 @@ mod tests {
         );
 
         let result = adapter
-            .stream_sessionless_completion(&connection, request, None)
+            .prepare_sessionless_completion(&connection, request, None)
             .await;
 
         assert!(matches!(result, Err(ProviderError::NotImplemented)));

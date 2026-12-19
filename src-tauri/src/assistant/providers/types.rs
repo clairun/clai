@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
@@ -13,6 +14,11 @@ use crate::assistant::types::{
 };
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
+
+/// A sessionless request whose setup is done but which has sent nothing:
+/// it is dispatched only once awaited.
+pub type SessionlessSend =
+    Pin<Box<dyn Future<Output = Result<ProviderStream, ProviderError>> + Send>>;
 
 /// Apply `malformed` to the frame errors in `events`: dropped (with a log
 /// line naming no content) when skipping, kept when failing.
@@ -31,15 +37,13 @@ pub(super) fn handle_malformed_frames(
     events
 }
 
-/// Runs a blocking credential `read` on the blocking pool. Summary requests
-/// read their key this way, so a Stop or deadline that arrives while the
-/// vault blocks is seen before anything is sent.
+/// Runs `read`, which can block on the vault, on the blocking pool. Summary
+/// setup reads credentials this way, so a Stop or deadline that arrives
+/// while the vault blocks is seen before anything is sent.
 pub(super) async fn read_off_worker<T: Send + 'static>(
-    connection: &ProviderConnection,
-    read: fn(&ProviderConnection) -> Result<T, ProviderError>,
+    read: impl FnOnce() -> Result<T, ProviderError> + Send + 'static,
 ) -> Result<T, ProviderError> {
-    let connection = connection.clone();
-    tokio::task::spawn_blocking(move || read(&connection))
+    tokio::task::spawn_blocking(read)
         .await
         .map_err(|error| ProviderError::RequestFailed(error.to_string()))?
 }
@@ -197,16 +201,16 @@ pub trait ProviderAdapter: Send + Sync {
         Err(ProviderError::NotImplemented)
     }
 
-    async fn stream_sessionless_completion(
+    /// Do the setup of one request without tools or a session (credential
+    /// reads, version probes), sending nothing: the returned future sends
+    /// it. The caller can still drop the request between the two.
+    async fn prepare_sessionless_completion(
         &self,
-        connection: &ProviderConnection,
-        request: CompletionRequest,
+        _connection: &ProviderConnection,
+        _request: CompletionRequest,
         _working_dir: Option<&Path>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
-        ProviderError,
-    > {
-        self.stream_completion(connection, request).await
+    ) -> Result<SessionlessSend, ProviderError> {
+        Err(ProviderError::NotImplemented)
     }
 
     async fn cancel(&self, _provider_run_id: &str) -> Result<(), ProviderError> {
