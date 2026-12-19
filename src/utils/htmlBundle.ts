@@ -717,6 +717,11 @@ const SELF = '\u0001';
 const SYNTHETIC_HOST = 'h.invalid';
 // Keys of local references, by workspace path.
 const LOCAL_KEY = '\u0002';
+// A URL that needs the base's path is resolved against the whole base only
+// while the base is this short, and only for this many base characters per
+// build, so a long or repeated base can't multiply the work.
+const MAX_RESOLVED_BASE = 2048;
+const RESOLVED_BASE_BUDGET = 1 << 22;
 
 /**
  * Keys for remote URLs, equal when the frame would fetch the same URL from
@@ -724,10 +729,20 @@ const LOCAL_KEY = '\u0002';
  * sent) and the query kept. The base is parsed once here; a reference is
  * parsed on its own or against a short base of the same scheme, and its
  * key never copies the base, so a long `<base href>` costs nothing per
- * reference. The few forms that need the base's path (`http:x`,
- * `http:?q` on an http base) are UNKNOWN.
+ * reference. The forms that need the base's path (`x`, `?q`, `http:x` on
+ * an http base) are resolved against the whole base within the budget
+ * above, and are UNKNOWN past it.
+ *
+ * `key(ref, onBaseMatters)`: with `onBaseMatters` false, such a form on a
+ * base whose keys omit its origin returns null unresolved; the caller knows
+ * no key on the base's origin can match.
  */
-const remoteKeys = (base: URL): { key: (ref: string) => RemoteKey; keyOf: (url: URL) => string } => {
+const remoteKeys = (base: URL): {
+  key: (ref: string, onBaseMatters?: boolean) => RemoteKey;
+  keyOf: (url: URL) => string;
+  /** Whether `key` is ON_BASE or SELF: on the base's scheme and authority. */
+  isOnBase: (key: string) => boolean;
+} => {
   const scheme = base.protocol;
   const special = SPECIAL_SCHEMES.has(scheme);
   const hasAuthority = base.href.startsWith(`${scheme}//`);
@@ -751,8 +766,20 @@ const remoteKeys = (base: URL): { key: (ref: string) => RemoteKey; keyOf: (url: 
     return onBase ? tailKey(href.slice(prefix.length)) : href;
   };
 
-  const key = (ref: string): RemoteKey => {
-    let text = urlText(ref);
+  let budget = RESOLVED_BASE_BUDGET;
+  const resolved = (text: string): RemoteKey => {
+    if (base.href.length > MAX_RESOLVED_BASE || budget < base.href.length) return UNKNOWN;
+    budget -= base.href.length;
+    try {
+      return keyOf(new URL(text, base));
+    } catch {
+      return null;
+    }
+  };
+
+  const key = (ref: string, onBaseMatters = true): RemoteKey => {
+    const full = urlText(ref);
+    let text = full;
     const refScheme = SCHEME_RE.exec(text)?.[0].toLowerCase();
     if (refScheme && !(special && refScheme === scheme)) {
       try {
@@ -765,20 +792,22 @@ const remoteKeys = (base: URL): { key: (ref: string) => RemoteKey; keyOf: (url: 
     if (refScheme) text = text.slice(refScheme.length);
     if (text === '' || text.startsWith('#')) return SELF;
     const isSlash = (at: number) => text[at] === '/' || (special && text[at] === '\\');
-    if (!isSlash(0)) return UNKNOWN;
+    // Resolved against the base's path, it stays on the base's origin.
+    if (!isSlash(0)) return comparable && !onBaseMatters ? null : resolved(full);
     if (!hierarchical) return null;
     try {
       const url = new URL(text, `${pathBasePrefix}/`);
       // `//host/x` takes only the scheme from the base.
       if (isSlash(1)) return keyOf(url);
-      if (!comparable) return UNKNOWN;
+      if (!comparable) return resolved(full);
       url.hash = '';
       return tailKey(url.href.slice(pathBasePrefix.length));
     } catch {
       return null;
     }
   };
-  return { key, keyOf };
+  const isOnBase = (k: string): boolean => k === SELF || k.startsWith(ON_BASE);
+  return { key, keyOf, isOnBase };
 };
 
 /**
@@ -794,7 +823,7 @@ const remoteKeys = (base: URL): { key: (ref: string) => RemoteKey; keyOf: (url: 
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   const { fallback, element: baseElement, base } = frameBase(doc);
-  const { key: baseKey, keyOf } = remoteKeys(base);
+  const { key: baseKey, keyOf, isOnBase } = remoteKeys(base);
   // The fallback is the app's short address, so it's resolved against whole.
   const fallbackKey = (ref: string): RemoteKey => {
     try {
@@ -806,9 +835,10 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   // Where the frame may fetch `ref` as a URL. An element before the page's
   // <base> may resolve against the fallback instead: a hint is fetched as
   // it's inserted, before the base exists.
-  const urlKeys = (ref: string, beforeBase: boolean): RemoteKey[] => {
+  const urlKeys = (ref: string, beforeBase: boolean, onBaseMatters = true): RemoteKey[] => {
     if (!baseElement) return [fallbackKey(ref)];
-    return beforeBase ? [baseKey(ref), fallbackKey(ref)] : [baseKey(ref)];
+    const keys = [baseKey(ref, onBaseMatters)];
+    return beforeBase ? [...keys, fallbackKey(ref)] : keys;
   };
   // A local `src` or `href` is embedded or removed, never fetched as a URL.
   const localKey = (ref: string): string => LOCAL_KEY + joinPath(baseDir, stripQuery(ref));
@@ -847,8 +877,16 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   if (deferred === 0) return deferred;
 
   // When a deferred URL or this one can't be compared, it counts as deferred.
+  // With nothing deferred on the base's origin, a URL that can only land
+  // there needs no resolving.
+  const onBaseMatters = [...deferredKeys].some(isOnBase);
   const fetchesDeferred = (ref: string): boolean =>
-    unknownRemote || urlKeys(ref, beforeBase).some((key) => key === UNKNOWN || (key !== null && deferredKeys.has(key)));
+    unknownRemote || urlKeys(ref, beforeBase, onBaseMatters)
+      .some((key) => key === UNKNOWN || (key !== null && deferredKeys.has(key)));
+  // A candidate is fetched as written, so a relative one naming a deferred
+  // local file asks for that media too, wherever it resolves.
+  const candidateFetchesDeferred = (ref: string): boolean =>
+    (isInlinableUrl(ref) && deferredKeys.has(localKey(ref))) || fetchesDeferred(ref);
   beforeBase = baseElement !== null;
   for (const link of elementsIn(doc)) {
     if (link === baseElement) beforeBase = false;
@@ -862,7 +900,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     const imagesrcset = link.getAttribute('imagesrcset');
     if (!drop && imagesrcset) {
       for (const { url } of srcsetCandidates(imagesrcset)) {
-        if (fetchesDeferred(url)) {
+        if (candidateFetchesDeferred(url)) {
           drop = true;
           break;
         }

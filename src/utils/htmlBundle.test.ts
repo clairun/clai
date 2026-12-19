@@ -635,6 +635,13 @@ describe('bundleHtmlForPreview on-demand media', () => {
     return Object.fromEntries(ids.map((id) => [id, doc.getElementById(id)!.hasAttribute('href')]));
   };
 
+  const responsiveHint = (id: string, imagesrcset: string, href?: string) =>
+    `<link rel="preload" as="image" id="${id}" imagesrcset="${imagesrcset}" imagesizes="50vw"${href ? ` href="${href}"` : ''}>`;
+  const hintAttributes = (html: string, id: string) => {
+    const link = parse(html).getElementById(id)!;
+    return ['href', 'imagesrcset', 'imagesizes'].filter((name) => link.hasAttribute(name));
+  };
+
   it('drops hints for a deferred http source however they spell it under an http <base href>', async () => {
     seedFiles(files);
     const html = [
@@ -738,26 +745,89 @@ describe('bundleHtmlForPreview on-demand media', () => {
     });
   });
 
-  it('drops a remote hint it cannot compare, and every remote hint when a deferred source is such', async () => {
+  it('resolves forms that need the base path against a short <base href>', async () => {
     seedFiles(files);
     // `http:x` on an http base resolves against the base's directory.
-    const unknownSource = [
+    const fromSource = [
       '<base href="http://cdn.example/media/">',
+      preloadHint('same', 'http://cdn.example/media/clip.mp4'),
+      preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
+      deferredList('http:clip.mp4'),
+    ].join('');
+    const fromHint = [
+      '<base href="http://cdn.example/media/">',
+      preloadHint('same', 'http:other.mp4?v=1#t=2'),
+      preloadHint('climbs', 'http:../media/other.mp4?v=1'),
+      preloadHint('other', 'http:clip.mp4'),
+      deferredList('http://cdn.example/media/other.mp4?v=1'),
+    ].join('');
+
+    const source = await ready('ws', 'reports/page.html', fromSource);
+    const hint = await ready('ws', 'reports/page.html', fromHint);
+
+    expect(hrefsKept(source.html, ['same', 'elsewhere'])).toEqual({ same: false, elsewhere: true });
+    expect(hrefsKept(hint.html, ['same', 'climbs', 'other'])).toEqual({ same: false, climbs: false, other: true });
+  });
+
+  it('drops what it cannot compare under a <base href> too long to resolve against', async () => {
+    seedFiles(files);
+    const long = `http://cdn.example/${'a'.repeat(3000)}/`;
+    const unknownSource = [
+      `<base href="${long}">`,
       preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
       deferredList('http:clip.mp4'),
     ].join('');
     const unknownHint = [
-      '<base href="http://cdn.example/media/">',
+      `<base href="${long}">`,
       preloadHint('relative', 'http:clip.mp4'),
       preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
-      deferredList('http://cdn.example/media/other.mp4'),
+      deferredList('http://cdn.example/x.mp4'),
+    ].join('');
+    // Nothing deferred on the base's origin: a relative URL can't match.
+    const offOrigin = [
+      `<base href="${long}">`,
+      preloadHint('relative', 'http:clip.mp4'),
+      responsiveHint('responsive', 'logo.png 1x'),
+      deferredList('https://elsewhere.example/x.mp4'),
     ].join('');
 
     const fromSource = await ready('ws', 'reports/page.html', unknownSource);
     const fromHint = await ready('ws', 'reports/page.html', unknownHint);
+    const fromOffOrigin = await ready('ws', 'reports/page.html', offOrigin);
 
     expect(hrefsKept(fromSource.html, ['elsewhere'])).toEqual({ elsewhere: false });
     expect(hrefsKept(fromHint.html, ['relative', 'elsewhere'])).toEqual({ relative: false, elsewhere: true });
+    expect(hrefsKept(fromOffOrigin.html, ['relative'])).toEqual({ relative: true });
+    expect(hintAttributes(fromOffOrigin.html, 'responsive')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('resolves against the whole base only up to a budget, then drops what is left', async () => {
+    seedFiles(files);
+    const base = `http://cdn.example/${'a'.repeat(2000)}/`;
+    const count = 2500;
+    const html = [
+      `<base href="${base}">`,
+      ...Array.from({ length: count }, (_, i) => preloadHint(`h${i}`, `http:x${i}.mp4`)),
+      deferredList('/d.mp4'),
+    ].join('');
+    let parsedChars = 0;
+    const RealURL = URL;
+    vi.stubGlobal('URL', class extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        parsedChars += String(url).length + (base === undefined ? 0 : String(base).length);
+        super(url, base);
+      }
+    });
+    let result: Awaited<ReturnType<typeof ready>>;
+    try {
+      result = await ready('ws', 'reports/page.html', html);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(hrefsKept(result.html, ['h0', `h${count - 1}`])).toEqual({ h0: true, [`h${count - 1}`]: false });
+    // The budget is 2^22 base characters; the rest is the hrefs themselves.
+    expect(parsedChars).toBeLessThan((1 << 22) + 100_000);
   });
 
   it('parses a long <base href> once, not once per reference', async () => {
@@ -793,13 +863,6 @@ describe('bundleHtmlForPreview on-demand media', () => {
     // out; resolving each of 400 references against it would be 400 times.
     expect(parsedChars).toBeLessThan(3 * long.length);
   });
-
-  const responsiveHint = (id: string, imagesrcset: string, href?: string) =>
-    `<link rel="preload" as="image" id="${id}" imagesrcset="${imagesrcset}" imagesizes="50vw"${href ? ` href="${href}"` : ''}>`;
-  const hintAttributes = (html: string, id: string) => {
-    const link = parse(html).getElementById(id)!;
-    return ['href', 'imagesrcset', 'imagesizes'].filter((name) => link.hasAttribute(name));
-  };
 
   it('drops a responsive hint whose imagesrcset may fetch a deferred source, with or without href', async () => {
     seedFiles(files);
@@ -843,6 +906,68 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     expect(hintAttributes(result.html, 'relative')).toEqual([]);
     expect(hintAttributes(result.html, 'other')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('keeps unrelated relative candidates under a <base href> and drops ones naming a deferred file', async () => {
+    seedFiles(files);
+    const html = [
+      '<base href="https://example.org/">',
+      responsiveHint('unrelated', 'logo.png 1x, logo-2x.png 2x'),
+      responsiveHint('local', 'clip.webm?v=1 1x'),
+      responsiveHint('local-among', 'logo.png 1x, ./clip.webm 2x', 'logo.png'),
+      deferredList(),
+    ].join('');
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hintAttributes(deferred.html, 'unrelated')).toEqual(['imagesrcset', 'imagesizes']);
+    expect(hintAttributes(deferred.html, 'local')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'local-among')).toEqual([]);
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(hintAttributes(loaded.html, 'local')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('compares relative candidates under a <base href> with a mixed deferred list', async () => {
+    seedFiles(files);
+    const html = [
+      '<base href="https://example.org/media/">',
+      responsiveHint('unrelated', 'logo.png 1x'),
+      responsiveHint('other-query', 'clip.mp4?v=2 1x'),
+      responsiveHint('other-host', 'https://cdn.example/other.ogv 1x'),
+      responsiveHint('remote', 'clip.mp4 1x'),
+      responsiveHint('climbs', '../media/clip.mp4 1x'),
+      responsiveHint('root', '/media/clip.mp4 1x'),
+      responsiveHint('protocol', '//cdn.example/clip.ogv 1x'),
+      responsiveHint('local', 'clip.webm 1x'),
+      deferredList('https://example.org/media/clip.mp4', 'https://cdn.example/clip.ogv'),
+    ].join('');
+    const kept = ['unrelated', 'other-query', 'other-host'];
+    const dropped = ['remote', 'climbs', 'root', 'protocol', 'local'];
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    for (const id of kept) expect(hintAttributes(deferred.html, id)).toEqual(['imagesrcset', 'imagesizes']);
+    for (const id of dropped) expect(hintAttributes(deferred.html, id)).toEqual([]);
+    expect(parse(deferred.html).querySelectorAll('.list source')).toHaveLength(0);
+  });
+
+  it('drops a relative candidate naming a deferred file when the page has no <base href>', async () => {
+    seedFiles(files);
+    const html = [
+      responsiveHint('local', 'clip.webm 1x'),
+      responsiveHint('local-href', 'a.png 1x, clip.webm 2x', 'b.png'),
+      responsiveHint('other', 'logo.png 1x'),
+      deferredList(),
+    ].join('');
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hintAttributes(deferred.html, 'local')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'local-href')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'other')).toEqual(['imagesrcset', 'imagesizes']);
+    expect(mockRead.mock.calls.map((c) => c[1])).not.toContain('reports/clip.webm');
   });
 
   it('compares a hint before the <base> as resolved against the fallback too', async () => {
