@@ -846,7 +846,9 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const leftAlike = (out: string) => {
       expect(out.match(/<noscript/gi)).toHaveLength(1);
       expect(parse(out).getElementById('svg-noscript')?.namespaceURI).toBe('http://www.w3.org/2000/svg');
-      expect(out).not.toContain('other.example');
+      // The hidden <base>; another.example, the unrelated hint, stays.
+      expect(out).not.toContain('https://other.example/');
+      expect(out).toContain('https://another.example/movie');
       expect(out).not.toContain('smuggled');
     };
 
@@ -872,12 +874,16 @@ describe('bundleHtmlForPreview on-demand media', () => {
     { rel: 'modulepreload', href: '//cdn.example/movie#t=1', dropped: true },
     { rel: 'prefetch next', href: 'movie', dropped: true },
     { rel: 'icon modulepreload', href: '/movie', dropped: true },
+    // Link types are ASCII case-insensitive, in selectors too.
+    { rel: 'PreFetch', href: 'https://cdn.example/movie', dropped: true },
+    { rel: 'Next MODULEPRELOAD', href: '/movie', dropped: true },
     // Fetched as written: it names the deferred local file.
     { rel: 'prefetch', href: 'clip.webm', dropped: true },
     { rel: 'prefetch', href: 'https://cdn.example/other', dropped: false },
     { rel: 'modulepreload', href: 'app.js', dropped: false },
     { rel: 'preconnect', href: 'https://cdn.example/movie', dropped: false },
     { rel: 'dns-prefetch', href: 'https://cdn.example/movie', dropped: false },
+    { rel: 'DNS-Prefetch', href: 'https://cdn.example/movie', dropped: false },
   ])('drops a rel="$rel" hint for $href only if it fetches a deferred source', async ({ rel, href, dropped }) => {
     seedFiles(files);
     const html = [
