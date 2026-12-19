@@ -630,7 +630,9 @@ const checkApparentTags = (html: string): void => {
  * one for each inline module script, whose text is checked here for local
  * imports. Media deferral then takes elements away from later passes
  * without changing the count, and each pass's element list holds no more
- * than the budget. Every element counts against MAX_ELEMENTS, including
+ * than the budget. Each `imagesrcset` candidate of a preload hint counts as
+ * one more: no pass rewrites them, but deferral compares each with the
+ * deferred media. Every element counts against MAX_ELEMENTS, including
  * those in template contents, nested ones too, which are only counted:
  * they're inert, and no pass visits them. Returns whether an inline module
  * script appears to import local files.
@@ -647,6 +649,10 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   for (const el of elementsIn(doc)) {
     count(el);
     if (el.matches(ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => el.matches(selector)).length);
+    const imagesrcset = el.localName === 'link' && el.matches(HINT_SELECTOR) ? el.getAttribute('imagesrcset') : null;
+    if (imagesrcset) {
+      for (const _candidate of srcsetCandidates(imagesrcset)) ctx.examine();
+    }
     if (el.localName === 'script' && !el.hasAttribute('src') && isModuleScript(el)) {
       ctx.examine();
       importsLocal ||= LOCAL_IMPORT_HINT_RE.test(el.textContent ?? '');
@@ -711,10 +717,16 @@ const UNKNOWN = Symbol('unknown');
 /** What remoteKeys returns: a key, null for a URL that's never fetched, or UNKNOWN. */
 type RemoteKey = string | null | typeof UNKNOWN;
 // Keys on the base's own scheme and authority start with ON_BASE and leave
-// those out; the base's own address is SELF. Serialized URLs hold neither.
+// those out; the base's own address is SELF. Other keys on the base's
+// scheme start with SAME_SCHEME and leave the scheme out. Serialized URLs
+// hold none of these.
 const ON_BASE = '\u0000';
 const SELF = '\u0001';
+const SAME_SCHEME = '\u0003';
 const SYNTHETIC_HOST = 'h.invalid';
+// Non-special schemes all parse alike, so a short one stands in for the
+// base's, which may be as long as the author wrote it.
+const SYNTHETIC_SCHEME = 'x:';
 // Keys of local references, by workspace path.
 const LOCAL_KEY = '\u0002';
 // A URL that needs the base's path is resolved against the whole base only
@@ -727,21 +739,22 @@ const RESOLVED_BASE_BUDGET = 1 << 22;
  * Keys for remote URLs, equal when the frame would fetch the same URL from
  * `base`: browser serialization with the fragment dropped (it's never
  * sent) and the query kept. The base is parsed once here; a reference is
- * parsed on its own or against a short base of the same scheme, and its
- * key never copies the base, so a long `<base href>` costs nothing per
- * reference. The forms that need the base's path (`x`, `?q`, `http:x` on
- * an http base) are resolved against the whole base within the budget
- * above, and are UNKNOWN past it.
+ * parsed on its own or against a short base standing in for this one, and
+ * its key never copies the base, not even its scheme, so a long
+ * `<base href>` costs nothing per reference. The forms that need the base's
+ * path (`x`, `?q`, `http:x` on an http base) are resolved against the
+ * whole base within the budget above, and are UNKNOWN past it.
  *
- * `key(ref, onBaseMatters)`: with `onBaseMatters` false, such a form on a
- * base whose keys omit its origin returns null unresolved; the caller knows
- * no key on the base's origin can match.
+ * Such a form always lands on the base's scheme, and on its authority too
+ * when keys leave that out, so `mayBe(key)` tells whether an UNKNOWN could
+ * be `key`. `key(ref, reachMatters)`: with `reachMatters` false, such a
+ * form returns null unresolved; the caller knows nothing it could be
+ * matters.
  */
 const remoteKeys = (base: URL): {
-  key: (ref: string, onBaseMatters?: boolean) => RemoteKey;
+  key: (ref: string, reachMatters?: boolean) => RemoteKey;
   keyOf: (url: URL) => string;
-  /** Whether `key` is ON_BASE or SELF: on the base's scheme and authority. */
-  isOnBase: (key: string) => boolean;
+  mayBe: (key: string) => boolean;
 } => {
   const scheme = base.protocol;
   const special = SPECIAL_SCHEMES.has(scheme);
@@ -749,22 +762,31 @@ const remoteKeys = (base: URL): {
   const userinfo = base.username || base.password
     ? `${base.username}${base.password ? `:${base.password}` : ''}@`
     : '';
-  const prefix = hasAuthority ? `${scheme}//${userinfo}${base.host}` : scheme;
-  const baseTail = base.href.slice(prefix.length);
+  // Everything after the scheme that ON_BASE leaves out.
+  const authority = hasAuthority ? `//${userinfo}${base.host}` : '';
+  const baseRest = base.href.slice(scheme.length);
+  const baseTail = baseRest.slice(authority.length);
   // A file: base keeps its drive letter for root paths; don't model that.
-  const comparable = base.href.startsWith(prefix) && scheme !== 'file:';
+  const comparable = baseRest.startsWith(authority) && scheme !== 'file:';
   const hierarchical = base.pathname.startsWith('/');
-  const pathBasePrefix = hasAuthority ? `${scheme}//${SYNTHETIC_HOST}` : scheme;
+  const pathScheme = special ? scheme : SYNTHETIC_SCHEME;
+  const pathBasePrefix = hasAuthority ? `${pathScheme}//${SYNTHETIC_HOST}` : pathScheme;
 
   const tailKey = (tail: string): string => (tail === baseTail ? SELF : ON_BASE + tail);
-  const keyOf = (url: URL): string => {
+  // `url` as parsed, its scheme `carried`: the base's, or the stand-in for it.
+  const keyFor = (url: URL, carried: string): string => {
     url.hash = '';
     const { href } = url;
-    const onBase = comparable && href.startsWith(prefix) && (hasAuthority
-      ? href.length === prefix.length || href[prefix.length] === '/' || href[prefix.length] === '?'
-      : !href.startsWith(`${scheme}//`));
-    return onBase ? tailKey(href.slice(prefix.length)) : href;
+    if (!href.startsWith(carried)) return href;
+    const rest = href.slice(carried.length);
+    const onBase = comparable && rest.startsWith(authority) && (hasAuthority
+      ? rest.length === authority.length || rest[authority.length] === '/' || rest[authority.length] === '?'
+      : !rest.startsWith('//'));
+    return onBase ? tailKey(rest.slice(authority.length)) : SAME_SCHEME + rest;
   };
+  const keyOf = (url: URL): string => keyFor(url, scheme);
+  const mayBe = (k: string): boolean =>
+    k === SELF || k.startsWith(ON_BASE) || (!comparable && k.startsWith(SAME_SCHEME));
 
   let budget = RESOLVED_BASE_BUDGET;
   const resolved = (text: string): RemoteKey => {
@@ -777,7 +799,7 @@ const remoteKeys = (base: URL): {
     }
   };
 
-  const key = (ref: string, onBaseMatters = true): RemoteKey => {
+  const key = (ref: string, reachMatters = true): RemoteKey => {
     const full = urlText(ref);
     let text = full;
     const refScheme = SCHEME_RE.exec(text)?.[0].toLowerCase();
@@ -792,22 +814,20 @@ const remoteKeys = (base: URL): {
     if (refScheme) text = text.slice(refScheme.length);
     if (text === '' || text.startsWith('#')) return SELF;
     const isSlash = (at: number) => text[at] === '/' || (special && text[at] === '\\');
-    // Resolved against the base's path, it stays on the base's origin.
-    if (!isSlash(0)) return comparable && !onBaseMatters ? null : resolved(full);
+    if (!isSlash(0)) return reachMatters ? resolved(full) : null;
     if (!hierarchical) return null;
     try {
       const url = new URL(text, `${pathBasePrefix}/`);
       // `//host/x` takes only the scheme from the base.
-      if (isSlash(1)) return keyOf(url);
-      if (!comparable) return resolved(full);
+      if (isSlash(1)) return keyFor(url, pathScheme);
+      if (!comparable) return reachMatters ? resolved(full) : null;
       url.hash = '';
       return tailKey(url.href.slice(pathBasePrefix.length));
     } catch {
       return null;
     }
   };
-  const isOnBase = (k: string): boolean => k === SELF || k.startsWith(ON_BASE);
-  return { key, keyOf, isOnBase };
+  return { key, keyOf, mayBe };
 };
 
 /**
@@ -823,7 +843,7 @@ const remoteKeys = (base: URL): {
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   const { fallback, element: baseElement, base } = frameBase(doc);
-  const { key: baseKey, keyOf, isOnBase } = remoteKeys(base);
+  const { key: baseKey, keyOf, mayBe } = remoteKeys(base);
   // The fallback is the app's short address, so it's resolved against whole.
   const fallbackKey = (ref: string): RemoteKey => {
     try {
@@ -835,9 +855,9 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   // Where the frame may fetch `ref` as a URL. An element before the page's
   // <base> may resolve against the fallback instead: a hint is fetched as
   // it's inserted, before the base exists.
-  const urlKeys = (ref: string, beforeBase: boolean, onBaseMatters = true): RemoteKey[] => {
+  const urlKeys = (ref: string, beforeBase: boolean, reachMatters = true): RemoteKey[] => {
     if (!baseElement) return [fallbackKey(ref)];
-    const keys = [baseKey(ref, onBaseMatters)];
+    const keys = [baseKey(ref, reachMatters)];
     return beforeBase ? [...keys, fallbackKey(ref)] : keys;
   };
   // A local `src` or `href` is embedded or removed, never fetched as a URL.
@@ -845,7 +865,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
 
   let deferred = 0;
   const deferredKeys = new Set<string>();
-  let unknownRemote = false;
+  let unknownDeferred = false;
   let beforeBase = baseElement !== null;
   for (const media of elementsIn(doc)) {
     if (media === baseElement) beforeBase = false;
@@ -860,7 +880,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     for (const src of sources) {
       if (!src) continue;
       for (const key of isInlinableUrl(src) ? [localKey(src)] : urlKeys(src, beforeBase)) {
-        if (key === UNKNOWN) unknownRemote = true;
+        if (key === UNKNOWN) unknownDeferred = true;
         else if (key !== null) deferredKeys.add(key);
       }
     }
@@ -876,13 +896,13 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   }
   if (deferred === 0) return deferred;
 
-  // When a deferred URL or this one can't be compared, it counts as deferred.
-  // With nothing deferred on the base's origin, a URL that can only land
-  // there needs no resolving.
-  const onBaseMatters = [...deferredKeys].some(isOnBase);
+  // A URL that can't be compared counts as any it may be: an UNKNOWN hint
+  // as each deferred key it may be, an UNKNOWN deferred source as each
+  // hint. When none of those is deferred, such a hint needs no resolving.
+  const reachMatters = unknownDeferred || [...deferredKeys].some(mayBe);
   const fetchesDeferred = (ref: string): boolean =>
-    unknownRemote || urlKeys(ref, beforeBase, onBaseMatters)
-      .some((key) => key === UNKNOWN || (key !== null && deferredKeys.has(key)));
+    urlKeys(ref, beforeBase, reachMatters).some((key) => key === UNKNOWN
+      || (key !== null && (deferredKeys.has(key) || (unknownDeferred && mayBe(key)))));
   // A candidate is fetched as written, so a relative one naming a deferred
   // local file asks for that media too, wherever it resolves.
   const candidateFetchesDeferred = (ref: string): boolean =>

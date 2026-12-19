@@ -769,12 +769,17 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(hrefsKept(hint.html, ['same', 'climbs', 'other'])).toEqual({ same: false, climbs: false, other: true });
   });
 
-  it('drops what it cannot compare under a <base href> too long to resolve against', async () => {
+  it('drops only what an uncompared URL may be under a <base href> too long to resolve against', async () => {
     seedFiles(files);
     const long = `http://cdn.example/${'a'.repeat(3000)}/`;
+    // `http:clip.mp4` lands somewhere on http://cdn.example, never elsewhere.
     const unknownSource = [
       `<base href="${long}">`,
+      preloadHint('same-origin', 'http://cdn.example/x.mp4'),
+      responsiveHint('responsive', 'logo.png 1x'),
+      preloadHint('other-host', 'http://other.example/x.mp4'),
       preloadHint('elsewhere', 'https://elsewhere.example/x.mp4'),
+      preloadHint('other-scheme', 'https://cdn.example/x.mp4'),
       deferredList('http:clip.mp4'),
     ].join('');
     const unknownHint = [
@@ -795,7 +800,13 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const fromHint = await ready('ws', 'reports/page.html', unknownHint);
     const fromOffOrigin = await ready('ws', 'reports/page.html', offOrigin);
 
-    expect(hrefsKept(fromSource.html, ['elsewhere'])).toEqual({ elsewhere: false });
+    expect(hrefsKept(fromSource.html, ['same-origin', 'other-host', 'elsewhere', 'other-scheme'])).toEqual({
+      'same-origin': false,
+      'other-host': true,
+      elsewhere: true,
+      'other-scheme': true,
+    });
+    expect(hintAttributes(fromSource.html, 'responsive')).toEqual([]);
     expect(hrefsKept(fromHint.html, ['relative', 'elsewhere'])).toEqual({ relative: false, elsewhere: true });
     expect(hrefsKept(fromOffOrigin.html, ['relative'])).toEqual({ relative: true });
     expect(hintAttributes(fromOffOrigin.html, 'responsive')).toEqual(['imagesrcset', 'imagesizes']);
@@ -906,6 +917,46 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     expect(hintAttributes(result.html, 'relative')).toEqual([]);
     expect(hintAttributes(result.html, 'other')).toEqual(['imagesrcset', 'imagesizes']);
+  });
+
+  it('parses a long authored scheme once, not once per root- or scheme-relative reference', async () => {
+    seedFiles(files);
+    const scheme = `s${'a'.repeat(10_000)}`;
+    const count = 500;
+    const html = [
+      `<base href="${scheme}://cdn.example/dir/">`,
+      ...Array.from({ length: count }, (_, i) => preloadHint(`root${i}`, `/logo${i}`)),
+      ...Array.from({ length: count }, (_, i) => preloadHint(`host${i}`, `//cdn.example/logo${i}`)),
+      preloadHint('other', '//other.example/v'),
+      preloadHint('other-kept', '//other.example/w'),
+      deferredList('/logo0', `${scheme}://other.example/v`),
+    ].join('');
+    let parsedChars = 0;
+    const RealURL = URL;
+    vi.stubGlobal('URL', class extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        parsedChars += String(url).length + (base === undefined ? 0 : String(base).length);
+        super(url, base);
+      }
+    });
+    let result: Awaited<ReturnType<typeof ready>>;
+    try {
+      result = await ready('ws', 'reports/page.html', html);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(hrefsKept(result.html, ['root0', 'host0', 'other', 'root1', 'host1', 'other-kept'])).toEqual({
+      root0: false,
+      host0: false,
+      other: false,
+      root1: true,
+      host1: true,
+      'other-kept': true,
+    });
+    // The base and the one source spelling the scheme out; 1,000 references
+    // resolved against the scheme would be 1,000 times it.
+    expect(parsedChars).toBeLessThan(3 * scheme.length + 100_000);
   });
 
   it('keeps unrelated relative candidates under a <base href> and drops ones naming a deferred file', async () => {
@@ -1305,6 +1356,45 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
 
     expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 2 });
     expect(pastLimit.status).toBe('unavailable');
+  });
+
+  // Every imagesrcset candidate of a preload hint is one reference, with or
+  // without href, besides the hint's own pass when it has an href.
+  const responsive = (count: number) => [
+    `<link rel="preload" as="image" imagesrcset="${'logo.png 1x, '.repeat(count)}">`, // count
+    '<link rel="preload" as="image" href="a.png" imagesrcset="b.png 1x, c.png 2x">', // 3
+    '<video preload="none" src="clip.mp4"></video>', // 1
+  ].join('');
+
+  it.each(modes)('counts $mode imagesrcset candidates at the budget before any work', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+    let constructed = 0;
+    const RealURL = URL;
+    vi.stubGlobal('URL', class extends RealURL {
+      constructor(url: string | URL, base?: string | URL) {
+        constructed += 1;
+        super(url, base);
+      }
+    });
+    let atLimit: Awaited<ReturnType<typeof bundleHtmlForPreview>>;
+    let pastLimit: Awaited<ReturnType<typeof bundleHtmlForPreview>>;
+    let constructedPast: number;
+    try {
+      atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', responsive(MAX_REFERENCES - 4), { includeOnDemandMedia });
+      constructed = 0;
+      mockRead.mockClear();
+      pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', responsive(MAX_REFERENCES - 3), { includeOnDemandMedia });
+      constructedPast = constructed;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 1 });
+    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
+    // Stopped in the count, before any candidate is compared (one URL each)
+    // or a file is read.
+    expect(constructedPast).toBeLessThan(100);
+    expect(mockRead).not.toHaveBeenCalled();
   });
 
   it('counts deferred sources with inline CSS references at the budget', async () => {
