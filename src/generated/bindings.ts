@@ -127,6 +127,9 @@ export type AttentionUpdate = { workspaceId: string | null, pendingCount: number
 
 export type AuthMode = "subscription_login" | "subscription_api_key" | "developer_api_key" | "workspace_token";
 
+/**
+ * Why a compaction attempt failed.
+ */
 export type CompactionFailureKind = "timed_out" | "summary_too_large" | "summary_empty" | "summary_incomplete" | "history_too_large" | "insufficient_room" | "superseded" | "provider_error" | "internal";
 
 export type CompactionPhase = "started" | "completed" | "failed" | "cancelled" | "skipped";
@@ -137,7 +140,25 @@ export type CompactionStrategy = "local_summary" | "session_rotation_summary";
 
 export type CompactionTrigger = "manual" | "automatic" | "error_recovery";
 
-export type CompactionUpdate = { attemptId: string, trigger: CompactionTrigger, phase: CompactionPhase, failure: CompactionFailureKind | null, historyUnchanged: boolean, pausedUntil: bigint | null, connectionId: string, modelId: string, };
+/**
+ * One step of a compaction attempt. Carries fixed categories only: never
+ * provider text, payloads or secrets.
+ */
+export type CompactionUpdate = { 
+/**
+ * Shared by every update of one attempt.
+ */
+attemptId: string, trigger: CompactionTrigger, phase: CompactionPhase, failure: CompactionFailureKind | null, 
+/**
+ * False only when a summary row was written or the CLI session rotated
+ * before the attempt failed.
+ */
+historyUnchanged: boolean, 
+/**
+ * Epoch ms until which automatic compaction of this route is paused:
+ * set on a failure that started a pause and on `skipped`.
+ */
+pausedUntil: bigint | null, connectionId: string, modelId: string, };
 
 export type ContentPart = { "type": "text", text: string, } | { "type": "thinking", text: string, signature?: string | null, } | { "type": "tool_use", tool_call_id: string, 
 /**
