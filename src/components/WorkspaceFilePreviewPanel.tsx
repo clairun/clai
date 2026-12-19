@@ -446,7 +446,7 @@ export default function WorkspaceFilePreviewPanel({
   onNavigate,
   onDelete,
 }: WorkspaceFilePreviewPanelProps) {
-  const [file, setFile] = useState<LoadedFile | null>(null);
+  const [loadedFile, setFile] = useState<LoadedFile | null>(null);
   // Armed two-click delete (no blocking dialog — window.confirm never
   // asks in the Tauri webview). First click arms (red), second
   // deletes. The armed state stores WHICH path is armed, so navigating to
@@ -459,8 +459,20 @@ export default function WorkspaceFilePreviewPanel({
     const timer = window.setTimeout(() => setArmedDeletePath(null), 3000);
     return () => window.clearTimeout(timer);
   }, [armedDeletePath]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [loadingState, setLoading] = useState(true);
+  const [errorState, setError] = useState('');
+  // The read the file, loading and error state answer: workspace, path and
+  // activation. The panel stays mounted across workspace switches and
+  // activations, and its read effect starts the new read only after a
+  // commit. Until then the state still holds the previous read's answer;
+  // gating it here keeps that from rendering, or from being bundled and its
+  // images read, in the new workspace.
+  const readKey = entry?.path ? JSON.stringify([workspaceId, entry.path, navigationId ?? null]) : null;
+  const [loadKey, setLoadKey] = useState<string | null>(readKey);
+  const current = loadKey === readKey;
+  const file = current ? loadedFile : null;
+  const loading = !current || loadingState;
+  const error = current ? errorState : '';
   const [viewSelection, setViewSelection] = useState({
     workspaceId, path: entry?.path, line, navigationId, mode: line ? 'source' : 'preview' as ViewMode,
   });
@@ -521,9 +533,16 @@ export default function WorkspaceFilePreviewPanel({
     if (copiedFieldTimerRef.current) window.clearTimeout(copiedFieldTimerRef.current);
   }, []);
 
+  // Read the file when it opens and again on every activation (a new
+  // `navigationId`), even of the file already shown: an agent may have
+  // changed it, or only the images and stylesheets it links, on disk since.
+  // The body unmounts while reading, so the HTML bundle, images and charts in
+  // it are read again too. Ordinary re-renders keep the content. A read
+  // superseded by another activation or a workspace switch is dropped.
   useEffect(() => {
+// eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change or a new activation, with cancellation guard; setLoadKey/setLoading/setError/setFile is outside the lint's set-state model.
+    setLoadKey(readKey);
     if (!entry?.path) {
-// eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change with cancellation guard; setLoading/setError/setFile is outside the lint's set-state model.
       setLoading(false);
       return undefined;
     }
@@ -555,7 +574,7 @@ export default function WorkspaceFilePreviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, entry?.path, entry?.viewer]);
+  }, [readKey, workspaceId, entry?.path, entry?.viewer]);
 
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset copy feedback when navigating to another file or source line.

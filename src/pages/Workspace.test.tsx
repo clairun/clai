@@ -1572,6 +1572,35 @@ describe('Workspace file preview', () => {
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', 'scratch/bisect.sh', 'chat');
   });
 
+  it('reloads the open file from disk when its chat link is clicked again', async () => {
+    readWorkspaceFile.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [notes](notes.txt)' }] },
+      ])
+    );
+    let disk = 'version one';
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: disk }));
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+    const preview = await screen.findByRole('region', { name: 'Artifact: notes.txt' });
+    expect(await within(preview).findByText('version one', { exact: false })).toBeInTheDocument();
+
+    // An agent rewrites the file, keeping its size.
+    disk = 'version two';
+    await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+
+    expect(await within(preview).findByText('version two', { exact: false })).toBeInTheDocument();
+    expect(within(preview).queryByText('version one', { exact: false })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Artifact: notes.txt' })).toBe(preview);
+    expect(openWorkspaceArtifact.mock.calls).toEqual([
+      ['a', 'notes.txt', 'chat'],
+      ['a', 'notes.txt', 'chat'],
+    ]);
+    expect(readWorkspaceFile.mock.calls.filter((call) => call[1] === 'notes.txt')).toHaveLength(2);
+  });
+
   it('previews a chat link to a host path outside the workspace, never asking for the default app', async () => {
     loadSessionMessagesPage.mockResolvedValue(
       messagePage([
