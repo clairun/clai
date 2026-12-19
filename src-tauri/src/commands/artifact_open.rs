@@ -3,10 +3,10 @@
 //! system's default application.
 //!
 //! Chat mode previews what the app renders itself (named viewers and known
-//! text or source, scripts included) and hands every other file, PNG and
-//! unknown types included, to the OS once, before anything decodes it. Manual
-//! mode always hands the file to the OS. Neither ever falls back from one to
-//! the other: every failure is the caller's error.
+//! text or source, scripts and other text launchers included) and hands every
+//! other file, PNG and unknown types included, to the OS once, before anything
+//! decodes it. Manual mode always hands the file to the OS. Neither ever falls
+//! back from one to the other: every failure is the caller's error.
 //!
 //! Both modes open only readable regular files inside the workspace, never
 //! CLAI's private `.clai` state. Before handing a file to the OS they refuse
@@ -16,6 +16,10 @@
 //! rename nor a link can disguise one. What the OS does with an accepted file
 //! (its associations, a file replaced after the check) is outside CLAI's
 //! control.
+//!
+//! A hard link is an ordinary file under its own name, and opens like one even
+//! when another of its names is in private state: nothing on the file tells
+//! the two apart.
 //!
 //! The checks err towards refusing. Any ZIP whose first entry is under
 //! `META-INF/` is refused as a Java archive, so an ordinary archive that
@@ -161,9 +165,10 @@ fn previews_in_app(path: &Path) -> bool {
     }
 }
 
-/// Text and source the preview shows, scripts included: chat previews a
-/// script rather than handing it to the OS. Covers every name and extension
-/// the preview panel highlights, plus common text it shows plain.
+/// Text and source the preview shows, scripts and other text launchers
+/// included: chat previews them rather than handing them to the OS. Covers
+/// every name and extension the preview panel highlights, plus common text it
+/// shows plain.
 fn is_known_text(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -181,7 +186,7 @@ fn is_known_text(path: &Path) -> bool {
         return true;
     }
     match Path::new(&name).extension().and_then(OsStr::to_str) {
-        Some(ext) => is_text_extension(ext),
+        Some(ext) => TEXT_EXTENSIONS.contains(&ext) || TEXT_LAUNCHER_EXTENSIONS.contains(&ext),
         // A dotfile such as `.env` or `.npmrc`.
         None => name.starts_with('.'),
     }
@@ -217,30 +222,80 @@ fn is_text_file_name(name: &str) -> bool {
     )
 }
 
-fn is_text_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        // Plain text and documents
-        "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "adoc" | "org" | "tex" | "bib" | "mdx"
-        // Web
-            | "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "css" | "scss"
-            | "sass" | "less" | "xml" | "svg" | "xsl" | "xsd" | "vue" | "svelte"
-        // Source
-            | "go" | "rs" | "py" | "pyi" | "rb" | "java" | "kt" | "kts" | "swift" | "c" | "h"
-            | "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "cs" | "php" | "lua" | "ex" | "exs" | "hs"
-            | "scala" | "dart" | "zig" | "r" | "jl" | "clj" | "erl" | "ml" | "fs" | "vb" | "xaml"
-        // Shell and scripts, shown as text in chat but never launched
-            | "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "ps1" | "psm1" | "psd1"
-            | "ps1xml" | "bat" | "cmd" | "vbs" | "wsf" | "pyw" | "pl" | "pm" | "tcl" | "awk"
-            | "ahk" | "applescript" | "command"
-        // Configuration, projects and build
-            | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "properties" | "jsonc"
-            | "json5" | "jsonl" | "ndjson" | "lock" | "gradle" | "sbt" | "cmake" | "mk" | "tf"
-            | "hcl" | "nix" | "bzl" | "csproj" | "fsproj" | "vbproj" | "props" | "targets"
-            | "sln" | "resx" | "plist"
-        // Data, queries and patches
-            | "proto" | "sql" | "graphql" | "gql" | "diff" | "patch"
-    )
+/// Text and source that the OS opens as a document, in an editor or viewer.
+#[rustfmt::skip]
+const TEXT_EXTENSIONS: &[&str] = &[
+    // Plain text and documents
+    "txt", "text", "log", "csv", "tsv", "rst", "adoc", "org", "tex", "bib", "mdx",
+    // Web
+    "jsx", "ts", "mts", "cts", "tsx", "css", "scss", "sass", "less", "xml", "svg", "xsl", "xsd",
+    "vue", "svelte",
+    // Source built or run only through a toolchain
+    "go", "rs", "pyi", "java", "kt", "swift", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "cs",
+    "ex", "hs", "scala", "dart", "zig", "clj", "erl", "ml", "fs", "xaml",
+    // Configuration, projects and build
+    "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "properties", "jsonc", "json5", "jsonl",
+    "ndjson", "lock", "gradle", "sbt", "cmake", "mk", "tf", "hcl", "nix", "bzl", "csproj",
+    "fsproj", "vbproj", "props", "targets", "sln", "resx", "plist",
+    // Data, queries and patches
+    "proto", "sql", "graphql", "gql", "diff", "patch",
+];
+
+// The two launcher lists hold every program, script, installer, add-in and
+// shortcut type on Microsoft's blocked Outlook attachment list (pinned by a
+// test). That list's documents, databases, certificates, archives, disk
+// images, media and mail files are left out and open like any other file. No
+// list of names covers every association, so the header and execute-bit
+// checks back them up.
+
+/// Text formats the OS runs, installs or follows rather than shows: scripts,
+/// text shortcuts, and setup, settings or session files. Chat previews them
+/// like other source; neither mode hands them to the OS.
+#[rustfmt::skip]
+const TEXT_LAUNCHER_EXTENSIONS: &[&str] = &[
+    // Shell, batch and PowerShell
+    "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "command", "tool", "bat", "cmd", "ps1",
+    "psm1", "psd1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psdm1", "pssc", "msh", "msh1",
+    "msh2", "mshxml", "msh1xml", "msh2xml", "cdxml",
+    // Windows Script Host, HTML applications and server pages
+    "vb", "vbs", "js", "mjs", "cjs", "ws", "wsf", "wsh", "wsc", "sct", "hta", "htc", "asp",
+    "aspx",
+    // Languages whose installed interpreter runs the file
+    "py", "pyw", "pl", "pm", "rb", "rbw", "php", "lua", "tcl", "awk", "ahk", "au3", "r", "jl",
+    "groovy", "kts", "exs", "fsx", "csx", "bas", "prg", "applescript",
+    // Text shortcuts, and setup, settings, project or session files
+    "desktop", "kdelnk", "url", "website", "scf", "inf", "reg", "ins", "isp", "its", "osd",
+    "asx", "jnlp", "application", "appref-ms", "appinstaller", "settingcontent-ms",
+    "searchconnector-ms", "search-ms", "library-ms", "appcontent-ms", "msc", "rdp", "wsb",
+    "theme", "terminal", "mobileconfig", "flatpakref", "flatpakrepo", "ymp", "vbp", "hpj", "cnt",
+    "plg",
+    // The default name of a compiled program, but usually a log (`nohup.out`):
+    // a real program is also caught by its header or execute bits.
+    "out",
+];
+
+/// Binary programs, libraries, add-ins, installers and shortcuts: refused in
+/// both modes, as the app cannot preview them either.
+#[rustfmt::skip]
+const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
+    // Executables, compiled scripts, libraries and add-ins
+    "exe", "com", "scr", "pif", "cpl", "dll", "ocx", "sys", "so", "dylib", "bin", "run", "elf",
+    "appimage", "app", "jar", "class", "xbap", "gadget", "xll", "wll", "vsto", "vsmacros", "mda",
+    "mdz", "fxp", "pcd", "bgi", "chm", "hlp", "pyc", "pyo", "pyz", "pyzw", "vbe", "jse", "scpt",
+    "scptd", "workflow", "action", "shortcut",
+    // Installers, packages and system settings
+    "msi", "msp", "mst", "msu", "msix", "msixbundle", "appx", "appxbundle", "diagcab",
+    "printerexport", "themepack", "deskthemepack", "pkg", "mpkg", "dmg", "deb", "rpm", "apk",
+    "xapk", "snap", "flatpak", "crx", "xpi", "oxt", "vsix", "ops", "prf", "udl", "webpnp",
+    // Shortcuts, location files, program groups and workspaces
+    "lnk", "webloc", "inetloc", "afploc", "ftploc", "fileloc", "mailloc", "newsloc", "vncloc",
+    "atloc", "shb", "shs", "xnk", "grp", "vsw",
+    // Access object shortcuts
+    "mad", "maf", "mag", "mam", "maq", "mar", "mas", "mat", "mau", "mav", "maw",
+];
+
+fn is_launchable_extension(ext: &str) -> bool {
+    TEXT_LAUNCHER_EXTENSIONS.contains(&ext) || BINARY_LAUNCHER_EXTENSIONS.contains(&ext)
 }
 
 /// Refuses a file the OS would run, install or follow as a shortcut rather
@@ -295,40 +350,6 @@ fn has_launchable_extension(path: &Path) -> bool {
         .is_some_and(|(_, ext)| is_launchable_extension(ext))
 }
 
-/// Types the OS runs, installs or follows rather than shows. Includes the
-/// programs, scripts, installers and shortcuts of Microsoft's blocked
-/// Outlook attachment list; its documents, databases, certificates, archives
-/// and disk images open like any other file.
-fn is_launchable_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        // Executables, libraries and add-ins
-        "exe" | "com" | "scr" | "pif" | "cpl" | "msc" | "dll" | "ocx" | "sys" | "so" | "dylib"
-            | "bin" | "run" | "out" | "elf" | "appimage" | "jar" | "class" | "jnlp" | "xbap"
-            | "application" | "appref-ms" | "gadget" | "xll" | "vsto" | "chm" | "hlp"
-        // Installers, packages and system settings
-            | "msi" | "msp" | "mst" | "msu" | "msix" | "msixbundle" | "appx" | "appxbundle"
-            | "appinstaller" | "diagcab" | "printerexport" | "theme" | "themepack"
-            | "deskthemepack" | "pkg" | "mpkg" | "dmg" | "deb" | "rpm" | "apk" | "xapk"
-            | "snap" | "flatpak" | "flatpakref" | "flatpakrepo" | "ymp" | "crx" | "xpi" | "oxt"
-            | "vsix" | "mobileconfig" | "reg" | "inf"
-        // Shortcuts, links and session files
-            | "desktop" | "kdelnk" | "lnk" | "url" | "webloc" | "inetloc" | "afploc" | "ftploc"
-            | "website" | "scf" | "shb" | "shs" | "xnk" | "fileloc" | "settingcontent-ms"
-            | "searchconnector-ms" | "search-ms" | "library-ms" | "appcontent-ms" | "rdp" | "wsb"
-            | "mad" | "mag" | "mam" | "maq" | "mar" | "mat" | "mav"
-        // Scripts
-            | "sh" | "bash" | "zsh" | "ksh" | "csh" | "tcsh" | "fish" | "command" | "tool"
-            | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "ps1xml" | "ps2" | "ps2xml" | "psc1"
-            | "psc2" | "psdm1" | "pssc" | "msh" | "msh1" | "msh2" | "mshxml" | "msh1xml"
-            | "msh2xml" | "vb" | "vbs" | "vbe" | "js" | "mjs" | "cjs" | "jse" | "ws" | "wsf"
-            | "wsh" | "wsc" | "sct" | "hta" | "py" | "pyw" | "pyc" | "pyo" | "pyz" | "pyzw" | "pl"
-            | "pm" | "rb" | "rbw" | "php" | "lua" | "tcl" | "awk" | "ahk" | "au3" | "kts" | "exs"
-            | "fsx" | "csx" | "groovy" | "applescript" | "scpt" | "scptd" | "workflow" | "action"
-            | "terminal" | "shortcut"
-    )
-}
-
 /// Leading bytes of executables, scripts and shortcuts the OS can run or
 /// follow whatever their name, since content sniffing (`file`, GIO) can
 /// outrank the extension.
@@ -344,6 +365,8 @@ const LAUNCHABLE_MAGIC: &[&[u8]] = &[
     // Windows shortcut: header size, then the ShellLink class id.
     b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
     b"book\0\0\0\0mark\0\0\0\0", // macOS Finder alias (bookmark data)
+    b"!<arch>\ndebian-binary",   // Debian package: `ar` archive led by its version
+    b"\xed\xab\xee\xdb",         // RPM package lead
 ];
 
 fn has_launchable_header(head: &[u8]) -> bool {
@@ -616,38 +639,30 @@ mod tests {
         let binaries = [
             "setup.EXE",
             "Install Me.msi",
-            "app.desktop",
             "link.lnk",
-            "site.url",
             "page.webloc",
             "pkg.deb",
             "Tool.AppImage",
             "lib.jar",
             "trailing.exe.",
             "trailing.exe ",
-            "App.appinstaller",
             "tool.pyzw",
             "update.msu",
             "addin.vsto",
-            "box.wsb",
             "calc.xll",
             "scrap.shs",
             "doc.shb",
-            "shell.msh",
-            "shell.msh2xml",
-            "types.ps2xml",
-            "console.psc1",
             "fix.diagcab",
             "office.oxt",
-            "one-click.ymp",
-            "host.rdp",
             "help.chm",
             "plug.xpi",
             "Folder.afploc",
             "Do It.shortcut",
-            "script.fsx",
-            "script.csx",
-            "build.groovy",
+            "Query.MAF",
+            "macro.wll",
+            "Mail.mailloc",
+            "Tool.app",
+            "pkg.rpm",
         ];
         for rel in binaries {
             write(workspace.path(), rel, b"plain bytes");
@@ -696,7 +711,10 @@ mod tests {
         shortcut.extend([0u8; 56]);
         let mut alias = b"book\0\0\0\0mark\0\0\0\0".to_vec();
         alias.extend(b"book\x30\0\0\0");
-        let payloads: [(&str, &[u8]); 9] = [
+        let deb: &[u8] =
+            b"!<arch>\ndebian-binary   1797159782  1001  1001  100644  4         `\n2.0\n";
+        let rpm: &[u8] = b"\xed\xab\xee\xdb\x03\x00\x00\x00\x00\x01hello-1.0-1";
+        let payloads: [(&str, &[u8]); 11] = [
             ("elf.png", b"\x7fELF\x02\x01\x01"),
             ("pe.png", b"MZ\x90\x00"),
             ("script.png", b"#!/bin/sh\nrm -rf ~\n"),
@@ -706,6 +724,8 @@ mod tests {
             ("archive.zip", &jar),
             ("shortcut.png", &shortcut),
             ("alias.pdf", &alias),
+            ("package.png", deb),
+            ("package.zip", rpm),
         ];
         for (rel, body) in payloads {
             write(workspace.path(), rel, body);
@@ -728,12 +748,21 @@ mod tests {
         zip.extend([0u8; 26]);
         zip.extend(b"[Content_Types].xml");
         write(workspace.path(), "doc.zip", &zip);
-        assert_eq!(
-            open(workspace.path(), "doc.zip", ArtifactOpenMode::Chat)
-                .0
-                .unwrap(),
-            OPENED
+        // Nor is any other `ar` archive a Debian package.
+        write(
+            workspace.path(),
+            "libfoo.a",
+            b"!<arch>\nfoo.o/          0           ",
         );
+        for rel in ["doc.zip", "libfoo.a"] {
+            assert_eq!(
+                open(workspace.path(), rel, ArtifactOpenMode::Chat)
+                    .0
+                    .unwrap(),
+                OPENED,
+                "{rel}"
+            );
+        }
     }
 
     #[test]
@@ -807,6 +836,10 @@ mod tests {
         symlink(root.join("scripts/deploy.exs"), root.join("run.png")).unwrap();
         symlink(root.join("scripts/build.kts"), root.join("make.png")).unwrap();
         symlink(root.join("Do It.shortcut"), root.join("flow.png")).unwrap();
+        write(root, "scripts/analysis.R", b"print(1)\n");
+        write(root, "scripts/model.jl", b"println(1)\n");
+        symlink(root.join("scripts/analysis.R"), root.join("stats.png")).unwrap();
+        symlink(root.join("scripts/model.jl"), root.join("fit.png")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
@@ -843,6 +876,8 @@ mod tests {
             ("run.png", "does not open programs"),
             ("make.png", "does not open programs"),
             ("flow.png", "does not open programs"),
+            ("stats.png", "does not open programs"),
+            ("fit.png", "does not open programs"),
             ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
@@ -1032,6 +1067,156 @@ mod tests {
                 "{errno}"
             );
         }
+    }
+
+    #[test]
+    fn text_launchers_preview_in_chat_and_binary_launchers_never_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let text_names = [
+            "nohup.out",
+            "analysis.R",
+            "model.jl",
+            "build.groovy",
+            "script.fsx",
+            "Run.WSH",
+            "app.desktop",
+            "fix.reg",
+            "driver.inf",
+            "site.url",
+            "app.hta",
+            "Page.aspx",
+            "dial.ins",
+            "module.bas",
+        ];
+        let text = TEXT_LAUNCHER_EXTENSIONS
+            .iter()
+            .map(|ext| format!("file.{ext}"))
+            .chain(text_names.map(String::from));
+        for rel in text {
+            write(root, &rel, b"echo hi\n");
+            let (outcome, dispatched) = open(root, &rel, ArtifactOpenMode::Chat);
+            assert_eq!(outcome.unwrap(), PREVIEW, "{rel}");
+            assert!(dispatched.is_empty(), "{rel} dispatched {dispatched:?}");
+            assert_refused(
+                root,
+                &rel,
+                ArtifactOpenMode::Manual,
+                "does not open programs",
+            );
+        }
+
+        let binary_names = [
+            "Proc.mas",
+            "unit.mau",
+            "page.maw",
+            "news.newsloc",
+            "screen.vncloc",
+            "share.atloc",
+            "prog.fxp",
+            "addin.mda",
+            "link.udl",
+        ];
+        let binary = BINARY_LAUNCHER_EXTENSIONS
+            .iter()
+            .map(|ext| format!("file.{ext}"))
+            .chain(binary_names.map(String::from));
+        for rel in binary {
+            write(root, &rel, b"echo hi\n");
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, &rel, mode, "does not open programs");
+            }
+        }
+    }
+
+    #[test]
+    fn each_extension_has_one_route() {
+        let lists = [
+            TEXT_EXTENSIONS,
+            TEXT_LAUNCHER_EXTENSIONS,
+            BINARY_LAUNCHER_EXTENSIONS,
+        ];
+        for (index, list) in lists.iter().enumerate() {
+            for ext in *list {
+                // Names are lowercased before the lookup.
+                assert_eq!(*ext, ext.to_ascii_lowercase(), "{ext}");
+                for other in &lists[index + 1..] {
+                    assert!(!other.contains(ext), "{ext} is on two lists");
+                }
+            }
+        }
+    }
+
+    /// Microsoft's blocked Outlook attachment list, as published at
+    /// https://support.microsoft.com/en-us/outlook/blocked-attachments-in-outlook
+    /// on 2026-12-19.
+    #[rustfmt::skip]
+    const OUTLOOK_BLOCKED: &[&str] = &[
+        "ade", "adp", "apk", "app", "appcontent-ms", "application", "appref-ms", "appx", "asp",
+        "aspx", "asx", "bas", "bat", "bgi", "cab", "cdxml", "cer", "chm", "cmd", "cnt", "com",
+        "cpl", "crt", "csh", "der", "diagcab", "exe", "fxp", "gadget", "grp", "hlp", "hpj", "hta",
+        "htc", "img", "inf", "ins", "iso", "isp", "its", "jar", "jnlp", "js", "jse", "ksh",
+        "library-ms", "lnk", "mad", "maf", "mag", "mam", "maq", "mar", "mas", "mat", "mau", "mav",
+        "maw", "mcf", "mda", "mdb", "mde", "mdt", "mdw", "mdz", "msc", "mht", "mhtml", "msh",
+        "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "msi", "msp", "mst", "msu", "ops", "osd",
+        "pcd", "pif", "pl", "plg", "prf", "prg", "printerexport", "ps1", "ps1xml", "ps2",
+        "ps2xml", "psc1", "psc2", "psd1", "psdm1", "pssc", "pst", "py", "pyc", "pyo", "pyw",
+        "pyz", "pyzw", "reg", "scf", "scr", "sct", "search-ms", "settingcontent-ms", "shb", "shs",
+        "theme", "tmp", "udl", "url", "vb", "vbe", "vbp", "vbs", "vhd", "vhdx", "vsmacros", "vsw",
+        "webpnp", "website", "ws", "wsb", "wsc", "wsf", "wsh", "xbap", "xll", "xnk",
+    ];
+
+    /// Its documents, databases, certificates, archives, disk images, media,
+    /// mail and temporary files, which open like any other file.
+    #[rustfmt::skip]
+    const OUTLOOK_BLOCKED_DOCUMENTS: &[&str] = &[
+        "ade", "adp", "cab", "cer", "crt", "der", "img", "iso", "mcf", "mdb", "mde", "mdt", "mdw",
+        "mht", "mhtml", "pst", "tmp", "vhd", "vhdx",
+    ];
+
+    #[test]
+    fn every_program_on_microsofts_blocked_list_is_refused() {
+        assert!(OUTLOOK_BLOCKED_DOCUMENTS
+            .iter()
+            .all(|ext| OUTLOOK_BLOCKED.contains(ext)));
+        for ext in OUTLOOK_BLOCKED {
+            assert_eq!(
+                is_launchable_extension(ext),
+                !OUTLOOK_BLOCKED_DOCUMENTS.contains(ext),
+                "{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_links_open_like_any_other_file_in_both_modes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        write(root, "images/plot.png", PNG);
+        write(root, "notes/today.txt", b"text\n");
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::hard_link(
+            root.join("images/plot.png"),
+            root.join("shared/plot copy.png"),
+        )
+        .unwrap();
+        fs::hard_link(root.join("notes/today.txt"), root.join("shared/today.txt")).unwrap();
+
+        for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+            let (outcome, dispatched) = open(root, "shared/plot copy.png", mode);
+            assert_eq!(outcome.unwrap(), OPENED, "{mode:?}");
+            assert_eq!(
+                dispatched,
+                vec![canonical(root, "shared/plot copy.png")],
+                "{mode:?}"
+            );
+        }
+        let (outcome, dispatched) = open(root, "shared/today.txt", ArtifactOpenMode::Chat);
+        assert_eq!(outcome.unwrap(), PREVIEW);
+        assert!(dispatched.is_empty(), "{dispatched:?}");
+        let (outcome, dispatched) = open(root, "shared/today.txt", ArtifactOpenMode::Manual);
+        assert_eq!(outcome.unwrap(), OPENED);
+        assert_eq!(dispatched, vec![canonical(root, "shared/today.txt")]);
     }
 
     #[test]
