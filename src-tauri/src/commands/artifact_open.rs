@@ -313,7 +313,7 @@ const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
     // code, subject to the user's macro and trust settings
     "xla", "xlam", "ppa", "ppam", "accda",
     // Installers, packages and system settings
-    "msi", "msp", "mst", "msu", "msix", "msixbundle", "appx", "appxbundle", "diagcab",
+    "msi", "msp", "mst", "msu", "msix", "msixbundle", "ppkg", "appx", "appxbundle", "diagcab",
     "printerexport", "themepack", "deskthemepack", "pkg", "mpkg", "dmg", "deb", "rpm", "apk",
     "xapk", "snap", "flatpak", "crx", "xpi", "oxt", "vsix", "ops", "prf", "udl", "webpnp",
     // A WSL distribution: a root file system tar that Windows installs
@@ -880,7 +880,7 @@ mod tests {
         let root = workspace.path();
         // (target, contents, link): each target is a program by its name or
         // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 21] = [
+        let programs: [(&str, &[u8], &str); 22] = [
             ("payload.sh", b"echo hi\n", "plot.png"),
             ("setup.exe", b"plain bytes", "chart.png"),
             ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
@@ -917,6 +917,7 @@ mod tests {
                 "form.png",
             ),
             ("lib/module.wat", b"(module)\n", "text.png"),
+            ("setup/kiosk.ppkg", b"plain bytes", "kiosk.png"),
             (
                 "bin/universal.dat",
                 b"\xca\xfe\xba\xbf\0\0\0\x02",
@@ -959,6 +960,7 @@ mod tests {
             "deck.ppam",
             "old.ppa",
             "wizard.accda",
+            "provision.ppkg",
         ];
         for link in links {
             symlink(&image, root.join(link)).unwrap();
@@ -1242,6 +1244,7 @@ mod tests {
             "Slides.PPAM",
             "Old.Ppa",
             "Wizard.ACCDA",
+            "Setup.PPKG",
         ];
         let binary = BINARY_LAUNCHER_EXTENSIONS
             .iter()
