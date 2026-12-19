@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo } from 'react';
-import { resolveWorkspacePath } from '../../utils/htmlBundle';
+import { joinWorkspacePath } from '../../utils/htmlBundle';
 
 /**
  * How a target with a leading `/` resolved, when it did not name a file
@@ -85,13 +85,19 @@ export const useDocumentLocation = (
   );
 };
 
-const decodePath = (href: string): string => {
-  try {
-    return decodeURI(href);
-  } catch {
-    return href; // a stray `%` that is part of the file name
-  }
-};
+// Percent-decodes every valid escape, a run at a time so a multi-byte
+// character decodes whole. Unlike decodeURI it decodes reserved characters
+// too (`%23` is a `#` in the name, `%2F` a separator), so `a%23b.png` and
+// `a%2523b.png` name different files. A stray `%`, or a run that is not
+// UTF-8, stays as written.
+const decodePath = (href: string): string =>
+  href.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
 
 /**
  * Resolve a workspace reference from markdown (an image `src` or link `href`
@@ -101,7 +107,9 @@ const decodePath = (href: string): string => {
  * - leading `/`: the workspace root;
  * - an absolute filesystem path inside `rootPath`: that file.
  * Markdown percent-encodes targets, so they are decoded; `?query`/`#fragment`
- * are dropped. Returns '' for the workspace root itself.
+ * are dropped first. The decoded target is the file name exactly: encoded
+ * whitespace at either end (`%20plot.png`, `plot.png%20`) is kept. Returns ''
+ * for the workspace root itself.
  */
 export const resolveWorkspaceHref = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
@@ -110,15 +118,14 @@ export const resolveWorkspaceHref = (
 
 const resolveDecoded = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
-  decoded: string,
+  target: string,
 ): { path: string; absolute?: AbsoluteTarget } => {
-  // resolveWorkspacePath trims too; match the root against the same target.
-  const target = decoded.trim();
+  if (!target) return { path: '' };
   const root = location?.rootPath?.replace(/\/+$/, '');
   if (root && (target === root || target.startsWith(`${root}/`))) {
-    return { path: resolveWorkspacePath('', target.slice(root.length)) };
+    return { path: joinWorkspacePath('', target.slice(root.length)) };
   }
-  const path = resolveWorkspacePath(location?.basePath ?? '', target);
+  const path = joinWorkspacePath(location?.basePath ?? '', target);
   if (!target.startsWith('/')) return { path };
   return { path, absolute: root ? 'outside' : 'unresolved' };
 };
@@ -134,8 +141,7 @@ const splitFileLink = (href: string): { written: string; target: string; line?: 
   const match = /^(.*):([1-9]\d*)$/.exec(link);
   const line = match ? Number(match[2]) : undefined;
   const written = match?.[1] && Number.isSafeInteger(line) ? match[1] : link;
-  // decodeURI preserves encoded reserved characters, including a filename colon.
-  const target = decodePath(written.replace(/%3a/gi, ':'));
+  const target = decodePath(written);
   return written === link ? { written, target } : { written, target, line };
 };
 
@@ -143,17 +149,16 @@ const splitFileLink = (href: string): { written: string; target: string; line?: 
  * Whether a file link target names a `..` component. Resolution collapses
  * them, dropping those above the root, so a target that climbs out of the
  * workspace would otherwise reach a same-named file inside it. Checked:
- * - the components resolution collapses: the decoded target, trimmed, so
- *   `%20../plot.png` and `plots/..%20:3` count;
- * - the target as written and fully decoded, split on either slash, so an
- *   encoded or backslash separator cannot hide one: `%2E%2E/plot.png`,
- *   `..%2Fplot.png`, `..\plot.png`.
- * A component counts once trimmed, so `.. ` and `%09..` do too.
+ * - the decoded target resolution reads, and the target as written and
+ *   fully decoded, each split on either slash, so an encoded or backslash
+ *   separator cannot hide one: `%2E%2E/plot.png`, `..%2Fplot.png`,
+ *   `..\plot.png`.
+ * A component counts once trimmed, so `%20../plot.png`, `plots/..%20:3`,
+ * `.. ` and `%09..` do too, although resolution keeps their whitespace.
  */
 export const hasParentReference = (href: string): boolean => {
   const { written, target } = splitFileLink(href);
-  // resolveWorkspacePath trims the decoded target, then splits it on `/`.
-  const forms = [target.trim(), written, decodePath(written)];
+  const forms = [target, written];
   try {
     forms.push(decodeURIComponent(written));
   } catch {

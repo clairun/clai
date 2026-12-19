@@ -135,7 +135,6 @@ describe('useChatFileActivation', () => {
   it.each([
     ['an absolute target inside the workspace', '/home/user/ws/plots/q3.png'],
     ['a name with dots', 'plots/q3..final.png'],
-    ['leading encoded whitespace', '%20plots/q3.png'],
     ['a component starting with dots', 'plots/..q3.png'],
   ])('still opens %s', async (_label, href) => {
     openWorkspaceArtifact.mockResolvedValue('opened');

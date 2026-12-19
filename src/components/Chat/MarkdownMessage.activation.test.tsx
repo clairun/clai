@@ -244,13 +244,44 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile.mock.calls).toEqual([['plot.png'], ['plot.png']]);
   });
 
-  it('reads an image whose absolute target inside the workspace has leading encoded whitespace', async () => {
+  it.each([
+    ['leading encoded whitespace', '%20plot.png', ' plot.png'],
+    ['trailing encoded whitespace', 'plot.png%20', 'plot.png '],
+    ['an encoded #', 'a%23b.png', 'a#b.png'],
+    ['an encoded %', 'a%2523b.png', 'a%23b.png'],
+    ['an absolute target after leading encoded whitespace', '%20/home/user/ws/plot.png', ' /home/user/ws/plot.png'],
+  ])('reads an image named with %s exactly', async (_label, src, path) => {
     readWorkspaceFileBase64.mockClear();
-    renderIn('![plot](%20/home/user/ws/plots/q3.png)', { rootPath: '/home/user/ws' });
+    renderIn(`![plot](${src})`, { rootPath: '/home/user/ws' });
 
     await screen.findByRole('button', { name: 'plot' });
 
-    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', 'plots/q3.png');
+    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', path);
+  });
+
+  it('activates exactly the file each of two similar names means, at its line', async () => {
+    const user = userEvent.setup();
+    const { activateFile } = renderIn(
+      [
+        '[spaced](%20plot.png:2)',
+        '[plain](plot.png:2)',
+        '[trailing](plot.png%20:3)',
+        '[hash](a%23b.png:4)',
+        '[percent](a%2523b.png:4)',
+      ].join(' '),
+    );
+
+    for (const name of ['spaced', 'plain', 'trailing', 'hash', 'percent']) {
+      await user.click(screen.getByRole('link', { name }));
+    }
+
+    expect(activateFile.mock.calls).toEqual([
+      [{ path: ' plot.png', line: 2, href: '%20plot.png:2' }],
+      [{ path: 'plot.png', line: 2, href: 'plot.png:2' }],
+      [{ path: 'plot.png ', line: 3, href: 'plot.png%20:3' }],
+      [{ path: 'a#b.png', line: 4, href: 'a%23b.png:4' }],
+      [{ path: 'a%23b.png', line: 4, href: 'a%2523b.png:4' }],
+    ]);
   });
 
   it('keeps resolving parent references on the preview route', async () => {

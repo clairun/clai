@@ -94,8 +94,18 @@ export function isWorkspaceRelativeHref(href: string | null | undefined): boolea
 export function resolveWorkspacePath(baseFilePath: string, href: string): string {
   const cleaned = stripQuery((href ?? '').trim());
   if (!cleaned) return '';
-  const baseDir = cleaned.startsWith('/') ? '' : dirname(baseFilePath);
-  return joinPath(baseDir, cleaned);
+  return joinWorkspacePath(baseFilePath, cleaned);
+}
+
+/**
+ * Join a decoded, non-empty workspace reference onto the directory of
+ * `baseFilePath` (a leading `/` means the workspace root) and collapse
+ * `.`/`..`. Unlike `resolveWorkspacePath` it keeps every character, since
+ * whitespace, `?` and `#` are part of a decoded file name.
+ */
+export function joinWorkspacePath(baseFilePath: string, path: string): string {
+  const baseDir = path.startsWith('/') ? '' : dirname(baseFilePath);
+  return joinPath(baseDir, path);
 }
 
 // ── Resource reader (deduplicated per bundle) ────────────────────────────────

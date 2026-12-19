@@ -14,8 +14,10 @@ vi.mock('../workspace/client', () => ({
 const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 
 // A chat message wired as the workspace page wires it: markdown links resolve
-// against the workspace and activate through the real hook.
-const renderChat = (content: string, rootPath: string | undefined = '/home/user/ws') => {
+// against the workspace and activate through the real hook. The workspace
+// folder is known unless the caller passes `rootPath: undefined`.
+const renderChat = (content: string, options: { rootPath?: string } = {}) => {
+  const rootPath = 'rootPath' in options ? options.rootPath : '/home/user/ws';
   const openPreview = vi.fn();
   const onError = vi.fn();
   const view = {};
@@ -70,19 +72,61 @@ describe('chat file links through the activation route', () => {
 
     await user.click(screen.getByRole('link', { name: 'plot' }));
 
-    expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'plots/q3.png', 'chat');
-    await waitFor(() => expect(openPreview).toHaveBeenCalledWith('plots/q3.png', 3));
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', ' plots/q3.png', 'chat');
+    await waitFor(() => expect(openPreview).toHaveBeenCalledWith(' plots/q3.png', 3));
     expect(onError).not.toHaveBeenCalled();
   });
 
-  describe('an absolute target', () => {
-    it.each([
-      ['as written', '/home/user/ws/reports/q3.pdf'],
-      ['with leading encoded whitespace', '%20/home/user/ws/reports/q3.pdf'],
-    ])('inside the workspace folder, %s, opens that file', async (_label, href) => {
+  // Each pair names two different files; neither may open the other.
+  describe.each([
+    ['leading encoded whitespace', '%20plot.png', ' plot.png', 'plot.png', 'plot.png'],
+    ['trailing encoded whitespace', 'plot.png%20', 'plot.png ', 'plot.png', 'plot.png'],
+    ['an encoded #', 'a%23b.png', 'a#b.png', 'a%2523b.png', 'a%23b.png'],
+  ])('a name with %s', (_label, firstHref, firstPath, secondHref, secondPath) => {
+    it('opens exactly the file each link names', async () => {
       openWorkspaceArtifact.mockResolvedValue('opened');
       const user = userEvent.setup();
-      const { openPreview, onError } = renderChat(`[report](${href})`);
+      const { openPreview, onError } = renderChat(`[first](${firstHref}) and [second](${secondHref})`);
+
+      await user.click(screen.getByRole('link', { name: 'first' }));
+      await user.click(screen.getByRole('link', { name: 'second' }));
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact.mock.calls).toEqual([
+        ['ws-1', firstPath, 'chat'],
+        ['ws-1', secondPath, 'chat'],
+      ]);
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('previews exactly the file each link names, at its line', async () => {
+      openWorkspaceArtifact.mockResolvedValue('preview');
+      const user = userEvent.setup();
+      const { openPreview, onError } = renderChat(`[first](${firstHref}:3) and [second](${secondHref}:4)`);
+
+      await user.click(screen.getByRole('link', { name: 'first' }));
+      await waitFor(() => expect(openPreview).toHaveBeenCalledTimes(1));
+      await user.click(screen.getByRole('link', { name: 'second' }));
+      await waitFor(() => expect(openPreview).toHaveBeenCalledTimes(2));
+
+      expect(openWorkspaceArtifact.mock.calls).toEqual([
+        ['ws-1', firstPath, 'chat'],
+        ['ws-1', secondPath, 'chat'],
+      ]);
+      expect(openPreview.mock.calls).toEqual([
+        [firstPath, 3],
+        [secondPath, 4],
+      ]);
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('an absolute target', () => {
+    it('inside the workspace folder opens that file', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      const { openPreview, onError } = renderChat('[report](/home/user/ws/reports/q3.pdf)');
 
       await user.click(screen.getByRole('link', { name: 'report' }));
       await act(async () => {});
@@ -110,10 +154,24 @@ describe('chat file links through the activation route', () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
+    it('is not one after leading encoded whitespace, which is part of the name', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      const { openPreview, onError } = renderChat('[report](%20/home/user/ws/reports/q3.pdf)');
+
+      await user.click(screen.getByRole('link', { name: 'report' }));
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+      expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', ' /home/user/ws/reports/q3.pdf', 'chat');
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
     it('is refused until the workspace folder is known', async () => {
       const user = userEvent.setup();
       const href = '/home/user/.clai/workspaces/ws-1/reports/q3.pdf';
-      const { openPreview, onError } = renderChat(`[report](${href})`, undefined);
+      const { openPreview, onError } = renderChat(`[report](${href})`, { rootPath: undefined });
 
       await user.click(screen.getByRole('link', { name: 'report' }));
       await act(async () => {});
@@ -128,7 +186,7 @@ describe('chat file links through the activation route', () => {
     it('does not hold up a relative link while the folder is unknown', async () => {
       openWorkspaceArtifact.mockResolvedValue('opened');
       const user = userEvent.setup();
-      const { onError } = renderChat('[report](reports/q3.pdf)', undefined);
+      const { onError } = renderChat('[report](reports/q3.pdf)', { rootPath: undefined });
 
       await user.click(screen.getByRole('link', { name: 'report' }));
       await act(async () => {});
