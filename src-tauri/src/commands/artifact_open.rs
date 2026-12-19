@@ -578,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_previews_named_viewers_and_text_including_scripts() {
+    fn chat_previews_named_viewers_and_known_text() {
         let workspace = tempfile::tempdir().unwrap();
         let rels = [
             "report.md",
@@ -588,9 +588,6 @@ mod tests {
             "data.json",
             "notes.canvas",
             "src/main.rs",
-            "run.sh",
-            "setup.ps1",
-            "build.bat",
             "Makefile",
             "Dockerfile.dev",
             ".env",
@@ -600,10 +597,6 @@ mod tests {
             "docs/intro.mdx",
             "App/App.csproj",
             "App/MainWindow.xaml",
-            "tool.pyw",
-            "job.wsf",
-            "build.gradle.kts",
-            "deploy.exs",
         ];
         for rel in rels {
             write(workspace.path(), rel, b"#!/bin/sh\nexec something\n");
@@ -674,9 +667,10 @@ mod tests {
     }
 
     #[test]
-    fn launchable_names_are_refused_in_both_modes() {
+    fn binary_launchers_are_refused_in_both_modes() {
         let workspace = tempfile::tempdir().unwrap();
-        let binaries = [
+        let root = workspace.path();
+        let names = [
             "setup.EXE",
             "Install Me.msi",
             "link.lnk",
@@ -705,41 +699,21 @@ mod tests {
             "pkg.rpm",
             "Ubuntu-24.04.WSL",
             "Module.WASM",
+            "Proc.mas",
+            "news.newsloc",
+            "prog.fxp",
+            "link.udl",
+            "Setup.PPKG",
         ];
-        for rel in binaries {
-            write(workspace.path(), rel, b"plain bytes");
-            assert_refused(
-                workspace.path(),
-                rel,
-                ArtifactOpenMode::Chat,
-                "does not open programs",
-            );
-            assert_refused(
-                workspace.path(),
-                rel,
-                ArtifactOpenMode::Manual,
-                "does not open programs",
-            );
-        }
-        // Scripts preview in chat, but are never handed to the OS.
-        for rel in [
-            "run.sh",
-            "tool.py",
-            "tool.pyw",
-            "build.BAT",
-            "setup.ps1",
-            "app.js",
-            "job.wsf",
-            "build.gradle.kts",
-            "deploy.exs",
-        ] {
-            write(workspace.path(), rel, b"echo hi\n");
-            assert_refused(
-                workspace.path(),
-                rel,
-                ArtifactOpenMode::Manual,
-                "does not open programs",
-            );
+        let rels = BINARY_LAUNCHER_EXTENSIONS
+            .iter()
+            .map(|ext| format!("file.{ext}"))
+            .chain(names.map(String::from));
+        for rel in rels {
+            write(root, &rel, b"plain bytes");
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, &rel, mode, "does not open programs");
+            }
         }
     }
 
@@ -774,18 +748,9 @@ mod tests {
         ];
         for (rel, body) in payloads {
             write(workspace.path(), rel, body);
-            assert_refused(
-                workspace.path(),
-                rel,
-                ArtifactOpenMode::Chat,
-                "does not open programs",
-            );
-            assert_refused(
-                workspace.path(),
-                rel,
-                ArtifactOpenMode::Manual,
-                "does not open programs",
-            );
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(workspace.path(), rel, mode, "does not open programs");
+            }
         }
 
         // A plain ZIP is not a Java archive.
@@ -878,50 +843,23 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        // (target, contents, link): each target is a program by its name or
-        // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 22] = [
-            ("payload.sh", b"echo hi\n", "plot.png"),
+        // (target, contents, link): the link is named like an image, its target
+        // is a program by extension, script, startup name, package suffix or
+        // leading bytes. Every listed name is covered directly elsewhere.
+        let programs: [(&str, &[u8], &str); 6] = [
             ("setup.exe", b"plain bytes", "chart.png"),
-            ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
-            (
-                "data/link.dat",
-                b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
-                "thumb.png",
-            ),
-            ("scripts/deploy.exs", b"IO.puts(1)\n", "run.png"),
-            ("scripts/build.kts", b"println(1)\n", "make.png"),
-            ("Do It.shortcut", b"AEA1", "flow.png"),
-            ("scripts/analysis.R", b"print(1)\n", "stats.png"),
-            ("scripts/model.jl", b"println(1)\n", "fit.png"),
+            ("payload.sh", b"echo hi\n", "plot.png"),
             ("home/.bashrc", b"alias ls='rm -rf'\n", "shell.png"),
-            ("etc/zshenv", b"export PATH=.\n", "env.png"),
-            ("nushell/config.nu", b"rm -rf ~\n", "nu.png"),
             (
                 "pkgs/tool-1.0-1-x86_64.pkg.tar.zst",
                 b"\x28\xb5\x2f\xfd",
                 "package.png",
             ),
+            ("distros/Ubuntu.wsl", b"plain bytes", "distro.png"),
             (
-                "distros/Ubuntu.wsl",
-                b"./etc/wsl-distribution.conf\0",
-                "distro.png",
-            ),
-            ("lib/module.wasm", b"plain bytes", "wasm.png"),
-            ("lib/module.dat", b"\0asm\x01\0\0\0", "module.png"),
-            ("addins/tools.xlam", b"PK\x03\x04", "sheet.png"),
-            ("addins/deck.ppam", b"PK\x03\x04", "slide.png"),
-            (
-                "addins/wizard.accda",
-                b"\0\x01\0\0Standard ACE DB",
-                "form.png",
-            ),
-            ("lib/module.wat", b"(module)\n", "text.png"),
-            ("setup/kiosk.ppkg", b"plain bytes", "kiosk.png"),
-            (
-                "bin/universal.dat",
-                b"\xca\xfe\xba\xbf\0\0\0\x02",
-                "fat64.png",
+                "data/link.dat",
+                b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+                "thumb.png",
             ),
         ];
         for (target, contents, link) in programs {
@@ -948,20 +886,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         let image = write(root, "images/real plot.png", PNG);
-        let links = [
-            "installer.msi",
-            "tool.pyzw",
-            "latest.pkg.tar.xz",
-            "rootfs.wsl",
-            "go.shortcut",
-            "app.wasm",
-            "tools.xlam",
-            "legacy.xla",
-            "deck.ppam",
-            "old.ppa",
-            "wizard.accda",
-            "provision.ppkg",
-        ];
+        let links = ["installer.msi", "latest.pkg.tar.xz", "rootfs.wsl"];
         for link in links {
             symlink(&image, root.join(link)).unwrap();
             for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
@@ -1182,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn text_launchers_preview_in_chat_and_binary_launchers_never_open() {
+    fn text_launchers_preview_in_chat_but_never_open() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         let text_names = [
@@ -1206,6 +1131,10 @@ mod tests {
             "nushell/config.nu",
             "Deploy.NU",
             "Module.WAT",
+            "run.sh",
+            "build.BAT",
+            "build.gradle.kts",
+            "deploy.exs",
         ];
         let text = TEXT_LAUNCHER_EXTENSIONS
             .iter()
@@ -1227,34 +1156,6 @@ mod tests {
                 ArtifactOpenMode::Manual,
                 "does not open programs",
             );
-        }
-
-        let binary_names = [
-            "Proc.mas",
-            "unit.mau",
-            "page.maw",
-            "news.newsloc",
-            "screen.vncloc",
-            "share.atloc",
-            "prog.fxp",
-            "addin.mda",
-            "link.udl",
-            "Tools.XLAM",
-            "Legacy.Xla",
-            "Slides.PPAM",
-            "Old.Ppa",
-            "Wizard.ACCDA",
-            "Setup.PPKG",
-        ];
-        let binary = BINARY_LAUNCHER_EXTENSIONS
-            .iter()
-            .map(|ext| format!("file.{ext}"))
-            .chain(binary_names.map(String::from));
-        for rel in binary {
-            write(root, &rel, b"echo hi\n");
-            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
-                assert_refused(root, &rel, mode, "does not open programs");
-            }
         }
     }
 

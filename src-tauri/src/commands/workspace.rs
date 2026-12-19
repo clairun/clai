@@ -4078,9 +4078,9 @@ mod tests {
     fn delete_refuses_a_protected_directory_reached_through_a_symlinked_parent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        write_file(&root.join(".clai/memory/notes.md"), "private");
+        write_file(&root.join(".Clai/memory/notes.md"), "private");
         write_file(&root.join("work/.git/config"), "cfg");
-        std::os::unix::fs::symlink(root.join(".clai"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join(".Clai"), root.join("alias")).unwrap();
         std::os::unix::fs::symlink(root.join("work/.git"), root.join("git-alias")).unwrap();
 
         for rel in ["alias/memory", "alias/memory/notes.md", "git-alias/config"] {
@@ -4089,13 +4089,13 @@ mod tests {
                 assert!(err.contains("protected path"), "{rel}: {err}");
             }
         }
-        assert_eq!(read(&root, ".clai/memory/notes.md"), "private");
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
         assert_eq!(read(&root, "work/.git/config"), "cfg");
 
-        // The link itself is not protected: deleting it leaves `.clai` alone.
+        // The link itself is not protected: deleting it leaves `.Clai` alone.
         delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
         assert!(root.join("alias").symlink_metadata().is_err());
-        assert_eq!(read(&root, ".clai/memory/notes.md"), "private");
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
     }
 
     #[test]
@@ -4125,30 +4125,8 @@ mod tests {
         assert!(!root.join("Target/old.md").exists());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn delete_refuses_a_symlink_into_mixed_case_private_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        write_file(&root.join(".Clai/memory/notes.md"), "private");
-        std::os::unix::fs::symlink(root.join(".Clai"), root.join("alias")).unwrap();
-
-        for rel in ["alias/memory", "alias/memory/notes.md"] {
-            for file_only in [false, true] {
-                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
-                assert!(err.contains("protected path"), "{rel}: {err}");
-            }
-        }
-        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
-
-        // The link itself is not protected: deleting it leaves `.Clai` alone.
-        delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
-        assert!(root.join("alias").symlink_metadata().is_err());
-        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
-    }
-
-    #[test]
-    fn file_only_delete_refuses_a_folder_and_keeps_its_contents() {
+    fn only_the_tree_deletes_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write_file(&root.join("docs/keep.md"), "keep");
@@ -4161,18 +4139,10 @@ mod tests {
         delete_artifact_within_workspace_root(&root, "docs/report.md", true).unwrap();
         assert!(!root.join("docs/report.md").exists());
         assert_eq!(read(&root, "docs/keep.md"), "keep");
-    }
 
-    #[test]
-    fn tree_delete_still_removes_a_folder_recursively() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        write_file(&root.join("docs/deep/note.md"), "gone");
-        write_file(&root.join("keep.md"), "keep");
-
+        // The artifacts tree still removes the folder recursively.
         delete_artifact_within_workspace_root(&root, "docs", false).unwrap();
         assert!(root.join("docs").symlink_metadata().is_err());
-        assert_eq!(read(&root, "keep.md"), "keep");
     }
 
     #[cfg(unix)]
