@@ -79,10 +79,13 @@ pub async fn start_pause(
 }
 
 /// A compaction succeeded: clear every pause of the session.
-pub async fn clear_session_pauses(pool: &DbPool, session_id: &str) -> Result<(), String> {
+pub async fn clear_session_pauses<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<(), String> {
     sqlx::query("DELETE FROM assistant_compaction_pauses WHERE session_id = ?")
         .bind(session_id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map(|_| ())
         .map_err(|e| format!("Failed to clear compaction pauses: {e}"))

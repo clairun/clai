@@ -135,7 +135,7 @@ async fn write_compaction_on(
 /// How one attempt ended.
 #[derive(Debug)]
 pub(crate) enum AttemptOutcome {
-    Committed(CompactionOutcome),
+    Committed(Box<CompactionOutcome>),
     /// Automatic compaction is not due.
     NotDue,
     /// An unexpired pause suppressed an automatic attempt.
@@ -143,6 +143,17 @@ pub(crate) enum AttemptOutcome {
     /// No raw history is eligible; no event was sent.
     NothingToCompact,
     Failed(CompactionError),
+}
+
+/// What earlier attempts in one run learned.
+#[derive(Debug, Default)]
+pub(crate) struct RunAttempts {
+    /// The `skipped` update was sent; it is sent once per run.
+    skip_announced: bool,
+    /// An attempt was superseded. The run keeps its conversation and route
+    /// to the end, so they stay stale: later automatic attempts report
+    /// `NotDue` instead of paying for summaries that cannot be stored.
+    superseded: bool,
 }
 
 /// Session status sink: receives each update with the session as it is at
@@ -167,14 +178,15 @@ pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnecti
 
 /// Run one compaction attempt of `trigger` against `conversation`.
 ///
-/// Automatic attempts run only when the route is not paused and
-/// [`compaction::auto_compaction_check`] finds them due; `skip_announced`
-/// keeps the `skipped` update to once per run. Manual and recovery attempts
-/// ignore pauses. Every failure except cancellation and `superseded` pauses
-/// the route; any success clears the session's pauses. Nothing is written
-/// unless every summary request completed within [`ATTEMPT_DEADLINE`], and
-/// the commit, with a CLI session's rotation, is one transaction that
-/// rechecks coverage, route, stop and deadline last.
+/// Automatic attempts run only when the route is not paused, no earlier
+/// attempt of the run was superseded, and
+/// [`compaction::auto_compaction_check`] finds them due. Manual and
+/// recovery attempts ignore pauses. Every attempt checks that its view of
+/// the session is current before the first summary request and again in
+/// the commit. Every failure except cancellation and `superseded` pauses
+/// the route. Nothing is written unless every summary request completed
+/// within [`ATTEMPT_DEADLINE`]; the commit, with a CLI session's rotation
+/// and the clearing of the session's pauses, is one transaction.
 pub(crate) async fn run_compaction(
     route: &AttemptRoute<'_>,
     session: &mut AssistantSession,
@@ -182,104 +194,53 @@ pub(crate) async fn run_compaction(
     budget: CompactionBudget,
     conversation: &mut RunConversation,
     retry: &RetryHooks<'_>,
-    skip_announced: &mut bool,
+    run: &mut RunAttempts,
 ) -> AttemptOutcome {
     let attempt = Attempt {
         id: uuid::Uuid::new_v4().to_string(),
         route,
         trigger: trigger.clone(),
     };
-    let verbatim_tail = match trigger {
-        CompactionTrigger::Automatic => budget.verbatim_tail(),
-        CompactionTrigger::Manual => VERBATIM_TAIL_MAX_TOKENS,
-        CompactionTrigger::ErrorRecovery => 0,
-    };
-
     if trigger == CompactionTrigger::Automatic {
-        // The pause is read before any history is rendered: a paused route
-        // costs one indexed read per request, not a render.
-        if let Some(paused_until) = active_pause(route, session).await {
-            if !compaction::estimate_due(conversation, &budget) {
-                return AttemptOutcome::NotDue;
-            }
-            if !*skip_announced {
-                *skip_announced = true;
-                attempt.emit(
-                    session,
-                    CompactionPhase::Skipped,
-                    None,
-                    true,
-                    Some(paused_until),
-                );
-            }
-            return AttemptOutcome::Paused;
+        if run.superseded {
+            return AttemptOutcome::NotDue;
         }
-        match compaction::auto_compaction_check(conversation, &budget) {
-            AutoCheck::NotDue => return AttemptOutcome::NotDue,
-            AutoCheck::NoRoom => {
-                return attempt
-                    .fail(session, CompactionFailureKind::InsufficientRoom.into())
-                    .await
-            }
-            AutoCheck::Due => {}
+        if let Some(outcome) = automatic_gate(&attempt, session, &budget, conversation, run).await {
+            return outcome;
         }
     }
 
     // The deadline starts before any preparation and is never renewed.
     let deadline = Instant::now() + ATTEMPT_DEADLINE;
+    let verbatim_tail = match trigger {
+        CompactionTrigger::Automatic => budget.verbatim_tail(),
+        CompactionTrigger::Manual => VERBATIM_TAIL_MAX_TOKENS,
+        CompactionTrigger::ErrorRecovery => 0,
+    };
     let job = match SummaryJob::new(conversation, verbatim_tail, budget.standalone_allowance) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
         Err(kind) => return attempt.fail(session, kind.into()).await,
     };
-    attempt.emit(session, CompactionPhase::Started, None, true, None);
-
-    let output_cap = summary_output_cap(route_capacity(route.connection));
-    let prepared = {
-        let session: &AssistantSession = session;
-        job.prepare(
-            CompactionMeta {
-                session_id: &session.id,
-                protocol_id: &route.connection.protocol_id,
-                model_id: &route.connection.model_id,
-                trigger: trigger.clone(),
-                run_id: route.run_id,
-            },
-            deadline,
-            |chunk| {
-                tracing::debug!(
-                    session_id = %session.id,
-                    request = chunk.index + 1,
-                    rows = chunk.messages.len(),
-                    "Sending a compaction summary request"
-                );
-                compaction::summarize_chunk(
-                    session,
-                    route.connection,
-                    route.summary_working_dir,
-                    route.run_id,
-                    chunk.request_text,
-                    output_cap,
-                    retry,
-                )
-            },
-        )
-        .await
+    let stored = async {
+        // A stale view is found before the first paid request, not only in
+        // the commit.
+        check_current(route, session, conversation).await?;
+        attempt.emit(session, CompactionPhase::Started, None, true, None);
+        let prepared = summarize(route, session, trigger, job, deadline, retry).await?;
+        commit(route, session, conversation, prepared, retry, deadline).await
     };
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return attempt.fail(session, error).await,
-    };
-    let outcome = match commit(route, session, conversation, prepared, retry, deadline).await {
+    let stored = stored.await;
+    let outcome = match stored {
         Ok(outcome) => outcome,
-        Err(error) => return attempt.fail(session, error).await,
+        Err(error) => {
+            run.superseded |= matches!(
+                error,
+                CompactionError::Failed(CompactionFailureKind::Superseded)
+            );
+            return attempt.fail(session, error).await;
+        }
     };
-    if compaction_pause::clear_session_pauses(route.pool, &session.id)
-        .await
-        .is_err()
-    {
-        tracing::warn!(session_id = %session.id, "Could not clear compaction pauses");
-    }
     (route.emit)(
         session,
         AssistantUiEvent::SessionCompacted {
@@ -288,7 +249,103 @@ pub(crate) async fn run_compaction(
         },
     );
     attempt.emit(session, CompactionPhase::Completed, None, false, None);
-    AttemptOutcome::Committed(outcome)
+    AttemptOutcome::Committed(Box::new(outcome))
+}
+
+/// `superseded` unless [`current_session_on`] finds the attempt's view
+/// current.
+async fn check_current(
+    route: &AttemptRoute<'_>,
+    session: &AssistantSession,
+    conversation: &RunConversation,
+) -> Result<(), CompactionError> {
+    let mut conn = route.pool.acquire().await.map_err(internal)?;
+    match current_session_on(&mut conn, route, session, conversation)
+        .await
+        .map_err(internal)?
+    {
+        Some(_) => Ok(()),
+        None => Err(CompactionFailureKind::Superseded.into()),
+    }
+}
+
+/// Send `job`'s summary requests on the route, all within `deadline`.
+async fn summarize(
+    route: &AttemptRoute<'_>,
+    session: &AssistantSession,
+    trigger: CompactionTrigger,
+    job: SummaryJob,
+    deadline: Instant,
+    retry: &RetryHooks<'_>,
+) -> Result<PreparedCompaction, CompactionError> {
+    let output_cap = summary_output_cap(route_capacity(route.connection));
+    job.prepare(
+        CompactionMeta {
+            session_id: &session.id,
+            protocol_id: &route.connection.protocol_id,
+            model_id: &route.connection.model_id,
+            trigger,
+            run_id: route.run_id,
+        },
+        deadline,
+        |chunk| {
+            tracing::debug!(
+                session_id = %session.id,
+                request = chunk.index + 1,
+                rows = chunk.messages.len(),
+                "Sending a compaction summary request"
+            );
+            compaction::summarize_chunk(
+                session,
+                route.connection,
+                route.summary_working_dir,
+                route.run_id,
+                chunk.request_text,
+                output_cap,
+                retry,
+            )
+        },
+    )
+    .await
+}
+
+/// Whether an automatic attempt stops before preparing: `Some` with the
+/// outcome when the route is paused (announcing `skipped` once per run),
+/// not due, or has no room.
+async fn automatic_gate(
+    attempt: &Attempt<'_>,
+    session: &AssistantSession,
+    budget: &CompactionBudget,
+    conversation: &RunConversation,
+    run: &mut RunAttempts,
+) -> Option<AttemptOutcome> {
+    // The pause is read before any history is rendered: a paused route
+    // costs one indexed read per request, not a render.
+    if let Some(paused_until) = active_pause(attempt.route, session).await {
+        if !compaction::estimate_due(conversation, budget) {
+            return Some(AttemptOutcome::NotDue);
+        }
+        if !run.skip_announced {
+            run.skip_announced = true;
+            attempt.emit(
+                session,
+                CompactionPhase::Skipped,
+                None,
+                true,
+                Some(paused_until),
+            );
+        }
+        return Some(AttemptOutcome::Paused);
+    }
+    match compaction::auto_compaction_check(conversation, budget) {
+        AutoCheck::NotDue => Some(AttemptOutcome::NotDue),
+        AutoCheck::NoRoom => Some(
+            attempt
+                .fail(session, CompactionFailureKind::InsufficientRoom.into())
+                .await,
+        ),
+        AutoCheck::Due => None,
+    }
 }
 
 /// The route's unexpired pause. An unreadable pause must not block
@@ -311,14 +368,47 @@ async fn active_pause(route: &AttemptRoute<'_>, session: &AssistantSession) -> O
     .flatten()
 }
 
-/// Store `prepared` in one IMMEDIATE transaction, rotating a CLI session in
-/// the same transaction so a stored summary never leaves the CLI on its
-/// uncompacted thread. The write lock is held from the coverage read to the
-/// commit, so two attempts cannot both pass the check; stop and deadline
-/// are checked after the writes, just before the commit.
+/// The session as stored, if the attempt's view of it is still current: no
+/// other compaction committed since `conversation` was loaded, no other run
+/// owns the session (none at all for a manual attempt), the CLI session is
+/// the one `session` holds, and the route is the same version and still
+/// selected (`current_connection`). `None` means superseded.
+async fn current_session_on(
+    conn: &mut SqliteConnection,
+    route: &AttemptRoute<'_>,
+    session: &AssistantSession,
+    conversation: &RunConversation,
+) -> Result<Option<AssistantSession>, String> {
+    let latest = repository::latest_completed_compaction_on(&mut *conn, &session.id).await?;
+    if latest.as_ref().map(|compaction| compaction.id.as_str()) != conversation.base_compaction_id()
+    {
+        return Ok(None);
+    }
+    if repository::other_active_run_on(&mut *conn, &session.id, route.run_id).await? {
+        return Ok(None);
+    }
+    let Some(stored) = repository::get_session_on(&mut *conn, &session.id).await? else {
+        return Ok(None);
+    };
+    let same_cli_session = stored.context.cli_session_id == session.context.cli_session_id
+        && stored.context.cli_session_provider == session.context.cli_session_provider;
+    let route_unchanged = (route.current_connection)()
+        .is_some_and(|current| same_connection_version(&current, route.connection));
+    Ok((same_cli_session && route_unchanged).then_some(stored))
+}
+
+/// Store `prepared` in one IMMEDIATE transaction: the summary, its
+/// compaction, a CLI session's rotation and the clearing of the session's
+/// pauses, so a stored summary never leaves the CLI on its uncompacted
+/// thread or the route paused. The write lock is held from
+/// [`current_session_on`] to the commit, so two attempts cannot both pass
+/// it; stop and deadline are checked after the writes, just before the
+/// commit.
 ///
-/// The connection lives in the app config, not this database: an edit
-/// between its read here and the commit, a few writes later, goes unseen.
+/// The rotation rewrites the session row as read inside the transaction,
+/// never the attempt's older copy. The connection lives in the app config,
+/// not this database: an edit between its read here and the commit, a few
+/// writes later, goes unseen.
 async fn commit(
     route: &AttemptRoute<'_>,
     session: &mut AssistantSession,
@@ -333,25 +423,24 @@ async fn commit(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
-    let latest = repository::latest_completed_compaction_on(&mut *tx, &session.id)
+    let Some(stored) = current_session_on(&mut tx, route, session, conversation)
         .await
-        .map_err(internal)?;
-    let route_unchanged = (route.current_connection)()
-        .is_some_and(|current| same_connection_version(&current, route.connection));
-    if latest.as_ref().map(|compaction| compaction.id.as_str()) != conversation.base_compaction_id()
-        || !route_unchanged
-    {
+        .map_err(internal)?
+    else {
         return Err(CompactionFailureKind::Superseded.into());
-    }
+    };
     let outcome = write_compaction_on(&mut tx, prepared, route.summary_order_key)
         .await
         .map_err(internal)?;
-    let rotated = rotated_cli_session(route.connection, session);
+    let rotated = rotated_cli_session(route.connection, &stored);
     if let Some(rotated) = &rotated {
         repository::update_session_on(&mut *tx, rotated)
             .await
             .map_err(internal)?;
     }
+    compaction_pause::clear_session_pauses(&mut *tx, &session.id)
+        .await
+        .map_err(internal)?;
     if retry.cancel.is_cancelled() {
         return Err(CompactionError::Cancelled);
     }
@@ -674,7 +763,7 @@ mod tests {
             trigger: CompactionTrigger,
             budget: CompactionBudget,
             cancel: &CancellationToken,
-            skip_announced: &mut bool,
+            run_attempts: &mut RunAttempts,
         ) -> AttemptOutcome {
             let mut conversation = load_with_pending(&self.pool, &self.session.id)
                 .await
@@ -687,7 +776,7 @@ mod tests {
                     trigger,
                     budget,
                     cancel,
-                    skip_announced,
+                    run_attempts,
                 )
                 .await;
             self.session = session;
@@ -701,7 +790,7 @@ mod tests {
             trigger: CompactionTrigger,
             budget: CompactionBudget,
             cancel: &CancellationToken,
-            skip_announced: &mut bool,
+            run_attempts: &mut RunAttempts,
         ) -> AttemptOutcome {
             let events = self.events.clone();
             let emit = move |_: &AssistantSession, event: AssistantUiEvent| {
@@ -725,7 +814,7 @@ mod tests {
                 budget,
                 conversation,
                 &RetryHooks::silent(cancel),
-                skip_announced,
+                run_attempts,
             )
             .await
         }
@@ -889,7 +978,12 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let outcome = h
-            .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Automatic,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
             .await;
         assert!(matches!(
             outcome,
@@ -902,7 +996,7 @@ mod tests {
         h.assert_history_untouched(ROWS.len()).await;
 
         // The next run: skipped once, without a provider call.
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
         for _ in 0..2 {
             let outcome = h
                 .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut announced)
@@ -930,12 +1024,22 @@ mod tests {
         let provider = fake(None).await;
         let mut h = harness(&provider.base_url, &ROWS).await;
         let cancel = CancellationToken::new();
-        h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
-            .await;
+        h.attempt(
+            CompactionTrigger::Automatic,
+            due(),
+            &cancel,
+            &mut RunAttempts::default(),
+        )
+        .await;
         h.pool.close().await;
         h.pool = crate::db::test_support::restart(h.dir.path()).await;
         let outcome = h
-            .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Automatic,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
             .await;
         assert!(matches!(outcome, AttemptOutcome::Paused));
         assert_eq!(provider.calls(), 1);
@@ -957,7 +1061,7 @@ mod tests {
         let guard_only = CompactionBudget::new(1_000_000, Some(10_000), "", &[]);
         let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
         let mut session = h.session.clone();
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
         let outcome = h
             .run(
                 &mut session,
@@ -993,12 +1097,22 @@ mod tests {
         let provider = fake(None).await;
         let mut h = harness(&provider.base_url, &ROWS).await;
         let cancel = CancellationToken::new();
-        h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
-            .await;
+        h.attempt(
+            CompactionTrigger::Automatic,
+            due(),
+            &cancel,
+            &mut RunAttempts::default(),
+        )
+        .await;
         assert!(h.pause().await.is_some());
 
         let outcome = h
-            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
             .await;
         let AttemptOutcome::Failed(error) = outcome else {
             panic!("expected a failure, got {outcome:?}");
@@ -1018,7 +1132,7 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &cancel,
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         let AttemptOutcome::Committed(outcome) = outcome else {
@@ -1066,7 +1180,7 @@ mod tests {
         let mut h = harness(&provider.base_url, &ROWS).await;
         let (pool, session_id) = (h.pool.clone(), h.session.id.clone());
         let cancel = CancellationToken::new();
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
 
         let concurrent = async {
             provider.wait_for_calls(1).await;
@@ -1112,15 +1226,152 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
             outcome,
             AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
         ));
+        assert_eq!(provider.calls(), 0, "a stale view is found before paying");
         assert_eq!(h.compaction_count().await, 1);
         assert_eq!(h.message_count().await, before);
+    }
+
+    /// Runs through `wait_for_calls(1)`, then `change`, then releases the
+    /// summary: `change` happens while the attempt summarizes.
+    async fn during_summary<F: std::future::Future<Output = ()>>(
+        provider: &Fake,
+        gate: &Semaphore,
+        change: F,
+    ) {
+        provider.wait_for_calls(1).await;
+        change.await;
+        gate.add_permits(1);
+    }
+
+    /// A run that starts while a manual attempt summarizes the idle
+    /// session owns it: the summary is discarded.
+    #[tokio::test]
+    async fn a_run_starting_during_a_manual_summary_supersedes_it() {
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let cancel = CancellationToken::new();
+        let mut run = RunAttempts::default();
+        let (pool, session_id) = (h.pool.clone(), h.session.id.clone());
+        let start_run = during_summary(&provider, &gate, async {
+            repository::create_run(
+                &pool,
+                repository::CreateRunParams {
+                    session_id,
+                    status: crate::assistant::types::RunStatus::Running,
+                    trigger: crate::assistant::types::RunTrigger::UserMessage,
+                    connection_id: "conn".into(),
+                    protocol_id: "openai".into(),
+                    model_id: "model".into(),
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let (outcome, ()) = tokio::join!(
+            h.attempt(CompactionTrigger::Manual, due(), &cancel, &mut run),
+            start_run
+        );
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+            ),
+            "{outcome:?}"
+        );
+        h.assert_history_untouched(ROWS.len()).await;
+    }
+
+    /// Superseded once, a run makes no further automatic attempt: its
+    /// route and conversation stay stale, and each attempt would pay for
+    /// a summary the commit must discard.
+    #[tokio::test]
+    async fn a_superseded_run_makes_no_further_paid_attempts() {
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let current = h.current.clone();
+        let cancel = CancellationToken::new();
+        let mut run = RunAttempts::default();
+        let edit = during_summary(&provider, &gate, async {
+            current.lock().unwrap().as_mut().unwrap().updated_at += 1;
+        });
+        let (outcome, ()) = tokio::join!(
+            h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut run),
+            edit
+        );
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+        ));
+        for _ in 0..3 {
+            let outcome = h
+                .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut run)
+                .await;
+            assert!(matches!(outcome, AttemptOutcome::NotDue), "{outcome:?}");
+        }
+        assert_eq!(provider.calls(), 1);
+
+        // A forced attempt still checks first, and pays nothing either.
+        let outcome = h
+            .attempt(CompactionTrigger::ErrorRecovery, due(), &cancel, &mut run)
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+        ));
+        assert_eq!(provider.calls(), 1);
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(h.pause().await, None);
+    }
+
+    /// The pause is cleared in the commit's transaction: if clearing it
+    /// fails, nothing is stored, so a success never leaves the route paused.
+    #[tokio::test]
+    async fn clearing_the_pause_is_part_of_the_commit() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Reject);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let cancel = CancellationToken::new();
+        h.attempt(
+            CompactionTrigger::Automatic,
+            due(),
+            &cancel,
+            &mut RunAttempts::default(),
+        )
+        .await;
+        assert!(h.pause().await.is_some());
+        sqlx::query(
+            "CREATE TRIGGER broken BEFORE DELETE ON assistant_compaction_pauses \
+             BEGIN SELECT RAISE(FAIL, 'synthetic'); END",
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        provider.answer(Answer::Complete);
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Internal))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
     }
 
     /// Two attempts summarizing the same history, both answered at once:
@@ -1135,7 +1386,7 @@ mod tests {
         let mut first = load_with_pending(&h.pool, &h.session.id).await.unwrap();
         let mut second = load_with_pending(&h.pool, &h.session.id).await.unwrap();
         let (mut session_a, mut session_b) = (h.session.clone(), h.session.clone());
-        let (mut skip_a, mut skip_b) = (false, false);
+        let (mut skip_a, mut skip_b) = (RunAttempts::default(), RunAttempts::default());
 
         let release = async {
             provider.wait_for_calls(2).await;
@@ -1187,7 +1438,7 @@ mod tests {
         let mut h = harness(&provider.base_url, &ROWS).await;
         let current = h.current.clone();
         let cancel = CancellationToken::new();
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
 
         let edit = async {
             provider.wait_for_calls(1).await;
@@ -1212,7 +1463,12 @@ mod tests {
         provider.answer(Answer::Complete);
         gate.add_permits(1);
         let outcome = h
-            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
             .await;
         assert!(matches!(
             outcome,
@@ -1227,7 +1483,7 @@ mod tests {
         let provider = fake(Some(gate)).await;
         let mut h = harness(&provider.base_url, &ROWS).await;
         let cancel = CancellationToken::new();
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
 
         let stop = async {
             provider.wait_for_calls(1).await;
@@ -1262,7 +1518,7 @@ mod tests {
         let mut h = harness(&provider.base_url, &ROWS).await;
         let lock = crate::db::test_support::hold_write_lock(h.dir.path()).await;
         let cancel = CancellationToken::new();
-        let mut announced = false;
+        let mut announced = RunAttempts::default();
 
         let stop = async {
             provider.wait_for_calls(1).await;
@@ -1301,7 +1557,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1327,7 +1583,7 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1349,7 +1605,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 no_room,
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1374,7 +1630,12 @@ mod tests {
         let mut h = harness(&provider.base_url, &[30]).await;
         let cancel = CancellationToken::new();
         let outcome = h
-            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
             .await;
         assert!(matches!(outcome, AttemptOutcome::NothingToCompact));
         let outcome = h
@@ -1382,7 +1643,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &cancel,
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(outcome, AttemptOutcome::NotDue));
@@ -1413,7 +1674,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(
@@ -1446,7 +1707,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(
@@ -1465,7 +1726,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1494,7 +1755,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &cancel,
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1508,7 +1769,7 @@ mod tests {
                 CompactionTrigger::Automatic,
                 fallback(),
                 &cancel,
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(outcome, AttemptOutcome::Paused));
@@ -1518,7 +1779,7 @@ mod tests {
                 CompactionTrigger::ErrorRecovery,
                 fallback(),
                 &cancel,
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1604,7 +1865,7 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(
@@ -1637,7 +1898,7 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1666,7 +1927,7 @@ mod tests {
                 CompactionTrigger::Manual,
                 due(),
                 &CancellationToken::new(),
-                &mut false,
+                &mut RunAttempts::default(),
             )
             .await;
         assert!(matches!(
@@ -1678,5 +1939,79 @@ mod tests {
             h.stored_session().await.context.cli_session_id.as_deref(),
             Some("native-1")
         );
+    }
+
+    /// Another run recorded a new native session after this attempt read
+    /// the session: summarizing for the old one would rotate away the new
+    /// thread, so the attempt is superseded before the CLI is launched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_cli_session_supersedes_the_attempt() {
+        let (h, requests) = cli_harness("end_turn").await;
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
+        let mut replaced = h.session.clone();
+        replaced.context.cli_session_id = Some("native-2".into());
+        repository::update_session(&h.pool, &replaced)
+            .await
+            .unwrap();
+
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut RunAttempts::default(),
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+            ),
+            "{outcome:?}"
+        );
+        assert!(!requests.exists(), "the CLI was launched");
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(
+            h.stored_session().await.context.cli_session_id.as_deref(),
+            Some("native-2")
+        );
+    }
+
+    /// The rotation clears the CLI fields of the session row read in the
+    /// commit, not of the attempt's older copy: a field written meanwhile
+    /// survives.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_rotation_keeps_what_was_stored_meanwhile() {
+        let (h, _) = cli_harness("end_turn").await;
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
+        let mut stored = h.session.clone();
+        stored.context.automation_id = Some("agent-b".into());
+        repository::update_session(&h.pool, &stored).await.unwrap();
+
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut RunAttempts::default(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        let stored = h.stored_session().await;
+        assert_eq!(stored.context.automation_id.as_deref(), Some("agent-b"));
+        assert_eq!(stored.context.cli_session_id, None);
+        assert_eq!(stored.context.cli_session_provider, None);
+        assert_eq!(session.context.automation_id.as_deref(), Some("agent-b"));
     }
 }

@@ -237,6 +237,14 @@ pub async fn get_session(
     pool: &DbPool,
     session_id: &str,
 ) -> Result<Option<AssistantSession>, String> {
+    get_session_on(pool, session_id).await
+}
+
+/// [`get_session`] on any executor, such as a connection in a transaction.
+pub(crate) async fn get_session_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<Option<AssistantSession>, String> {
     let row = sqlx::query(
         r#"
         SELECT id, context_json, created_at, updated_at
@@ -245,7 +253,7 @@ pub async fn get_session(
         "#,
     )
     .bind(session_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|e| format!("Failed to load assistant session: {}", e))?;
 
@@ -996,6 +1004,31 @@ pub async fn active_run_id(pool: &DbPool, session_id: &str) -> Result<Option<Str
     .map_err(|e| format!("Failed to check for active runs: {}", e))
 }
 
+/// Whether a non-terminal run other than `own_run_id` belongs to the
+/// session; with `None`, whether any does.
+pub(crate) async fn other_active_run_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+    own_run_id: Option<&str>,
+) -> Result<bool, String> {
+    sqlx::query_scalar(&format!(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM assistant_runs
+            WHERE session_id = ?
+              AND status IN {ACTIVE_RUN_STATUSES}
+              AND id IS NOT ?
+        )
+        "#
+    ))
+    .bind(session_id)
+    .bind(own_run_id)
+    .fetch_one(executor)
+    .await
+    .map_err(|e| format!("Failed to check for active runs: {}", e))
+}
+
 /// Whether the workspace database contains any non-terminal run. Workspace
 /// deletion uses this as a coarse guard before removing the root directory.
 pub async fn workspace_has_active_run(pool: &DbPool) -> Result<bool, String> {
@@ -1261,6 +1294,7 @@ pub async fn update_message_content(
     map_message_row(&row)
 }
 
+#[cfg(test)]
 pub async fn create_compaction(
     pool: &DbPool,
     params: CreateCompactionParams,
@@ -1342,6 +1376,7 @@ async fn insert_compaction_on<'e>(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn complete_compaction(
     pool: &DbPool,
     compaction_id: &str,
@@ -1370,6 +1405,7 @@ pub async fn complete_compaction(
     Ok(compaction)
 }
 
+#[cfg(test)]
 pub async fn get_compaction(
     pool: &DbPool,
     compaction_id: &str,

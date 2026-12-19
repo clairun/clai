@@ -9,7 +9,7 @@ use tauri::Manager;
 
 use crate::assistant::compaction::CompactionError;
 use crate::assistant::compaction_budget::CompactionBudget;
-use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::network::run_state::RunNetwork;
@@ -514,7 +514,7 @@ async fn start_api_turn(
         iteration: 0,
         retried_after_context_compaction: false,
         compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-        compaction_skip_announced: false,
+        compaction_attempts: RunAttempts::default(),
         tool_context,
     };
 
@@ -572,8 +572,8 @@ struct ApiTurnState {
     iteration: usize,
     retried_after_context_compaction: bool,
     compaction_attempt: compaction::CompactionAttempt,
-    /// A `skipped` compaction update was already sent during this run.
-    compaction_skip_announced: bool,
+    /// What this run's compaction attempts learned.
+    compaction_attempts: RunAttempts,
     tool_context: ToolExecutionContext,
 }
 
@@ -625,7 +625,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
         budget,
         &mut state.conversation,
         &retry,
-        &mut state.compaction_skip_announced,
+        &mut state.compaction_attempts,
     )
     .await;
     let summarized = match outcome {
@@ -721,7 +721,6 @@ async fn try_context_limit_recovery(
         current_connection: &current_connection,
     };
     let mut compaction_session = session.clone();
-    let mut skip_announced = false;
     match compaction_service::run_compaction(
         &route,
         &mut compaction_session,
@@ -729,7 +728,7 @@ async fn try_context_limit_recovery(
         budget,
         &mut state.conversation,
         &run_retry_hooks(deps, session, run_id, cancel),
-        &mut skip_announced,
+        &mut state.compaction_attempts,
     )
     .await
     {
@@ -1004,17 +1003,34 @@ mod tests {
     use crate::assistant::types::ContentPart;
     use crate::assistant::types::SessionContext;
 
-    struct TestHost(crate::db::DbPool);
+    struct TestHost {
+        pool: crate::db::DbPool,
+        /// The connection as configured now.
+        current: Arc<std::sync::Mutex<Option<ProviderConnection>>>,
+        events: std::sync::Mutex<Vec<AssistantUiEvent>>,
+    }
+
+    impl TestHost {
+        fn new(pool: crate::db::DbPool) -> Self {
+            Self {
+                pool,
+                current: Arc::default(),
+                events: std::sync::Mutex::default(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl ApiTurnHost for TestHost {
         fn pool(&self) -> &crate::db::DbPool {
-            &self.0
+            &self.pool
         }
         fn provider_connection(&self, _: &str) -> Option<ProviderConnection> {
-            None
+            self.current.lock().unwrap().clone()
         }
-        fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
+        fn emit_event(&self, _: &AssistantSession, _: &str, event: AssistantUiEvent) {
+            self.events.lock().unwrap().push(event);
+        }
         async fn fail(
             &self,
             _: &AssistantSession,
@@ -1085,7 +1101,7 @@ mod tests {
         use std::sync::{atomic::AtomicBool, Mutex};
 
         let (_tmp, pool) = workspace_pool().await;
-        let host = TestHost(pool.clone());
+        let host = TestHost::new(pool.clone());
         let session = repository::create_session(&pool, SessionContext::default())
             .await
             .unwrap();
@@ -1134,7 +1150,7 @@ mod tests {
             iteration: 0,
             retried_after_context_compaction: false,
             compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-            compaction_skip_announced: false,
+            compaction_attempts: RunAttempts::default(),
             tool_context: ToolExecutionContext {
                 session_id: session.id.clone(),
                 run_id: run.id.clone(),
@@ -1242,6 +1258,169 @@ mod tests {
             older.iter().map(|m| &m.id).collect::<Vec<_>>(),
             [&reply.id, &first.id]
         );
+    }
+
+    /// A local OpenAI-compatible summary endpoint that counts its requests
+    /// and edits `current` on each, as a user saving the connection
+    /// mid-summary would.
+    async fn editing_summary_endpoint(
+        current: Arc<std::sync::Mutex<Option<ProviderConnection>>>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                current.lock().unwrap().as_mut().unwrap().updated_at += 1;
+                async {
+                    r#"data: {"choices":[{"delta":{"content":"summary"},"finish_reason":"stop"}]}"#
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base_url, calls, server)
+    }
+
+    /// A fresh run's state over the session's stored history.
+    async fn api_state(pool: &crate::db::DbPool, session_id: &str, run_id: &str) -> ApiTurnState {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        ApiTurnState {
+            conversation: RunConversation::load(pool, session_id).await.unwrap(),
+            iteration: 0,
+            retried_after_context_compaction: false,
+            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            compaction_attempts: RunAttempts::default(),
+            tool_context: ToolExecutionContext {
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                tool_call_id: None,
+                cancel_token: tokio_util::sync::CancellationToken::new(),
+                run_context: Arc::new(RunContext::default()),
+                had_warnings: Arc::new(AtomicBool::new(false)),
+                session_grants: Arc::new(Mutex::new(Vec::new())),
+                run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
+                run_network: Arc::new(RunNetwork::default()),
+            },
+        }
+    }
+
+    /// A tool loop on the unknown route whose connection is edited while
+    /// the first iteration's summary is generated: that summary is
+    /// discarded, and the later iterations, still on the run's original
+    /// connection and conversation, send no summary request at all.
+    #[tokio::test]
+    async fn a_run_pays_for_at_most_one_summary_on_a_stale_route() {
+        use crate::assistant::events::CompactionFailureKind;
+        use crate::assistant::repository::{create_message, create_run, CreateRunParams};
+        use crate::assistant::types::{AuthMode, RunStatus};
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
+        // About 165,000 estimated tokens: due against the 160,000-token
+        // trigger of the unknown route.
+        for (i, tokens) in [55_000, 55_000, 55_000, 10].into_iter().enumerate() {
+            let role = if i % 2 == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            };
+            let params = CreateMessageParams {
+                session_id: session.id.clone(),
+                role,
+                content: vec![text(&format!("row-{i}{}", " a".repeat(tokens)))],
+                provider_metadata: None,
+                run_id: None,
+            };
+            create_message(&pool, params).await.unwrap();
+        }
+        let run_params = CreateRunParams {
+            session_id: session.id.clone(),
+            status: RunStatus::Running,
+            trigger: RunTrigger::UserMessage,
+            connection_id: "conn".into(),
+            protocol_id: "openai".into(),
+            model_id: "model".into(),
+            error: None,
+        };
+        let run = create_run(&pool, run_params).await.unwrap();
+        let host = TestHost::new(pool.clone());
+        let (base_url, calls, server) = editing_summary_endpoint(host.current.clone()).await;
+        let connection = ProviderConnection {
+            id: "conn".into(),
+            name: "conn".into(),
+            protocol_id: "openai".into(),
+            provider_id: "ollama".into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: Some(base_url),
+            secret_ref: "fixture".into(),
+            model_id: "model".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        };
+        *host.current.lock().unwrap() = Some(connection.clone());
+        let mut state = api_state(&pool, &session.id, &run.id).await;
+        let system = ProviderInputMessage {
+            role: MessageRole::System,
+            content: vec![text("system")],
+        };
+
+        let mut first_calls = None;
+        for _ in 0..3 {
+            let (request, _, _) = prepare_api_request(
+                &host,
+                &session,
+                &connection,
+                &run.id,
+                &system,
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            // Nothing was stored: the request still carries every row.
+            assert_eq!(request.messages.len(), 5);
+            let calls = calls.load(Ordering::SeqCst);
+            assert!(calls > 0);
+            assert_eq!(*first_calls.get_or_insert(calls), calls);
+        }
+        server.abort();
+
+        let failures: Vec<_> = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AssistantUiEvent::CompactionUpdate { update } => update.failure,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures, vec![CompactionFailureKind::Superseded]);
+        let compactions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM assistant_compactions WHERE session_id = ?")
+                .bind(&session.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(compactions, 0);
     }
 
     #[tokio::test]

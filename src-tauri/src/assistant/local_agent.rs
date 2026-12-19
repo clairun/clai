@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::assistant::codex_app_server;
 use crate::assistant::compaction::CompactionError;
 use crate::assistant::compaction_budget::{self, CompactionBudget};
-use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::local_mcp::{self, ToolBinding};
@@ -356,7 +356,7 @@ pub async fn run_session_turn(
         budget,
         &mut conversation,
         &RetryHooks::silent(&input.cancel_token),
-        &mut false,
+        &mut RunAttempts::default(),
     )
     .await
     {
@@ -538,7 +538,7 @@ pub async fn run_session_turn(
                     budget,
                     &mut conversation,
                     &RetryHooks::silent(&input.cancel_token),
-                    &mut false,
+                    &mut RunAttempts::default(),
                 )
                 .await
                 {

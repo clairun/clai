@@ -442,46 +442,33 @@ async fn run_cli_json_command_with_timeout(
         .stderr
         .take()
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
-    let stdout_task = tokio::spawn(read_pipe(stdout));
-    let stderr_task = tokio::spawn(read_pipe(stderr));
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-
     let stdin = child.stdin.take();
-    let owned_prompt = prompt.to_string();
-    let write_task = tokio::spawn(async move {
+    // Dropping `stdin` when the write ends is the child's EOF.
+    let write = async move {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
-        stdin.write_all(owned_prompt.as_bytes()).await?;
+        stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
-    });
-    let write_abort = write_task.abort_handle();
+    };
 
     // Capture the pid up front: `child.id()` is `None` once the child has been
     // reaped, and the timeout arm needs it to signal the group.
     let child_pid = child.id();
     let mut abandoned = GroupKillOnDrop(child_pid);
 
-    let exchange = async {
-        // A write error is usually the child having exited early, in which case
-        // its status and stderr say why; keep it and only report it if the child
-        // then claims success on input it never received.
-        let write_error = match write_task.await {
-            Ok(result) => result.err(),
-            Err(join_error) => Some(std::io::Error::other(join_error)),
-        };
-        let status = child.wait().await;
-        let stdout = stdout_task.await;
-        let stderr = stderr_task.await;
-        (write_error, status, stdout, stderr)
-    };
-
-    let exchange = tokio::time::timeout(timeout, exchange).await;
+    // The write, the wait and both reads are polled in place, never spawned:
+    // dropping this call, as an expired attempt deadline or a Stop does,
+    // drops the pipe ends with it, so nothing keeps reading for a helper
+    // that inherited them and escaped the process group.
+    let exchange = tokio::time::timeout(timeout, async {
+        tokio::join!(write, child.wait(), read_pipe(stdout), read_pipe(stderr))
+    })
+    .await;
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
-    let Ok((write_error, status, stdout, stderr)) = exchange else {
+    let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(
@@ -489,15 +476,16 @@ async fn run_cli_json_command_with_timeout(
             child.wait(),
         )
         .await;
-        write_abort.abort();
-        stdout_abort.abort();
-        stderr_abort.abort();
         return Err(ProviderError::RequestFailed(format!(
             "{} summarizer timed out after {}s",
             runtime.display_name(),
             timeout.as_secs()
         )));
     };
+    // A write error is usually the child having exited early, in which case
+    // its status and stderr say why; keep it and only report it if the child
+    // then claims success on input it never received.
+    let write_error = write_result.err();
 
     let status = status.map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
     let stdout = join_pipe(stdout)?;
@@ -516,17 +504,13 @@ async fn run_cli_json_command_with_timeout(
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-fn join_pipe(
-    result: Result<std::io::Result<Vec<u8>>, tokio::task::JoinError>,
-) -> Result<Vec<u8>, ProviderError> {
-    result
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))
+fn join_pipe(result: std::io::Result<Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
+    result.map_err(|e| ProviderError::RequestFailed(e.to_string()))
 }
 
 async fn read_pipe<R>(mut pipe: R) -> Result<Vec<u8>, std::io::Error>
 where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = Vec::new();
     pipe.read_to_end(&mut buffer).await?;
@@ -614,7 +598,7 @@ fn role_label(role: &MessageRole) -> &'static str {
 }
 
 /// A CLI summarizer's answer once the CLI reported a successful finish,
-/// with the stop reason it gave; the caller rejects a budget stop.
+/// with the stop reason it gave; the caller rejects an unfinished one.
 #[derive(Debug, PartialEq, Eq)]
 struct CliSummary {
     text: String,
@@ -622,8 +606,10 @@ struct CliSummary {
 }
 
 /// Claude Code finishes with a `result` event: `subtype` `success` and not
-/// `is_error`. Its `stop_reason`, or a streamed `message_delta` one, tells
-/// whether the text was cut at the output budget.
+/// `is_error`; an error subtype or `is_error` is a failure, and any other
+/// `result` is no finish, so the summary stays incomplete. Its
+/// `stop_reason`, or a streamed `message_delta` one, tells whether the
+/// text was finished.
 fn parse_claude_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
     let mut final_result = None;
@@ -651,9 +637,9 @@ fn parse_claude_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
                 }
             }
             Some("result") => {
-                let succeeded = value.get("subtype").and_then(Value::as_str) == Some("success")
-                    && value.get("is_error").and_then(Value::as_bool) == Some(false);
-                if succeeded {
+                let subtype = value.get("subtype").and_then(Value::as_str);
+                let is_error = value.get("is_error").and_then(Value::as_bool);
+                if subtype == Some("success") && is_error == Some(false) {
                     final_result = Some(
                         value
                             .get("result")
@@ -664,7 +650,7 @@ fn parse_claude_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
                     if let Some(reason) = value.get("stop_reason").and_then(Value::as_str) {
                         stop_reason = Some(reason.to_string());
                     }
-                } else {
+                } else if is_error == Some(true) || subtype.is_some_and(|s| s != "success") {
                     error = Some(
                         value
                             .get("errors")
@@ -1191,7 +1177,8 @@ mod tests {
     #[test]
     fn cli_summaries_without_a_successful_finish_are_incomplete() {
         let claude_text = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}"#;
-        let cases: [(&str, fn(&str) -> Result<CliSummary, ProviderError>, String); 4] = [
+        type Parse = fn(&str) -> Result<CliSummary, ProviderError>;
+        let cases: [(&str, Parse, String); 4] = [
             (
                 "claude, no result",
                 parse_claude_summary,
@@ -1224,7 +1211,7 @@ mod tests {
     }
 
     /// A budget stop the CLI reports is passed on for the summary check to
-    /// reject, wherever the CLI reports it.
+    /// reject, wherever the CLI reports it, as is any other unfinished one.
     #[test]
     fn cli_summaries_report_the_budget_stop() {
         let claude_result = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
@@ -1232,8 +1219,12 @@ mod tests {
         let claude_delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
 {"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}}
 {"type":"result","subtype":"success","is_error":false,"result":"cut"}"#;
+        let claude_window = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut","stop_reason":"model_context_window_exceeded"}"#;
         let opencode = r#"{"type":"text","part":{"text":"cut"}}
 {"type":"step_finish","part":{"type":"step-finish","reason":"length"}}"#;
+        let opencode_error = r#"{"type":"text","part":{"text":"cut"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"error"}}"#;
         for (parse, stdout, reason) in [
             (
                 parse_claude_summary as fn(&str) -> _,
@@ -1241,11 +1232,17 @@ mod tests {
                 "max_tokens",
             ),
             (parse_claude_summary, claude_delta, "max_tokens"),
+            (
+                parse_claude_summary,
+                claude_window,
+                "model_context_window_exceeded",
+            ),
             (parse_opencode_summary, opencode, "length"),
+            (parse_opencode_summary, opencode_error, "error"),
         ] {
             let summary = parse(stdout).unwrap();
             assert_eq!(summary.stop_reason.as_deref(), Some(reason), "{stdout}");
-            assert!(crate::assistant::compaction::is_budget_truncation(reason));
+            assert!(crate::assistant::compaction::unusable_stop_reason(reason).is_some());
         }
     }
 
@@ -1418,6 +1415,55 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild survived the abandoned exchange"
+        );
+    }
+
+    /// A helper that left the summarizer's process group survives the group
+    /// kill and keeps writing to the stdout it inherited. Abandoning the
+    /// exchange must close our read end anyway: a reader left running
+    /// elsewhere would keep the pipe, and its buffers, alive for as long as
+    /// the helper runs. The helper's writes then fail, which it records.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_abandoned_cli_summary_closes_pipes_a_helper_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pipe-closed");
+        let helper = dir.path().join("helper.sh");
+        // The inner loop ends on its own after about 20 s with status 0; a
+        // write to a pipe nobody reads kills it (SIGPIPE) or fails, either
+        // way a non-zero status.
+        std::fs::write(
+            &helper,
+            "sh -c 'i=0; while [ $i -lt 400 ]; do echo x || exit 1; sleep 0.05; i=$((i+1)); done' || touch \"$1\"\n",
+        )
+        .unwrap();
+        let script = format!(
+            "setsid sh '{}' '{}' & sleep 60",
+            helper.to_str().unwrap(),
+            marker.to_str().unwrap()
+        );
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_cli_json_command_with_timeout(
+                CliRuntime::Codex,
+                command,
+                "small prompt",
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the outer bound must fire first");
+
+        let closed_by = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < closed_by {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            marker.exists(),
+            "the helper could still write: the abandoned exchange left its pipe open"
         );
     }
 

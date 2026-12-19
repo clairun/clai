@@ -273,7 +273,7 @@ async fn turn_state(pool: &DbPool, session_id: &str, run_id: &str) -> ApiTurnSta
         iteration: 0,
         retried_after_context_compaction: false,
         compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-        compaction_skip_announced: false,
+        compaction_attempts: Default::default(),
         tool_context: ToolExecutionContext {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),

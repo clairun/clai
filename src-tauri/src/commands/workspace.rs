@@ -1183,6 +1183,16 @@ fn resolve_workspace_provider_selection(
     })
 }
 
+/// The connection the workspace session uses now, as
+/// [`workspace_get_or_create_session`] reports it.
+pub(crate) fn workspace_preferred_connection_id(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Option<String>, String> {
+    let descriptor = resolve_workspace_descriptor(state, Some(workspace_id.to_string()))?;
+    Ok(resolve_workspace_provider_selection(state, &descriptor)?.preferred_connection_id)
+}
+
 fn workspace_default_agent_id(
     state: &AppState,
     workspace_id: &str,

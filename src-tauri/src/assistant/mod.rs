@@ -5,7 +5,6 @@
 
 mod api_turn;
 pub mod auth;
-pub mod cli_session;
 pub mod codex_app_server;
 pub mod compaction;
 pub mod compaction_budget;

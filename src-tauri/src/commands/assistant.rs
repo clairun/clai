@@ -3,7 +3,7 @@ use tauri::{AppHandle, State};
 use tokio_util::sync::CancellationToken;
 
 use crate::assistant::compaction_budget::CompactionBudget;
-use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
 use crate::assistant::dispatcher::{self, Kick};
 use crate::assistant::display;
 use crate::assistant::engine::AssistantDeps;
@@ -478,7 +478,22 @@ pub async fn assistant_compact_session(
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = emit_event(&app, &workspace_id, session, None, event);
     };
-    let current_connection = || provider_connection(state.inner(), &connection_id).ok();
+    // The workspace session's connection as selected now: switching the
+    // session to another connection supersedes this summary even while
+    // this one stays configured.
+    let current_connection = || {
+        let selected = crate::commands::workspace::workspace_preferred_connection_id(
+            state.inner(),
+            &workspace_id,
+        )
+        .ok()
+        .flatten();
+        if selected.as_deref() == Some(connection_id.as_str()) {
+            provider_connection(state.inner(), &connection_id).ok()
+        } else {
+            None
+        }
+    };
     let route = AttemptRoute {
         pool: &target_pool,
         connection: &connection,
@@ -498,7 +513,7 @@ pub async fn assistant_compact_session(
         budget,
         &mut conversation,
         &RetryHooks::silent(&CancellationToken::new()),
-        &mut false,
+        &mut RunAttempts::default(),
     )
     .await;
 

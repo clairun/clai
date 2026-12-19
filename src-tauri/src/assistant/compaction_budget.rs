@@ -364,13 +364,15 @@ mod tests {
     /// The illustrative table of the approved design, row by row.
     #[test]
     fn allowances_match_the_design_table() {
-        let rows: [(
+        /// Capacity, output cap, A, history trigger, S.
+        type Row = (
             Option<RouteCapacity>,
             Option<usize>,
             usize,
             usize,
             Option<usize>,
-        ); 6] = [
+        );
+        let rows: [Row; 6] = [
             (None, None, 200_000, 160_000, Some(183_616)),
             (
                 Some(codex_window_capacity(258_400)),

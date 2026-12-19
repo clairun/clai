@@ -696,15 +696,37 @@ pub(crate) fn is_budget_truncation(reason: &str) -> bool {
 /// model can still spend the whole shared cap on thinking (`max_tokens` stop
 /// reason, often with little or no text), which is what the observed
 /// MiniMax/LiteLLM failures looked like before the cap covered thinking.
+///
+/// Every protocol's terminal reason meaning the text is not a finished
+/// answer is rejected, not only the output budget: a context window filled
+/// mid-answer, a paused or filtered turn, a step that ended in an error or
+/// a tool call. Reasons not listed (`end_turn`, `stop`, a protocol's own
+/// ordinary finish) keep the text.
 fn finish_summary(text: String, stop_reason: Option<&str>) -> Result<String, CompactionError> {
-    if stop_reason.is_some_and(is_budget_truncation) {
-        return Err(CompactionFailureKind::SummaryIncomplete.into());
+    if let Some(kind) = stop_reason.and_then(unusable_stop_reason) {
+        return Err(kind.into());
     }
     let summary = text.trim().to_string();
     if summary.is_empty() {
         return Err(CompactionFailureKind::SummaryEmpty.into());
     }
     Ok(summary)
+}
+
+/// Why a summary that ended with `reason` cannot be stored, if it cannot.
+/// Anthropic and Claude Code report `max_tokens`, `pause_turn`,
+/// `model_context_window_exceeded`, `tool_use`; OpenAI-compatible APIs
+/// `length`, `content_filter`, `tool_calls`, `function_call`; OpenCode the AI
+/// SDK's `length`, `content-filter`, `tool-calls`, `error`.
+pub(crate) fn unusable_stop_reason(reason: &str) -> Option<CompactionFailureKind> {
+    match reason {
+        "max_tokens" | "length" | "model_context_window_exceeded" | "pause_turn" => {
+            Some(CompactionFailureKind::SummaryIncomplete)
+        }
+        "content_filter" | "content-filter" | "refusal" | "error" | "tool_use" | "tool_calls"
+        | "tool-calls" | "function_call" => Some(CompactionFailureKind::ProviderError),
+        _ => None,
+    }
 }
 
 fn compaction_summary_run_id(session: &AssistantSession, source_run_id: Option<&str>) -> String {
@@ -1023,6 +1045,46 @@ mod tests {
             finish_summary("partial".to_string(), Some("length")),
             Err(incomplete)
         );
+    }
+
+    #[test]
+    fn summaries_ending_on_any_unfinished_terminal_reason_are_rejected() {
+        let incomplete = Err(CompactionError::Failed(
+            CompactionFailureKind::SummaryIncomplete,
+        ));
+        let failed = Err(CompactionError::Failed(
+            CompactionFailureKind::ProviderError,
+        ));
+        for (reason, expected) in [
+            // Anthropic and Claude Code: the window filled mid-answer, or
+            // the server paused a long turn.
+            ("model_context_window_exceeded", &incomplete),
+            ("pause_turn", &incomplete),
+            ("refusal", &failed),
+            ("tool_use", &failed),
+            // OpenAI-compatible.
+            ("content_filter", &failed),
+            ("tool_calls", &failed),
+            ("function_call", &failed),
+            // OpenCode (AI SDK finish reasons).
+            ("error", &failed),
+            ("content-filter", &failed),
+            ("tool-calls", &failed),
+        ] {
+            assert_eq!(
+                &finish_summary("partial summary".to_string(), Some(reason)),
+                expected,
+                "{reason}"
+            );
+        }
+        // Each protocol's ordinary finish keeps the text.
+        for reason in ["end_turn", "stop_sequence", "stop", "other", "unknown"] {
+            assert_eq!(
+                finish_summary("summary".to_string(), Some(reason)).as_deref(),
+                Ok("summary"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -2588,7 +2650,9 @@ mod tests {
         #[tokio::test]
         async fn queued_row_before_one_large_tool_group_cannot_be_recovered_by_unpinning() {
             let (_tmp, pool, session) = db_session().await;
-            let old = add_text(&pool, &session.id, &" a".repeat(30_000)).await;
+            // Large enough that the whole view (about 170,000 tokens) is due
+            // against the 160,000-token trigger.
+            let old = add_text(&pool, &session.id, &" a".repeat(110_000)).await;
             let mut conversation = RunConversation::load(&pool, &session.id).await.unwrap();
 
             // The row arrives after the request's queue snapshot. The successful
