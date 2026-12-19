@@ -15,7 +15,7 @@ const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 
 // A chat message wired as the workspace page wires it: markdown links resolve
 // against the workspace and activate through the real hook.
-const renderChat = (content: string) => {
+const renderChat = (content: string, rootPath: string | undefined = '/home/user/ws') => {
   const openPreview = vi.fn();
   const onError = vi.fn();
   const view = {};
@@ -28,7 +28,7 @@ const renderChat = (content: string) => {
     });
     return (
       <WorkspaceFileContext.Provider
-        value={{ workspaceId: 'ws-1', basePath: '', rootPath: '/home/user/ws', openFile: openPreview, activateFile }}
+        value={{ workspaceId: 'ws-1', basePath: '', rootPath, openFile: openPreview, activateFile }}
       >
         <MarkdownMessage content={content} />
       </WorkspaceFileContext.Provider>
@@ -73,6 +73,69 @@ describe('chat file links through the activation route', () => {
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'plots/q3.png', 'chat');
     await waitFor(() => expect(openPreview).toHaveBeenCalledWith('plots/q3.png', 3));
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  describe('an absolute target', () => {
+    it.each([
+      ['as written', '/home/user/ws/reports/q3.pdf'],
+      ['with leading encoded whitespace', '%20/home/user/ws/reports/q3.pdf'],
+    ])('inside the workspace folder, %s, opens that file', async (_label, href) => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      const { openPreview, onError } = renderChat(`[report](${href})`);
+
+      await user.click(screen.getByRole('link', { name: 'report' }));
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+      expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'reports/q3.pdf', 'chat');
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a host path', '/tmp/out.png', 'tmp/out.png'],
+      ['a workspace-root path', '/reports/q3.pdf', 'reports/q3.pdf'],
+      ['a sibling of the workspace folder', '/home/user/ws2/q3.pdf', 'home/user/ws2/q3.pdf'],
+    ])('outside the workspace folder, %s, previews its namesake and never asks for the OS', async (_label, href, path) => {
+      const user = userEvent.setup();
+      const { openPreview, onError } = renderChat(`[file](${href})`);
+
+      await user.click(screen.getByRole('link', { name: 'file' }));
+      await act(async () => {});
+
+      expect(openPreview).toHaveBeenCalledTimes(1);
+      expect(openPreview).toHaveBeenCalledWith(path, undefined);
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('is refused until the workspace folder is known', async () => {
+      const user = userEvent.setup();
+      const href = '/home/user/.clai/workspaces/ws-1/reports/q3.pdf';
+      const { openPreview, onError } = renderChat(`[report](${href})`, undefined);
+
+      await user.click(screen.getByRole('link', { name: 'report' }));
+      await act(async () => {});
+
+      expect(onError).toHaveBeenCalledWith(
+        `Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`,
+      );
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
+    it('does not hold up a relative link while the folder is unknown', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      const { onError } = renderChat('[report](reports/q3.pdf)', undefined);
+
+      await user.click(screen.getByRole('link', { name: 'report' }));
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'reports/q3.pdf', 'chat');
+      expect(onError).not.toHaveBeenCalled();
+    });
   });
 
   describe('repeated activation', () => {

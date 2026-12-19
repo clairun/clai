@@ -13,6 +13,7 @@ import {
   useDocumentLocation,
   useWorkspaceFileLocation,
   type ActivateFile,
+  type FileActivation,
   type WorkspaceFileLocation,
 } from './WorkspaceFileContext';
 
@@ -205,6 +206,23 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile).toHaveBeenCalledWith('charts/plot.png', 3);
   });
 
+  it.each<[string, string, string | undefined, { path: string; absolute?: string }]>([
+    ['inside the workspace folder', '/home/user/ws/plots/q3.png', '/home/user/ws', { path: 'plots/q3.png' }],
+    ['outside the workspace folder', '/tmp/out.png', '/home/user/ws', { path: 'tmp/out.png', absolute: 'outside' }],
+    ['before the workspace folder is known', '/home/user/ws/plots/q3.png', undefined, { path: 'home/user/ws/plots/q3.png', absolute: 'unresolved' }],
+  ])('tells the activation route how a leading / resolved %s', async (_label, href, rootPath, expected) => {
+    const user = userEvent.setup();
+    const { activateFile } = renderIn(`[plot](${href})`, { rootPath });
+
+    await user.click(screen.getByRole('link', { name: 'plot' }));
+
+    expect(activateFile).toHaveBeenCalledTimes(1);
+    expect(activateFile).toHaveBeenCalledWith({ ...expected, href });
+    // Equality skips undefined fields; pin that an inside target carries none.
+    const activation = activateFile.mock.calls[0]?.[0] as FileActivation | undefined;
+    expect(activation?.absolute).toBe(expected.absolute);
+  });
+
   it('activates once for a double click and again for a later click', async () => {
     const user = userEvent.setup();
     const { openFile, activateFile } = renderIn('[plot](plot.png)');
@@ -224,6 +242,15 @@ describe('MarkdownMessage — chat file activation', () => {
     await user.dblClick(screen.getByRole('link', { name: 'plot' }));
 
     expect(openFile.mock.calls).toEqual([['plot.png'], ['plot.png']]);
+  });
+
+  it('reads an image whose absolute target inside the workspace has leading encoded whitespace', async () => {
+    readWorkspaceFileBase64.mockClear();
+    renderIn('![plot](%20/home/user/ws/plots/q3.png)', { rootPath: '/home/user/ws' });
+
+    await screen.findByRole('button', { name: 'plot' });
+
+    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', 'plots/q3.png');
   });
 
   it('keeps resolving parent references on the preview route', async () => {

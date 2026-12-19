@@ -35,6 +35,12 @@ const errorText = (err: unknown, path: string): string => {
  * - A link whose target climbs with `..` is refused before anything is asked:
  *   resolution would quietly turn `../plot.png` into the workspace's own
  *   `plot.png`.
+ * - A leading `/` that resolution could not match to the workspace folder
+ *   never reaches the OS. While the folder is unknown it is refused: an
+ *   absolute path inside the workspace cannot be told apart yet. Outside the
+ *   known folder it takes the preview route, whose header names the
+ *   workspace file it resolved to: it may mean a host path (`/tmp/out.png`)
+ *   whose workspace namesake the OS would otherwise open.
  * - Activating a file whose open is still pending sends nothing new, but its
  *   answer serves the newer activation. (The link itself ignores the later
  *   clicks of a double click.)
@@ -62,13 +68,17 @@ export function useChatFileActivation({
   }, [workspaceId]);
 
   return useCallback(
-    ({ path, line, href }: FileActivation) => {
+    ({ path, line, href, absolute }: FileActivation) => {
       const request = ++latest.current;
       if (hasParentReference(href)) {
         onError(`Not opening ${href}: links from chat cannot use "..".`);
         return;
       }
-      if (isMemoryPath(path)) {
+      if (absolute === 'unresolved') {
+        onError(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
+        return;
+      }
+      if (absolute === 'outside' || isMemoryPath(path)) {
         openPreview(path, line);
         return;
       }

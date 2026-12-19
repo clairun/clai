@@ -133,7 +133,6 @@ describe('useChatFileActivation', () => {
   });
 
   it.each([
-    ['a root-relative target', '/plots/q3.png'],
     ['an absolute target inside the workspace', '/home/user/ws/plots/q3.png'],
     ['a name with dots', 'plots/q3..final.png'],
     ['leading encoded whitespace', '%20plots/q3.png'],
@@ -147,6 +146,57 @@ describe('useChatFileActivation', () => {
 
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'plots/q3.png', 'chat');
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  describe('a leading / not matched to the workspace folder', () => {
+    it('is refused while the folder is still unknown', async () => {
+      const { result, openPreview, onError } = setup();
+      const href = '/home/user/ws/reports/q3.pdf';
+
+      result.current({ path: 'home/user/ws/reports/q3.pdf', href, absolute: 'unresolved' });
+      await flush();
+
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(
+        `Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`,
+      );
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+      expect(openPreview).not.toHaveBeenCalled();
+    });
+
+    it('previews outside the known folder, at its line, and never asks for the OS', async () => {
+      const { result, openPreview, onError } = setup();
+
+      result.current({ path: 'tmp/out.png', line: 4, href: '/tmp/out.png:4', absolute: 'outside' });
+      await flush();
+
+      expect(openPreview).toHaveBeenCalledTimes(1);
+      expect(openPreview).toHaveBeenCalledWith('tmp/out.png', 4);
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('is refused for a parent reference first', async () => {
+      const { result, openPreview, onError } = setup();
+
+      result.current({ path: 'plot.png', href: '/tmp/../plot.png', absolute: 'outside' });
+      await flush();
+
+      expect(onError).toHaveBeenCalledWith('Not opening /tmp/../plot.png: links from chat cannot use "..".');
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+    });
+
+    it('drops the late preview answer of an earlier link', async () => {
+      const answer = deferredOpen();
+      const { result, openPreview } = setup();
+
+      result.current(link('notes/first.md'));
+      result.current({ path: 'tmp/out.png', href: '/tmp/out.png', absolute: 'outside' });
+      await answer('preview');
+
+      expect(openPreview.mock.calls).toEqual([['tmp/out.png', undefined]]);
+    });
   });
 
   it('opens a file once when it is activated again before the first open settles', async () => {

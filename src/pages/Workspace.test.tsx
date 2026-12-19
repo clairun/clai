@@ -69,6 +69,7 @@ vi.mock('../workspace/client', async (importOriginal) => ({
   setWorkspaceSchedulePaused: vi.fn(async () => {}),
   importWorkspaceFiles: vi.fn(async () => []),
   getWorkspaceTask: vi.fn(async () => null),
+  openWorkspaceArtifact: vi.fn(),
 }));
 
 // vega-embed does real layout; a chart in the chat only needs to count renders.
@@ -104,6 +105,7 @@ const readWorkspaceFileBase64 = vi.mocked(workspaceClient.readWorkspaceFileBase6
 const runWorkspaceNow = vi.mocked(workspaceClient.runWorkspaceNow);
 const setWorkspaceSchedulePaused = vi.mocked(workspaceClient.setWorkspaceSchedulePaused);
 const importWorkspaceFiles = vi.mocked(workspaceClient.importWorkspaceFiles);
+const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 const workspaceDeleteAgent = vi.mocked((await import('../api/client')).workspaceDeleteAgent);
 // Taken through `vi.mocked` on the real module, so the fixtures below are
 // checked against the command's actual return types: a page missing
@@ -384,6 +386,9 @@ beforeEach(() => {
   loadSessionMessagesPage.mockResolvedValue(messagePage([]));
   listRuns.mockResolvedValue([]);
   readWorkspaceFile.mockRejectedValue(new Error('File not found'));
+  // Chat file links ask the backend first; the files linked here all preview.
+  openWorkspaceArtifact.mockReset();
+  openWorkspaceArtifact.mockResolvedValue('preview');
 });
 
 afterEach(() => {
@@ -1561,6 +1566,28 @@ describe('Workspace file preview', () => {
 
     expect(await screen.findByRole('region', { name: 'Artifact: bisect.sh' })).toBeInTheDocument();
     expect(readWorkspaceFile.mock.calls.map((call) => call[1])).toContain('scratch/bisect.sh');
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', 'scratch/bisect.sh', 'chat');
+  });
+
+  it('previews a chat link to a host path outside the workspace, never asking for the default app', async () => {
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        {
+          ...streamingAssistantMessage('sess-a', 'm1'),
+          content: [{ type: 'text', text: 'Wrote [out.md](/tmp/out.md)' }],
+        },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'markdown', content: '# Out' }));
+    renderWorkspace();
+    // The workspace folder (/tmp/a) is known once the panel offers its files.
+    await screen.findByRole('button', { name: /1 memories/ });
+
+    await userEvent.click(await screen.findByRole('link', { name: 'out.md' }));
+
+    expect(await screen.findByRole('region', { name: 'Artifact: out.md' })).toBeInTheDocument();
+    expect(readWorkspaceFile.mock.calls.map((call) => call[1])).toContain('tmp/out.md');
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
   });
 
   it('opens a Markdown link rendered and switches between rendered and source', async () => {

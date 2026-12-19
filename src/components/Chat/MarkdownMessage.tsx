@@ -80,7 +80,7 @@ const WorkspaceLink = ({
   children: React.ReactNode;
 }) => {
   const location = useWorkspaceFileLocation();
-  const { path, line } = resolveWorkspaceFileLink(location, href);
+  const { path, line, absolute } = resolveWorkspaceFileLink(location, href);
   const activateFile = wrapsImage ? undefined : location?.activateFile;
   const previewFile = location?.openFile;
   if (!(activateFile ?? previewFile) || !path) {
@@ -100,7 +100,7 @@ const WorkspaceLink = ({
           // The later clicks of a double click are not new activations: the
           // first one's open may already have finished. Keyboard activation
           // reports 0.
-          if (event.detail <= 1) activateFile({ path, line, href });
+          if (event.detail <= 1) activateFile({ path, line, href, absolute });
           return;
         }
         if (line) previewFile?.(path, line);

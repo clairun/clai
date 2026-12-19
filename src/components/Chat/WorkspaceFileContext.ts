@@ -1,11 +1,27 @@
 import { createContext, useContext, useMemo } from 'react';
 import { resolveWorkspacePath } from '../../utils/htmlBundle';
 
-/** A file link the user activated: where it resolves and the target as written. */
+/**
+ * How a target with a leading `/` resolved, when it did not name a file
+ * inside the known workspace folder:
+ * - `outside`: the folder is known and the target is not in it, so it was
+ *   read as workspace-root syntax (`/reports/q3.pdf`). It may instead have
+ *   meant a host path such as `/tmp/out.png`, which then names a different
+ *   file of the same name in the workspace.
+ * - `unresolved`: the folder is not known yet, so an absolute path inside it
+ *   could not be told apart and resolved as workspace-root syntax too.
+ */
+export type AbsoluteTarget = 'outside' | 'unresolved';
+
+/**
+ * A file link the user activated: where it resolves, the target as written
+ * and, for a leading `/` not matched to the workspace folder, why.
+ */
 export interface FileActivation {
   path: string;
   line?: number;
   href: string;
+  absolute?: AbsoluteTarget;
 }
 
 export type ActivateFile = (link: FileActivation) => void;
@@ -90,17 +106,21 @@ const decodePath = (href: string): string => {
 export const resolveWorkspaceHref = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   href: string,
-): string => resolveDecoded(location, decodePath(href.trim().replace(/[?#].*$/, '')));
+): string => resolveDecoded(location, decodePath(href.trim().replace(/[?#].*$/, ''))).path;
 
 const resolveDecoded = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
-  target: string,
-): string => {
+  decoded: string,
+): { path: string; absolute?: AbsoluteTarget } => {
+  // resolveWorkspacePath trims too; match the root against the same target.
+  const target = decoded.trim();
   const root = location?.rootPath?.replace(/\/+$/, '');
   if (root && (target === root || target.startsWith(`${root}/`))) {
-    return resolveWorkspacePath('', target.slice(root.length));
+    return { path: resolveWorkspacePath('', target.slice(root.length)) };
   }
-  return resolveWorkspacePath(location?.basePath ?? '', target);
+  const path = resolveWorkspacePath(location?.basePath ?? '', target);
+  if (!target.startsWith('/')) return { path };
+  return { path, absolute: root ? 'outside' : 'unresolved' };
 };
 
 /**
@@ -142,12 +162,16 @@ export const hasParentReference = (href: string): boolean => {
   return forms.some((form) => form.split(/[\\/]/).some((part) => part.trim() === '..'));
 };
 
-/** A file link's workspace path and, from a literal trailing `:line`, its line. */
+/**
+ * A file link's workspace path, from a literal trailing `:line` its line, and
+ * for a leading `/` not matched to the workspace folder, why (see
+ * `AbsoluteTarget`).
+ */
 export const resolveWorkspaceFileLink = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   href: string,
-): { path: string; line?: number } => {
+): { path: string; line?: number; absolute?: AbsoluteTarget } => {
   const { target, line } = splitFileLink(href);
-  const path = resolveDecoded(location, target);
-  return line === undefined ? { path } : { path, line };
+  const resolved = resolveDecoded(location, target);
+  return line === undefined ? resolved : { ...resolved, line };
 };
