@@ -2138,13 +2138,16 @@ const Workspace = () => {
   // the state updaters below; a discarded update leaves an unused entry.
   const appViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
   const userView = useCallback(
-    (view: WorkspaceUiState | undefined) => (view && appViews.current.get(view)) ?? view,
+    (view: WorkspaceUiState) => appViews.current.get(view) ?? view,
     []
   );
   // What a chat link was activated from: where the user was, and the preview
   // on screen, which an in-place refresh replaces without the user moving.
   const captureChatView = useCallback(
-    (): ChatView => ({ user: userView(workspaceUiRef.current), preview: workspaceUiRef.current?.previewEntry }),
+    (): ChatView => {
+      const view = workspaceUiRef.current;
+      return { user: view && userView(view), preview: view?.previewEntry };
+    },
     [userView]
   );
   // Every check below runs in the state updater, after any change already
@@ -2153,7 +2156,7 @@ const Workspace = () => {
     (path: string, line?: number, asked?: ChatView) => {
       setUiByWorkspace((prev) => {
         const current = prev[workspaceId];
-        if (asked && userView(current) !== asked.user) return prev;
+        if (asked && (current && userView(current)) !== asked.user) return prev;
         return { ...prev, [workspaceId]: previewNavigation(current ?? EMPTY_WORKSPACE_UI, path, line) };
       });
     },
