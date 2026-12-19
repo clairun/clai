@@ -682,6 +682,28 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   return importsLocal;
 };
 
+/**
+ * Remove every HTML `<noscript>`, in template contents too, so the frame
+ * parses the tree this build examines. DOMParser runs without scripting
+ * and reads their content as markup; the frame runs scripts, so it reads
+ * that content as text up to the first `</noscript>` and whatever follows
+ * as markup, which can hide a `<base>` from it or show it a `<base>`,
+ * preload hint or media this build never saw. With scripts running, the
+ * frame never shows noscript content. Run after examineElements, which
+ * bounds the walk.
+ */
+const removeNoscript = (doc: Document): void => {
+  const found: Element[] = [];
+  const roots: (Document | DocumentFragment)[] = [doc];
+  for (let root = roots.pop(); root; root = roots.pop()) {
+    for (const el of elementsIn(root)) {
+      if (el instanceof HTMLTemplateElement) roots.push(el.content);
+      else if (el.localName === 'noscript' && el.namespaceURI === 'http://www.w3.org/1999/xhtml') found.push(el);
+    }
+  }
+  for (const el of found) el.remove();
+};
+
 const SPECIAL_SCHEMES = new Set(['ftp:', 'file:', 'http:', 'https:', 'ws:', 'wss:']);
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
@@ -706,7 +728,8 @@ interface FrameBase {
 /**
  * The bases the preview frame resolves remote URLs against: the first
  * `<base href>` in the page, resolved against the fallback, which for a
- * `srcDoc` frame is this document's base (the app's address).
+ * `srcDoc` frame is this document's base (the app's address). The page
+ * holds no `<noscript>` by now, so it's the `<base>` the frame sees.
  */
 const frameBase = (doc: Document): FrameBase => {
   let fallback: URL;
@@ -1026,6 +1049,7 @@ export async function bundleHtmlForPreview(
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
     // Every element list below is examined here first, whatever the mode.
     let mayImportLocalModules = examineElements(ctx, doc);
+    removeNoscript(doc);
     const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc, baseDir);
     // Taken before stylesheets become <style> elements, whose CSS is
     // already resolved against its own file.

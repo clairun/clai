@@ -816,6 +816,56 @@ describe('bundleHtmlForPreview on-demand media', () => {
     expect(Object.values(hrefsKept(loaded.html, ids))).toEqual([true, true, true, true]);
   });
 
+  // DOMParser reads <noscript> content as markup; the frame, which runs
+  // scripts, reads it as text up to the first </noscript> and the rest as
+  // markup. Each `hidden` holds a <base> only one of them would see.
+  it.each([
+    { place: 'in a body <noscript>', hidden: '<body><noscript><base href="https://other.example/"></noscript>' },
+    {
+      place: 'after </noscript> in a comment',
+      hidden: '<noscript><!--</noscript><base href="https://other.example/">'
+        + '<link rel="preload" as="video" id="smuggled" href="https://cdn.example/movie">--></noscript>',
+    },
+    {
+      place: 'after </noscript> in a template',
+      hidden: '<template><noscript><!--</noscript></template><base href="https://other.example/">--></noscript></template>',
+    },
+  ])('matches hints against the <base> the frame sees, with a <base> $place', async ({ hidden }) => {
+    seedFiles(files);
+    const html = [
+      hidden,
+      '<base href="https://cdn.example/">',
+      preloadHint('same', '/movie'),
+      preloadHint('path', '/elsewhere'),
+      preloadHint('host', 'https://another.example/movie'),
+      deferredList('https://cdn.example/movie'),
+      '<svg><noscript id="svg-noscript"></noscript></svg>',
+    ].join('');
+    const ids = ['same', 'path', 'host'];
+    // Only the SVG one, which both parse alike, is left.
+    const leftAlike = (out: string) => {
+      expect(out.match(/<noscript/gi)).toHaveLength(1);
+      expect(parse(out).getElementById('svg-noscript')?.namespaceURI).toBe('http://www.w3.org/2000/svg');
+      expect(out).not.toContain('other.example');
+      expect(out).not.toContain('smuggled');
+    };
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    leftAlike(deferred.html);
+    expect(hrefsKept(deferred.html, ids)).toEqual({ same: false, path: true, host: true });
+    expect(parse(deferred.html).querySelectorAll('.list source')).toHaveLength(0);
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    leftAlike(loaded.html);
+    expect(Object.values(hrefsKept(loaded.html, ids))).toEqual([true, true, true]);
+    expect([...parse(loaded.html).querySelectorAll('.list source')].map((el) => el.getAttribute('src'))).toEqual([
+      'data:video/webm;base64,V0VCTQ==',
+      'https://cdn.example/movie',
+    ]);
+  });
+
   it('resolves forms that need the base path against a short <base href>', async () => {
     seedFiles(files);
     // `http:x` on an http base resolves against the base's directory.
