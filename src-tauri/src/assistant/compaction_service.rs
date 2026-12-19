@@ -2465,10 +2465,8 @@ echo '{"type":"turn.completed"}'
             ),
             "{outcome:?}"
         );
-        assert_eq!(
-            std::fs::read_to_string(root.join("args")).unwrap(),
-            "--version\n"
-        );
+        let launched = std::fs::read_to_string(root.join("args")).unwrap();
+        assert_eq!(launched, "--version\n");
         assert!(!root.join("payload").exists());
         assert_eq!(h.pause().await, None);
         h.assert_history_untouched(ROWS.len()).await;
