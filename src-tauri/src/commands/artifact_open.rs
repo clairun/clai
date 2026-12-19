@@ -16,6 +16,10 @@
 //! rename nor a link can disguise one. What the OS does with an accepted file
 //! (its associations, a file replaced after the check) is outside CLAI's
 //! control.
+//!
+//! The checks err towards refusing. Any ZIP whose first entry is under
+//! `META-INF/` is refused as a Java archive, so an ordinary archive that
+//! happens to start with such metadata cannot be opened from here either.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -265,9 +269,16 @@ fn refuse_launchable(rel: &str, path: &Path, file: &File) -> Result<(), String> 
     if has_launchable_extension(Path::new(rel))
         || has_launchable_extension(path)
         || has_launchable_header(&head)
-        || is_finder_alias(file)
     {
         return Err(refusal);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let alias = is_finder_alias(file)
+            .map_err(|error| format!("Cannot check whether {rel} is a Finder alias: {error}"))?;
+        if alias {
+            return Err(refusal);
+        }
     }
     Ok(())
 }
@@ -312,8 +323,9 @@ fn is_launchable_extension(ext: &str) -> bool {
             | "psc2" | "psdm1" | "pssc" | "msh" | "msh1" | "msh2" | "mshxml" | "msh1xml"
             | "msh2xml" | "vb" | "vbs" | "vbe" | "js" | "mjs" | "cjs" | "jse" | "ws" | "wsf"
             | "wsh" | "wsc" | "sct" | "hta" | "py" | "pyw" | "pyc" | "pyo" | "pyz" | "pyzw" | "pl"
-            | "pm" | "rb" | "rbw" | "php" | "lua" | "tcl" | "awk" | "ahk" | "au3" | "applescript"
-            | "scpt" | "scptd" | "workflow" | "action" | "terminal"
+            | "pm" | "rb" | "rbw" | "php" | "lua" | "tcl" | "awk" | "ahk" | "au3" | "kts" | "exs"
+            | "fsx" | "csx" | "groovy" | "applescript" | "scpt" | "scptd" | "workflow" | "action"
+            | "terminal" | "shortcut"
     )
 }
 
@@ -345,7 +357,8 @@ fn has_launchable_header(head: &[u8]) -> bool {
 const DESKTOP_ENTRY: &[u8] = b"[Desktop Entry]";
 
 /// A ZIP whose first entry is under `META-INF/` is a Java (or Android)
-/// archive, which `java -jar` runs.
+/// archive, which `java -jar` runs. Deliberately broad: a plain ZIP that
+/// starts with `META-INF/` is refused too (see the module docs).
 fn is_java_archive(head: &[u8]) -> bool {
     head.starts_with(b"PK\x03\x04")
         && head
@@ -354,13 +367,15 @@ fn is_java_archive(head: &[u8]) -> bool {
 }
 
 /// Finder follows a file whose `kIsAlias` Finder flag is set, whatever its
-/// content: legacy aliases keep their target in the resource fork.
+/// content: legacy aliases keep their target in the resource fork. Only a
+/// missing attribute, or a file system without attributes, counts as no
+/// alias; any other failure to read the flag is an error.
 #[cfg(target_os = "macos")]
-fn is_finder_alias(file: &File) -> bool {
+fn is_finder_alias(file: &File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
-    const K_IS_ALIAS: u16 = 0x8000;
-    // FinderInfo is 32 bytes; the Finder flags are big-endian at offset 8.
-    let mut info = [0u8; 32];
+    // One byte more than Finder info holds, so an oversized value reads as
+    // malformed instead of failing with `ERANGE`.
+    let mut info = [0u8; FINDER_INFO_LEN + 1];
     // SAFETY: `info` is writable for its whole length and the attribute name
     // is NUL-terminated; the descriptor stays open for the call.
     let read = unsafe {
@@ -373,16 +388,43 @@ fn is_finder_alias(file: &File) -> bool {
             0,
         )
     };
-    if read < 0 {
-        // No attribute is the common case; one too large to check is refused.
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE);
+    match usize::try_from(read) {
+        Ok(len) => finder_info_marks_alias(&info[..len]),
+        Err(_) => {
+            let error = std::io::Error::last_os_error();
+            if is_absent_attribute(&error) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
     }
-    read >= 10 && u16::from_be_bytes([info[8], info[9]]) & K_IS_ALIAS != 0
 }
 
-#[cfg(not(target_os = "macos"))]
-fn is_finder_alias(_file: &File) -> bool {
-    false
+/// `fgetxattr` errors that mean the file has no Finder info at all.
+#[cfg(target_os = "macos")]
+fn is_absent_attribute(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOATTR | libc::ENOTSUP))
+}
+
+#[cfg(any(target_os = "macos", test))]
+const FINDER_INFO_LEN: usize = 32;
+
+/// Reads the alias flag from Finder info: exactly 32 bytes, with the
+/// big-endian Finder flags at offset 8. Any other length is malformed.
+#[cfg(any(target_os = "macos", test))]
+fn finder_info_marks_alias(info: &[u8]) -> std::io::Result<bool> {
+    const K_IS_ALIAS: u16 = 0x8000;
+    if info.len() != FINDER_INFO_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "its Finder info is {} bytes, not {FINDER_INFO_LEN}",
+                info.len()
+            ),
+        ));
+    }
+    Ok(u16::from_be_bytes([info[8], info[9]]) & K_IS_ALIAS != 0)
 }
 
 #[cfg(test)]
@@ -497,6 +539,8 @@ mod tests {
             "App/MainWindow.xaml",
             "tool.pyw",
             "job.wsf",
+            "build.gradle.kts",
+            "deploy.exs",
         ];
         for rel in rels {
             write(workspace.path(), rel, b"#!/bin/sh\nexec something\n");
@@ -600,6 +644,10 @@ mod tests {
             "help.chm",
             "plug.xpi",
             "Folder.afploc",
+            "Do It.shortcut",
+            "script.fsx",
+            "script.csx",
+            "build.groovy",
         ];
         for rel in binaries {
             write(workspace.path(), rel, b"plain bytes");
@@ -625,6 +673,8 @@ mod tests {
             "setup.ps1",
             "app.js",
             "job.wsf",
+            "build.gradle.kts",
+            "deploy.exs",
         ] {
             write(workspace.path(), rel, b"echo hi\n");
             assert_refused(
@@ -751,6 +801,14 @@ mod tests {
         symlink(root.join("data/link.dat"), root.join("thumb.png")).unwrap();
         symlink(&tool, root.join("image.png")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("tool.pyzw")).unwrap();
+        write(root, "scripts/deploy.exs", b"IO.puts(1)\n");
+        write(root, "scripts/build.kts", b"println(1)\n");
+        write(root, "Do It.shortcut", b"AEA1");
+        symlink(root.join("scripts/deploy.exs"), root.join("run.png")).unwrap();
+        symlink(root.join("scripts/build.kts"), root.join("make.png")).unwrap();
+        symlink(root.join("Do It.shortcut"), root.join("flow.png")).unwrap();
+        symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
+        symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
         symlink(root.join("setup.exe"), root.join("chart.png")).unwrap();
         symlink(outside.path().join("secret.png"), root.join("escape.png")).unwrap();
@@ -782,6 +840,10 @@ mod tests {
             ("thumb.png", "does not open programs"),
             ("image.png", "marked executable"),
             ("tool.pyzw", "does not open programs"),
+            ("run.png", "does not open programs"),
+            ("make.png", "does not open programs"),
+            ("flow.png", "does not open programs"),
+            ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
             ("memory.png", "private workspace state"),
@@ -791,6 +853,13 @@ mod tests {
                 assert_refused(root, rel, mode, expected);
             }
         }
+        // A script name previews in chat, but is never handed to the OS.
+        assert_refused(
+            root,
+            "task.kts",
+            ArtifactOpenMode::Manual,
+            "does not open programs",
+        );
     }
 
     #[cfg(unix)]
@@ -921,6 +990,48 @@ mod tests {
         let (outcome, dispatched) = open(root, "plot.png", ArtifactOpenMode::Chat);
         assert_eq!(outcome.unwrap(), OPENED);
         assert_eq!(dispatched, vec![canonical(root, "plot.png")]);
+    }
+
+    #[test]
+    fn finder_info_must_be_well_formed_to_count_as_no_alias() {
+        let mut info = [0u8; FINDER_INFO_LEN];
+        assert!(!finder_info_marks_alias(&info).unwrap());
+        info[8] = 0x04; // custom icon only
+        assert!(!finder_info_marks_alias(&info).unwrap());
+        info[8] = 0x80; // kIsAlias
+        assert!(finder_info_marks_alias(&info).unwrap());
+        info[8..10].copy_from_slice(&0x0080_u16.to_be_bytes()); // wrong byte order
+        assert!(!finder_info_marks_alias(&info).unwrap());
+
+        for len in [0, 8, 10, 31, 33] {
+            let error = finder_info_marks_alias(&vec![0x80; len]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{len} bytes");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_missing_finder_info_counts_as_no_alias() {
+        use std::io::Error;
+
+        for errno in [libc::ENOATTR, libc::ENOTSUP] {
+            assert!(
+                is_absent_attribute(&Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+        for errno in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::EIO,
+            libc::ERANGE,
+            libc::EBADF,
+        ] {
+            assert!(
+                !is_absent_attribute(&Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
     }
 
     #[test]
