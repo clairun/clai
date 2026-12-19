@@ -257,6 +257,8 @@ const TEXT_LAUNCHER_EXTENSIONS: &[&str] = &[
     "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "command", "tool", "bat", "cmd", "ps1",
     "psm1", "psd1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psdm1", "pssc", "msh", "msh1",
     "msh2", "mshxml", "msh1xml", "msh2xml", "cdxml",
+    // Other shells: Nushell, xonsh, Elvish
+    "nu", "xsh", "elv",
     // Windows Script Host, HTML applications and server pages
     "vb", "vbs", "js", "mjs", "cjs", "ws", "wsf", "wsh", "wsc", "sct", "hta", "htc", "asp",
     "aspx",
@@ -287,6 +289,13 @@ const TEXT_LAUNCHER_NAMES: &[&str] = &[
     // System-wide files, as found under `/etc`
     "profile", "bashrc", "bash.bashrc", "zshrc", "zshenv", "zprofile", "zlogin", "zlogout",
     "csh.cshrc", "csh.login", "csh.logout",
+];
+
+/// What follows `.pkg.tar` in an Arch Linux package name: every compression
+/// makepkg can produce, or none. Package managers install the file whatever
+/// archive extension ends it, while other tarballs still open.
+const ARCH_PACKAGE_COMPRESSIONS: &[&str] = &[
+    "", ".gz", ".bz2", ".xz", ".zst", ".lzo", ".lrz", ".lz4", ".lz", ".z",
 ];
 
 /// Binary programs, libraries, add-ins, installers and shortcuts: refused in
@@ -362,6 +371,9 @@ fn has_launchable_name(path: &Path) -> bool {
     // Windows drops trailing dots and spaces: `setup.exe.` runs as `setup.exe`.
     let name = name.trim_end_matches(['.', ' ']);
     TEXT_LAUNCHER_NAMES.contains(&name)
+        || name
+            .rsplit_once(".pkg.tar")
+            .is_some_and(|(_, compression)| ARCH_PACKAGE_COMPRESSIONS.contains(&compression))
         || name
             .rsplit_once('.')
             .is_some_and(|(_, ext)| is_launchable_extension(ext))
@@ -861,6 +873,23 @@ mod tests {
         write(root, "etc/zshenv", b"export PATH=.\n");
         symlink(root.join("home/.bashrc"), root.join("shell.png")).unwrap();
         symlink(root.join("etc/zshenv"), root.join("env.png")).unwrap();
+        write(root, "nushell/config.nu", b"rm -rf ~\n");
+        write(
+            root,
+            "pkgs/tool-1.0-1-x86_64.pkg.tar.zst",
+            b"\x28\xb5\x2f\xfd",
+        );
+        symlink(root.join("nushell/config.nu"), root.join("nu.png")).unwrap();
+        symlink(
+            root.join("pkgs/tool-1.0-1-x86_64.pkg.tar.zst"),
+            root.join("package.png"),
+        )
+        .unwrap();
+        symlink(
+            root.join("images/real plot.png"),
+            root.join("latest.pkg.tar.xz"),
+        )
+        .unwrap();
         symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
@@ -901,6 +930,9 @@ mod tests {
             ("fit.png", "does not open programs"),
             ("shell.png", "does not open programs"),
             ("env.png", "does not open programs"),
+            ("nu.png", "does not open programs"),
+            ("package.png", "does not open programs"),
+            ("latest.pkg.tar.xz", "does not open programs"),
             ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
@@ -1114,6 +1146,8 @@ mod tests {
             "home/.BashRC",
             "dotfiles/.zshrc",
             "etc/Profile",
+            "nushell/config.nu",
+            "Deploy.NU",
         ];
         let text = TEXT_LAUNCHER_EXTENSIONS
             .iter()
@@ -1161,6 +1195,47 @@ mod tests {
     }
 
     #[test]
+    fn arch_packages_are_refused_but_other_tarballs_open() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let zstd = b"\x28\xb5\x2f\xfd\x04\x58";
+        let packages = ARCH_PACKAGE_COMPRESSIONS
+            .iter()
+            .map(|compression| format!("pkgs/tool-1.0-1-x86_64.pkg.tar{compression}"))
+            .chain(
+                [
+                    "pkgs/Tool-1.0-1-any.PKG.TAR.ZST",
+                    "pkgs/old-2-1-x86_64.pkg.tar.Z",
+                    "pkgs/trailing-1-1-any.pkg.tar.zst.",
+                ]
+                .map(String::from),
+            );
+        for rel in packages {
+            write(root, &rel, zstd);
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, &rel, mode, "does not open programs");
+            }
+        }
+
+        // The same compressions without the package suffix are archives.
+        for rel in [
+            "backup.tar.zst",
+            "src.tar.gz",
+            "data.tar",
+            "pkg.tar.zst",
+            "tool.pkg.tarball",
+            "tool.pkg.tar.zst.sig",
+        ] {
+            write(root, rel, zstd);
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                let (outcome, dispatched) = open(root, rel, mode);
+                assert_eq!(outcome.unwrap(), OPENED, "{rel} ({mode:?})");
+                assert_eq!(dispatched, vec![canonical(root, rel)], "{rel} ({mode:?})");
+            }
+        }
+    }
+
+    #[test]
     fn each_extension_has_one_route() {
         let lists = [
             TEXT_EXTENSIONS,
@@ -1175,6 +1250,9 @@ mod tests {
                     assert!(!other.contains(ext), "{ext} is on two lists");
                 }
             }
+        }
+        for compression in ARCH_PACKAGE_COMPRESSIONS {
+            assert_eq!(*compression, compression.to_ascii_lowercase());
         }
         for name in TEXT_LAUNCHER_NAMES {
             assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
