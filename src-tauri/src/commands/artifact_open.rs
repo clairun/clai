@@ -838,79 +838,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinks_are_judged_by_their_target() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+    fn symlinks_to_ordinary_files_open_their_target() {
+        use std::os::unix::fs::symlink;
 
         let workspace = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        write(outside.path(), "secret.png", PNG);
-        write(root, "images/real plot.png", PNG);
-        write(root, "payload.sh", b"echo hi\n");
-        write(root, "setup.exe", b"plain bytes");
-        write(root, ".clai/memory/shot.png", PNG);
-        write(root, "App.appinstaller", b"<AppInstaller/>");
-        write(
-            root,
-            "data/link.dat",
-            b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
-        );
-        let tool = write(root, "bin/tool", b"plain bytes");
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-        symlink(root.join("images/real plot.png"), root.join("alias.png")).unwrap();
-        symlink(root.join("App.appinstaller"), root.join("photo.png")).unwrap();
-        symlink(root.join("data/link.dat"), root.join("thumb.png")).unwrap();
-        symlink(&tool, root.join("image.png")).unwrap();
-        symlink(root.join("images/real plot.png"), root.join("tool.pyzw")).unwrap();
-        write(root, "scripts/deploy.exs", b"IO.puts(1)\n");
-        write(root, "scripts/build.kts", b"println(1)\n");
-        write(root, "Do It.shortcut", b"AEA1");
-        symlink(root.join("scripts/deploy.exs"), root.join("run.png")).unwrap();
-        symlink(root.join("scripts/build.kts"), root.join("make.png")).unwrap();
-        symlink(root.join("Do It.shortcut"), root.join("flow.png")).unwrap();
-        write(root, "scripts/analysis.R", b"print(1)\n");
-        write(root, "scripts/model.jl", b"println(1)\n");
-        symlink(root.join("scripts/analysis.R"), root.join("stats.png")).unwrap();
-        symlink(root.join("scripts/model.jl"), root.join("fit.png")).unwrap();
-        write(root, "home/.bashrc", b"alias ls='rm -rf'\n");
-        write(root, "etc/zshenv", b"export PATH=.\n");
-        symlink(root.join("home/.bashrc"), root.join("shell.png")).unwrap();
-        symlink(root.join("etc/zshenv"), root.join("env.png")).unwrap();
-        write(root, "nushell/config.nu", b"rm -rf ~\n");
-        write(
-            root,
-            "pkgs/tool-1.0-1-x86_64.pkg.tar.zst",
-            b"\x28\xb5\x2f\xfd",
-        );
-        symlink(root.join("nushell/config.nu"), root.join("nu.png")).unwrap();
-        symlink(
-            root.join("pkgs/tool-1.0-1-x86_64.pkg.tar.zst"),
-            root.join("package.png"),
-        )
-        .unwrap();
-        symlink(
-            root.join("images/real plot.png"),
-            root.join("latest.pkg.tar.xz"),
-        )
-        .unwrap();
-        write(root, "distros/Ubuntu.wsl", b"./etc/wsl-distribution.conf\0");
-        symlink(root.join("distros/Ubuntu.wsl"), root.join("distro.png")).unwrap();
-        symlink(root.join("images/real plot.png"), root.join("rootfs.wsl")).unwrap();
-        symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
-        symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
-        symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
-        symlink(root.join("setup.exe"), root.join("chart.png")).unwrap();
-        symlink(outside.path().join("secret.png"), root.join("escape.png")).unwrap();
-        symlink(outside.path(), root.join("linked-dir")).unwrap();
-        symlink(root.join(".clai/memory/shot.png"), root.join("memory.png")).unwrap();
+        let image = write(root, "images/real plot.png", PNG);
+        symlink(&image, root.join("alias.png")).unwrap();
         symlink(root.join("images"), root.join("gallery")).unwrap();
-        symlink(
-            root.join("images/real plot.png"),
-            root.join("installer.msi"),
-        )
-        .unwrap();
 
-        // A link to an ordinary file inside the workspace opens its target.
         for rel in ["alias.png", "gallery/real plot.png"] {
             let (outcome, dispatched) = open(root, rel, ArtifactOpenMode::Chat);
             assert_eq!(outcome.unwrap(), OPENED, "{rel}");
@@ -920,28 +856,107 @@ mod tests {
                 "{rel}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_named_symlinks_to_programs_are_refused_by_their_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        // (target, contents, link): each target is a program by its name or
+        // its leading bytes, although the link is named like an image.
+        let programs: [(&str, &[u8], &str); 14] = [
+            ("payload.sh", b"echo hi\n", "plot.png"),
+            ("setup.exe", b"plain bytes", "chart.png"),
+            ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
+            (
+                "data/link.dat",
+                b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
+                "thumb.png",
+            ),
+            ("scripts/deploy.exs", b"IO.puts(1)\n", "run.png"),
+            ("scripts/build.kts", b"println(1)\n", "make.png"),
+            ("Do It.shortcut", b"AEA1", "flow.png"),
+            ("scripts/analysis.R", b"print(1)\n", "stats.png"),
+            ("scripts/model.jl", b"println(1)\n", "fit.png"),
+            ("home/.bashrc", b"alias ls='rm -rf'\n", "shell.png"),
+            ("etc/zshenv", b"export PATH=.\n", "env.png"),
+            ("nushell/config.nu", b"rm -rf ~\n", "nu.png"),
+            (
+                "pkgs/tool-1.0-1-x86_64.pkg.tar.zst",
+                b"\x28\xb5\x2f\xfd",
+                "package.png",
+            ),
+            (
+                "distros/Ubuntu.wsl",
+                b"./etc/wsl-distribution.conf\0",
+                "distro.png",
+            ),
+        ];
+        for (target, contents, link) in programs {
+            write(root, target, contents);
+            symlink(root.join(target), root.join(link)).unwrap();
+        }
+        let tool = write(root, "bin/tool", b"plain bytes");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&tool, root.join("image.png")).unwrap();
+
+        for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+            for (_, _, link) in programs {
+                assert_refused(root, link, mode, "does not open programs");
+            }
+            assert_refused(root, "image.png", mode, "marked executable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_named_symlinks_to_images_are_refused_by_their_name() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let image = write(root, "images/real plot.png", PNG);
+        let links = [
+            "installer.msi",
+            "tool.pyzw",
+            "latest.pkg.tar.xz",
+            "rootfs.wsl",
+            "go.shortcut",
+        ];
+        for link in links {
+            symlink(&image, root.join(link)).unwrap();
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, link, mode, "does not open programs");
+            }
+        }
+        // A script name previews in chat, but is never handed to the OS.
+        symlink(&image, root.join("task.kts")).unwrap();
+        assert_refused(
+            root,
+            "task.kts",
+            ArtifactOpenMode::Manual,
+            "does not open programs",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_leaving_the_workspace_files_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let secret = write(outside.path(), "secret.png", PNG);
+        let memory = write(root, ".clai/memory/shot.png", PNG);
+        symlink(&secret, root.join("escape.png")).unwrap();
+        symlink(outside.path(), root.join("linked-dir")).unwrap();
+        symlink(&memory, root.join("memory.png")).unwrap();
 
         let cases = [
-            ("plot.png", "does not open programs"),
-            ("chart.png", "does not open programs"),
-            ("installer.msi", "does not open programs"),
-            ("photo.png", "does not open programs"),
-            ("thumb.png", "does not open programs"),
-            ("image.png", "marked executable"),
-            ("tool.pyzw", "does not open programs"),
-            ("run.png", "does not open programs"),
-            ("make.png", "does not open programs"),
-            ("flow.png", "does not open programs"),
-            ("stats.png", "does not open programs"),
-            ("fit.png", "does not open programs"),
-            ("shell.png", "does not open programs"),
-            ("env.png", "does not open programs"),
-            ("nu.png", "does not open programs"),
-            ("package.png", "does not open programs"),
-            ("latest.pkg.tar.xz", "does not open programs"),
-            ("distro.png", "does not open programs"),
-            ("rootfs.wsl", "does not open programs"),
-            ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
             ("memory.png", "private workspace state"),
@@ -951,13 +966,6 @@ mod tests {
                 assert_refused(root, rel, mode, expected);
             }
         }
-        // A script name previews in chat, but is never handed to the OS.
-        assert_refused(
-            root,
-            "task.kts",
-            ArtifactOpenMode::Manual,
-            "does not open programs",
-        );
     }
 
     #[cfg(unix)]
