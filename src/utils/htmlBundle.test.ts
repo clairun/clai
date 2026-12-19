@@ -1986,6 +1986,123 @@ describe('bundleHtmlForPreview declarative shadow DOM', () => {
   });
 });
 
+describe('bundleHtmlForPreview URLs with surrounding whitespace', () => {
+  // The URL parser drops leading and trailing spaces and controls and any
+  // tab or newline, so each of these names reports/clip.mp4, as written
+  // without them.
+  const fallback = 'https://cdn.example/fallback.mp4';
+  const spellings: [string, string][] = [
+    ['unspaced', 'clip.mp4'],
+    ['spaced', ' clip.mp4 '],
+    ['tab and newline around', '\n\tclip.mp4\t'],
+    ['a tab inside', 'cl\tip.mp4'],
+    ['a control before', '\u0001clip.mp4'],
+  ];
+  const cases = spellings.flatMap(([name, spelling]) => [
+    { name: `source ${name}, preload hint unspaced`, source: spelling, hint: 'clip.mp4', rel: 'preload' },
+    { name: `source unspaced, preload hint ${name}`, source: 'clip.mp4', hint: spelling, rel: 'preload' },
+    { name: `source ${name}, prefetch hint ${name}`, source: spelling, hint: spelling, rel: 'prefetch' },
+  ]);
+  const files = { 'reports/clip.mp4': { mime: 'video/mp4', base64: 'TVA0' } };
+  const pageWith = (source: string, hint: string, rel: string) => [
+    `<link rel="${rel}" as="video" href="${hint}" id="hint">`,
+    `<video id="v" preload="none" controls><source src="${source}" type="video/mp4"><source src="${fallback}"></video>`,
+  ].join('');
+
+  it.each(cases)('$name: reads nothing before Load media', async ({ source, hint, rel }) => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', pageWith(source, hint, rel));
+
+    const doc = parse(result.html);
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(doc.querySelectorAll('#v source')).toHaveLength(0);
+    expect(doc.getElementById('hint')!.hasAttribute('href')).toBe(false);
+    expect(result.html).not.toContain(fallback);
+    expect(result.html).not.toContain('data:video/mp4');
+    expect(result.onDemandMediaCount).toBe(1);
+  });
+
+  it.each(cases)('$name: embeds the local source first on Load media', async ({ source, hint, rel }) => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', pageWith(source, hint, rel), { includeOnDemandMedia: true });
+
+    const doc = parse(result.html);
+    expect([...doc.querySelectorAll('#v source')].map((s) => s.getAttribute('src')))
+      .toEqual(['data:video/mp4;base64,TVA0', fallback]);
+    // A preload hint is embedded; a prefetch hint is never rewritten.
+    expect(doc.getElementById('hint')!.getAttribute('href'))
+      .toBe(rel === 'preload' ? 'data:video/mp4;base64,TVA0' : hint);
+    expect(new Set(requested())).toEqual(new Set(['reports/clip.mp4']));
+    expect(result.failedPaths).toEqual([]);
+  });
+
+  it('reads every kind of local reference without its surrounding whitespace', async () => {
+    seedFiles({
+      'reports/style.css': { mime: 'text/css', text: '.s{background:url(" s.png ")}' },
+      'reports/s.png': { mime: 'image/png', base64: 'UzE=' },
+      'reports/b.png': { mime: 'image/png', base64: 'QjE=' },
+      'reports/app.js': { mime: 'text/javascript', text: 'window.x=1' },
+      'reports/a.png': { mime: 'image/png', base64: 'QTE=' },
+      'reports/p.png': { mime: 'image/png', base64: 'UDE=' },
+      'reports/icon.png': { mime: 'image/png', base64: 'STE=' },
+      'reports/i.png': { mime: 'image/png', base64: 'aTE=' },
+    });
+    const page = [
+      '<link rel="stylesheet" href=" style.css ">',
+      `<style>.b{background:url(' b.png ')}</style>`,
+      '<link rel="icon" href="\ticon.png\n">',
+      '<script src=" app.js?v=1 "></script>',
+      '<img id="img" src=" a.png ">',
+      '<video id="vid" poster=" p.png "></video>',
+      `<div id="inline" style="background:url(' i.png ')"></div>`,
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', page);
+
+    expect(new Set(requested())).toEqual(new Set([
+      'reports/style.css', 'reports/s.png', 'reports/b.png', 'reports/icon.png',
+      'reports/app.js', 'reports/a.png', 'reports/p.png', 'reports/i.png',
+    ]));
+    expect(result.failedPaths).toEqual([]);
+    const doc = parse(result.html);
+    expect(doc.getElementById('img')!.getAttribute('src')).toBe('data:image/png;base64,QTE=');
+    expect(doc.getElementById('vid')!.getAttribute('poster')).toBe('data:image/png;base64,UDE=');
+    expect(doc.querySelector('link[rel="icon"]')!.getAttribute('href')).toBe('data:image/png;base64,STE=');
+    expect(doc.querySelector('script')!.getAttribute('src')).toContain('data:text/javascript;charset=utf-8;base64,');
+    expect(result.html).toContain('url("data:image/png;base64,UzE=")');
+    expect(result.html).toContain('url("data:image/png;base64,QjE=")');
+    expect(doc.getElementById('inline')!.getAttribute('style')).toContain('data:image/png;base64,aTE=');
+  });
+
+  it('keeps escapes in a spaced name as written', async () => {
+    seedFiles({ 'reports/my%20clip.png': { mime: 'image/png', base64: 'RU5D' } });
+
+    const result = await ready('ws', 'reports/page.html', '<img src=" my%20clip.png ">');
+
+    expect(requested()).toEqual(['reports/my%20clip.png']);
+    expect(parse(result.html).querySelector('img')!.getAttribute('src')).toBe('data:image/png;base64,RU5D');
+  });
+
+  it('leaves a spaced remote URL and an unrelated hint as written', async () => {
+    seedFiles(files);
+    const page = [
+      '<link rel="preload" as="image" href="https://cdn.example/other.png" id="other">',
+      `<video id="v" preload="none"><source src=" clip.mp4 "><source src=" ${fallback} "></video>`,
+      `<img id="remote" src=" https://cdn.example/a.png ">`,
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', page);
+
+    const doc = parse(result.html);
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(doc.getElementById('other')!.getAttribute('href')).toBe('https://cdn.example/other.png');
+    expect(doc.getElementById('remote')!.getAttribute('src')).toBe(' https://cdn.example/a.png ');
+    expect(result.html).not.toContain(fallback);
+  });
+});
+
 describe('bundleHtmlForPreview malformed input', () => {
   // Each takes at least quadratic time where a failed match rescans what
   // an earlier one already read.

@@ -55,6 +55,15 @@ const joinPath = (baseDir: string, rel: string): string => {
   return out.join('/');
 };
 
+/** `text` as the URL parser reads it: outer controls and spaces dropped, tabs and newlines removed. */
+const urlText = (text: string): string => {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text.charCodeAt(start) <= 0x20) start += 1;
+  while (end > start && text.charCodeAt(end - 1) <= 0x20) end -= 1;
+  return text.slice(start, end).replace(/[\t\n\r]/g, '');
+};
+
 /** Strip a `?query` / `#fragment` suffix used for cache-busting fonts etc. */
 const stripQuery = (url: string): string => {
   const cut = url.search(/[?#]/);
@@ -69,12 +78,18 @@ const stripQuery = (url: string): string => {
  */
 const isInlinableUrl = (url: string | null | undefined): url is string => {
   if (!url) return false;
-  const u = url.trim();
+  const u = urlText(url);
   if (u === '' || u.startsWith('#') || u.startsWith('/')) return false;
   // Any leading `scheme:` (or protocol-relative `//`, caught above) is remote.
   if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return false;
   return true;
 };
+
+/**
+ * The workspace path a local reference in `dir` names, read as the frame
+ * reads the URL, so ` a.png ` is `a.png`. Escapes are kept as written.
+ */
+const localPath = (dir: string, ref: string): string => joinPath(dir, stripQuery(urlText(ref)));
 
 /**
  * Whether a link href points at another file in the workspace (a relative or
@@ -454,7 +469,7 @@ const inlineCss = async (
     // Only the groups of the form that matched are set.
     const url = match.slice(1).find(Boolean);
     if (!isInlinableUrl(url)) continue;
-    const path = joinPath(cssDir, stripQuery(url));
+    const path = localPath(cssDir, url);
     // Edits are made in match order, so they stay sorted.
     const edit = { index: match.index, length: match[0].length, text: '' };
     edits.push(edit);
@@ -532,7 +547,7 @@ const rewriteSrcset = async (
       continue;
     }
     try {
-      rewritten.push(candidate(await ctx.readDataUri(joinPath(baseDir, stripQuery(url))), descriptors));
+      rewritten.push(candidate(await ctx.readDataUri(localPath(baseDir, url)), descriptors));
     } catch (error) {
       ctx.skip(error);
     }
@@ -736,15 +751,6 @@ const removeNoscript = (doc: Document): void => {
 const SPECIAL_SCHEMES = new Set(['ftp:', 'file:', 'http:', 'https:', 'ws:', 'wss:']);
 const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
-/** `text` as the URL parser reads it: outer controls and spaces dropped, tabs and newlines removed. */
-const urlText = (text: string): string => {
-  let start = 0;
-  let end = text.length;
-  while (start < end && text.charCodeAt(start) <= 0x20) start += 1;
-  while (end > start && text.charCodeAt(end - 1) <= 0x20) end -= 1;
-  return text.slice(start, end).replace(/[\t\n\r]/g, '');
-};
-
 interface FrameBase {
   /** This document's base, which a `srcDoc` frame falls back to. */
   fallback: URL;
@@ -937,7 +943,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
     return beforeBase ? [...keys, fallbackKey(ref)] : keys;
   };
   // A local `src` or `href` is embedded or removed, never fetched as a URL.
-  const localKey = (ref: string): string => LOCAL_KEY + joinPath(baseDir, stripQuery(ref));
+  const localKey = (ref: string): string => LOCAL_KEY + localPath(baseDir, ref);
 
   let deferred = 0;
   const deferredKeys = new Set<string>();
@@ -1095,7 +1101,7 @@ export async function bundleHtmlForPreview(
       const href = link.getAttribute('href');
       if (!isInlinableUrl(href)) continue;
       try {
-        const css = await stylesheetCss(ctx, joinPath(baseDir, stripQuery(href)), 0);
+        const css = await stylesheetCss(ctx, localPath(baseDir, href), 0);
         const style = doc.createElement('style');
         // Preserve a media constraint if the original <link> carried one.
         const media = link.getAttribute('media');
@@ -1130,7 +1136,7 @@ export async function bundleHtmlForPreview(
     for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
       const src = script.getAttribute('src');
       if (!isInlinableUrl(src)) continue;
-      const path = joinPath(baseDir, stripQuery(src));
+      const path = localPath(baseDir, src);
       let fragment = '';
       if (isModuleScript(script)) {
         const key = moduleKey(src);
@@ -1169,7 +1175,7 @@ export async function bundleHtmlForPreview(
       await mediaSources.start(async () => {
         for (const attr of attrs) {
           try {
-            el.setAttribute(attr, await ctx.readDataUri(joinPath(baseDir, stripQuery(el.getAttribute(attr) ?? ''))));
+            el.setAttribute(attr, await ctx.readDataUri(localPath(baseDir, el.getAttribute(attr) ?? '')));
           } catch (error) {
             ctx.skip(error);
             // A `<source>` without `src` fires an error event; drop it whole.
@@ -1199,7 +1205,7 @@ export async function bundleHtmlForPreview(
       if (!isInlinableUrl(href)) continue;
       await assets.start(async () => {
         try {
-          link.setAttribute('href', await ctx.readDataUri(joinPath(baseDir, stripQuery(href))));
+          link.setAttribute('href', await ctx.readDataUri(localPath(baseDir, href)));
         } catch (error) {
           ctx.skip(error);
           link.removeAttribute('href');
