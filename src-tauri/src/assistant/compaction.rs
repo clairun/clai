@@ -25,8 +25,8 @@ use crate::assistant::types::{
 /// not renewed by progress.
 pub(crate) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(600);
 
-/// Stop and the attempt's deadline. Synchronous preparation checks them
-/// between rows and before each recount, because no await interrupts it.
+/// Stop and the attempt's deadline. Synchronous sizing and preparation
+/// check them between rows, because no await interrupts either.
 pub(crate) struct Interrupts {
     pub cancel: CancellationToken,
     pub deadline: Instant,
@@ -277,31 +277,34 @@ pub(crate) fn estimate_due(conversation: &RunConversation, budget: &CompactionBu
 /// Automatic compaction is due when the local estimate reaches the turn
 /// trigger, or earlier when eligible history already renders to 90% of one
 /// summary request, so it can still be summarized in a single call. The
-/// rendered size uses per-row cached costs.
+/// rendered size uses per-row cached costs; Stop or expiry while rows are
+/// counted is an error, not a verdict.
 pub(crate) fn auto_compaction_check(
     conversation: &mut RunConversation,
     budget: &CompactionBudget,
-) -> AutoCheck {
+    interrupts: &Interrupts,
+) -> Result<AutoCheck, CompactionError> {
     let Some(trigger) = budget.turn_trigger() else {
-        return AutoCheck::NoRoom;
+        return Ok(AutoCheck::NoRoom);
     };
     if conversation.estimated_tokens() >= trigger {
-        return AutoCheck::Due;
+        return Ok(AutoCheck::Due);
     }
     let Some(guard) = budget.rendered_trigger() else {
-        return AutoCheck::NotDue;
+        return Ok(AutoCheck::NotDue);
     };
     let Some(consumed) = eligible_groups(conversation, budget.verbatim_tail())
         .and_then(|(_, groups)| groups.last().map(|group| group.end))
     else {
-        return AutoCheck::NotDue;
+        return Ok(AutoCheck::NotDue);
     };
-    let rendered = fixed_request_tokens(None) + conversation.rendered_prefix_tokens(consumed);
-    if rendered >= guard {
+    let rendered =
+        fixed_request_tokens(None) + conversation.rendered_prefix_tokens(consumed, interrupts)?;
+    Ok(if rendered >= guard {
         AutoCheck::Due
     } else {
         AutoCheck::NotDue
-    }
+    })
 }
 
 /// Automatic trigger on the fallback route, local estimate only.
@@ -1794,6 +1797,16 @@ mod tests {
         until(Instant::now() + ATTEMPT_DEADLINE)
     }
 
+    fn sized(conversation: &mut RunConversation, len: usize) -> usize {
+        conversation
+            .rendered_prefix_tokens(len, &no_interrupts())
+            .unwrap()
+    }
+
+    fn auto_check(conversation: &mut RunConversation, budget: &CompactionBudget) -> AutoCheck {
+        auto_compaction_check(conversation, budget, &no_interrupts()).unwrap()
+    }
+
     #[test]
     fn packing_respects_rooms_and_the_request_limit() {
         assert_eq!(pack_units(&[3, 3, 3], 6, 6, 3), Some(vec![2, 3]));
@@ -2185,7 +2198,7 @@ mod tests {
                 AutoCheck::NotDue
             };
             assert_eq!(
-                auto_compaction_check(&mut conversation, &fallback),
+                auto_check(&mut conversation, &fallback),
                 expected,
                 "{estimate}"
             );
@@ -2196,7 +2209,7 @@ mod tests {
             |old: usize| conversation(vec![heavy_msg("old", old), heavy_msg("newest", 19_900)]);
         let overhead = {
             let mut probe = guard_case(1_000);
-            fixed_request_tokens(None) + probe.rendered_prefix_tokens(1) - 1_000
+            fixed_request_tokens(None) + sized(&mut probe, 1) - 1_000
         };
         let wide_turn =
             CompactionBudget::new(1_000_000, Some(FALLBACK_STANDALONE_ALLOWANCE), "", &[]);
@@ -2204,7 +2217,7 @@ mod tests {
         for (rendered, due) in [(165_254, false), (165_255, true), (165_256, true)] {
             let mut conversation = guard_case(rendered - overhead);
             assert_eq!(
-                fixed_request_tokens(None) + conversation.rendered_prefix_tokens(1),
+                fixed_request_tokens(None) + sized(&mut conversation, 1),
                 rendered
             );
             assert!(conversation.estimated_tokens() < wide_turn.turn_trigger().unwrap());
@@ -2214,7 +2227,7 @@ mod tests {
                 AutoCheck::NotDue
             };
             assert_eq!(
-                auto_compaction_check(&mut conversation, &wide_turn),
+                auto_check(&mut conversation, &wide_turn),
                 expected,
                 "{rendered}"
             );
@@ -2265,7 +2278,7 @@ mod tests {
             (0..4).map(|i| heavy_msg(&format!("old{i}"), 500)).collect();
         messages.push(heavy_msg("newest", 25_000));
         let mut conversation = conversation(messages);
-        let rendered = fixed_request_tokens(None) + conversation.rendered_prefix_tokens(4);
+        let rendered = fixed_request_tokens(None) + sized(&mut conversation, 4);
         // ceil(0.9 * s) == rendered for this s, and rendered + 1 for s + 1.
         let s = rendered * 10 / 9;
         let budget = |s| CompactionBudget::new(10_000_000, Some(s), "", &[]);
@@ -2273,31 +2286,69 @@ mod tests {
         assert_eq!(budget(s + 1).rendered_trigger(), Some(rendered + 1));
         assert!(conversation.estimated_tokens() < budget(s).turn_trigger().unwrap());
 
+        assert_eq!(auto_check(&mut conversation, &budget(s)), AutoCheck::Due);
         assert_eq!(
-            auto_compaction_check(&mut conversation, &budget(s)),
-            AutoCheck::Due
-        );
-        assert_eq!(
-            auto_compaction_check(&mut conversation, &budget(s + 1)),
+            auto_check(&mut conversation, &budget(s + 1)),
             AutoCheck::NotDue
         );
         // No room for history at all is reported, not looped on.
         let fixed = "word ".repeat(100);
         let no_room = CompactionBudget::new(text_tokens(&fixed), Some(s), &fixed, &[]);
+        assert_eq!(auto_check(&mut conversation, &no_room), AutoCheck::NoRoom);
+    }
+
+    /// Stop or expiry while the rendered guard counts rows ends the check
+    /// after the row being counted, even where the verdict would be
+    /// `NotDue`, and keeps the counts already made.
+    #[test]
+    fn an_interrupted_rendered_guard_reports_it_and_keeps_its_counts() {
+        let messages = || {
+            let mut messages: Vec<AssistantMessage> =
+                (0..4).map(|i| heavy_msg(&format!("old{i}"), 500)).collect();
+            messages.push(heavy_msg("newest", 25_000));
+            messages
+        };
+        let mut reference = conversation(messages());
+        let prefix = sized(&mut reference, 4);
+        let s = (fixed_request_tokens(None) + prefix) * 10 / 9 + 1;
+        let below_guard = CompactionBudget::new(10_000_000, Some(s), "", &[]);
+        assert!(reference.estimated_tokens() < below_guard.turn_trigger().unwrap());
+        assert_eq!(auto_check(&mut reference, &below_guard), AutoCheck::NotDue);
+
+        let mut conversation = conversation(messages());
+        let stopped = no_interrupts();
+        stopped.cancel.cancel();
+        let check = |conversation: &mut RunConversation, interrupts: &Interrupts| {
+            auto_compaction_check(conversation, &below_guard, interrupts)
+        };
         assert_eq!(
-            auto_compaction_check(&mut conversation, &no_room),
-            AutoCheck::NoRoom
+            check(&mut conversation, &stopped),
+            Err(CompactionError::Cancelled)
         );
+        assert_eq!(
+            check(&mut conversation, &until(Instant::now())),
+            Err(CompactionFailureKind::TimedOut.into())
+        );
+        // Each interrupted scan counted one more row and kept its count.
+        for (index, message) in conversation.messages().iter().enumerate() {
+            let expected = (index < 2).then(|| reference.cached_rendered_tokens(message).unwrap());
+            assert_eq!(conversation.cached_rendered_tokens(message), expected);
+        }
+        assert_eq!(
+            auto_check(&mut conversation, &below_guard),
+            AutoCheck::NotDue
+        );
+        assert_eq!(sized(&mut conversation, 4), prefix);
     }
 
     #[test]
     fn the_rendered_cost_cache_follows_row_changes() {
         let mut conversation = conversation(filler("f", 4));
-        let before = conversation.rendered_prefix_tokens(2);
+        let before = sized(&mut conversation, 2);
         let mut edited = conversation.messages()[0].clone();
         edited.content = vec![text(&" longer".repeat(50))];
         conversation.upsert(edited.clone());
-        let after = conversation.rendered_prefix_tokens(2);
+        let after = sized(&mut conversation, 2);
         assert_eq!(
             after - before,
             rendered_message_tokens(&edited) - unit_cost_of(&filler("f", 1)[0])

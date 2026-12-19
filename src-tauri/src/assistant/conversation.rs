@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use crate::assistant::compaction::{CompactionError, Interrupts};
 use crate::assistant::repository::{self, CreateMessageParams};
 use crate::assistant::token_estimate::message_tokens;
 use crate::assistant::types::{AssistantCompaction, AssistantMessage, ContentPart, MessageRole};
@@ -205,8 +206,14 @@ impl RunConversation {
     }
 
     /// Rendered summary-request cost of the first `len` rows, each counted
-    /// once and cached until the row changes.
-    pub(crate) fn rendered_prefix_tokens(&mut self, len: usize) -> usize {
+    /// once and cached until the row changes. `interrupts` is checked after
+    /// each row counted here, once its count is cached, so Stop or expiry
+    /// ends the scan with the counts made so far kept.
+    pub(crate) fn rendered_prefix_tokens(
+        &mut self,
+        len: usize,
+        interrupts: &Interrupts,
+    ) -> Result<usize, CompactionError> {
         let mut total = 0;
         for message in &self.messages[..len] {
             total += match self.rendered.get(&message.id) {
@@ -214,11 +221,12 @@ impl RunConversation {
                 None => {
                     let tokens = crate::assistant::compaction::rendered_message_tokens(message);
                     self.rendered.insert(message.id.clone(), tokens);
+                    interrupts.check()?;
                     tokens
                 }
             };
         }
-        total
+        Ok(total)
     }
 
     /// Estimated tokens of the whole conversation as the provider receives it.

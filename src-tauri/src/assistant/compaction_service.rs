@@ -216,7 +216,8 @@ pub(crate) async fn run_compaction(
         if run.superseded {
             return AttemptOutcome::NotDue;
         }
-        if let Some(outcome) = automatic_gate(&attempt, session, &budget, conversation, run).await {
+        let gate = automatic_gate(&attempt, session, &budget, conversation, &interrupts, run);
+        if let Some(outcome) = gate.await {
             return outcome;
         }
     }
@@ -338,12 +339,13 @@ async fn summarize(
 
 /// Whether an automatic attempt stops before preparing: `Some` with the
 /// outcome when the route is paused (announcing `skipped` once per run),
-/// not due, or has no room.
+/// not due, has no room, or was stopped or timed out while sizing.
 async fn automatic_gate(
     attempt: &Attempt<'_>,
     session: &AssistantSession,
     budget: &CompactionBudget,
     conversation: &mut RunConversation,
+    interrupts: &Interrupts,
     run: &mut RunAttempts,
 ) -> Option<AttemptOutcome> {
     // The pause is read before any history is rendered: a paused route
@@ -364,19 +366,13 @@ async fn automatic_gate(
         }
         return Some(AttemptOutcome::Paused);
     }
-    match compaction::auto_compaction_check(conversation, budget) {
-        AutoCheck::NotDue => Some(AttemptOutcome::NotDue),
-        AutoCheck::NoRoom => Some(
-            attempt
-                .fail(
-                    session,
-                    conversation,
-                    CompactionFailureKind::InsufficientRoom.into(),
-                )
-                .await,
-        ),
-        AutoCheck::Due => None,
-    }
+    let error = match compaction::auto_compaction_check(conversation, budget, interrupts) {
+        Ok(AutoCheck::NotDue) => return Some(AttemptOutcome::NotDue),
+        Ok(AutoCheck::Due) => return None,
+        Ok(AutoCheck::NoRoom) => CompactionFailureKind::InsufficientRoom.into(),
+        Err(error) => error,
+    };
+    Some(attempt.fail(session, conversation, error).await)
 }
 
 /// The route's unexpired pause. An unreadable pause must not block
