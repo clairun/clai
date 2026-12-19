@@ -2127,30 +2127,55 @@ const Workspace = () => {
   useLayoutEffect(() => {
     workspaceUiRef.current = uiByWorkspace[workspaceId];
   });
-  // A view the app reached by closing a stale preview itself maps to the view
-  // the user had: the close is not the user moving on, so a newer chat link
-  // still pending opens when it answers.
-  const autoClosedViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
+  // A view the app reached itself, by closing a stale preview or refreshing
+  // one in place, maps to the view the user had: that is not the user moving
+  // on, so a newer chat link still pending opens when it answers. Written by
+  // the state updaters below; a discarded update leaves an unused entry.
+  const appViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
+  const userView = useCallback(
+    (view: WorkspaceUiState): WorkspaceUiState => appViews.current.get(view) ?? view,
+    []
+  );
   const currentChatView = useCallback(() => {
     const view = workspaceUiRef.current;
-    return (view && autoClosedViews.current.get(view)) ?? view;
-  }, []);
+    return view && userView(view);
+  }, [userView]);
+  // Replaces the preview the user saw in `view`, when it shows `path` and is
+  // still shown: compared in the updater, after any queued change.
+  const replaceChatPreview = useCallback(
+    (path: string, view: unknown, replace: (current: PreviewEntry) => PreviewEntry | null) => {
+      const asked = (view as WorkspaceUiState | undefined)?.previewEntry;
+      if (asked?.entry.path !== path) return;
+      setUiByWorkspace((prev) => {
+        const current = prev[workspaceId];
+        if (!current || current.previewEntry !== asked) return prev;
+        const next = { ...current, previewEntry: replace(asked) };
+        appViews.current.set(next, userView(current));
+        return { ...prev, [workspaceId]: next };
+      });
+    },
+    [userView, workspaceId]
+  );
   // The backend failed to open a chat link to the file the preview showed
   // when the link was activated: the file is gone, unreadable or refused, so
   // what the preview shows of it is stale. Close that preview, unless the
   // user has opened another one or opened this file again since; it is never
   // read again, which could show a refused file.
   const closeFailedChatPreview = useCallback(
-    (path: string, view: unknown): boolean => {
-      const asked = (view as WorkspaceUiState | undefined)?.previewEntry;
-      const current = workspaceUiRef.current;
-      if (!asked || asked.entry.path !== path || !current || current.previewEntry !== asked) return false;
-      const next: WorkspaceUiState = { ...current, previewEntry: null };
-      autoClosedViews.current.set(next, autoClosedViews.current.get(current) ?? current);
-      setUiByWorkspace((prev) => (prev[workspaceId] === current ? { ...prev, [workspaceId]: next } : prev));
-      return true;
-    },
-    [workspaceId]
+    (path: string, view: unknown) => replaceChatPreview(path, view, () => null),
+    [replaceChatPreview]
+  );
+  // An older chat link to the previewed file answered with a preview after
+  // newer links that left the view as it was: read the file again, at the
+  // linked line, leaving the rest of the view alone.
+  const refreshChatPreview = useCallback(
+    (path: string, line: number | undefined, view: unknown) =>
+      replaceChatPreview(path, view, (current) => ({
+        ...previewEntryForPath(path),
+        line,
+        navigationId: (current.navigationId ?? 0) + 1,
+      })),
+    [previewEntryForPath, replaceChatPreview]
   );
   // The chat's own file links: supported files preview here, the rest open
   // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
@@ -2158,6 +2183,7 @@ const Workspace = () => {
     workspaceId,
     openPreview: navigatePreviewFile,
     onError: setFileOpenError,
+    refreshPreview: refreshChatPreview,
     onOpenFailed: closeFailedChatPreview,
     currentView: currentChatView,
   });

@@ -10,16 +10,23 @@ interface ChatFileActivationOptions {
   workspaceId: string;
   /** Opens the file in the app's preview panel, at `line` when given. */
   openPreview: (path: string, line?: number) => void;
+  /**
+   * An activation of `path` that newer activations in its workspace followed
+   * answered with a preview, and the user still sees `view`, what
+   * `currentView` returned when it was asked. If `view` shows a preview of
+   * `path`, reload it at `line` in place: a newer link that opened in the
+   * default app, or has not answered yet, does not supersede it.
+   */
+  refreshPreview?: (path: string, line: number | undefined, view: unknown) => void;
   /** Shows a failure to the user. */
   onError: (message: string) => void;
   /**
    * The backend failed to open `path`, in the workspace visit it was asked
    * from, whether or not newer activations followed; `view` is what
    * `currentView` returned when it was asked. Any preview of `path` shown
-   * then is stale. Returns whether that stale preview was still shown and is
-   * now closed.
+   * then is stale.
    */
-  onOpenFailed?: (path: string, view: unknown) => boolean;
+  onOpenFailed?: (path: string, view: unknown) => void;
   /**
    * The workspace view the user is looking at, compared by identity: it must
    * return a new value whenever they open another file, panel or task.
@@ -58,21 +65,23 @@ const errorText = (err: unknown, path: string): string => {
  * - Activating a file whose open is still pending sends nothing new, but its
  *   answer serves the newer activation. (The link itself ignores the later
  *   clicks of a double click.)
- * - A preview answer is applied only for the latest request, in the
- *   workspace and view it was asked from: a slow answer never replaces where
- *   the user has gone since.
+ * - A preview answer counts only in the workspace visit and view it was
+ *   asked from: a slow answer never replaces where the user has gone since.
+ *   The latest request in its workspace opens the preview; an older one may
+ *   only refresh the preview of the same file through `refreshPreview`.
  * - A failed answer in the workspace visit it was asked from reaches
  *   `onOpenFailed`, even when newer activations followed: the preview it
  *   shows to be stale must not stay up silently.
- * - A failed answer is reported for the latest request. An older one is
- *   reported only when it closed a stale preview and no newer activation
- *   has reported an error, including a refusal: it never replaces a newer
- *   error or brings back one the user dismissed.
+ * - A failed answer is reported unless a newer activation in the same
+ *   workspace has reported an error, including a refusal: it never replaces
+ *   a newer error or brings back one the user dismissed. Activations in
+ *   other workspaces, and newer ones that succeeded, do not hide it.
  */
 export function useChatFileActivation({
   workspaceId,
   openPreview,
   onError,
+  refreshPreview,
   onOpenFailed,
   currentView,
 }: ChatFileActivationOptions) {
@@ -81,9 +90,11 @@ export function useChatFileActivation({
   const pending = useRef(
     new Map<string, { request: number; line?: number; visit: number; view: unknown }>()
   );
-  const latest = useRef(0);
-  // The newest request whose error was reported.
-  const lastError = useRef(0);
+  const requests = useRef(0);
+  // By workspace: the newest request, and the newest one that reported an
+  // error.
+  const latest = useRef(new Map<string, number>());
+  const lastError = useRef(new Map<string, number>());
   // Counts the workspaces the page has shown, so a switch away and back still
   // tells an answer that it is late.
   const visit = useRef(0);
@@ -93,9 +104,10 @@ export function useChatFileActivation({
 
   return useCallback(
     ({ path, line, href, absolute }: FileActivation) => {
-      const request = ++latest.current;
+      const request = ++requests.current;
+      latest.current.set(workspaceId, request);
       const refuse = (message: string) => {
-        lastError.current = request;
+        lastError.current.set(workspaceId, request);
         onError(message);
       };
       if (hasParentReference(href)) {
@@ -121,11 +133,10 @@ export function useChatFileActivation({
       const fail = (message: string) => {
         const asked = pending.current.get(key);
         if (!asked) return;
-        const closed = asked.visit === visit.current && (onOpenFailed?.(path, asked.view) ?? false);
-        if (asked.request === latest.current || (closed && lastError.current < asked.request)) {
-          lastError.current = asked.request;
-          onError(message);
-        }
+        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
+        if ((lastError.current.get(workspaceId) ?? 0) > asked.request) return;
+        lastError.current.set(workspaceId, asked.request);
+        onError(message);
       };
       openWorkspaceArtifact(workspaceId, path, 'chat')
         .then((result) => {
@@ -135,17 +146,13 @@ export function useChatFileActivation({
             return;
           }
           const asked = pending.current.get(key);
-          if (
-            asked?.request === latest.current &&
-            asked.visit === visit.current &&
-            Object.is(currentView(), asked.view)
-          ) {
-            openPreview(path, asked.line);
-          }
+          if (!asked || asked.visit !== visit.current || !Object.is(currentView(), asked.view)) return;
+          if (asked.request === latest.current.get(workspaceId)) openPreview(path, asked.line);
+          else refreshPreview?.(path, asked.line, asked.view);
         })
         .catch((err: unknown) => fail(errorText(err, path)))
         .finally(() => pending.current.delete(key));
     },
-    [workspaceId, openPreview, onError, onOpenFailed, currentView]
+    [workspaceId, openPreview, onError, refreshPreview, onOpenFailed, currentView]
   );
 }
