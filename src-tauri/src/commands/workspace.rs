@@ -352,11 +352,12 @@ pub struct WorkspaceFileBytes {
 pub struct WorkspaceReadFileRequest {
     pub workspace_id: String,
     pub path: String,
-    /// `workspace_read_file` only: return an `.html`/`.htm` file whole, up
-    /// to [`MAX_PREVIEW_ASSET_BYTES`], instead of its first
-    /// [`MAX_FILE_CONTENT_BYTES`]. A truncated document can lose the scripts
-    /// and markup the preview needs to render it. Any other file is read as
-    /// if the flag were absent, so a caller can set it on every request.
+    /// `workspace_read_file` only: return a file the preview renders as HTML
+    /// (see [`previews_as_html`]) whole, up to [`MAX_PREVIEW_ASSET_BYTES`],
+    /// instead of its first [`MAX_FILE_CONTENT_BYTES`]. A truncated document
+    /// can lose the scripts and markup the preview needs to render it. Any
+    /// other file is read as if the flag were absent, so a caller can set it
+    /// on every request.
     #[serde(default)]
     pub complete_html: bool,
 }
@@ -1706,10 +1707,7 @@ fn read_workspace_text(
         return Err(format!("File not found: {}", request.path));
     };
     let viewer = viewer_for_path(&resolved);
-    // The file list and the preview classify a symlink by its own name, so a
-    // `.html` link to another extension still counts, as does the reverse.
-    let complete = request.complete_html
-        && (viewer == "html" || viewer_for_path(Path::new(&request.path)) == "html");
+    let complete = request.complete_html && previews_as_html(&request.path, &viewer);
     let limit = if complete {
         MAX_PREVIEW_ASSET_BYTES
     } else {
@@ -1731,6 +1729,27 @@ fn read_workspace_text(
         viewer,
         content,
     })
+}
+
+/// Whether the file preview panel renders the file it requested as
+/// `requested`, whose resolved file has `viewer`, as live HTML. Mirrors the
+/// panel's `looksLikeMarkdown`, `looksLikeVegaLite` and `looksLikeHtml` and
+/// their precedence: a symlink alias is classified by both names, and
+/// Markdown or Vega-Lite on either side wins over HTML, so a document the
+/// panel never runs as HTML is never read whole for it.
+fn previews_as_html(requested: &str, viewer: &str) -> bool {
+    let lower = requested.to_lowercase();
+    let markdown = viewer == "markdown" || lower.ends_with(".md") || lower.ends_with(".markdown");
+    // The panel's `isVegaLiteSpecPath`: `/\.vl\.json$/i` after dropping any
+    // query or fragment.
+    let spec_path = requested.split(['?', '#']).next().unwrap_or_default();
+    let vega_lite = viewer == "vega-lite"
+        || spec_path
+            .len()
+            .checked_sub(".vl.json".len())
+            .is_some_and(|start| spec_path.as_bytes()[start..].eq_ignore_ascii_case(b".vl.json"));
+    let html = viewer == "html" || lower.ends_with(".html") || lower.ends_with(".htm");
+    html && !markdown && !vega_lite
 }
 
 /// The first bytes of a file, read without loading more than one byte past
@@ -4538,45 +4557,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn previews_as_html_follows_the_panel_precedence() {
+        for (requested, viewer, expected) in [
+            ("page.html", "html", true),
+            ("page.HTM", "text", true),
+            (".html", "text", true),
+            ("dir/.htm", "text", true),
+            ("page.txt", "html", true),
+            ("page.txt", "text", false),
+            ("page.html", "markdown", false),
+            ("page.html", "vega-lite", false),
+            ("page.MD", "html", false),
+            (".markdown", "html", false),
+            ("chart.VL.JSON", "html", false),
+            ("chart.vl.json?v=1.html", "html", false),
+            ("chart.vl.json#top.html", "text", false),
+            ("page.json", "html", true),
+        ] {
+            assert_eq!(
+                previews_as_html(requested, viewer),
+                expected,
+                "{requested} as {viewer}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn complete_html_accepts_html_named_by_either_side_of_a_symlink() {
+    fn complete_html_follows_the_panel_through_symlink_aliases() {
         use std::os::unix::fs::symlink;
 
         let workspace = tempfile::tempdir().unwrap();
         let page = format!("{}<p>ü</p>", "a".repeat(MAX_FILE_CONTENT_BYTES));
-        write_bytes(workspace.path(), "real/page.txt", page.as_bytes());
-        write_bytes(workspace.path(), "real/page.html", page.as_bytes());
-        symlink(
-            workspace.path().join("real/page.txt"),
-            workspace.path().join("link.html"),
-        )
-        .unwrap();
-        symlink(
-            workspace.path().join("real/page.html"),
-            workspace.path().join("link.txt"),
-        )
-        .unwrap();
+        for target in [
+            "page.txt",
+            "page.html",
+            "notes.md",
+            "chart.vl.json",
+            ".md",
+            ".html",
+        ] {
+            write_bytes(workspace.path(), &format!("real/{target}"), page.as_bytes());
+        }
 
-        symlink(
-            workspace.path().join("real/page.txt"),
-            workspace.path().join("link.md"),
-        )
-        .unwrap();
-
-        for (path, viewer) in [("link.html", "text"), ("link.txt", "html")] {
+        // (requested, target, resolved viewer, read whole with completeHtml)
+        for (path, target, viewer, whole) in [
+            ("link.html", "page.txt", "text", true),
+            ("link.txt", "page.html", "html", true),
+            ("link.htm", ".md", "text", true),
+            ("real/.html", "", "text", true),
+            ("link.md", "page.txt", "text", false),
+            ("link-md.html", "notes.md", "markdown", false),
+            ("link.md", "page.html", "html", false),
+            ("link-vl.html", "chart.vl.json", "vega-lite", false),
+            ("Link.VL.JSON", "page.html", "html", false),
+            (".md", "page.html", "html", false),
+            (".markdown", ".html", "text", false),
+        ] {
+            if !target.is_empty() {
+                let link = workspace.path().join(path);
+                let _ = fs::remove_file(&link);
+                symlink(workspace.path().join("real").join(target), &link).unwrap();
+            }
             let file = read_workspace_text(workspace.path(), read_request(path, true)).unwrap();
-            assert_eq!(file.content, page, "{path}");
-            assert_eq!(file.viewer, viewer, "{path}");
+            let expected_len = if whole {
+                page.len()
+            } else {
+                MAX_FILE_CONTENT_BYTES
+            };
+            assert_eq!(file.content.len(), expected_len, "{path} -> {target}");
+            assert_eq!(file.viewer, viewer, "{path} -> {target}");
             assert_eq!(file.path, path);
 
             let file = read_workspace_text(workspace.path(), read_request(path, false)).unwrap();
             assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES, "{path}");
         }
-        // Neither side is HTML: the 200 KB prefix, as without the flag.
-        let file = read_workspace_text(workspace.path(), read_request("link.md", true)).unwrap();
-        assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES);
-        assert_eq!(file.viewer, "text");
 
         let outside = tempfile::tempdir().unwrap();
         write_bytes(outside.path(), "secret.html", b"classified");
