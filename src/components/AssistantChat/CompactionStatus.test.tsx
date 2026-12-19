@@ -40,7 +40,10 @@ const apply = (over: Record<string, unknown>, sessionId = S) =>
 const status = () => screen.getByRole('status');
 
 beforeEach(() => {
-  useCompactionStatusStore.setState({ notices: {}, dismissedPauses: {}, revisions: {} });
+  // Pauses are compared with the clock: pin it so PAUSE stays in the future.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(NOW);
+  useCompactionStatusStore.setState(useCompactionStatusStore.getInitialState());
   getOrCreateWorkspaceSession.mockResolvedValue({ session: { id: S }, providerConnectionId: 'c1' });
   compactionPause.mockResolvedValue(null);
 });
@@ -66,7 +69,10 @@ describe('CompactionStatus', () => {
     const user = userEvent.setup();
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     await act(async () => {});
+    // The failing model is still the current one.
+    compactionPause.mockResolvedValue(PAUSE);
     apply({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE });
+    await act(async () => {});
     expect(status()).toHaveTextContent(
       `Compaction timed out. History unchanged. Automatic compaction paused until ${formatPauseTime(PAUSE)}.`
     );
@@ -84,8 +90,10 @@ describe('CompactionStatus', () => {
   it('drops the pause sentence when the pause ends', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(NOW);
+    compactionPause.mockResolvedValue(PAUSE);
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     apply({ phase: 'failed', failure: 'summary_incomplete', pausedUntil: PAUSE });
+    await act(async () => {});
     expect(status()).toHaveTextContent(/paused until/);
 
     act(() => vi.advanceTimersByTime(PAUSE - NOW - 1));
@@ -153,6 +161,58 @@ describe('CompactionStatus', () => {
       window.dispatchEvent(new CustomEvent('assistant-provider-connections-changed'));
     });
     expect(status()).toHaveTextContent(/^Compaction timed out\. History unchanged\.$/);
+  });
+
+  describe('a failure or skip that ends after a switch of model', () => {
+    const OTHER_PAUSE = PAUSE + 10 * 60_000;
+    const switchModel = async () => {
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('assistant-provider-connections-changed'));
+      });
+    };
+
+    it.each([
+      ['not paused', null, /^Compaction timed out\. History unchanged\.$/],
+      ['paused on its own', OTHER_PAUSE, `paused until ${formatPauseTime(OTHER_PAUSE)}.`],
+    ])('shows the current model’s pause when it is %s', async (_label, current, expected) => {
+      render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+      await act(async () => {});
+      apply({ phase: 'started' });
+      // B's lookup finishes before A's attempt does.
+      compactionPause.mockResolvedValue(current);
+      await switchModel();
+      expect(status()).toHaveTextContent(/^Compacting/);
+      const lookupsBeforeFailure = compactionPause.mock.calls.length;
+
+      apply({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE });
+      await act(async () => {});
+      expect(compactionPause).toHaveBeenCalledTimes(lookupsBeforeFailure + 1);
+      expect(status()).toHaveTextContent(expected);
+      expect(status()).not.toHaveTextContent(formatPauseTime(PAUSE));
+
+      // The lookup's answer sends no update, so it does not look up again.
+      await act(async () => {});
+      expect(compactionPause).toHaveBeenCalledTimes(lookupsBeforeFailure + 1);
+    });
+
+    it('drops a late skip of the old model when the current one is not paused', async () => {
+      render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+      await act(async () => {});
+      await switchModel();
+
+      apply({ attemptId: 'a2', phase: 'skipped', pausedUntil: PAUSE });
+      await act(async () => {});
+      expect(status()).toBeEmptyDOMElement();
+    });
+
+    it('keeps the pause when the failing model is still the current one', async () => {
+      render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+      await act(async () => {});
+      compactionPause.mockResolvedValue(PAUSE);
+      apply({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE });
+      await act(async () => {});
+      expect(status()).toHaveTextContent(`paused until ${formatPauseTime(PAUSE)}.`);
+    });
   });
 
   it('applies only the newest lookup when an older one resolves last', async () => {

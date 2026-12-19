@@ -46,7 +46,7 @@ const fire = (
 
 beforeEach(() => {
   useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, messageCountRefreshBySession: {} });
-  useCompactionStatusStore.setState({ notices: {}, dismissedPauses: {}, revisions: {} });
+  useCompactionStatusStore.setState(useCompactionStatusStore.getInitialState());
   useFleetActivityStore.setState({
     activeRunsByWorkspace: {},
     runNowSkipped: [],

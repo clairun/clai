@@ -31,6 +31,7 @@ interface CompactionStatusProps {
 const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatusProps) => {
   const notice = useCompactionStatusStore((state) => state.notices[sessionId]);
   const dismiss = useCompactionStatusStore((state) => state.dismiss);
+  const pauseChecks = useCompactionStatusStore((state) => state.pauseChecks[sessionId] ?? 0);
   const [now, setNow] = useState(() => Date.now());
   const [settingsVersion, setSettingsVersion] = useState(0);
 
@@ -42,8 +43,10 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
 
   // A pause outlives restarts and session switches without a new event, so
   // read the current route's pause whenever the session, the connection or
-  // its model changes. A newer read cancels an older one, and the store
-  // drops a read overtaken by an update.
+  // its model changes, and after a failure or skip, which may come from a
+  // route switched away from while it ran. A newer read cancels an older
+  // one, and the store drops a read overtaken by an update. A read sends no
+  // update, so it never triggers another.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -61,7 +64,7 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, sessionId, routeKey, settingsVersion]);
+  }, [workspaceId, sessionId, routeKey, settingsVersion, pauseChecks]);
 
   // Re-render when the pause ends so its sentence drops out. `now` may be
   // stale when a notice arrives; the first timer then fires at once.

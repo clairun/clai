@@ -170,7 +170,7 @@ describe('/compact', () => {
     vi.clearAllMocks();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     useAssistantStore.setState({ sessions: {}, activeSessionByTab: {} });
-    useCompactionStatusStore.setState({ notices: {}, dismissedPauses: {}, revisions: {} });
+    useCompactionStatusStore.setState(useCompactionStatusStore.getInitialState());
     getOrCreateWorkspaceSession.mockResolvedValue({ session: { id: 's' } as AssistantSession, providerConnectionId: 'c' });
   });
   afterEach(() => {

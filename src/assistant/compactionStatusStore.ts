@@ -39,6 +39,12 @@ interface CompactionStatusState {
   dismissedPauses: Record<string, number>;
   /** Count of updates received per session; a pause lookup is stale once it moves. */
   revisions: Record<string, number>;
+  /**
+   * Count of failures and skips put on screen per session. Their pause is
+   * the route they ran on, which a switch meanwhile may have replaced, so
+   * each one calls for a fresh lookup of the current route's pause.
+   */
+  pauseChecks: Record<string, number>;
   apply: (sessionId: string, runId: string | null, update: CompactionUpdate) => void;
   /** The run ended: an attempt it left `started` cannot still be running. */
   endRun: (sessionId: string, runId: string) => void;
@@ -114,12 +120,18 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
   notices: {},
   dismissedPauses: {},
   revisions: {},
+  pauseChecks: {},
 
   apply: (sessionId, runId, update) =>
     set((state) => {
       const revisions = { ...state.revisions, [sessionId]: (state.revisions[sessionId] ?? 0) + 1 };
       const { notices, dismissedPauses } = applyUpdate(state, sessionId, runId, update);
-      return { notices, dismissedPauses, revisions };
+      const shown =
+        notices !== state.notices && (update.phase === 'failed' || update.phase === 'skipped');
+      const pauseChecks = shown
+        ? { ...state.pauseChecks, [sessionId]: (state.pauseChecks[sessionId] ?? 0) + 1 }
+        : state.pauseChecks;
+      return { notices, dismissedPauses, revisions, pauseChecks };
     }),
 
   endRun: (sessionId, runId) =>
@@ -199,11 +211,12 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
 
   clearSession: (sessionId) =>
     set((state) => {
-      const known = [state.notices, state.dismissedPauses, state.revisions];
+      const known = [state.notices, state.dismissedPauses, state.revisions, state.pauseChecks];
       if (!known.some((record) => sessionId in record)) return state;
       const { [sessionId]: _notice, ...notices } = state.notices;
       const { [sessionId]: _dismissed, ...dismissedPauses } = state.dismissedPauses;
       const { [sessionId]: _revision, ...revisions } = state.revisions;
-      return { notices, dismissedPauses, revisions };
+      const { [sessionId]: _checks, ...pauseChecks } = state.pauseChecks;
+      return { notices, dismissedPauses, revisions, pauseChecks };
     }),
 }));
