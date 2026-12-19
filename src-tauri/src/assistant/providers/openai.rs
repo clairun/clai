@@ -833,22 +833,31 @@ mod tests {
             };
             let body = build_request_body(&request, false);
             let prompt = body["messages"][0]["content"].as_str().unwrap();
-            assert_eq!(
-                prompt.contains("You have the following tools available:"),
-                supports_tools,
-                "{brand}/{model}"
-            );
-            assert_eq!(
-                prompt.contains("- `example_lookup`: Look up a value"),
-                supports_tools,
-                "{brand}/{model}"
-            );
+            // The prompt lists tool names only; each description travels in
+            // the wire definition alone.
+            let listed: Option<Vec<&str>> = prompt.lines().find_map(|line| {
+                let names = line
+                    .strip_prefix("Tools in this session: ")?
+                    .strip_suffix(". Each tool's definition says how to use it.")?;
+                Some(
+                    names
+                        .split(", ")
+                        .map(|name| name.trim_matches('`'))
+                        .collect(),
+                )
+            });
+            assert!(!prompt.contains("Look up a value"), "{brand}/{model}");
             if supports_tools {
-                assert!(
-                    body["tools"].as_array().unwrap().contains(&expected),
-                    "{brand}/{model}"
-                );
+                let wire = body["tools"].as_array().unwrap();
+                assert!(wire.contains(&expected), "{brand}/{model}");
+                let wire_names: Vec<&str> = wire
+                    .iter()
+                    .map(|tool| tool["function"]["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(listed, Some(wire_names), "{brand}/{model}");
             } else {
+                assert_eq!(listed, None, "{brand}/{model}");
+                assert!(!prompt.contains("example_lookup"), "{brand}/{model}");
                 assert!(body.get("tools").is_none(), "{brand}/{model}");
             }
         }
