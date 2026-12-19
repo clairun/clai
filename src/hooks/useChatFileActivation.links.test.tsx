@@ -77,12 +77,14 @@ describe('chat file links through the activation route', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
-  // Each pair names two different files; neither may open the other.
+  // Each pair names two different files; neither may open the other. Both
+  // sit at the workspace root, so `name.ext:line` must survive sanitizing.
   describe.each([
-    ['leading encoded whitespace', '%20plot.png', ' plot.png', 'plot.png', 'plot.png'],
-    ['trailing encoded whitespace', 'plot.png%20', 'plot.png ', 'plot.png', 'plot.png'],
-    ['an encoded #', 'a%23b.png', 'a#b.png', 'a%2523b.png', 'a%23b.png'],
-  ])('a name with %s', (_label, firstHref, firstPath, secondHref, secondPath) => {
+    ['leading encoded whitespace', '%20plot.png', ' plot.png', 'plot.png', 'plot.png', 3, 4],
+    ['trailing encoded whitespace', 'plot.png%20', 'plot.png ', 'plot.png', 'plot.png', 3, 4],
+    ['an encoded #', 'a%23b.png', 'a#b.png', 'a%2523b.png', 'a%23b.png', 3, 4],
+    ['an encoded %', 'a%20b.ts', 'a b.ts', 'a%2520b.ts', 'a%20b.ts', 11, 13],
+  ])('a name with %s', (_label, firstHref, firstPath, secondHref, secondPath, firstLine, secondLine) => {
     it('opens exactly the file each link names', async () => {
       openWorkspaceArtifact.mockResolvedValue('opened');
       const user = userEvent.setup();
@@ -103,7 +105,9 @@ describe('chat file links through the activation route', () => {
     it('previews exactly the file each link names, at its line', async () => {
       openWorkspaceArtifact.mockResolvedValue('preview');
       const user = userEvent.setup();
-      const { openPreview, onError } = renderChat(`[first](${firstHref}:3) and [second](${secondHref}:4)`);
+      const { openPreview, onError } = renderChat(
+        `[first](${firstHref}:${firstLine}) and [second](${secondHref}:${secondLine})`,
+      );
 
       await user.click(screen.getByRole('link', { name: 'first' }));
       await waitFor(() => expect(openPreview).toHaveBeenCalledTimes(1));
@@ -115,8 +119,8 @@ describe('chat file links through the activation route', () => {
         ['ws-1', secondPath, 'chat'],
       ]);
       expect(openPreview.mock.calls).toEqual([
-        [firstPath, 3],
-        [secondPath, 4],
+        [firstPath, firstLine],
+        [secondPath, secondLine],
       ]);
       expect(onError).not.toHaveBeenCalled();
     });

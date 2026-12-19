@@ -244,19 +244,82 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile.mock.calls).toEqual([['plot.png'], ['plot.png']]);
   });
 
-  it.each([
-    ['leading encoded whitespace', '%20plot.png', ' plot.png'],
-    ['trailing encoded whitespace', 'plot.png%20', 'plot.png '],
-    ['an encoded #', 'a%23b.png', 'a#b.png'],
-    ['an encoded %', 'a%2523b.png', 'a%23b.png'],
-    ['an absolute target after leading encoded whitespace', '%20/home/user/ws/plot.png', ' /home/user/ws/plot.png'],
-  ])('reads an image named with %s exactly', async (_label, src, path) => {
+  it('reads an image whose absolute target inside the workspace has leading encoded whitespace', async () => {
     readWorkspaceFileBase64.mockClear();
-    renderIn(`![plot](${src})`, { rootPath: '/home/user/ws' });
+    renderIn('![plot](%20/home/user/ws/plots/q3.png)', { rootPath: '/home/user/ws' });
 
     await screen.findByRole('button', { name: 'plot' });
 
-    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', path);
+    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', 'plots/q3.png');
+  });
+
+  it.each([
+    ['plot.png:2', 'plot.png', 2],
+    ['main.rs:42', 'main.rs', 42],
+    ['.env:3', '.env', 3],
+  ])('activates a bare file name with a line, %s, at its line', async (href, path, line) => {
+    const user = userEvent.setup();
+    const { openFile, activateFile } = renderIn(`[file](${href})`);
+    const link = screen.getByRole('link', { name: 'file' });
+
+    expect(link).toHaveAttribute('href', `./${href}`);
+    await user.click(link);
+
+    expect(activateFile).toHaveBeenCalledTimes(1);
+    expect(activateFile).toHaveBeenCalledWith({ path, line, href });
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  // The link's href after markdown sanitizing: absent and empty both mean dropped.
+  const hrefOf = (name: string) => screen.queryByRole('link', { name })?.getAttribute('href') ?? '';
+
+  it('still drops unsafe and unknown schemes in chat', () => {
+    const { activateFile } = renderIn(
+      '[js](javascript:alert(1)) [jsline](javascript:1) [vb](vbscript:1) [data](data:text/html,x) [port](plot.png:2x)',
+    );
+
+    for (const name of ['js', 'jsline', 'vb', 'data', 'port']) expect(hrefOf(name)).toBe('');
+    expect(activateFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps safe URLs external in chat, including one ending in a line', () => {
+    renderIn('[site](https://example.com/plot.png:2) [mail](mailto:a@example.com)');
+
+    for (const [name, href] of [
+      ['site', 'https://example.com/plot.png:2'],
+      ['mail', 'mailto:a@example.com'],
+    ]) {
+      const link = screen.getByRole('link', { name });
+      expect(link).toHaveAttribute('href', href);
+      expect(link).toHaveAttribute('target', '_blank');
+    }
+  });
+
+  it('does not read an image whose source is a bare file name with a line', () => {
+    readWorkspaceFileBase64.mockClear();
+    renderIn('![plot](plot.png:2)');
+
+    expect(readWorkspaceFileBase64).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'plot' })).not.toBeInTheDocument();
+  });
+
+  it('keeps sanitizing a bare file name with a line on the preview route', () => {
+    const { openFile } = renderIn('[file](plot.png:2)', { activateFile: undefined });
+
+    expect(hrefOf('file')).toBe('');
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['leading encoded whitespace', '%20plots/q3.png', 'plots/q3.png'],
+    ['an encoded #', 'a%23b.png', 'a%23b.png'],
+  ])('keeps the preview route reading %s as before', async (_label, href, path) => {
+    const user = userEvent.setup();
+    const { openFile } = renderIn(`[file](${href})`, { activateFile: undefined });
+
+    await user.click(screen.getByRole('link', { name: 'file' }));
+
+    expect(openFile).toHaveBeenCalledWith(path);
   });
 
   it('activates exactly the file each of two similar names means, at its line', async () => {

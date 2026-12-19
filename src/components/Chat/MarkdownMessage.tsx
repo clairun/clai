@@ -1,11 +1,16 @@
 import React, { memo, useMemo } from 'react';
-import ReactMarkdown, { type Components, type Options } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components, type Options, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import CodeBlock from './CodeBlock';
 import MermaidDiagram from './MermaidDiagram';
 import VegaChart, { isVegaLiteSpecPath } from './VegaChart';
 import WorkspaceImage from './WorkspaceImage';
-import { resolveWorkspaceFileLink, useWorkspaceFileLocation } from './WorkspaceFileContext';
+import {
+  isBareFileLineHref,
+  resolveActivatedFileLink,
+  resolveWorkspaceFileLink,
+  useWorkspaceFileLocation,
+} from './WorkspaceFileContext';
 import { isWorkspaceRelativeHref } from '../../utils/htmlBundle';
 import styles from './MarkdownMessage.module.css';
 
@@ -80,15 +85,22 @@ const WorkspaceLink = ({
   children: React.ReactNode;
 }) => {
   const location = useWorkspaceFileLocation();
-  const { path, line, absolute } = resolveWorkspaceFileLink(location, href);
   const activateFile = wrapsImage ? undefined : location?.activateFile;
   const previewFile = location?.openFile;
-  if (!(activateFile ?? previewFile) || !path) {
+  const { path, line, absolute } = activateFile
+    ? resolveActivatedFileLink(location, href)
+    : resolveWorkspaceFileLink(location, href);
+  // A bare `plot.png:2` reaches here only through chat's URL transform, and
+  // is a file link only where it is activated.
+  const bareFileLine = isBareFileLineHref(href);
+  if (!(activateFile ?? previewFile) || !path || (bareFileLine && !activateFile)) {
     return <span title={href}>{children}</span>;
   }
   return (
     <a
-      href={href}
+      // As written, a bare `plot.png:2` is a URL with the scheme `plot.png`;
+      // anything that navigates the element must see a relative path.
+      href={bareFileLine ? `./${href}` : href}
       className={styles.link}
       title={path}
       onClick={(event) => {
@@ -203,7 +215,7 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     },
     a: ({ href, children, node }) => {
       if (containsChartLink(node)) return <>{children}</>;
-      if (href && isWorkspaceRelativeHref(href)) {
+      if (href && (isWorkspaceRelativeHref(href) || isBareFileLineHref(href))) {
         return (
           <WorkspaceLink href={href} wrapsImage={containsImage(node)}>
             {children}
@@ -233,14 +245,26 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     ...overrides,
   }), [isStreaming, overrides]); // styles object is stable; isStreaming feeds mermaid/vega-lite blocks
 
+// The default sanitizing, except that a link whose whole target is a bare
+// file name and line (`plot.png:2`) survives where chat activation can open
+// it; the default reads the name as an unknown scheme and drops it. Every
+// other target, images included, is sanitized as usual.
+const chatUrlTransform: UrlTransform = (value, key, node) => {
+  const safe = defaultUrlTransform(value);
+  if (safe || key !== 'href' || node.tagName !== 'a' || !isBareFileLineHref(value)) return safe;
+  return value;
+};
+
 export const MarkdownBlock = memo(({ content, isStreaming = false, components: overrides, rehypePlugins }: MarkdownMessageProps) => {
   const components = useMarkdownComponents(isStreaming, overrides);
+  const activates = !!useWorkspaceFileLocation()?.activateFile;
 
   return (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
+      urlTransform={activates ? chatUrlTransform : defaultUrlTransform}
     >
       {content}
     </ReactMarkdown>

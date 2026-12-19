@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo } from 'react';
-import { joinWorkspacePath } from '../../utils/htmlBundle';
+import { joinWorkspacePath, resolveWorkspacePath } from '../../utils/htmlBundle';
 
 /**
  * How a target with a leading `/` resolved, when it did not name a file
@@ -85,12 +85,20 @@ export const useDocumentLocation = (
   );
 };
 
-// Percent-decodes every valid escape, a run at a time so a multi-byte
-// character decodes whole. Unlike decodeURI it decodes reserved characters
-// too (`%23` is a `#` in the name, `%2F` a separator), so `a%23b.png` and
-// `a%2523b.png` name different files. A stray `%`, or a run that is not
-// UTF-8, stays as written.
-const decodePath = (href: string): string =>
+const decodePath = (href: string): string => {
+  try {
+    return decodeURI(href);
+  } catch {
+    return href; // a stray `%` that is part of the file name
+  }
+};
+
+// Chat activation decodes exactly instead (see `resolveActivatedFileLink`):
+// every valid escape, a run at a time so a multi-byte character decodes
+// whole, reserved characters included (`%23` is a `#` in the name, `%2F` a
+// separator), so `a%23b.png` and `a%2523b.png` name different files. A stray
+// `%`, or a run that is not UTF-8, stays as written.
+const decodeExact = (href: string): string =>
   href.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
     try {
       return decodeURIComponent(run);
@@ -107,9 +115,7 @@ const decodePath = (href: string): string =>
  * - leading `/`: the workspace root;
  * - an absolute filesystem path inside `rootPath`: that file.
  * Markdown percent-encodes targets, so they are decoded; `?query`/`#fragment`
- * are dropped first. The decoded target is the file name exactly: encoded
- * whitespace at either end (`%20plot.png`, `plot.png%20`) is kept. Returns ''
- * for the workspace root itself.
+ * are dropped. Returns '' for the workspace root itself.
  */
 export const resolveWorkspaceHref = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
@@ -117,6 +123,23 @@ export const resolveWorkspaceHref = (
 ): string => resolveDecoded(location, decodePath(href.trim().replace(/[?#].*$/, ''))).path;
 
 const resolveDecoded = (
+  location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
+  decoded: string,
+): { path: string; absolute?: AbsoluteTarget } => {
+  // resolveWorkspacePath trims too; match the root against the same target.
+  const target = decoded.trim();
+  const root = location?.rootPath?.replace(/\/+$/, '');
+  if (root && (target === root || target.startsWith(`${root}/`))) {
+    return { path: resolveWorkspacePath('', target.slice(root.length)) };
+  }
+  const path = resolveWorkspacePath(location?.basePath ?? '', target);
+  if (!target.startsWith('/')) return { path };
+  return { path, absolute: root ? 'outside' : 'unresolved' };
+};
+
+// As `resolveDecoded`, but the target is the file name exactly: no trimming,
+// and `?`/`#` in it are part of the name.
+const resolveExact = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   target: string,
 ): { path: string; absolute?: AbsoluteTarget } => {
@@ -134,31 +157,46 @@ const resolveDecoded = (
  * A file link target split into its line and the target resolution reads:
  * `?query`/`#fragment` dropped, a literal trailing `:line` taken as link
  * metadata (`%3A` keeps a filename colon), then decoded. `written` is that
- * target before decoding.
+ * target before decoding; `exact` its decoding for chat activation.
  */
-const splitFileLink = (href: string): { written: string; target: string; line?: number } => {
+const splitFileLink = (
+  href: string,
+): { written: string; target: string; exact: string; line?: number } => {
   const link = href.trim().replace(/[?#].*$/, '');
   const match = /^(.*):([1-9]\d*)$/.exec(link);
   const line = match ? Number(match[2]) : undefined;
   const written = match?.[1] && Number.isSafeInteger(line) ? match[1] : link;
-  const target = decodePath(written);
-  return written === link ? { written, target } : { written, target, line };
+  // decodeURI preserves encoded reserved characters, including a filename colon.
+  const target = decodePath(written.replace(/%3a/gi, ':'));
+  const exact = decodeExact(written);
+  return written === link ? { written, target, exact } : { written, target, exact, line };
 };
+
+/**
+ * Whether a link target is a bare file name with an extension and a line,
+ * `plot.png:2` or `main.rs:42`. URL syntax reads the name as a scheme, so
+ * markdown sanitizing drops it; only chat activation keeps it (see
+ * `MarkdownBlock`). No real scheme matches: the part before the colon must
+ * contain a dot and the rest is only a line number.
+ */
+export const isBareFileLineHref = (href: string): boolean =>
+  /^[^/\\?#:\s]*\.[^/\\?#:\s.]+:[1-9]\d*$/.test(href);
 
 /**
  * Whether a file link target names a `..` component. Resolution collapses
  * them, dropping those above the root, so a target that climbs out of the
  * workspace would otherwise reach a same-named file inside it. Checked:
- * - the decoded target resolution reads, and the target as written and
- *   fully decoded, each split on either slash, so an encoded or backslash
- *   separator cannot hide one: `%2E%2E/plot.png`, `..%2Fplot.png`,
- *   `..\plot.png`.
- * A component counts once trimmed, so `%20../plot.png`, `plots/..%20:3`,
- * `.. ` and `%09..` do too, although resolution keeps their whitespace.
+ * - the components either resolution collapses: the decoded target, trimmed,
+ *   so `%20../plot.png` and `plots/..%20:3` count, and its exact decoding;
+ * - the target as written and fully decoded, split on either slash, so an
+ *   encoded or backslash separator cannot hide one: `%2E%2E/plot.png`,
+ *   `..%2Fplot.png`, `..\plot.png`.
+ * A component counts once trimmed, so `.. ` and `%09..` do too.
  */
 export const hasParentReference = (href: string): boolean => {
-  const { written, target } = splitFileLink(href);
-  const forms = [target, written];
+  const { written, target, exact } = splitFileLink(href);
+  // resolveWorkspacePath trims the decoded target, then splits it on `/`.
+  const forms = [target.trim(), exact, written, decodePath(written)];
   try {
     forms.push(decodeURIComponent(written));
   } catch {
@@ -178,5 +216,22 @@ export const resolveWorkspaceFileLink = (
 ): { path: string; line?: number; absolute?: AbsoluteTarget } => {
   const { target, line } = splitFileLink(href);
   const resolved = resolveDecoded(location, target);
+  return line === undefined ? resolved : { ...resolved, line };
+};
+
+/**
+ * As `resolveWorkspaceFileLink`, for a link the user activates in chat, where
+ * the file may go to the OS: the target is decoded exactly (see
+ * `decodeExact`) and keeps encoded whitespace at either end, so
+ * `%20plot.png`, `plot.png%20` and `plot.png` each name their own file.
+ * Every other route (previews, task logs, images, charts) keeps the
+ * `decodeURI` reading.
+ */
+export const resolveActivatedFileLink = (
+  location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
+  href: string,
+): { path: string; line?: number; absolute?: AbsoluteTarget } => {
+  const { exact, line } = splitFileLink(href);
+  const resolved = resolveExact(location, exact);
   return line === undefined ? resolved : { ...resolved, line };
 };
