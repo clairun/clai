@@ -454,21 +454,6 @@ export default function WorkspaceFilePreviewPanel({
   onOpenInDefaultApp,
 }: WorkspaceFilePreviewPanelProps) {
   const [loadedFile, setFile] = useState<LoadedFile | null>(null);
-  // Armed two-click delete (no blocking dialog — window.confirm never
-  // asks in the Tauri webview). First click arms (red), second
-  // deletes. The armed state stores WHICH file is armed, by workspace and
-  // path, so navigating to another file or to the same path in another
-  // workspace disarms by derivation (no reset effect), and it auto-expires
-  // after a few seconds.
-  const [armedDelete, setArmedDelete] = useState<{ workspaceId: string; path: string } | null>(null);
-  const deleteArmed = armedDelete !== null
-    && armedDelete.workspaceId === workspaceId
-    && armedDelete.path === entry?.path;
-  useEffect(() => {
-    if (armedDelete === null) return undefined;
-    const timer = window.setTimeout(() => setArmedDelete(null), 3000);
-    return () => window.clearTimeout(timer);
-  }, [armedDelete]);
   const [loadingState, setLoading] = useState(true);
   const [errorState, setError] = useState('');
   // The read the file, loading and error state answer: workspace, path and
@@ -483,6 +468,24 @@ export default function WorkspaceFilePreviewPanel({
   const file = current ? loadedFile : null;
   const loading = !current || loadingState;
   const error = current ? errorState : '';
+  // Armed two-click delete (no blocking dialog — window.confirm never
+  // asks in the Tauri webview). First click arms (red), second deletes. Every
+  // change of workspace, path or activation disarms, even a return to a
+  // file and activation shown before: an activation may show bytes that
+  // replaced the armed ones, and both clicks must be made on what the user
+  // sees. The arming also expires after a few seconds.
+  const [armedDelete, setArmedDelete] = useState(false);
+  const [deleteVisit, setDeleteVisit] = useState<string | null>(readKey);
+  if (deleteVisit !== readKey) {
+    setDeleteVisit(readKey);
+    setArmedDelete(false);
+  }
+  const deleteArmed = armedDelete && deleteVisit === readKey;
+  useEffect(() => {
+    if (!armedDelete) return undefined;
+    const timer = window.setTimeout(() => setArmedDelete(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [armedDelete]);
   const [viewSelection, setViewSelection] = useState({
     workspaceId, path: entry?.path, line, navigationId, mode: line ? 'source' : 'preview' as ViewMode,
   });
@@ -832,11 +835,17 @@ export default function WorkspaceFilePreviewPanel({
               className={`${styles.iconButton} ${deleteArmed ? styles.iconButtonArmed : ''}`}
               onClick={() => {
                 if (!deleteArmed) {
-                  setArmedDelete(entry?.path ? { workspaceId, path: entry.path } : null);
+                  setArmedDelete(Boolean(entry?.path));
                   return;
                 }
-                setArmedDelete(null);
+                setArmedDelete(false);
                 onDelete();
+              }}
+              onKeyDown={(event) => {
+                // A held Enter repeats its keydown, and the browser clicks the
+                // button on each one: the repeat after the arming press would
+                // delete. Each of the two clicks must be its own press.
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
               }}
               disabled={!entry?.path}
               title={deleteArmed ? 'Click again to delete' : 'Delete file'}
