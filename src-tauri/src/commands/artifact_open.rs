@@ -311,6 +311,8 @@ const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
     "msi", "msp", "mst", "msu", "msix", "msixbundle", "appx", "appxbundle", "diagcab",
     "printerexport", "themepack", "deskthemepack", "pkg", "mpkg", "dmg", "deb", "rpm", "apk",
     "xapk", "snap", "flatpak", "crx", "xpi", "oxt", "vsix", "ops", "prf", "udl", "webpnp",
+    // A WSL distribution: a root file system tar that Windows installs
+    "wsl",
     // Shortcuts, location files, program groups and workspaces
     "lnk", "webloc", "inetloc", "afploc", "ftploc", "fileloc", "mailloc", "newsloc", "vncloc",
     "atloc", "shb", "shs", "xnk", "grp", "vsw",
@@ -692,6 +694,7 @@ mod tests {
             "Mail.mailloc",
             "Tool.app",
             "pkg.rpm",
+            "Ubuntu-24.04.WSL",
         ];
         for rel in binaries {
             write(workspace.path(), rel, b"plain bytes");
@@ -890,6 +893,9 @@ mod tests {
             root.join("latest.pkg.tar.xz"),
         )
         .unwrap();
+        write(root, "distros/Ubuntu.wsl", b"./etc/wsl-distribution.conf\0");
+        symlink(root.join("distros/Ubuntu.wsl"), root.join("distro.png")).unwrap();
+        symlink(root.join("images/real plot.png"), root.join("rootfs.wsl")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
@@ -933,6 +939,8 @@ mod tests {
             ("nu.png", "does not open programs"),
             ("package.png", "does not open programs"),
             ("latest.pkg.tar.xz", "does not open programs"),
+            ("distro.png", "does not open programs"),
+            ("rootfs.wsl", "does not open programs"),
             ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
