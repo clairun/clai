@@ -1635,7 +1635,9 @@ describe('Workspace file preview', () => {
 
   it('deletes from the artifacts tree without the file-only restriction', async () => {
     deleteWorkspacePath.mockClear();
-    onTestFinished(() => listWorkspaceDir.mockImplementation(async () => []));
+    onTestFinished(() => {
+      listWorkspaceDir.mockImplementation(async () => []);
+    });
     listWorkspaceDir.mockImplementation(async (_workspaceId, path) =>
       path === ''
         ? [
