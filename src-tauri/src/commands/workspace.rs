@@ -23,6 +23,7 @@ use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::assistant::sandbox::filesystem::{normalize_path, CLI_PROJECT_CONFIG_DIRS};
@@ -34,9 +35,10 @@ const DEFAULT_WORKSPACE_ID: &str = "default";
 const MAX_ENTRY_COUNT: usize = 500;
 pub(crate) const MAX_FILE_CONTENT_BYTES: usize = 200_000;
 
-/// Upper bound on a single resource inlined into an HTML preview bundle.
-/// Larger assets (e.g. multi-megabyte videos) are left as broken links
-/// rather than ballooning the `srcDoc` string and stalling the webview.
+/// Upper bound on a single resource inlined into an HTML preview bundle, and
+/// on an HTML document read whole with `completeHtml`. Larger assets (e.g.
+/// multi-megabyte videos) are left as broken links rather than ballooning
+/// the `srcDoc` string and stalling the webview.
 const MAX_PREVIEW_ASSET_BYTES: usize = 10_000_000;
 const SKIPPED_ARTIFACT_DIRS: &[&str] = &[
     ".cache",
@@ -350,6 +352,12 @@ pub struct WorkspaceFileBytes {
 pub struct WorkspaceReadFileRequest {
     pub workspace_id: String,
     pub path: String,
+    /// `workspace_read_file` only: return an `.html`/`.htm` file whole, up
+    /// to [`MAX_PREVIEW_ASSET_BYTES`], instead of its first
+    /// [`MAX_FILE_CONTENT_BYTES`]. A truncated document can lose the scripts
+    /// and markup the preview needs to render it.
+    #[serde(default)]
+    pub complete_html: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1686,26 +1694,73 @@ pub async fn workspace_read_file(
         .ok_or_else(|| "This workspace does not expose a filesystem root".to_string())?;
 
     ensure_agent_workspace_root(root_path)?;
-    match resolve_workspace_file_path(root_path, &request.path) {
-        Ok(resolved) => {
-            let bytes = fs::read(&resolved)
-                .map_err(|error| format!("Failed to read {}: {}", resolved.display(), error))?;
-            let bytes = if bytes.len() > MAX_FILE_CONTENT_BYTES {
-                &bytes[..MAX_FILE_CONTENT_BYTES]
-            } else {
-                &bytes[..]
-            };
-            let content = String::from_utf8(bytes.to_vec())
-                .map_err(|_| format!("{} does not contain UTF-8 text", resolved.display()))?;
+    read_workspace_text(root_path, request)
+}
 
-            Ok(WorkspaceFileContent {
-                path: request.path,
-                viewer: viewer_for_path(&resolved),
-                content,
-            })
-        }
-        Err(_) => Err(format!("File not found: {}", request.path)),
+fn read_workspace_text(
+    root_path: &Path,
+    request: WorkspaceReadFileRequest,
+) -> Result<WorkspaceFileContent, String> {
+    let Ok(resolved) = resolve_workspace_file_path(root_path, &request.path) else {
+        return Err(format!("File not found: {}", request.path));
+    };
+    let viewer = viewer_for_path(&resolved);
+    // The file list and the preview classify a symlink by its own name, so a
+    // `.html` link to another extension still counts, as does the reverse.
+    let is_html = viewer == "html" || viewer_for_path(Path::new(&request.path)) == "html";
+    let limit = if !request.complete_html {
+        MAX_FILE_CONTENT_BYTES
+    } else if is_html {
+        MAX_PREVIEW_ASSET_BYTES
+    } else {
+        return Err(format!(
+            "completeHtml applies only to .html and .htm files: {}",
+            request.path
+        ));
+    };
+    let read = read_file_bounded(&resolved, limit)?;
+    if request.complete_html && read.exceeded {
+        return Err(format!(
+            "{} is too large to preview completely (more than {} bytes)",
+            resolved.display(),
+            limit
+        ));
     }
+    let content = String::from_utf8(read.bytes)
+        .map_err(|_| format!("{} does not contain UTF-8 text", resolved.display()))?;
+
+    Ok(WorkspaceFileContent {
+        path: request.path,
+        viewer,
+        content,
+    })
+}
+
+/// The first bytes of a file, read without loading more than one byte past
+/// the limit.
+struct BoundedRead {
+    /// At most `limit` bytes from the start of the file.
+    bytes: Vec<u8>,
+    /// The file held more than `limit` bytes.
+    exceeded: bool,
+}
+
+fn read_file_bounded(path: &Path, limit: usize) -> Result<BoundedRead, String> {
+    let read_error =
+        |error: std::io::Error| format!("Failed to read {}: {}", path.display(), error);
+    let file = fs::File::open(path).map_err(read_error)?;
+    let limit = limit as u64;
+    let capacity = file
+        .metadata()
+        .map_or(0, |metadata| metadata.len())
+        .min(limit + 1);
+    let mut bytes = Vec::with_capacity(capacity as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    let exceeded = bytes.len() as u64 > limit;
+    bytes.truncate(limit as usize);
+    Ok(BoundedRead { bytes, exceeded })
 }
 
 /// Read an arbitrary workspace file as base64-encoded bytes plus a
@@ -1732,21 +1787,29 @@ pub async fn workspace_read_file_base64(
         .ok_or_else(|| "This workspace does not expose a filesystem root".to_string())?;
 
     ensure_agent_workspace_root(root_path)?;
+    read_workspace_bytes(root_path, request)
+}
+
+fn read_workspace_bytes(
+    root_path: &Path,
+    request: WorkspaceReadFileRequest,
+) -> Result<WorkspaceFileBytes, String> {
+    use base64::Engine as _;
+
     let resolved = resolve_workspace_file_path(root_path, &request.path)?;
-    let bytes = fs::read(&resolved)
-        .map_err(|error| format!("Failed to read {}: {}", resolved.display(), error))?;
-    if bytes.len() > MAX_PREVIEW_ASSET_BYTES {
+    let read = read_file_bounded(&resolved, MAX_PREVIEW_ASSET_BYTES)?;
+    if read.exceeded {
         return Err(format!(
-            "{} is too large to inline ({} bytes)",
+            "{} is too large to inline (more than {} bytes)",
             resolved.display(),
-            bytes.len()
+            MAX_PREVIEW_ASSET_BYTES
         ));
     }
 
     Ok(WorkspaceFileBytes {
         path: request.path,
         mime: mime_for_path(&resolved).to_string(),
-        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        base64: base64::engine::general_purpose::STANDARD.encode(&read.bytes),
     })
 }
 
@@ -4297,6 +4360,240 @@ mod tests {
                 .canonicalize()
                 .unwrap()
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // workspace_read_file / workspace_read_file_base64
+    // ---------------------------------------------------------------------
+
+    fn read_request(path: &str, complete_html: bool) -> WorkspaceReadFileRequest {
+        WorkspaceReadFileRequest {
+            workspace_id: "ws".to_string(),
+            path: path.to_string(),
+            complete_html,
+        }
+    }
+
+    fn write_bytes(root: &Path, path: &str, bytes: &[u8]) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn read_file_request_defaults_complete_html_to_false() {
+        let request: WorkspaceReadFileRequest =
+            serde_json::from_value(serde_json::json!({ "workspaceId": "ws", "path": "a.html" }))
+                .unwrap();
+        assert!(!request.complete_html);
+        let request: WorkspaceReadFileRequest = serde_json::from_value(
+            serde_json::json!({ "workspaceId": "ws", "path": "a.html", "completeHtml": true }),
+        )
+        .unwrap();
+        assert!(request.complete_html);
+    }
+
+    #[test]
+    fn bounded_read_stops_one_byte_past_the_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let limit = 1_000;
+        for (len, exceeded) in [
+            (0, false),
+            (limit - 1, false),
+            (limit, false),
+            (limit + 1, true),
+        ] {
+            write_bytes(workspace.path(), "f.bin", &vec![b'x'; len]);
+            let read = read_file_bounded(&workspace.path().join("f.bin"), limit).unwrap();
+            assert_eq!(read.bytes.len(), len.min(limit), "len {len}");
+            assert_eq!(read.exceeded, exceeded, "len {len}");
+        }
+
+        // A file far over the limit is never loaded whole: the buffer never
+        // grew past the one byte that proves the file exceeds the limit.
+        write_bytes(workspace.path(), "f.bin", &vec![b'x'; 50 * limit]);
+        let read = read_file_bounded(&workspace.path().join("f.bin"), limit).unwrap();
+        assert!(read.exceeded);
+        assert_eq!(read.bytes.len(), limit);
+        assert!(
+            read.bytes.capacity() <= limit + 1,
+            "{}",
+            read.bytes.capacity()
+        );
+
+        let error = read_file_bounded(&workspace.path().join("missing"), limit)
+            .err()
+            .unwrap();
+        assert!(error.starts_with("Failed to read "), "{error}");
+    }
+
+    #[test]
+    fn read_file_default_keeps_the_200_kb_prefix_for_every_viewer() {
+        let workspace = tempfile::tempdir().unwrap();
+        for path in [
+            "page.html",
+            "notes.md",
+            "data.json",
+            "chart.vl.json",
+            "log.txt",
+        ] {
+            write_bytes(
+                workspace.path(),
+                path,
+                &vec![b'a'; MAX_FILE_CONTENT_BYTES + 1],
+            );
+            let file = read_workspace_text(workspace.path(), read_request(path, false)).unwrap();
+            assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES, "{path}");
+            assert_eq!(file.path, path);
+            assert_eq!(file.viewer, viewer_for_path(Path::new(path)));
+        }
+        write_bytes(
+            workspace.path(),
+            "exact.txt",
+            &vec![b'a'; MAX_FILE_CONTENT_BYTES],
+        );
+        let file = read_workspace_text(workspace.path(), read_request("exact.txt", false)).unwrap();
+        assert_eq!(file.content.len(), MAX_FILE_CONTENT_BYTES);
+    }
+
+    #[test]
+    fn complete_html_returns_utf8_that_crosses_the_200_kb_prefix() {
+        let workspace = tempfile::tempdir().unwrap();
+        // "é" occupies bytes 199_999..200_001 and "€" sits past the prefix.
+        let mut page = "a".repeat(MAX_FILE_CONTENT_BYTES - 1);
+        page.push_str("é<p>€ fin</p></html>");
+        write_bytes(workspace.path(), "page.html", page.as_bytes());
+
+        let file = read_workspace_text(workspace.path(), read_request("page.html", true)).unwrap();
+        assert_eq!(file.content, page);
+        assert_eq!(file.viewer, "html");
+
+        // The plain read is unchanged: its prefix ends inside "é", which it
+        // still reports as non-UTF-8.
+        let error =
+            read_workspace_text(workspace.path(), read_request("page.html", false)).unwrap_err();
+        assert!(error.ends_with("does not contain UTF-8 text"), "{error}");
+    }
+
+    #[test]
+    fn complete_html_is_bounded_by_the_preview_ceiling() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut page = vec![b'a'; MAX_PREVIEW_ASSET_BYTES];
+        write_bytes(workspace.path(), "max.HTM", &page);
+        let file = read_workspace_text(workspace.path(), read_request("max.HTM", true)).unwrap();
+        assert_eq!(file.content.len(), MAX_PREVIEW_ASSET_BYTES);
+
+        page.push(b'a');
+        write_bytes(workspace.path(), "over.html", &page);
+        let error =
+            read_workspace_text(workspace.path(), read_request("over.html", true)).unwrap_err();
+        assert!(
+            error.ends_with(
+                "over.html is too large to preview completely (more than 10000000 bytes)"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn complete_html_rejects_other_files_and_keeps_read_errors() {
+        let workspace = tempfile::tempdir().unwrap();
+        write_bytes(workspace.path(), "notes.txt", b"plain");
+        let error =
+            read_workspace_text(workspace.path(), read_request("notes.txt", true)).unwrap_err();
+        assert_eq!(
+            error,
+            "completeHtml applies only to .html and .htm files: notes.txt"
+        );
+
+        write_bytes(workspace.path(), "bad.html", b"<p>\xff</p>");
+        let error =
+            read_workspace_text(workspace.path(), read_request("bad.html", true)).unwrap_err();
+        assert!(
+            error.ends_with("bad.html does not contain UTF-8 text"),
+            "{error}"
+        );
+
+        for path in ["missing.html", "../outside.html", "/etc/hostname"] {
+            for complete_html in [false, true] {
+                let error =
+                    read_workspace_text(workspace.path(), read_request(path, complete_html))
+                        .unwrap_err();
+                assert_eq!(error, format!("File not found: {path}"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_html_accepts_html_named_by_either_side_of_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let page = format!("{}<p>ü</p>", "a".repeat(MAX_FILE_CONTENT_BYTES));
+        write_bytes(workspace.path(), "real/page.txt", page.as_bytes());
+        write_bytes(workspace.path(), "real/page.html", page.as_bytes());
+        symlink(
+            workspace.path().join("real/page.txt"),
+            workspace.path().join("link.html"),
+        )
+        .unwrap();
+        symlink(
+            workspace.path().join("real/page.html"),
+            workspace.path().join("link.txt"),
+        )
+        .unwrap();
+
+        for (path, viewer) in [("link.html", "text"), ("link.txt", "html")] {
+            let file = read_workspace_text(workspace.path(), read_request(path, true)).unwrap();
+            assert_eq!(file.content, page, "{path}");
+            assert_eq!(file.viewer, viewer, "{path}");
+            assert_eq!(file.path, path);
+        }
+
+        let outside = tempfile::tempdir().unwrap();
+        write_bytes(outside.path(), "secret.html", b"classified");
+        symlink(
+            outside.path().join("secret.html"),
+            workspace.path().join("escape.html"),
+        )
+        .unwrap();
+        let error =
+            read_workspace_text(workspace.path(), read_request("escape.html", true)).unwrap_err();
+        assert_eq!(error, "File not found: escape.html");
+    }
+
+    #[test]
+    fn read_bytes_is_bounded_by_the_preview_ceiling() {
+        use base64::Engine as _;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut bytes = vec![7u8; MAX_PREVIEW_ASSET_BYTES];
+        write_bytes(workspace.path(), "assets/max.png", &bytes);
+        let file =
+            read_workspace_bytes(workspace.path(), read_request("assets/max.png", false)).unwrap();
+        assert_eq!(file.path, "assets/max.png");
+        assert_eq!(file.mime, "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(file.base64)
+            .unwrap();
+        assert_eq!(decoded, bytes);
+
+        bytes.push(7);
+        write_bytes(workspace.path(), "assets/over.mp4", &bytes);
+        let error = read_workspace_bytes(workspace.path(), read_request("assets/over.mp4", false))
+            .unwrap_err();
+        assert!(
+            error.ends_with("over.mp4 is too large to inline (more than 10000000 bytes)"),
+            "{error}"
+        );
+
+        let error =
+            read_workspace_bytes(workspace.path(), read_request("../x.png", false)).unwrap_err();
+        assert!(error.contains("is outside the workspace root"), "{error}");
+        let error =
+            read_workspace_bytes(workspace.path(), read_request("assets", false)).unwrap_err();
+        assert!(error.starts_with("Not a file: "), "{error}");
     }
 
     // ---------------------------------------------------------------------
