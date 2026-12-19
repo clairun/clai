@@ -33,6 +33,10 @@ interface WorkspaceFilePreviewPanelProps {
   entry: WorkspaceFileEntry | null;
   line?: number;
   navigationId?: number;
+  // A change drops an armed Delete without reading the file again: the page
+  // changes it when the previewed file is activated again, before its new
+  // activation is answered.
+  disarmKey?: number;
   onClose: () => void;
   // Called when a link inside an HTML preview points at another file in the
   // same workspace; receives the resolved workspace-relative path so the
@@ -447,6 +451,7 @@ export default function WorkspaceFilePreviewPanel({
   entry,
   line,
   navigationId,
+  disarmKey,
   onClose,
   onNavigate,
   onDelete,
@@ -473,14 +478,16 @@ export default function WorkspaceFilePreviewPanel({
   // change of workspace, path or activation disarms, even a return to a
   // file and activation shown before: an activation may show bytes that
   // replaced the armed ones, and both clicks must be made on what the user
-  // sees. The arming also expires after a few seconds.
+  // sees. So does a change of `disarmKey`. The arming also expires after a
+  // few seconds.
+  const visitKey = JSON.stringify([readKey, disarmKey ?? null]);
   const [armedDelete, setArmedDelete] = useState(false);
-  const [deleteVisit, setDeleteVisit] = useState<string | null>(readKey);
-  if (deleteVisit !== readKey) {
-    setDeleteVisit(readKey);
+  const [deleteVisit, setDeleteVisit] = useState(visitKey);
+  if (deleteVisit !== visitKey) {
+    setDeleteVisit(visitKey);
     setArmedDelete(false);
   }
-  const deleteArmed = armedDelete && deleteVisit === readKey;
+  const deleteArmed = armedDelete && deleteVisit === visitKey;
   useEffect(() => {
     if (!armedDelete) return undefined;
     const timer = window.setTimeout(() => setArmedDelete(false), 3000);

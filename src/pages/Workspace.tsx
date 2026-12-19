@@ -2128,14 +2128,45 @@ const Workspace = () => {
     workspaceUiRef.current = uiByWorkspace[workspaceId];
   });
   const currentChatView = useCallback(() => workspaceUiRef.current, []);
+  // The backend failed to open a chat link to the file the preview showed
+  // when the link was activated: the file is gone, unreadable or refused, so
+  // what the preview shows of it is stale. Close that preview, unless the
+  // user has opened another one or opened this file again since; it is never
+  // read again, which could show a refused file.
+  const closeFailedChatPreview = useCallback(
+    (path: string, view: unknown) => {
+      const asked = (view as WorkspaceUiState | undefined)?.previewEntry;
+      if (asked?.entry.path !== path) return;
+      setUiByWorkspace((prev) => {
+        const current = prev[workspaceId];
+        if (!current || current.previewEntry !== asked) return prev;
+        return { ...prev, [workspaceId]: { ...current, previewEntry: null } };
+      });
+    },
+    [workspaceId]
+  );
   // The chat's own file links: supported files preview here, the rest open
   // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
-  const activateChatFile = useChatFileActivation({
+  const activateChatFileRoute = useChatFileActivation({
     workspaceId,
     openPreview: navigatePreviewFile,
     onError: setFileOpenError,
+    onOpenFailed: closeFailedChatPreview,
     currentView: currentChatView,
   });
+  // Bumped when a chat link to the previewed file is activated: the panel
+  // drops an armed Delete at once, before the backend answers, without
+  // reading the file.
+  const [previewDisarms, setPreviewDisarms] = useState(0);
+  const activateChatFile = useCallback<ActivateFile>(
+    (activation) => {
+      if (activation.path === workspaceUiRef.current?.previewEntry?.entry.path) {
+        setPreviewDisarms((count) => count + 1);
+      }
+      activateChatFileRoute(activation);
+    },
+    [activateChatFileRoute]
+  );
   // Lets markdown anywhere on the page (chat, task logs, previews) open
   // workspace files and resolve absolute paths inside the workspace.
   const rootPath = details?.rootPath ?? undefined;
@@ -2502,6 +2533,7 @@ const Workspace = () => {
             entry={previewEntry.entry}
             line={previewEntry.line}
             navigationId={previewEntry.navigationId}
+            disarmKey={previewDisarms}
             onClose={closePreview}
             onNavigate={navigatePreviewFile}
             onDelete={previewEntry.kind === 'artifact' ? handlePreviewDelete : undefined}

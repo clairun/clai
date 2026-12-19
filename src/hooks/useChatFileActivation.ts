@@ -13,6 +13,12 @@ interface ChatFileActivationOptions {
   /** Shows a failure to the user. */
   onError: (message: string) => void;
   /**
+   * The backend failed to open `path` for the latest activation, in the
+   * workspace visit it was asked from; `view` is what `currentView` returned
+   * when it was asked. Any preview of `path` shown then is stale.
+   */
+  onOpenFailed?: (path: string, view: unknown) => void;
+  /**
    * The workspace view the user is looking at, compared by identity: it must
    * return a new value whenever they open another file, panel or task.
    */
@@ -53,11 +59,16 @@ const errorText = (err: unknown, path: string): string => {
  * - A preview answer is applied only for the latest request, in the
  *   workspace and view it was asked from: a slow answer never replaces where
  *   the user has gone since.
+ * - A failed answer is reported only for the latest request, so an older
+ *   failure never replaces a newer one or brings back one the user
+ *   dismissed. In the workspace visit it was asked from, it also reaches
+ *   `onOpenFailed`.
  */
 export function useChatFileActivation({
   workspaceId,
   openPreview,
   onError,
+  onOpenFailed,
   currentView,
 }: ChatFileActivationOptions) {
   // In-flight opens by workspace and path: the latest request for each, with
@@ -96,11 +107,17 @@ export function useChatFileActivation({
       const inFlight = pending.current.has(key);
       pending.current.set(key, { request, line, visit: visit.current, view: currentView() });
       if (inFlight) return;
+      const fail = (message: string) => {
+        const asked = pending.current.get(key);
+        if (asked?.request !== latest.current) return;
+        onError(message);
+        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
+      };
       openWorkspaceArtifact(workspaceId, path, 'chat')
         .then((result) => {
           if (result === 'opened') return;
           if (result !== 'preview') {
-            onError(`Unexpected response while opening ${path}.`);
+            fail(`Unexpected response while opening ${path}.`);
             return;
           }
           const asked = pending.current.get(key);
@@ -112,9 +129,9 @@ export function useChatFileActivation({
             openPreview(path, asked.line);
           }
         })
-        .catch((err: unknown) => onError(errorText(err, path)))
+        .catch((err: unknown) => fail(errorText(err, path)))
         .finally(() => pending.current.delete(key));
     },
-    [workspaceId, openPreview, onError, currentView]
+    [workspaceId, openPreview, onError, onOpenFailed, currentView]
   );
 }

@@ -12,17 +12,19 @@ const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 const setup = (workspaceId = 'ws-1') => {
   const openPreview = vi.fn();
   const onError = vi.fn();
+  const onOpenFailed = vi.fn();
   // Stands in for the page's view state; replacing it is the user navigating.
   let view: object = {};
   const currentView = () => view;
   const hook = renderHook(
-    (props: { workspaceId: string }) => useChatFileActivation({ ...props, openPreview, onError, currentView }),
+    (props: { workspaceId: string }) =>
+      useChatFileActivation({ ...props, openPreview, onError, onOpenFailed, currentView }),
     { initialProps: { workspaceId } },
   );
   const navigate = () => {
     view = {};
   };
-  return { ...hook, openPreview, onError, navigate };
+  return { ...hook, openPreview, onError, onOpenFailed, navigate, currentView };
 };
 
 // A link as the chat renders it: the resolved path and the target as written.
@@ -33,6 +35,21 @@ const deferredOpen = () => {
   let answer: (value: 'preview' | 'opened') => void = () => {};
   openWorkspaceArtifact.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
   return (value: 'preview' | 'opened') => act(async () => answer(value));
+};
+
+// An open the test settles by hand, with any answer or a rejection.
+const heldOpen = () => {
+  let settle: { resolve: (value: unknown) => void; reject: (reason: unknown) => void } = {
+    resolve: () => {},
+    reject: () => {},
+  };
+  openWorkspaceArtifact.mockImplementationOnce(
+    () => new Promise((resolve, reject) => { settle = { resolve: resolve as (value: unknown) => void, reject }; }),
+  );
+  return {
+    reject: (reason: unknown) => act(async () => settle.reject(reason)),
+    resolve: (value: unknown) => act(async () => settle.resolve(value)),
+  };
 };
 
 // Settles every pending promise chain the handler started.
@@ -330,6 +347,71 @@ describe('useChatFileActivation', () => {
       await act(async () => fail('No application is associated with this file'));
 
       expect(onError).toHaveBeenCalledWith('No application is associated with this file');
+    });
+  });
+
+  describe('a failed open', () => {
+    it.each([
+      ['a rejection', (open: ReturnType<typeof heldOpen>) => open.reject('File not found: notes.md'), 'File not found: notes.md'],
+      ['an unexpected answer', (open: ReturnType<typeof heldOpen>) => open.resolve('launched'), 'Unexpected response while opening notes.md.'],
+    ])('names the file and the view it was asked from, after %s', async (_label, settle, message) => {
+      const open = heldOpen();
+      const { result, onError, onOpenFailed, navigate, currentView } = setup();
+
+      result.current(link('notes.md'));
+      const asked = currentView();
+      navigate();
+      await settle(open);
+
+      expect(onError.mock.calls).toEqual([[message]]);
+      expect(onOpenFailed.mock.calls).toEqual([['notes.md', asked]]);
+    });
+
+    it.each([
+      ['a rejection', (open: ReturnType<typeof heldOpen>) => open.reject('first failed')],
+      ['an unexpected answer', (open: ReturnType<typeof heldOpen>) => open.resolve('launched')],
+    ])('is dropped after %s once a newer link failed', async (_label, settle) => {
+      const first = heldOpen();
+      openWorkspaceArtifact.mockRejectedValueOnce('second failed');
+      const { result, onError, onOpenFailed } = setup();
+
+      result.current(link('notes/first.md'));
+      result.current(link('notes/second.md'));
+      await flush();
+      await settle(first);
+
+      expect(onError.mock.calls).toEqual([['second failed']]);
+      expect(onOpenFailed.mock.calls).toEqual([['notes/second.md', expect.anything()]]);
+    });
+
+    it('is dropped once a newer link previewed', async () => {
+      const first = heldOpen();
+      openWorkspaceArtifact.mockResolvedValueOnce('preview');
+      const { result, onError, onOpenFailed, openPreview } = setup();
+
+      result.current(link('notes/first.md'));
+      result.current(link('notes/second.md'));
+      await flush();
+      await first.reject('first failed');
+
+      expect(openPreview.mock.calls).toEqual([['notes/second.md', undefined]]);
+      expect(onError).not.toHaveBeenCalled();
+      expect(onOpenFailed).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['shows another workspace', ['ws-2']],
+      ['left the workspace and came back', ['ws-2', 'ws-1']],
+    ])('is reported but marks no preview stale once the page %s', async (_label, switches) => {
+      const open = heldOpen();
+      const { result, rerender, onError, onOpenFailed } = setup('ws-1');
+
+      result.current(link('notes.md'));
+      for (const workspaceId of switches) rerender({ workspaceId });
+      await open.reject('File not found: notes.md');
+
+      expect(onError.mock.calls).toEqual([['File not found: notes.md']]);
+      expect(onOpenFailed).not.toHaveBeenCalled();
     });
   });
 
