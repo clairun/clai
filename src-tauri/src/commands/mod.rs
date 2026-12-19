@@ -6,6 +6,7 @@
 pub mod agent_craft;
 pub mod app_info;
 pub mod app_updates;
+pub mod artifact_open;
 pub mod assistant;
 pub mod credential_storage;
 pub mod fleet;

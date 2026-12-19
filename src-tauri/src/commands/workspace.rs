@@ -455,7 +455,7 @@ fn load_workspace_config_for_id(
 // Artifact tree — directory walking, MIME inference, viewer routing
 // ===============================================================================
 
-fn viewer_for_path(path: &Path) -> String {
+pub(crate) fn viewer_for_path(path: &Path) -> String {
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
