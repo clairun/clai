@@ -124,10 +124,10 @@ export const resolveWorkspaceHref = (
 
 const resolveDecoded = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
-  decoded: string,
+  target: string,
 ): { path: string; absolute?: AbsoluteTarget } => {
-  // resolveWorkspacePath trims too; match the root against the same target.
-  const target = decoded.trim();
+  // The root is matched before resolveWorkspacePath trims, as it always was:
+  // with root `/work`, `%20/work/a.png` resolves to `work/a.png`.
   const root = location?.rootPath?.replace(/\/+$/, '');
   if (root && (target === root || target.startsWith(`${root}/`))) {
     return { path: resolveWorkspacePath('', target.slice(root.length)) };
@@ -181,6 +181,27 @@ const splitFileLink = (
  */
 export const isBareFileLineHref = (href: string): boolean =>
   /^[^/\\?#:\s]*\.[^/\\?#:\s.]+:[1-9]\d*$/.test(href);
+
+/**
+ * Whether a file link target ends as a folder does: with a separator or a
+ * `.` component (`plot.png/`, `plot.png/.`, `plot.png%2F`, `plot.png/%2E:3`).
+ * Resolution drops both, so it would reach the file `plot.png` instead.
+ * Checked on the forms `hasParentReference` checks, with the last component
+ * trimmed, and either slash counting as a separator.
+ */
+export const hasDirectorySyntax = (href: string): boolean => {
+  const { written, target, exact } = splitFileLink(href);
+  const forms = [target, exact, written];
+  try {
+    forms.push(decodeURIComponent(written));
+  } catch {
+    // not decodable as a whole; the other forms still apply
+  }
+  return forms.some((form) => {
+    const last = form.split(/[\\/]/).pop()?.trim();
+    return last === '' || last === '.';
+  });
+};
 
 /**
  * Whether a file link target names a `..` component. Resolution collapses

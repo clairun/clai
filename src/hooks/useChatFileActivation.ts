@@ -1,5 +1,9 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
-import { hasParentReference, type FileActivation } from '../components/Chat/WorkspaceFileContext';
+import {
+  hasDirectorySyntax,
+  hasParentReference,
+  type FileActivation,
+} from '../components/Chat/WorkspaceFileContext';
 import { openWorkspaceArtifact } from '../workspace/client';
 
 interface ChatFileActivationOptions {
@@ -35,6 +39,8 @@ const errorText = (err: unknown, path: string): string => {
  * - A link whose target climbs with `..` is refused before anything is asked:
  *   resolution would quietly turn `../plot.png` into the workspace's own
  *   `plot.png`.
+ * - So is a link that ends as a folder does (`plot.png/`, `plot.png/.`):
+ *   resolution drops the ending and would reach the file `plot.png`.
  * - A leading `/` that resolution could not match to the workspace folder
  *   never reaches the OS. While the folder is unknown it is refused: an
  *   absolute path inside the workspace cannot be told apart yet. Outside the
@@ -72,6 +78,10 @@ export function useChatFileActivation({
       const request = ++latest.current;
       if (hasParentReference(href)) {
         onError(`Not opening ${href}: links from chat cannot use "..".`);
+        return;
+      }
+      if (hasDirectorySyntax(href)) {
+        onError(`Not opening ${href}: links from chat must name a file, not a folder.`);
         return;
       }
       if (absolute === 'unresolved') {

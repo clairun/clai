@@ -70,6 +70,7 @@ vi.mock('../workspace/client', async (importOriginal) => ({
   importWorkspaceFiles: vi.fn(async () => []),
   getWorkspaceTask: vi.fn(async () => null),
   openWorkspaceArtifact: vi.fn(),
+  deleteWorkspacePath: vi.fn(async () => {}),
 }));
 
 // vega-embed does real layout; a chart in the chat only needs to count renders.
@@ -106,6 +107,7 @@ const runWorkspaceNow = vi.mocked(workspaceClient.runWorkspaceNow);
 const setWorkspaceSchedulePaused = vi.mocked(workspaceClient.setWorkspaceSchedulePaused);
 const importWorkspaceFiles = vi.mocked(workspaceClient.importWorkspaceFiles);
 const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
+const deleteWorkspacePath = vi.mocked(workspaceClient.deleteWorkspacePath);
 const workspaceDeleteAgent = vi.mocked((await import('../api/client')).workspaceDeleteAgent);
 // Taken through `vi.mocked` on the real module, so the fixtures below are
 // checked against the command's actual return types: a page missing
@@ -1588,6 +1590,28 @@ describe('Workspace file preview', () => {
     expect(await screen.findByRole('region', { name: 'Artifact: out.md' })).toBeInTheDocument();
     expect(readWorkspaceFile.mock.calls.map((call) => call[1])).toContain('tmp/out.md');
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+  });
+
+  it('deletes exactly the file a chat link with encoded whitespace previewed', async () => {
+    deleteWorkspacePath.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        {
+          ...streamingAssistantMessage('sess-a', 'm1'),
+          content: [{ type: 'text', text: 'See [spaced](%20notes.md) next to [plain](notes.md)' }],
+        },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'markdown', content: '# Notes' }));
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'spaced' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete file' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(1));
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', ' notes.md', 'chat');
+    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', ' notes.md');
   });
 
   it('opens a Markdown link rendered and switches between rendered and source', async () => {

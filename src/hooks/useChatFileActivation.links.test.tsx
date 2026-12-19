@@ -65,6 +65,31 @@ describe('chat file links through the activation route', () => {
     expect(openPreview).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['a trailing separator and a line', 'plot.png/:3'],
+    ['a trailing . component', 'plot.png/.'],
+    ['an encoded trailing separator', 'plot.png%2F'],
+    ['an encoded . and a line', 'plot.png/%2E:3'],
+    ['a leading / outside the folder', '/reports/plot.png/'],
+  ])('refuses a link ending as a folder, %s, while the plain name still opens', async (_label, href) => {
+    openWorkspaceArtifact.mockResolvedValue('opened');
+    const user = userEvent.setup();
+    const { openPreview, onError } = renderChat(`[folder](${href}) and [file](plot.png)`);
+
+    await user.click(screen.getByRole('link', { name: 'folder' }));
+    await act(async () => {});
+
+    expect(onError).toHaveBeenCalledWith(`Not opening ${href}: links from chat must name a file, not a folder.`);
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+    expect(openPreview).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('link', { name: 'file' }));
+    await act(async () => {});
+
+    expect(openWorkspaceArtifact.mock.calls).toEqual([['ws-1', 'plot.png', 'chat']]);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
   it('still opens a link with encoded whitespace and no parent reference, at its line', async () => {
     openWorkspaceArtifact.mockResolvedValue('preview');
     const user = userEvent.setup();

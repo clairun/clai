@@ -133,7 +133,33 @@ describe('useChatFileActivation', () => {
   });
 
   it.each([
+    ['a trailing separator', 'plot.png/'],
+    ['a trailing . component', 'plot.png/.'],
+    ['an encoded trailing separator', 'plot.png%2F'],
+    ['an encoded separator and .', 'plot.png%2F%2E'],
+    ['an encoded backslash', 'plot.png%5C'],
+    ['a trailing separator and a line', 'plot.png/:3'],
+    ['a trailing . component and a line', 'plot.png/.:3'],
+    ['an encoded . and a line', 'plot.png/%2E:3'],
+    ['a trailing encoded space component', 'plot.png/%20'],
+    ['a query after the separator', 'plot.png/?v=2'],
+    ['a leading / outside the folder', '/reports/plot.png/'],
+  ])('refuses a target ending as a folder, %s, before asking the backend', async (_label, href) => {
+    const { result, openPreview, onError } = setup();
+
+    result.current({ path: 'plot.png', href, absolute: href.startsWith('/') ? 'outside' : undefined });
+    await flush();
+
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+    expect(openPreview).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(`Not opening ${href}: links from chat must name a file, not a folder.`);
+  });
+
+  it.each([
     ['an absolute target inside the workspace', '/home/user/ws/plots/q3.png'],
+    ['an inner . component', 'plots/./q3.png'],
+    ['an inner doubled separator', 'plots//q3.png'],
     ['a name with dots', 'plots/q3..final.png'],
     ['a component starting with dots', 'plots/..q3.png'],
   ])('still opens %s', async (_label, href) => {

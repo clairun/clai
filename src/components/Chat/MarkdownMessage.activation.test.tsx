@@ -244,13 +244,33 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile.mock.calls).toEqual([['plot.png'], ['plot.png']]);
   });
 
-  it('reads an image whose absolute target inside the workspace has leading encoded whitespace', async () => {
+  // Images and the preview route match the workspace folder before trimming,
+  // as they always have; only chat activation reads names exactly.
+  it('reads an image after leading encoded whitespace as a workspace-root path', async () => {
     readWorkspaceFileBase64.mockClear();
-    renderIn('![plot](%20/home/user/ws/plots/q3.png)', { rootPath: '/home/user/ws' });
+    renderIn('![plot](%20/work/a.png)', { rootPath: '/work' });
 
     await screen.findByRole('button', { name: 'plot' });
 
-    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', 'plots/q3.png');
+    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('ws-1', 'work/a.png');
+  });
+
+  it('previews a link after leading encoded whitespace as a workspace-root path', async () => {
+    const user = userEvent.setup();
+    const { openFile } = renderIn('[file](%20/work/a.png)', { rootPath: '/work', activateFile: undefined });
+
+    await user.click(screen.getByRole('link', { name: 'file' }));
+
+    expect(openFile).toHaveBeenCalledWith('work/a.png');
+  });
+
+  it('activates a link after leading encoded whitespace by its exact name', async () => {
+    const user = userEvent.setup();
+    const { activateFile } = renderIn('[file](%20/work/a.png)', { rootPath: '/work' });
+
+    await user.click(screen.getByRole('link', { name: 'file' }));
+
+    expect(activateFile).toHaveBeenCalledWith({ path: ' /work/a.png', href: '%20/work/a.png' });
   });
 
   it.each([
