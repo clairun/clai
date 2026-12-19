@@ -168,6 +168,18 @@ interface CodeViewProps {
 // beyond this the Source view shows plain text.
 export const MAX_HIGHLIGHT_CHARS = 200_000;
 
+/** Where 1-based `line` starts and ends in `content`, or null past the last line. */
+const lineBounds = (content: string, line: number): [number, number] | null => {
+  let start = 0;
+  for (let n = 1; n < line; n += 1) {
+    const newline = content.indexOf('\n', start);
+    if (newline === -1) return null;
+    start = newline + 1;
+  }
+  const end = content.indexOf('\n', start);
+  return [start, end === -1 ? content.length : end];
+};
+
 // Memoized: highlighting a whole file is expensive, and the panel re-renders
 // on every workspace poll while the file is unchanged.
 export const CodeView = memo(({ content, language, line, navigationId }: CodeViewProps) => {
@@ -177,13 +189,24 @@ export const CodeView = memo(({ content, language, line, navigationId }: CodeVie
     if (line) containerRef.current?.querySelector(`[data-preview-line="${line}"]`)?.scrollIntoView({ block: 'center' });
   }, [content, line, navigationId]);
   if (content.length > MAX_HIGHLIGHT_CHARS) {
+    // Plain text still marks a linked line, numbered as the highlighter
+    // numbers it, so the scroll above finds it.
+    const bounds = line ? lineBounds(content, line) : null;
     return (
-      <div>
+      <div ref={containerRef}>
         <p className={styles.sourceNotice}>
           This file is too long to highlight, so it&rsquo;s shown as plain text without line numbers.
         </p>
         <pre style={PREVIEW_CODE_STYLE}>
-          <code style={PREVIEW_CODE_TAG_STYLE}>{content}</code>
+          <code style={PREVIEW_CODE_TAG_STYLE}>
+            {bounds ? (
+              <>
+                {content.slice(0, bounds[0])}
+                <span data-preview-line={line} className={styles.targetLine}>{content.slice(bounds[0], bounds[1])}</span>
+                {content.slice(bounds[1])}
+              </>
+            ) : content}
+          </code>
         </pre>
       </div>
     );

@@ -3,6 +3,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkspaceFilePreviewPanel, { CodeView, MAX_HIGHLIGHT_CHARS } from './WorkspaceFilePreviewPanel';
 import { MAX_REFERENCES } from '../utils/htmlBundle';
+import styles from './WorkspaceFilePreviewPanel.module.css';
 import type { WorkspaceFileEntry } from '../generated/bindings';
 
 // The real workspace client runs; only the Tauri transport is faked, so the
@@ -239,14 +240,42 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
 });
 
 describe('CodeView size limit', () => {
+  const rows = Math.ceil(MAX_HIGHLIGHT_CHARS / 11);
+  const content = `${'<p>row</p>\n'.repeat(rows)}<p>last-marker</p>`;
+
   it('shows text past the highlighting limit as plain text', () => {
-    const content = `${'<p>row</p>\n'.repeat(Math.ceil(MAX_HIGHLIGHT_CHARS / 11))}<p>last-marker</p>`;
     expect(content.length).toBeGreaterThan(MAX_HIGHLIGHT_CHARS);
 
-    const { container } = render(<CodeView content={content} language="markup" line={3} />);
+    const { container } = render(<CodeView content={content} language="markup" />);
 
     expect(screen.getByText(/too long to highlight/)).toBeInTheDocument();
     expect(container.querySelector('code')?.textContent).toBe(content);
     expect(container.querySelector('[data-preview-line]')).toBeNull();
+  });
+
+  it.each([
+    ['an inner line', 3, '<p>row</p>'],
+    ['the last line', rows + 1, '<p>last-marker</p>'],
+  ])('marks and scrolls to %s of plain text', (_case, line, text) => {
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+    try {
+      const { container } = render(<CodeView content={content} language="markup" line={line} />);
+
+      const target = container.querySelector('[data-preview-line]');
+      expect(target).toHaveAttribute('data-preview-line', String(line));
+      expect(target).toHaveTextContent(text, { normalizeWhitespace: false });
+      expect(target).toHaveClass(styles.targetLine!);
+      expect(container.querySelector('code')?.textContent).toBe(content);
+      expect(scrollIntoView.mock.contexts).toEqual([target]);
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  });
+
+  it('marks no line past the end of plain text', () => {
+    const { container } = render(<CodeView content={content} language="markup" line={rows + 2} />);
+
+    expect(container.querySelector('[data-preview-line]')).toBeNull();
+    expect(container.querySelector('code')?.textContent).toBe(content);
   });
 });
