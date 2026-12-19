@@ -451,16 +451,19 @@ export default function WorkspaceFilePreviewPanel({
   const [loadedFile, setFile] = useState<LoadedFile | null>(null);
   // Armed two-click delete (no blocking dialog — window.confirm never
   // asks in the Tauri webview). First click arms (red), second
-  // deletes. The armed state stores WHICH path is armed, so navigating to
-  // another file disarms by derivation (no reset effect), and it
-  // auto-expires after a few seconds.
-  const [armedDeletePath, setArmedDeletePath] = useState<string | null>(null);
-  const deleteArmed = armedDeletePath !== null && armedDeletePath === entry?.path;
+  // deletes. The armed state stores WHICH file is armed, by workspace and
+  // path, so navigating to another file or to the same path in another
+  // workspace disarms by derivation (no reset effect), and it auto-expires
+  // after a few seconds.
+  const [armedDelete, setArmedDelete] = useState<{ workspaceId: string; path: string } | null>(null);
+  const deleteArmed = armedDelete !== null
+    && armedDelete.workspaceId === workspaceId
+    && armedDelete.path === entry?.path;
   useEffect(() => {
-    if (armedDeletePath === null) return undefined;
-    const timer = window.setTimeout(() => setArmedDeletePath(null), 3000);
+    if (armedDelete === null) return undefined;
+    const timer = window.setTimeout(() => setArmedDelete(null), 3000);
     return () => window.clearTimeout(timer);
-  }, [armedDeletePath]);
+  }, [armedDelete]);
   const [loadingState, setLoading] = useState(true);
   const [errorState, setError] = useState('');
   // The read the file, loading and error state answer: workspace, path and
@@ -852,10 +855,10 @@ export default function WorkspaceFilePreviewPanel({
               className={`${styles.iconButton} ${deleteArmed ? styles.iconButtonArmed : ''}`}
               onClick={() => {
                 if (!deleteArmed) {
-                  setArmedDeletePath(entry?.path ?? null);
+                  setArmedDelete(entry?.path ? { workspaceId, path: entry.path } : null);
                   return;
                 }
-                setArmedDeletePath(null);
+                setArmedDelete(null);
                 onDelete();
               }}
               disabled={!entry?.path}
