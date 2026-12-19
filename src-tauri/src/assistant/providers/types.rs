@@ -31,6 +31,19 @@ pub(super) fn handle_malformed_frames(
     events
 }
 
+/// Runs a blocking credential `read` on the blocking pool. Summary requests
+/// read their key this way, so a Stop or deadline that arrives while the
+/// vault blocks is seen before anything is sent.
+pub(super) async fn read_off_worker<T: Send + 'static>(
+    connection: &ProviderConnection,
+    read: fn(&ProviderConnection) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
+    let connection = connection.clone();
+    tokio::task::spawn_blocking(move || read(&connection))
+        .await
+        .map_err(|error| ProviderError::RequestFailed(error.to_string()))?
+}
+
 /// SSE adapters emit one terminal outcome, including when the body ends between frames.
 pub(super) fn terminated_stream(
     stream: impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send,

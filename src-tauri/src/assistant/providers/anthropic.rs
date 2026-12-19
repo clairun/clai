@@ -20,7 +20,8 @@ use super::catalog;
 use super::failure::{anthropic_refusal, classify_stream_error, read_failure};
 use super::sse::{sse_events, SseEvent};
 use super::types::{
-    handle_malformed_frames, MalformedFrames, ProviderAdapter, ProviderError, ProviderStream,
+    handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
+    ProviderStream,
 };
 use super::ModelsSource;
 
@@ -145,7 +146,8 @@ impl ProviderAdapter for AnthropicAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        stream_messages(connection, request, MalformedFrames::Skip).await
+        let api_key = get_api_key(connection)?;
+        stream_messages(connection, api_key, request, MalformedFrames::Skip).await
     }
 
     async fn stream_sessionless_completion(
@@ -157,16 +159,17 @@ impl ProviderAdapter for AnthropicAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        stream_messages(connection, request, MalformedFrames::Fail).await
+        let api_key = read_off_worker(connection, get_api_key).await?;
+        stream_messages(connection, api_key, request, MalformedFrames::Fail).await
     }
 }
 
 async fn stream_messages(
     connection: &ProviderConnection,
+    api_key: String,
     request: CompletionRequest,
     malformed: MalformedFrames,
 ) -> Result<ProviderStream, ProviderError> {
-    let api_key = get_api_key(connection)?;
     let url = endpoint_url(connection, "messages");
     let body = build_request_body(connection, &request);
 

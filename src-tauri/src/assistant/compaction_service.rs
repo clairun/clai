@@ -286,9 +286,9 @@ async fn check_current(
 }
 
 /// Send `job`'s summary requests on the route, all within `deadline`. Each
-/// request, retries included, is dispatched only while [`check_current`]
-/// finds the attempt's view current, checked after any wait the CLI's own
-/// preparation adds, so a stale attempt pays for nothing more.
+/// request, retries included, is dispatched only if [`check_current`]
+/// first finds the attempt's view current, so a stale attempt pays for
+/// nothing more.
 async fn summarize(
     route: &AttemptRoute<'_>,
     session: &AssistantSession,
@@ -398,7 +398,9 @@ async fn active_pause(route: &AttemptRoute<'_>, session: &AssistantSession) -> O
 /// other compaction committed since `conversation` was loaded, the
 /// attempt's run is still active and the only active one (no run at all
 /// for a manual attempt), the CLI session is the one `session` holds, and
-/// the route is unchanged ([`route_unchanged`]). `None` means superseded.
+/// the route is the same version and still selected. `None` means
+/// superseded. The route lives in the app config, not the database, so an
+/// edit landing after this check is not seen.
 async fn current_session_on(
     conn: &mut SqliteConnection,
     route: &AttemptRoute<'_>,
@@ -418,15 +420,9 @@ async fn current_session_on(
     };
     let same_cli_session = stored.context.cli_session_id == session.context.cli_session_id
         && stored.context.cli_session_provider == session.context.cli_session_provider;
-    Ok((same_cli_session && route_unchanged(route)).then_some(stored))
-}
-
-/// Whether the route is the same version and still selected
-/// (`current_connection`). It lives in the app config, not the database,
-/// so writes check it again just before they commit.
-fn route_unchanged(route: &AttemptRoute<'_>) -> bool {
-    (route.current_connection)()
-        .is_some_and(|current| same_connection_version(&current, route.connection))
+    let same_route = (route.current_connection)()
+        .is_some_and(|current| same_connection_version(&current, route.connection));
+    Ok((same_cli_session && same_route).then_some(stored))
 }
 
 /// Store `prepared` in one IMMEDIATE transaction: the summary, its
@@ -434,9 +430,8 @@ fn route_unchanged(route: &AttemptRoute<'_>) -> bool {
 /// and the clearing of the session's pauses, so a stored summary never
 /// leaves a CLI on its uncompacted thread or the route paused. The write
 /// lock is held from [`current_session_on`] to the commit, so neither two
-/// attempts nor a run ending can slip between them; stop, deadline and the
-/// route, which lives outside the database, are checked again after the
-/// writes, just before the commit.
+/// attempts nor a run ending can slip between them; Stop and the deadline
+/// are checked after the writes, just before the commit.
 ///
 /// The rotation rewrites the session row as read inside the transaction,
 /// never the attempt's older copy.
@@ -477,9 +472,6 @@ async fn commit(
     }
     if Instant::now() >= deadline {
         return Err(CompactionFailureKind::TimedOut.into());
-    }
-    if !route_unchanged(route) {
-        return Err(CompactionFailureKind::Superseded.into());
     }
     tx.commit().await.map_err(internal)?;
     if let Some(rotated) = rotated {
@@ -601,8 +593,8 @@ impl Attempt<'_> {
     /// applies: a view no longer current (another attempt committed and
     /// cleared the pauses, the run ended, the route changed) is `superseded`
     /// and Stop is `cancelled`, both without a pause. The write lock keeps
-    /// the stored checks true until the commit; Stop and the route are
-    /// checked again just before it.
+    /// the stored checks true until the commit; Stop is checked just
+    /// before it.
     async fn pause_route(
         &self,
         session: &AssistantSession,
@@ -620,9 +612,6 @@ impl Attempt<'_> {
         {
             return Ok(Err(CompactionFailureKind::Superseded.into()));
         }
-        if self.cancel.is_cancelled() {
-            return Ok(Err(CompactionError::Cancelled));
-        }
         let paused_until = compaction_pause::start_pause_on(
             &mut tx,
             &session.id,
@@ -632,9 +621,6 @@ impl Attempt<'_> {
         .await?;
         if self.cancel.is_cancelled() {
             return Ok(Err(CompactionError::Cancelled));
-        }
-        if !route_unchanged(self.route) {
-            return Ok(Err(CompactionFailureKind::Superseded.into()));
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(Ok(paused_until))
@@ -2003,6 +1989,7 @@ mod tests {
     /// one summary and finishes with `stop_reason`.
     #[cfg(unix)]
     async fn fake_claude(dir: &std::path::Path, stop_reason: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("claude");
         let requests = dir.join("requests");
         std::fs::write(
@@ -2015,20 +2002,11 @@ mod tests {
             ),
         )
         .unwrap();
-        install_script(&script).await;
-        let _ = std::fs::remove_file(&requests);
-        script
-    }
-
-    /// Makes the stand-in CLI at `script` executable and runs it once with
-    /// no arguments: a freshly written script can be briefly busy (ETXTBSY)
-    /// while another test's fork still holds the write descriptor.
-    #[cfg(unix)]
-    async fn install_script(script: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A freshly written script can be briefly busy (ETXTBSY) while
+        // another test's fork still holds the write descriptor.
         for _ in 0..40 {
-            match std::process::Command::new(script)
+            match std::process::Command::new(&script)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .status()
@@ -2042,6 +2020,8 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_file(&requests);
+        script
     }
 
     /// A CLI session that holds a native session id.
@@ -2376,97 +2356,5 @@ mod tests {
             assert_eq!(h.pause().await, None, "{ends:?}");
             h.assert_history_untouched(ROWS.len()).await;
         }
-    }
-
-    /// Codex probes its version before each summary. A route edited during
-    /// the probe is found just before the summary would launch: the old
-    /// executable never receives the history, and nothing pauses.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_route_edited_during_the_codex_version_probe_launches_nothing() {
-        let mut h = harness("unused", &ROWS).await;
-        let root = h.dir.path().to_owned();
-        let script = root.join("codex");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-cd "$(dirname "$0")"
-echo "$1" >> args
-if [ "$1" = --version ]; then
-  touch probing
-  while [ ! -e go ]; do sleep 0.02; done
-  echo 'codex-cli 0.147.0'
-  exit 0
-fi
-cat > payload
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex summary"}}'
-echo '{"type":"turn.completed"}'
-"#,
-        )
-        .unwrap();
-        install_script(&script).await;
-        for file in ["args", "payload"] {
-            let _ = std::fs::remove_file(root.join(file));
-        }
-        let mut connection = h.connection.clone();
-        connection.protocol_id = "codex".into();
-        connection.provider_id = "codex".into();
-        connection.auth_mode = AuthMode::SubscriptionLogin;
-        connection.base_url = Some(script.to_string_lossy().into_owned());
-        h.set_connection(connection);
-
-        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
-        let mut session = h.session.clone();
-        let current = h.current.clone();
-        let current_connection = move || current.lock().unwrap().clone();
-        let route = AttemptRoute {
-            pool: &h.pool,
-            connection: &h.connection,
-            summary_working_dir: Some(&root),
-            run_id: None,
-            summary_order_key: None,
-            emit: &|_, _| {},
-            current_connection: &current_connection,
-        };
-        let edit = async {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while !root.join("probing").exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the version probe starts");
-            h.current.lock().unwrap().as_mut().unwrap().updated_at += 1;
-            std::fs::write(root.join("go"), "").unwrap();
-        };
-        let cancel = CancellationToken::new();
-        let hooks = RetryHooks::silent(&cancel);
-        let mut attempts = RunAttempts::default();
-        let (outcome, ()) = tokio::join!(
-            run_compaction(
-                &route,
-                &mut session,
-                CompactionTrigger::Automatic,
-                due(),
-                &mut conversation,
-                &hooks,
-                &mut attempts,
-            ),
-            edit
-        );
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("args")).unwrap(),
-            "--version\n"
-        );
-        assert!(!root.join("payload").exists());
-        assert_eq!(h.pause().await, None);
-        h.assert_history_untouched(ROWS.len()).await;
     }
 }

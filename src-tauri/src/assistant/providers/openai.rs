@@ -20,7 +20,8 @@ use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
 use super::sse::{sse_events, SseEvent};
 use super::types::{
-    handle_malformed_frames, MalformedFrames, ProviderAdapter, ProviderError, ProviderStream,
+    handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
+    ProviderStream,
 };
 use super::ModelsSource;
 
@@ -147,7 +148,8 @@ impl ProviderAdapter for OpenAiAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        stream_chat_completion(connection, request, MalformedFrames::Skip).await
+        let api_key = get_api_key(connection)?;
+        stream_chat_completion(connection, api_key, request, MalformedFrames::Skip).await
     }
 
     async fn stream_sessionless_completion(
@@ -159,16 +161,17 @@ impl ProviderAdapter for OpenAiAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        stream_chat_completion(connection, request, MalformedFrames::Fail).await
+        let api_key = read_off_worker(connection, get_api_key).await?;
+        stream_chat_completion(connection, api_key, request, MalformedFrames::Fail).await
     }
 }
 
 async fn stream_chat_completion(
     connection: &ProviderConnection,
+    api_key: Option<String>,
     request: CompletionRequest,
     malformed: MalformedFrames,
 ) -> Result<ProviderStream, ProviderError> {
-    let api_key = get_api_key(connection)?;
     let url = endpoint_url(connection, "chat/completions");
     let brand = catalog::error_code_brand(connection);
     let body = build_request_body(&request, brand == catalog::GEMINI_ID);

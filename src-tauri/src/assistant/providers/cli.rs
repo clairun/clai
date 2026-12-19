@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -177,46 +176,16 @@ impl ProviderAdapter for CliAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        let launched =
-            stream_cli_summary(self.runtime, connection, request, working_dir, || async {
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .await?;
-        Ok(launched.unwrap_or_else(|never| match never {}))
+        stream_cli_summary(self.runtime, connection, request, working_dir).await
     }
 }
 
-/// A sessionless summary on a CLI connection, as
-/// [`ProviderAdapter::stream_sessionless_completion`] runs it, except that
-/// `before_launch` is awaited after every preparation step, including
-/// Codex's version probe, immediately before the summarizer process
-/// starts. Its error is returned with nothing launched.
-pub(crate) async fn stream_gated_summary<G, Fut, E>(
-    connection: &ProviderConnection,
-    request: CompletionRequest,
-    working_dir: Option<&Path>,
-    before_launch: G,
-) -> Result<Result<ProviderStream, E>, ProviderError>
-where
-    G: Fn() -> Fut,
-    Fut: Future<Output = Result<(), E>>,
-{
-    let runtime =
-        CliRuntime::for_provider_id(&connection.protocol_id).ok_or(ProviderError::NotConfigured)?;
-    stream_cli_summary(runtime, connection, request, working_dir, before_launch).await
-}
-
-async fn stream_cli_summary<G, Fut, E>(
+async fn stream_cli_summary(
     runtime: CliRuntime,
     connection: &ProviderConnection,
     request: CompletionRequest,
     working_dir: Option<&Path>,
-    before_launch: G,
-) -> Result<Result<ProviderStream, E>, ProviderError>
-where
-    G: Fn() -> Fut,
-    Fut: Future<Output = Result<(), E>>,
-{
+) -> Result<ProviderStream, ProviderError> {
     if !request.tools.is_empty() {
         return Err(ProviderError::NotImplemented);
     }
@@ -238,9 +207,9 @@ where
             opencode_summary_command(connection, working_dir, &system_prompt, &prompt)?
         }
     };
-    if let Err(stop) = before_launch().await {
-        return Ok(Err(stop));
-    }
+    // The preparation above can block on the vault. Yield once, so the
+    // caller's Stop and deadline checks run before the summarizer launches.
+    tokio::task::yield_now().await;
     let output = run_cli_json_command(runtime, command, &prompt).await?;
     let summary = match runtime {
         CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
@@ -253,7 +222,7 @@ where
         events.push(Ok(ProviderEvent::StopReason { reason }));
     }
     events.push(Ok(ProviderEvent::MessageComplete));
-    Ok(Ok(Box::pin(stream::iter(events))))
+    Ok(Box::pin(stream::iter(events)))
 }
 
 fn claude_summary_command(

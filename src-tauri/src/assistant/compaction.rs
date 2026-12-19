@@ -456,9 +456,15 @@ impl SummaryJob {
                 messages: self.plan.messages[rows].to_vec(),
                 request_text,
             };
-            let reply = tokio::time::timeout_at(deadline, summarize(chunk))
-                .await
-                .map_err(|_| CompactionError::from(CompactionFailureKind::TimedOut))??;
+            // The deadline is checked before the request is polled again, so
+            // one that expired during synchronous preparation sends nothing.
+            let reply = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    Err(CompactionFailureKind::TimedOut.into())
+                }
+                reply = summarize(chunk) => reply,
+            }?;
             carry = Some(checked_summary_body(&reply)?);
             next = end;
             requests += 1;
@@ -619,30 +625,14 @@ where
         .map_err(|_| CompactionError::from(CompactionFailureKind::ProviderError))?;
     let request = summary_request(session, connection, source_run_id, request_text, output_cap);
     let (adapter, request, still_current) = (&adapter, &request, &still_current);
-    // A stale check ends the retries as a value, not a provider error. A
-    // CLI checks after its own preparation, which can wait (Codex probes its
-    // version), just before the summarizer starts.
+    // A stale check ends the retries as a value, not a provider error.
     let sent = retry_transient(retry, || async move {
-        let stream = if providers::is_cli_provider(&connection.protocol_id) {
-            let launched = providers::cli::stream_gated_summary(
-                connection,
-                request.clone(),
-                summary_working_dir,
-                still_current,
-            )
+        if let Err(stale) = still_current().await {
+            return Ok(Err(stale));
+        }
+        let stream = adapter
+            .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
             .await?;
-            match launched {
-                Ok(stream) => stream,
-                Err(stale) => return Ok(Err(stale)),
-            }
-        } else {
-            if let Err(stale) = still_current().await {
-                return Ok(Err(stale));
-            }
-            adapter
-                .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
-                .await?
-        };
         collect_summary(stream).await.map(Ok)
     })
     .await
@@ -2020,6 +2010,35 @@ mod tests {
             .await;
         assert_eq!(result.err(), Some(CompactionError::Cancelled));
         assert_eq!(calls, 1);
+    }
+
+    /// A deadline that passes while a request's synchronous preparation
+    /// blocks its thread wins before the request is polled again, so the
+    /// request is never sent. Another worker fires the timer meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deadline_passed_during_blocking_preparation_sends_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .unwrap();
+        let sent = AtomicBool::new(false);
+        let sent = &sent;
+        let result = job
+            .prepare(
+                meta(),
+                Instant::now() + Duration::from_millis(50),
+                move |_| async move {
+                    std::thread::sleep(Duration::from_millis(200));
+                    tokio::task::yield_now().await;
+                    sent.store(true, Ordering::SeqCst);
+                    Ok("summary".to_string())
+                },
+            )
+            .await;
+        assert_eq!(result.err(), Some(CompactionFailureKind::TimedOut.into()));
+        assert!(!sent.load(Ordering::SeqCst));
     }
 
     #[test]
