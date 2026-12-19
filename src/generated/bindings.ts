@@ -150,8 +150,9 @@ export type CompactionUpdate = {
  */
 attemptId: string, trigger: CompactionTrigger, phase: CompactionPhase, failure: CompactionFailureKind | null, 
 /**
- * False only when a summary row was written or the CLI session rotated
- * before the attempt failed.
+ * False only on `completed`: the summary and a CLI session's rotation
+ * are stored in one transaction, so an attempt that ends any other way
+ * leaves history and the CLI session as they were.
  */
 historyUnchanged: boolean, 
 /**
