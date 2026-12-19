@@ -117,7 +117,7 @@ errorKind?: FailureKind, };
 
 export type AssistantSession = { id: string, context: SessionContext, createdAt: bigint, updatedAt: bigint, };
 
-export type AssistantUiEvent = { "type": "session_created", "payload": { session: AssistantSession, } } | { "type": "message_created", "payload": { message: AssistantMessage, } } | { "type": "message_deleted", "payload": { message_id: string, } } | { "type": "queued_messages_delivered", "payload": { message_ids: Array<string>, } } | { "type": "session_compacted", "payload": { compaction: AssistantCompaction, summary_message: AssistantMessage, } } | { "type": "run_queued", "payload": { run: AssistantRun, } } | { "type": "run_started", "payload": { run: AssistantRun, } } | { "type": "assistant_delta", "payload": { message_id: string, text: string, } } | { "type": "assistant_thinking_delta", "payload": { message_id: string, text: string, } } | { "type": "assistant_message_completed", "payload": { message: AssistantMessage, } } | { "type": "assistant_message_updated", "payload": { message: AssistantMessage, } } | { "type": "tool_call_started", "payload": { tool_call: ToolInvocation, } } | { "type": "tool_call_completed", "payload": { tool_call: ToolInvocation, } } | { "type": "tool_call_failed", "payload": { tool_call: ToolInvocation, } } | { "type": "run_completed", "payload": { run: AssistantRun, } } | { "type": "run_failed", "payload": { run: AssistantRun, } } | { "type": "run_cancelled", "payload": { run: AssistantRun, } } | { "type": "run_retrying", "payload": { run_id: string, attempt: number, max_attempts: number, delay_ms: number, } } | { "type": "ask_user_requested", "payload": { pending_id: string, question: string, options: Array<AskUserOption> | null, 
+export type AssistantUiEvent = { "type": "session_created", "payload": { session: AssistantSession, } } | { "type": "message_created", "payload": { message: AssistantMessage, } } | { "type": "message_deleted", "payload": { message_id: string, } } | { "type": "queued_messages_delivered", "payload": { message_ids: Array<string>, } } | { "type": "session_compacted", "payload": { compaction: AssistantCompaction, summary_message: AssistantMessage, } } | { "type": "compaction_update", "payload": { update: CompactionUpdate, } } | { "type": "run_queued", "payload": { run: AssistantRun, } } | { "type": "run_started", "payload": { run: AssistantRun, } } | { "type": "assistant_delta", "payload": { message_id: string, text: string, } } | { "type": "assistant_thinking_delta", "payload": { message_id: string, text: string, } } | { "type": "assistant_message_completed", "payload": { message: AssistantMessage, } } | { "type": "assistant_message_updated", "payload": { message: AssistantMessage, } } | { "type": "tool_call_started", "payload": { tool_call: ToolInvocation, } } | { "type": "tool_call_completed", "payload": { tool_call: ToolInvocation, } } | { "type": "tool_call_failed", "payload": { tool_call: ToolInvocation, } } | { "type": "run_completed", "payload": { run: AssistantRun, } } | { "type": "run_failed", "payload": { run: AssistantRun, } } | { "type": "run_cancelled", "payload": { run: AssistantRun, } } | { "type": "run_retrying", "payload": { run_id: string, attempt: number, max_attempts: number, delay_ms: number, } } | { "type": "ask_user_requested", "payload": { pending_id: string, question: string, options: Array<AskUserOption> | null, 
 /**
  * When true the user may pick any number of options.
  */
@@ -127,11 +127,17 @@ export type AttentionUpdate = { workspaceId: string | null, pendingCount: number
 
 export type AuthMode = "subscription_login" | "subscription_api_key" | "developer_api_key" | "workspace_token";
 
+export type CompactionFailureKind = "timed_out" | "summary_too_large" | "summary_empty" | "summary_incomplete" | "history_too_large" | "insufficient_room" | "superseded" | "provider_error" | "internal";
+
+export type CompactionPhase = "started" | "completed" | "failed" | "cancelled" | "skipped";
+
 export type CompactionStatus = "running" | "completed" | "failed";
 
 export type CompactionStrategy = "local_summary" | "session_rotation_summary";
 
 export type CompactionTrigger = "manual" | "automatic" | "error_recovery";
+
+export type CompactionUpdate = { attemptId: string, trigger: CompactionTrigger, phase: CompactionPhase, failure: CompactionFailureKind | null, historyUnchanged: boolean, pausedUntil: bigint | null, connectionId: string, modelId: string, };
 
 export type ContentPart = { "type": "text", text: string, } | { "type": "thinking", text: string, signature?: string | null, } | { "type": "tool_use", tool_call_id: string, 
 /**

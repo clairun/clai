@@ -1,0 +1,66 @@
+/* Session-level compaction status, pinned under the conversation (outside
+   the scrolled transcript). The region stays mounted so the live region
+   announces each change. */
+.region {
+  flex-shrink: 0;
+  padding: 0 16px;
+}
+
+.status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.status[data-tone='progress'] {
+  color: var(--color-text-tertiary);
+}
+
+/* A failure is a warning, not an error: the conversation carries on and
+   history stays as it was unless the text says otherwise. */
+.status[data-tone='warning'] {
+  border-color: var(--color-warning-border);
+  background: color-mix(in srgb, var(--color-warning-bg) 60%, var(--color-bg-elevated));
+  color: var(--color-text-primary);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.dismiss {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dismiss:hover {
+  background: var(--color-overlay-08);
+  color: var(--color-text-primary);
+}
+
+.dismiss:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 1px;
+}

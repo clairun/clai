@@ -11,6 +11,7 @@
 import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import useAssistantStore from './sessionStore';
+import { useCompactionStatusStore } from './compactionStatusStore';
 import { useFleetActivityStore } from '../stores/fleetActivityStore';
 import { useTaskStore } from '../workspace/taskStore';
 import { useFleetStore } from '../fleet/fleetStore';
@@ -60,12 +61,21 @@ const handleEvent = (envelope: AssistantEventEnvelope): void => {
       store.invalidateMessageCount(sessionId);
       break;
 
+    case 'compaction_update':
+      useCompactionStatusStore.getState().apply(sessionId, envelope.runId ?? null, event.payload.update);
+      break;
+
     case 'run_queued':
     case 'run_started':
     case 'run_completed':
     case 'run_failed':
     case 'run_cancelled': {
       store.setRunStatus(sessionId, event.payload.run);
+      // A stopped or finished run takes its compaction attempt with it, even
+      // if the attempt's own terminal update never arrives.
+      const compaction = useCompactionStatusStore.getState();
+      if (event.type === 'run_started') compaction.startRun(sessionId);
+      else if (event.type !== 'run_queued') compaction.endRun(sessionId, event.payload.run.id);
       // Mirror run lifecycle into the global fleet-activity store so Fleet
       // cards/counter reflect in-flight runs and survive navigation.
       const fleet = useFleetActivityStore.getState();

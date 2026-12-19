@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
 import useAssistantStore from './sessionStore';
+import { useCompactionStatusStore } from './compactionStatusStore';
 import { optimisticRunNowId, useFleetActivityStore } from '../stores/fleetActivityStore';
 import { useTaskStore } from '../workspace/taskStore';
 import type { AssistantSession } from '../generated/bindings';
@@ -45,6 +46,7 @@ const fire = (
 
 beforeEach(() => {
   useAssistantStore.setState({ sessions: {}, activeSessionByTab: {}, messageCountRefreshBySession: {} });
+  useCompactionStatusStore.setState({ notices: {}, dismissedPauses: {}, revisions: {} });
   useFleetActivityStore.setState({
     activeRunsByWorkspace: {},
     runNowSkipped: [],
@@ -466,5 +468,85 @@ describe('useAssistantEvents — task_updated', () => {
       parentSessionId: 'sess-main',
       cycleNo: 2,
     });
+  });
+});
+
+describe('useAssistantEvents — compaction status', () => {
+  // The wire shape Rust sends: snake_case variant tag, camelCase update, i64
+  // fields as JSON numbers.
+  const compactionUpdate = (phase: string, extra: Record<string, unknown> = {}) => ({
+    type: 'compaction_update',
+    payload: {
+      update: {
+        attemptId: 'att-1',
+        trigger: 'automatic',
+        phase,
+        failure: null,
+        historyUnchanged: true,
+        pausedUntil: null,
+        connectionId: 'conn-1',
+        modelId: 'model-1',
+        ...extra,
+      },
+    },
+  });
+  const notice = () => useCompactionStatusStore.getState().notices[SESSION.id];
+
+  it('records each update under the envelope’s session and run', async () => {
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('started'), 'run-1');
+    expect(notice()).toMatchObject({ phase: 'started', runId: 'run-1', attemptId: 'att-1' });
+
+    fire(compactionUpdate('failed', { failure: 'timed_out', pausedUntil: 1_800_000_000_000 }), 'run-1');
+    expect(notice()).toMatchObject({ phase: 'failed', failure: 'timed_out', pausedUntil: 1_800_000_000_000 });
+  });
+
+  it('shows success after the summary lands (session_compacted, then completed)', async () => {
+    useAssistantStore.getState().initSession(SESSION);
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('started'), 'run-1');
+    fire({ type: 'session_compacted', payload: { summary_message: { id: 'summary', orderKey: 2n } } }, 'run-1');
+    fire(compactionUpdate('completed'), 'run-1');
+    expect(notice()?.phase).toBe('completed');
+    expect(useAssistantStore.getState().sessions[SESSION.id]!.messages.map((m) => m.id)).toEqual(['summary']);
+  });
+
+  it('clears an in-progress attempt when Stop ends its run without a compaction update', async () => {
+    useAssistantStore.getState().initSession(SESSION);
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('started'), 'run-1');
+    fire({ type: 'run_cancelled', payload: { run: { id: 'run-1', status: 'cancelled' } } }, 'run-1');
+    expect(notice()).toBeUndefined();
+  });
+
+  it('keeps the failure past the run’s end and the next run’s start', async () => {
+    useAssistantStore.getState().initSession(SESSION);
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('failed', { failure: 'summary_empty' }), 'run-1');
+    fire({ type: 'run_completed', payload: { run: { id: 'run-1', status: 'completed' } } }, 'run-1');
+    fire({ type: 'run_started', payload: { run: { id: 'run-2', status: 'running', startedAt: 1n } } }, 'run-2');
+    expect(notice()?.phase).toBe('failed');
+  });
+
+  it('clears a success notice when the next run starts', async () => {
+    useAssistantStore.getState().initSession(SESSION);
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('completed'), 'run-1');
+    fire({ type: 'run_started', payload: { run: { id: 'run-2', status: 'running', startedAt: 1n } } }, 'run-2');
+    expect(notice()).toBeUndefined();
+  });
+
+  it('forgets the session’s status when the session is removed', async () => {
+    useAssistantStore.getState().initSession(SESSION);
+    mount();
+    await Promise.resolve();
+    fire(compactionUpdate('failed', { failure: 'timed_out' }), 'run-1');
+    useAssistantStore.getState().removeSession(SESSION.id);
+    expect(notice()).toBeUndefined();
   });
 });

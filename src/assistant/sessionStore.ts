@@ -9,6 +9,8 @@ import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 
+import { useCompactionStatusStore } from './compactionStatusStore';
+
 import type {
   AssistantMessage,
   AssistantMessageCursor,
@@ -536,7 +538,8 @@ const useAssistantStore = create<AssistantStoreState>()(
           if (endLive) endLiveRun(state, sessionId);
         }),
 
-      removeSession: (sessionId) =>
+      removeSession: (sessionId) => {
+        useCompactionStatusStore.getState().clearSession(sessionId);
         set((state) => {
           delete state.sessions[sessionId];
           delete state.messageCountRefreshBySession[sessionId];
@@ -550,7 +553,8 @@ const useAssistantStore = create<AssistantStoreState>()(
               delete state.activeSessionByTab[tabId];
             }
           }
-        }),
+        });
+      },
     })),
     { name: 'assistant-store' },
   ),
