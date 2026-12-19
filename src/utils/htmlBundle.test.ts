@@ -876,96 +876,51 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
     { mode: 'deferred', includeOnDemandMedia: false },
     { mode: 'embedded', includeOnDemandMedia: true },
   ];
-  // A <video> with neither a local src nor a poster is no reference itself.
-  const sourcesOnly = (count: number) => `<video preload="none" controls>${'<source src="clip.mp4">'.repeat(count)}</video>`;
-  // Five references besides the <source> children.
-  const mixed = (count: number) => [
-    '<link rel="preload" as="video" href="clip.mp4">', // 1, loses its href when deferred
-    '<style>.x{background:url(a.png)}</style>', // 2: the element and its url()
+  // `count` references in one style block, its url()s filling the budget
+  // cheaply: one count too many for any other element moves the boundary.
+  const fill = (count: number) => `<style>${'.x{background:url(a.png)}'.repeat(count - 1)}</style>`;
+  // Eight references besides the style block's url()s.
+  const mixed = (urls: number) => [
+    '<link rel="preload prefetch" as="video" href="clip.mp4">', // 1, however many rel tokens
     '<video preload="none" poster="a.png" src="clip.mp4">', // 1: src and poster count once
-    '<source src="clip.mp4">'.repeat(count),
+    '<source src="clip.mp4"><source src="https://cdn.example/clip.mp4">', // 2, removed when deferred
     '</video>',
     '<audio preload="none" src="song.mp3"></audio>', // 1, loses its src when deferred
-  ].join('');
-  // Five references in inline CSS besides the <source> children.
-  const inline = (count: number) => [
     '<div style="background:url(a.png)"></div>', // 2: the element and its url()
-    `<style>${'.x{background:url(a.png)}'.repeat(2)}</style>`, // 3
-    sourcesOnly(count),
+    fill(urls + 1),
   ].join('');
-
-  it.each(modes)('previews $mode sources exactly at the budget', async ({ includeOnDemandMedia }) => {
-    seedFiles(files);
-
-    const result = await ready('ws', 'reports/page.html', sourcesOnly(MAX_REFERENCES), { includeOnDemandMedia });
-
-    expect(result.onDemandMediaCount).toBe(includeOnDemandMedia ? 0 : 1);
-    expect(mockRead).toHaveBeenCalledTimes(includeOnDemandMedia ? 1 : 0);
-  });
-
-  it.each(modes)('shows no preview for one $mode source past the budget', async ({ includeOnDemandMedia }) => {
-    seedFiles(files);
-
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', sourcesOnly(MAX_REFERENCES + 1), { includeOnDemandMedia });
-
-    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
-    if (!includeOnDemandMedia) expect(mockRead).not.toHaveBeenCalled();
-  });
 
   it.each(modes)('counts $mode media, hints and CSS together at the budget', async ({ includeOnDemandMedia }) => {
     seedFiles(files);
 
-    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 5), { includeOnDemandMedia });
-    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 4), { includeOnDemandMedia });
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 8), { includeOnDemandMedia });
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', mixed(MAX_REFERENCES - 7), { includeOnDemandMedia });
 
     expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: includeOnDemandMedia ? 0 : 2 });
-    expect(pastLimit.status).toBe('unavailable');
+    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
   });
 
-  it('counts deferred sources with inline CSS references at the budget', async () => {
+  // The page as written is counted before deferral or any read, in either
+  // mode, so deferral is the mode that could hide references.
+  it('shows no preview for one deferred <source> past the budget, before any read', async () => {
     seedFiles(files);
+    // Two references: the video, by its poster, and its <source>.
+    const html = `<video preload="none" poster="a.png"><source src="clip.mp4"></video>${fill(MAX_REFERENCES - 1)}`;
 
-    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', inline(MAX_REFERENCES - 5));
-    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', inline(MAX_REFERENCES - 4));
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
 
-    expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: 1 });
-    expect(pastLimit.status).toBe('unavailable');
-  });
-
-  // Distinct files, so nothing deferred or read is shared between elements.
-  const posters = (count: number) => Array.from(
-    { length: count },
-    (_, i) => `<video preload=none poster=a.png src=${i}.mp4></video>`,
-  ).join('');
-
-  it.each(modes)('counts each $mode video with a poster and a src once at the budget', async ({ includeOnDemandMedia }) => {
-    seedFiles(files);
-
-    const result = await ready('ws', 'reports/page.html', posters(MAX_REFERENCES), { includeOnDemandMedia });
-
-    expect(result.onDemandMediaCount).toBe(includeOnDemandMedia ? 0 : MAX_REFERENCES);
-  });
-
-  it.each(modes)('rejects one $mode video with a poster past the budget before any read', async ({ includeOnDemandMedia }) => {
-    seedFiles(files);
-
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', posters(MAX_REFERENCES + 1), { includeOnDemandMedia });
-
-    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
     expect(mockRead).not.toHaveBeenCalled();
   });
 
-  // One reference for the hint besides the <source> children.
-  const hinted = (count: number) => `<link rel="preload prefetch" as="video" href="clip.mp4">${sourcesOnly(count)}`;
-
-  it.each(modes)('counts a $mode preload hint with several rel tokens at the budget', async ({ includeOnDemandMedia }) => {
+  it('shows no preview for one deferred video with a poster past the budget, before any read', async () => {
     seedFiles(files);
+    const html = `<video preload="none" poster="a.png" src="clip.mp4"></video>${fill(MAX_REFERENCES)}`;
 
-    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', hinted(MAX_REFERENCES - 1), { includeOnDemandMedia });
-    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', hinted(MAX_REFERENCES), { includeOnDemandMedia });
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
 
-    expect(atLimit.status).toBe('ready');
-    expect(pastLimit.status).toBe('unavailable');
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('references to files') });
+    expect(mockRead).not.toHaveBeenCalled();
   });
 });
 

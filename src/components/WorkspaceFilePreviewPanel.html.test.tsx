@@ -90,7 +90,8 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
   it('previews a non-HTML name that resolves to a page, in full', async () => {
     // A `.txt` link to a page: the backend reports it as HTML and, asked for
     // complete HTML, returns all of it rather than the first 200,000 bytes.
-    files['site/link.txt'] = `<h1>Linked</h1>${'<p>row</p>'.repeat(25_000)}<p id="end">end-marker</p>`;
+    // Text, not elements, makes it long: elements only slow the bundle.
+    files['site/link.txt'] = `<h1>Linked</h1><p>${'row '.repeat(50_000)}</p><p id="end">end-marker</p>`;
     viewers['site/link.txt'] = 'html';
     render(renderPanel('site/link.txt'));
 
