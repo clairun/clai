@@ -28,16 +28,39 @@ const b64 = (text: string): string => btoa(text);
 // path -> { mime, text } | { mime, base64 } for binaries
 type Entry = { mime: string; text?: string; base64?: string };
 
+const serve = (files: Record<string, Entry>, path: string) => {
+  const entry = files[path];
+  if (!entry) throw new Error(`File not found: ${path}`);
+  return {
+    path,
+    mime: entry.mime,
+    base64: entry.base64 ?? b64(entry.text ?? ''),
+  };
+};
+
 const seedFiles = (files: Record<string, Entry>) => {
-  mockRead.mockImplementation(async (_workspaceId: string, path: string) => {
-    const entry = files[path];
-    if (!entry) throw new Error(`File not found: ${path}`);
-    return {
-      path,
-      mime: entry.mime,
-      base64: entry.base64 ?? b64(entry.text ?? ''),
-    };
+  mockRead.mockImplementation(async (_workspaceId: string, path: string) => serve(files, path));
+};
+
+/** Like seedFiles, but reads of `held` wait until the returned release runs. */
+const seedFilesHolding = (held: string, files: Record<string, Entry>): (() => void) => {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
   });
+  mockRead.mockImplementation(async (_workspaceId: string, path: string) => {
+    if (path === held) await gate;
+    return serve(files, path);
+  });
+  return release;
+};
+
+/** Paths read so far, in the order the reads started. */
+const requested = () => mockRead.mock.calls.map((call) => String(call[1]));
+
+/** Lets every queued callback run, so whatever can start has. */
+const settle = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
 beforeEach(() => {
@@ -144,6 +167,49 @@ describe('bundleHtmlForPreview', () => {
 
     expect(parse(out).querySelector('style')!.textContent)
       .toBe('.a{background:url("data:image/png;base64,QUJD")}.b{background:url("data:image/png;base64,RkZG")}');
+  });
+
+  it('treats only CSS whitespace as whitespace in url() and @import', async () => {
+    seedFiles({
+      'reports/a\u00a0b.png': { mime: 'image/png', base64: 'QUJD' },
+      'reports/c.css': { mime: 'text/css', text: '.c{}' },
+      'reports/d.png': { mime: 'image/png', base64: 'RkZG' },
+    });
+    // CSS whitespace is space, tab and line breaks only: the no-break space
+    // belongs to the file name, ends no `@import` keyword, and a URL with
+    // a real space before its end is invalid.
+    const css = [
+      '.a{background:url(a\u00a0b.png)}',
+      '@import\u00a0"c.css";',
+      '.d{background:url(d .png)}',
+    ].join('\n');
+
+    const { html } = await ready('ws', 'reports/page.html', `<style>${css}</style>`);
+
+    expect(parse(html).querySelector('style')!.textContent).toBe([
+      '.a{background:url("data:image/png;base64,QUJD")}',
+      '@import\u00a0"c.css";',
+      '.d{background:url(d .png)}',
+    ].join('\n'));
+    expect(requested()).toEqual(['reports/a\u00a0b.png']);
+  });
+
+  it('embeds url() in a style attribute whatever its case', async () => {
+    seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } });
+    const html = [
+      '<div id="upper" style="background: URL(a.png)"></div>',
+      '<div id="mixed" style="background: Url( \'a.png\' )"></div>',
+      '<div id="bad" style="background: URL(a b.png)"></div>',
+    ].join('');
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    const doc = parse(result.html);
+    expect(doc.getElementById('upper')!.getAttribute('style')).toBe('background: url("data:image/png;base64,QUJD")');
+    expect(doc.getElementById('mixed')!.getAttribute('style')).toBe('background: url("data:image/png;base64,QUJD")');
+    // An invalid URL loads nothing, so it is left as written.
+    expect(doc.getElementById('bad')!.getAttribute('style')).toBe('background: URL(a b.png)');
+    expect(requested()).toEqual(['reports/a.png']);
   });
 
   it('leaves absolute and remote references untouched', async () => {
@@ -539,6 +605,71 @@ describe('bundleHtmlForPreview limits', () => {
   });
 });
 
+describe('bundleHtmlForPreview pending reference operations', () => {
+  const png = { mime: 'image/png', base64: 'QUJD' };
+  // 40 references to the held file: two blocks of them pass the limit.
+  const held = '.h{background:url(held.png)}'.repeat(40);
+
+  it('shares the limit between a stylesheet and the one it imports', async () => {
+    const release = seedFilesHolding('reports/held.png', {
+      'reports/held.png': png,
+      'reports/inner.png': png,
+      'reports/outer.png': png,
+      'reports/a.css': { mime: 'text/css', text: `${held}.i{background:url(inner.png)}` },
+    });
+    const html = `<style>${held}@import "a.css";.o{background:url(outer.png)}</style>`;
+
+    const pending = ready('ws', 'reports/page.html', html);
+    await vi.waitFor(() => expect(requested()).toContain('reports/a.css'));
+    await settle();
+
+    // 40 + 24 held url()s fill the limit: nothing after them starts.
+    expect([...requested()].sort()).toEqual(['reports/a.css', 'reports/held.png']);
+    release();
+    const result = await pending;
+    expect(result.html.split('data:image/png;base64,QUJD').length - 1).toBe(82);
+    expect(result.html).not.toContain('@import');
+  });
+
+  it('inlines sibling imports one after the other', async () => {
+    const release = seedFilesHolding('reports/held.png', {
+      'reports/held.png': png,
+      'reports/b.png': png,
+      'reports/a.css': { mime: 'text/css', text: '.a{background:url(held.png)}' },
+      'reports/b.css': { mime: 'text/css', text: '.b{background:url(b.png)}' },
+    });
+
+    const pending = ready('ws', 'reports/page.html', '<style>@import "a.css";@import "b.css";</style>');
+    await vi.waitFor(() => expect(requested()).toContain('reports/held.png'));
+    await settle();
+
+    expect(requested()).toEqual(['reports/a.css', 'reports/held.png']);
+    release();
+    const result = await pending;
+    expect(parse(result.html).querySelector('style')!.textContent)
+      .toBe('.a{background:url("data:image/png;base64,QUJD")}.b{background:url("data:image/png;base64,QUJD")}');
+  });
+
+  it('holds at most the limit of srcset elements, each read in order', async () => {
+    const files: Record<string, Entry> = { 'reports/held.png': png, 'reports/last.png': png };
+    for (let i = 0; i < 64; i += 1) files[`reports/x${i}.png`] = png;
+    const release = seedFilesHolding('reports/held.png', files);
+    const html = Array.from({ length: 64 }, (_, i) => `<img srcset="held.png 1x, x${i}.png 2x">`).join('')
+      + '<img id="last" srcset="last.png">';
+
+    const pending = ready('ws', 'reports/page.html', html);
+    await vi.waitFor(() => expect(requested()).toContain('reports/held.png'));
+    await settle();
+
+    // Each element waits on its first candidate; the 65th waits for a slot.
+    expect(requested()).toEqual(['reports/held.png']);
+    release();
+    const result = await pending;
+    expect(mockRead).toHaveBeenCalledTimes(66);
+    expect(parse(result.html).getElementById('last')!.getAttribute('srcset')).toBe('data:image/png;base64,QUJD');
+  });
+});
+
 describe('bundleHtmlForPreview reference budget', () => {
   it('stops at the reference budget in CSS and reads nothing more', async () => {
     seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } });
@@ -737,6 +868,7 @@ describe('bundleHtmlForPreview malformed input', () => {
     ['whitespace before a missing semicolon', `@import "a.css"${whitespace}`],
     ['many url( with no closing parenthesis', 'url(a'.repeat(100_000)],
     ['many @import with no semicolon', '@import "a.css" '.repeat(40_000)],
+    ['a no-break space run in an invalid url()', `.a{background:url(${'\u00a0'.repeat(60_000)} x)}`],
   ])('scans %s in linear time', async (_name, css) => {
     seedFiles({ 'reports/a.css': { mime: 'text/css', text: '.a{}' } });
 

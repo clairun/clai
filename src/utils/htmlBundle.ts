@@ -128,8 +128,12 @@ export const MAX_CONCURRENT_READS = 4;
  * A page past this isn't previewed; its source is shown instead.
  */
 export const MAX_REFERENCES = 50_000;
-/** References handled at once; the next ones start when these settle. */
-const REFERENCE_BATCH = 64;
+/**
+ * Reference operations pending at once across the whole build: one per
+ * embedded reference, plus a stylesheet being read. Nested stylesheets
+ * share these; the next operation starts when one settles.
+ */
+const MAX_PENDING_REFERENCES = 64;
 
 // ── Bundle context ───────────────────────────────────────────────────────────
 
@@ -143,6 +147,31 @@ const abortError = (): Error => new DOMException('The preview build was cancelle
 
 const throwIfAborted = (signal: AbortSignal | undefined): void => {
   if (signal?.aborted) throw abortError();
+};
+
+interface Slots {
+  acquire: () => Promise<void>;
+  release: () => void;
+}
+
+/** `limit` slots, handed to waiters in the order they asked. */
+const createSlots = (limit: number): Slots => {
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  return {
+    acquire: () => {
+      if (free > 0) {
+        free -= 1;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => waiting.push(resolve));
+    },
+    release: () => {
+      const next = waiting.shift();
+      if (next) next();
+      else free += 1;
+    },
+  };
 };
 
 /** Decode a base64 payload from `readWorkspaceFileBase64` as UTF-8 text. */
@@ -169,6 +198,8 @@ interface BundleContext {
   embed: (prefix: string, base64: string) => string;
   /** Count `count` examined references, or throw TooManyReferences. */
   examine: (count?: number) => void;
+  /** The MAX_PENDING_REFERENCES slots every reference operation holds. */
+  pending: Slots;
   /**
    * Called by every site that leaves a reference out after a failure.
    * Rethrows when the build was cancelled or has too many references, and
@@ -189,19 +220,7 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
   let examined = 0;
   // Set when any budget runs out: reads that haven't started never do.
   let exhausted = false;
-  let active = 0;
-  const waiting: (() => void)[] = [];
-
-  const acquire = async (): Promise<void> => {
-    while (active >= MAX_CONCURRENT_READS) {
-      await new Promise<void>((resolve) => waiting.push(resolve));
-    }
-    active += 1;
-  };
-  const release = (): void => {
-    active -= 1;
-    waiting.shift()?.();
-  };
+  const reading = createSlots(MAX_CONCURRENT_READS);
 
   /** Count `chars` against a budget, or mark the build exhausted and throw. */
   const spend = (used: number, chars: number): number => {
@@ -221,7 +240,7 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
     if (cached) return cached;
     if (refuses(path)) return Promise.reject(new OverLimit());
     const pending = (async () => {
-      await acquire();
+      await reading.acquire();
       try {
         // Checked after the wait so queued reads never start once cancelled
         // or out of budget.
@@ -241,7 +260,7 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
         retained = spend(retained, file.base64.length);
         return file;
       } finally {
-        release();
+        reading.release();
       }
     })();
     files.set(path, pending);
@@ -286,6 +305,7 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
         throw new TooManyReferences();
       }
     },
+    pending: createSlots(MAX_PENDING_REFERENCES),
     skip: (error) => {
       throwIfAborted(signal);
       if (error instanceof TooManyReferences) throw error;
@@ -296,7 +316,7 @@ const createContext = (workspaceId: string, signal: AbortSignal | undefined): Bu
   };
 };
 
-// ── Batched reference processing ─────────────────────────────────────────────
+// ── Reference operations ─────────────────────────────────────────────────────
 
 /** `items` one at a time, each examined against the reference budget first. */
 function* examineEach<T>(ctx: BundleContext, items: Iterable<T>): Generator<T> {
@@ -306,74 +326,68 @@ function* examineEach<T>(ctx: BundleContext, items: Iterable<T>): Generator<T> {
   }
 }
 
-/**
- * Start `task` for each item in order, with at most REFERENCE_BATCH tasks
- * pending. `items` is consumed lazily; `task` returns null for an item it
- * leaves alone.
- */
-const inBatches = async <T>(
-  items: Iterable<T>,
-  task: (item: T) => Promise<void> | null,
-): Promise<void> => {
-  let pending: Promise<void>[] = [];
-  try {
-    for (const item of items) {
-      const started = task(item);
-      if (!started) continue;
-      pending.push(started);
-      if (pending.length >= REFERENCE_BATCH) {
-        await Promise.all(pending);
-        pending = [];
-      }
-    }
-  } catch (error) {
-    // The build is over; tasks still running must not reject unobserved.
-    for (const started of pending) void started.catch(() => undefined);
-    throw error;
-  }
-  await Promise.all(pending);
-};
+interface Operations {
+  /**
+   * Wait for a free slot, then start `operation`, which holds the slot
+   * until it settles. An operation never waits for a slot itself, so
+   * stylesheets (which hold slots only while being read) are walked by
+   * their caller, one at a time.
+   */
+  start: (operation: () => Promise<void>) => Promise<void>;
+  /** Wait for every operation started here; rethrows the first failure. */
+  settle: () => Promise<void>;
+}
 
 /**
- * Replace matches of the global `regex` in `input` with what `replace`
- * resolves to. Matches are found and examined one at a time; `replace`
- * returns null to keep a match as written.
+ * A group of reference operations under the build's shared
+ * MAX_PENDING_REFERENCES slots. Operations handle their own expected
+ * failures; one that throws (a cancel, too many references) ends the
+ * group: nothing more starts and `settle` rethrows it.
  */
-const replaceAsync = async (
-  ctx: BundleContext,
-  input: string,
-  regex: RegExp,
-  replace: (match: RegExpMatchArray) => Promise<string> | null,
-): Promise<string> => {
-  const edits: { index: number; length: number; text: string }[] = [];
-  await inBatches(examineEach(ctx, input.matchAll(regex)), (match) => {
-    const replacement = replace(match);
-    if (!replacement) return null;
-    return replacement.then((text) => {
-      edits.push({ index: match.index ?? 0, length: match[0].length, text });
-    });
-  });
-  if (edits.length === 0) return input;
-  edits.sort((a, b) => a.index - b.index);
-  let result = '';
-  let last = 0;
-  for (const edit of edits) {
-    result += input.slice(last, edit.index) + edit.text;
-    last = edit.index + edit.length;
-  }
-  return result + input.slice(last);
+const operations = (ctx: BundleContext): Operations => {
+  const running = new Set<Promise<void>>();
+  // Only the first is rethrown; later ones come from the same ending.
+  const failures: unknown[] = [];
+  return {
+    start: async (operation) => {
+      if (failures.length > 0) throw failures[0];
+      await ctx.pending.acquire();
+      if (failures.length > 0) {
+        ctx.pending.release();
+        throw failures[0];
+      }
+      // Rejections are kept, not left unobserved, if the build ends first.
+      const settled: Promise<void> = Promise.resolve()
+        .then(operation)
+        .catch((error: unknown) => {
+          failures.push(error);
+        })
+        .finally(() => {
+          ctx.pending.release();
+          running.delete(settled);
+        });
+      running.add(settled);
+    },
+    settle: async () => {
+      await Promise.all(running);
+      if (failures.length > 0) throw failures[0];
+    },
+  };
 };
 
 // ── CSS inlining (handles @import and url(), recursively) ────────────────────
 
+// CSS whitespace is these five characters only: a no-break space, say, is
+// part of a bare URL, as it is of a file name.
+const CSS_SPACE = String.raw`[ \t\n\r\f]`;
 // `url(x)`, `url('x')` or `url("x")`. A bare URL holds no space, quote or
 // parenthesis, so no two repetitions here can match the same characters.
-const CSS_URL = String.raw`url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"'()]+))\s*\)`;
+const CSS_URL = String.raw`url\(${CSS_SPACE}*(?:"([^"]*)"|'([^']*)'|([^ \t\n\r\f"'()]+))${CSS_SPACE}*\)`;
 // `@import "x";`, `@import url(x) screen;` or a `url(x)` anywhere else, in
 // one forward scan: inlined text is never scanned again by the file that
 // imports it. An attempt that fails stops at the next quote, parenthesis,
 // space, `;`, `{` or `@`, so malformed CSS is scanned in linear time.
-const CSS_REFERENCE_RE = new RegExp(String.raw`@import\s+(?:${CSS_URL}|"([^"]*)"|'([^']*)')[^;{@]*;|${CSS_URL}`, 'gi');
+const CSS_REFERENCE_RE = new RegExp(String.raw`@import${CSS_SPACE}+(?:${CSS_URL}|"([^"]*)"|'([^']*)')[^;{@]*;|${CSS_URL}`, 'gi');
 
 const MAX_CSS_DEPTH = 8;
 
@@ -383,31 +397,68 @@ const MAX_CSS_DEPTH = 8;
 // empty `data:` URL, elements lose the attribute.
 const EMPTY_CSS_URL = 'url("data:,")';
 
-/** CSS with its @imports inlined in place and its url()s as data URIs. */
-const inlineCss = (
+/** A stylesheet file with its @imports and url()s inlined. */
+const stylesheetCss = async (ctx: BundleContext, path: string, depth: number): Promise<string> => {
+  let text = '';
+  await ctx.pending.acquire();
+  try {
+    text = await ctx.readText(path);
+  } finally {
+    ctx.pending.release();
+  }
+  // The file's url()s resolve against its own directory.
+  return inlineCss(ctx, text, dirname(path), depth);
+};
+
+/**
+ * CSS with its @imports inlined in place and its url()s as data URIs.
+ * Each @import is inlined before the scan goes on, so a nested fan-out
+ * never has more than MAX_PENDING_REFERENCES url()s pending.
+ */
+const inlineCss = async (
   ctx: BundleContext,
   cssText: string,
   cssDir: string,
   depth: number,
-): Promise<string> =>
-  replaceAsync(ctx, cssText, CSS_REFERENCE_RE, (match) => {
+): Promise<string> => {
+  const edits: { index: number; length: number; text: string }[] = [];
+  const urls = operations(ctx);
+  for (const match of examineEach(ctx, cssText.matchAll(CSS_REFERENCE_RE))) {
     // Only the groups of the form that matched are set.
     const url = match.slice(1).find(Boolean);
-    if (!isInlinableUrl(url)) return null;
+    if (!isInlinableUrl(url)) continue;
     const path = joinPath(cssDir, stripQuery(url));
-    const isImport = match[0].startsWith('@');
-    return (async () => {
+    // Edits are made in match order, so they stay sorted.
+    const edit = { index: match.index, length: match[0].length, text: '' };
+    edits.push(edit);
+    if (match[0].startsWith('@')) {
       try {
-        if (!isImport) return `url("${await ctx.readDataUri(path)}")`;
-        // The imported file's url()s resolve against its own directory.
         if (depth >= MAX_CSS_DEPTH) throw new OverLimit();
-        return await inlineCss(ctx, await ctx.readText(path), dirname(path), depth + 1);
+        edit.text = await stylesheetCss(ctx, path, depth + 1);
       } catch (error) {
         ctx.skip(error);
-        return isImport ? '' : EMPTY_CSS_URL;
       }
-    })();
-  });
+      continue;
+    }
+    await urls.start(async () => {
+      try {
+        edit.text = `url("${await ctx.readDataUri(path)}")`;
+      } catch (error) {
+        ctx.skip(error);
+        edit.text = EMPTY_CSS_URL;
+      }
+    });
+  }
+  await urls.settle();
+  if (edits.length === 0) return cssText;
+  let result = '';
+  let last = 0;
+  for (const edit of edits) {
+    result += cssText.slice(last, edit.index) + edit.text;
+    last = edit.index + edit.length;
+  }
+  return result + cssText.slice(last);
+};
 
 // ── srcset rewriting ─────────────────────────────────────────────────────────
 
@@ -440,26 +491,26 @@ function* srcsetCandidates(srcset: string): Generator<{ url: string; descriptors
   }
 }
 
+/** A `srcset` with its local candidates embedded, one after another. */
 const rewriteSrcset = async (
   ctx: BundleContext,
   srcset: string,
   baseDir: string,
 ): Promise<string> => {
   const candidate = (url: string, descriptors: string) => (descriptors ? `${url} ${descriptors}` : url);
-  const rewritten: (string | null)[] = [];
-  await inBatches(examineEach(ctx, srcsetCandidates(srcset)), ({ url, descriptors }) => {
-    const slot = rewritten.push(candidate(url, descriptors)) - 1;
-    if (!isInlinableUrl(url)) return null;
-    return (async () => {
-      try {
-        rewritten[slot] = candidate(await ctx.readDataUri(joinPath(baseDir, stripQuery(url))), descriptors);
-      } catch (error) {
-        ctx.skip(error);
-        rewritten[slot] = null;
-      }
-    })();
-  });
-  return rewritten.filter((entry) => entry !== null).join(', ');
+  const rewritten: string[] = [];
+  for (const { url, descriptors } of examineEach(ctx, srcsetCandidates(srcset))) {
+    if (!isInlinableUrl(url)) {
+      rewritten.push(candidate(url, descriptors));
+      continue;
+    }
+    try {
+      rewritten.push(candidate(await ctx.readDataUri(joinPath(baseDir, stripQuery(url))), descriptors));
+    } catch (error) {
+      ctx.skip(error);
+    }
+  }
+  return rewritten.join(', ');
 };
 
 // ── Scripts and media ────────────────────────────────────────────────────────
@@ -485,7 +536,8 @@ const MEDIA_SELECTOR = 'img[src], source[src], video[src], audio[src], video[pos
 const SRCSET_SELECTOR = '[srcset]';
 const PRELOAD_SELECTOR = 'link[rel~="preload"][href]';
 const ASSET_SELECTOR = `link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], ${PRELOAD_SELECTOR}`;
-const INLINE_STYLE_SELECTOR = '[style*="url("]';
+// `URL(` is as much a url() as `url(`.
+const INLINE_STYLE_SELECTOR = '[style*="url(" i]';
 const ELEMENT_PASSES = [
   STYLESHEET_SELECTOR,
   STYLE_SELECTOR,
@@ -655,46 +707,43 @@ export async function bundleHtmlForPreview(
     // already resolved against its own file.
     const styleBlocks = doc.querySelectorAll<HTMLStyleElement>(STYLE_SELECTOR);
 
+    // Stylesheets, style blocks and style attributes are walked one at a
+    // time; the reference operations inside each share the build's slots.
     // Stylesheets: <link rel="stylesheet" href> → inlined <style>.
-    await inBatches(doc.querySelectorAll<HTMLLinkElement>(STYLESHEET_SELECTOR), (link) => {
+    for (const link of doc.querySelectorAll<HTMLLinkElement>(STYLESHEET_SELECTOR)) {
       const href = link.getAttribute('href');
-      if (!isInlinableUrl(href)) return null;
-      const path = joinPath(baseDir, stripQuery(href));
-      return (async () => {
-        try {
-          const css = await inlineCss(ctx, await ctx.readText(path), dirname(path), 0);
-          const style = doc.createElement('style');
-          // Preserve a media constraint if the original <link> carried one.
-          const media = link.getAttribute('media');
-          if (media) style.setAttribute('media', media);
-          style.textContent = css;
-          link.replaceWith(style);
-        } catch (error) {
-          ctx.skip(error);
-          link.removeAttribute('href');
-        }
-      })();
-    });
+      if (!isInlinableUrl(href)) continue;
+      try {
+        const css = await stylesheetCss(ctx, joinPath(baseDir, stripQuery(href)), 0);
+        const style = doc.createElement('style');
+        // Preserve a media constraint if the original <link> carried one.
+        const media = link.getAttribute('media');
+        if (media) style.setAttribute('media', media);
+        style.textContent = css;
+        link.replaceWith(style);
+      } catch (error) {
+        ctx.skip(error);
+        link.removeAttribute('href');
+      }
+    }
 
     // Inline <style> blocks: resolve their url()/@import against the HTML dir.
-    await inBatches(styleBlocks, (style) => {
+    for (const style of styleBlocks) {
       const css = style.textContent;
-      if (!css) return null;
-      return (async () => {
-        style.textContent = await inlineCss(ctx, css, baseDir, 0);
-      })();
-    });
+      if (css) style.textContent = await inlineCss(ctx, css, baseDir, 0);
+    }
 
     // Scripts: point `src` at a data: URL and keep the element with every
     // attribute (defer, async, type, nomodule, integrity, …), so the browser
     // schedules it exactly as authored. The code never enters the markup, so
     // a `</script>` inside it can't end the element early.
     const importsLocalModules = new Map<string, boolean>();
-    await inBatches(doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR), (script) => {
+    const scripts = operations(ctx);
+    for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
       const src = script.getAttribute('src');
-      if (!isInlinableUrl(src)) return null;
+      if (!isInlinableUrl(src)) continue;
       const path = joinPath(baseDir, stripQuery(src));
-      return (async () => {
+      await scripts.start(async () => {
         try {
           const { base64 } = await ctx.read(path);
           script.setAttribute('src', ctx.embed('data:text/javascript;charset=utf-8;base64,', base64));
@@ -713,14 +762,16 @@ export async function bundleHtmlForPreview(
           script.removeAttribute('src');
           script.textContent = '';
         }
-      })();
-    });
+      });
+    }
+    await scripts.settle();
 
-    // Media `src`/`poster` attributes → data URIs.
-    await inBatches(doc.querySelectorAll<HTMLElement>(MEDIA_SELECTOR), (el) => {
+    // Media `src`/`poster` attributes → data URIs, one after the other.
+    const mediaSources = operations(ctx);
+    for (const el of doc.querySelectorAll<HTMLElement>(MEDIA_SELECTOR)) {
       const attrs = ['src', 'poster'].filter((attr) => isInlinableUrl(el.getAttribute(attr)));
-      if (attrs.length === 0) return null;
-      return (async () => {
+      if (attrs.length === 0) continue;
+      await mediaSources.start(async () => {
         for (const attr of attrs) {
           try {
             el.setAttribute(attr, await ctx.readDataUri(joinPath(baseDir, stripQuery(el.getAttribute(attr) ?? ''))));
@@ -731,40 +782,42 @@ export async function bundleHtmlForPreview(
             else el.removeAttribute(attr);
           }
         }
-      })();
-    });
+      });
+    }
+    await mediaSources.settle();
 
     // `srcset` (responsive images and <picture><source>).
-    await inBatches(doc.querySelectorAll<HTMLElement>(SRCSET_SELECTOR), (el) => {
+    const srcsets = operations(ctx);
+    for (const el of doc.querySelectorAll<HTMLElement>(SRCSET_SELECTOR)) {
       const srcset = el.getAttribute('srcset');
-      if (!srcset) return null;
-      return (async () => {
+      if (!srcset) continue;
+      await srcsets.start(async () => {
         el.setAttribute('srcset', await rewriteSrcset(ctx, srcset, baseDir));
-      })();
-    });
+      });
+    }
+    await srcsets.settle();
 
     // Favicons, apple-touch-icons, and preload hints → data URIs.
-    await inBatches(doc.querySelectorAll<HTMLLinkElement>(ASSET_SELECTOR), (link) => {
+    const assets = operations(ctx);
+    for (const link of doc.querySelectorAll<HTMLLinkElement>(ASSET_SELECTOR)) {
       const href = link.getAttribute('href');
-      if (!isInlinableUrl(href)) return null;
-      return (async () => {
+      if (!isInlinableUrl(href)) continue;
+      await assets.start(async () => {
         try {
           link.setAttribute('href', await ctx.readDataUri(joinPath(baseDir, stripQuery(href))));
         } catch (error) {
           ctx.skip(error);
           link.removeAttribute('href');
         }
-      })();
-    });
+      });
+    }
+    await assets.settle();
 
     // Inline `style="…url(…)…"` attributes (e.g. hero background images).
-    await inBatches(doc.querySelectorAll<HTMLElement>(INLINE_STYLE_SELECTOR), (el) => {
+    for (const el of doc.querySelectorAll<HTMLElement>(INLINE_STYLE_SELECTOR)) {
       const inlineStyle = el.getAttribute('style');
-      if (!inlineStyle) return null;
-      return (async () => {
-        el.setAttribute('style', await inlineCss(ctx, inlineStyle, baseDir, 0));
-      })();
-    });
+      if (inlineStyle) el.setAttribute('style', await inlineCss(ctx, inlineStyle, baseDir, 0));
+    }
 
     // Reads already in flight finish after a cancel; skip serializing.
     throwIfAborted(signal);
