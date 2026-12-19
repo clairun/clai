@@ -209,30 +209,13 @@ describe('compaction status store', () => {
     });
   });
 
-  it('asks for a pause check only when a failure or skip reaches the screen', () => {
-    const checks = () => store().pauseChecks[S] ?? 0;
-    store().apply(S, 'run-1', update());
-    expect(checks()).toBe(0);
-    store().apply(S, 'run-1', update({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE }));
-    expect(checks()).toBe(1);
-    // The same pause again: nothing new on screen.
-    store().apply(S, 'run-2', update({ attemptId: 'a2', phase: 'skipped', pausedUntil: PAUSE }));
-    expect(checks()).toBe(1);
-    store().apply(S, 'run-3', update({ attemptId: 'a3', phase: 'skipped', pausedUntil: PAUSE + 1 }));
-    expect(checks()).toBe(2);
-    store().apply(S, null, update({ attemptId: 'm1', trigger: 'manual', phase: 'completed' }));
-    expect(checks()).toBe(2);
-    store().dismiss(S);
-    expect(checks()).toBe(2);
-  });
-
   it('ends a manual attempt when the command returns, leaving outcomes alone', () => {
     store().apply(S, null, update({ trigger: 'manual' }));
-    store().endManual(S);
+    store().endRun(S, null);
     expect(notice()).toBeUndefined();
 
     store().apply(S, null, update({ trigger: 'manual', phase: 'failed', failure: 'summary_too_large' }));
-    store().endManual(S);
+    store().endRun(S, null);
     expect(notice()?.phase).toBe('failed');
   });
 
@@ -244,6 +227,5 @@ describe('compaction status store', () => {
     expect(store().notices).toEqual({ 'sess-2': expect.objectContaining({ phase: 'started' }) });
     expect(store().dismissedPauses).toEqual({});
     expect(Object.keys(store().revisions)).toEqual(['sess-2']);
-    expect(store().pauseChecks).toEqual({});
   });
 });

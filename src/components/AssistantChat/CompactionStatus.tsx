@@ -31,7 +31,11 @@ interface CompactionStatusProps {
 const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatusProps) => {
   const notice = useCompactionStatusStore((state) => state.notices[sessionId]);
   const dismiss = useCompactionStatusStore((state) => state.dismiss);
-  const pauseChecks = useCompactionStatusStore((state) => state.pauseChecks[sessionId] ?? 0);
+  // A failure or skip states the pause of the route it ran on, which may
+  // have been switched away from meanwhile: each one shown asks for a fresh
+  // read. A read never shows an attempt, so reads cannot chain.
+  const shownAttempt =
+    notice?.phase === 'failed' || notice?.phase === 'skipped' ? notice.attemptId : null;
   const [now, setNow] = useState(() => Date.now());
   const [settingsVersion, setSettingsVersion] = useState(0);
 
@@ -43,10 +47,8 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
 
   // A pause outlives restarts and session switches without a new event, so
   // read the current route's pause whenever the session, the connection or
-  // its model changes, and after a failure or skip, which may come from a
-  // route switched away from while it ran. A newer read cancels an older
-  // one, and the store drops a read overtaken by an update. A read sends no
-  // update, so it never triggers another.
+  // its model changes, and after a failure or skip. A newer read cancels an
+  // older one, and the store drops a read overtaken by an update.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -64,7 +66,7 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, sessionId, routeKey, settingsVersion, pauseChecks]);
+  }, [workspaceId, sessionId, routeKey, settingsVersion, shownAttempt]);
 
   // Re-render when the pause ends so its sentence drops out. `now` may be
   // stale when a notice arrives; the first timer then fires at once.

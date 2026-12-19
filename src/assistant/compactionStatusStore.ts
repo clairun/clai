@@ -37,21 +37,20 @@ interface CompactionStatusState {
   notices: Record<string, CompactionNotice>;
   /** Pause expiry the user dismissed, per session: a later skip of the same pause stays quiet. */
   dismissedPauses: Record<string, number>;
-  /** Count of updates received per session; a pause lookup is stale once it moves. */
-  revisions: Record<string, number>;
   /**
-   * Count of failures and skips put on screen per session. Their pause is
-   * the route they ran on, which a switch meanwhile may have replaced, so
-   * each one calls for a fresh lookup of the current route's pause.
+   * Count of updates received per session, ignored ones included; a pause
+   * lookup is stale once it moves.
    */
-  pauseChecks: Record<string, number>;
+  revisions: Record<string, number>;
   apply: (sessionId: string, runId: string | null, update: CompactionUpdate) => void;
-  /** The run ended: an attempt it left `started` cannot still be running. */
-  endRun: (sessionId: string, runId: string) => void;
+  /**
+   * The run ended, or with a null `runId` the manual command returned (the
+   * only attempts outside a run): an attempt it left `started` cannot still
+   * be running.
+   */
+  endRun: (sessionId: string, runId: string | null) => void;
   /** A run started: earlier success and cancellation notices have served their purpose. */
   startRun: (sessionId: string) => void;
-  /** The manual command returned: its attempt is no longer running, whatever the events say. */
-  endManual: (sessionId: string) => void;
   /**
    * The pause, if any, of the session's current route, as read by a lookup
    * that started at `revision` (read it with `revisionOf` before the lookup).
@@ -63,6 +62,11 @@ interface CompactionStatusState {
 
 const isPauseOnly = (notice: CompactionNotice): boolean =>
   notice.phase === 'skipped' && notice.attemptId === null;
+
+const omit = <T>(record: Record<string, T>, key: string): Record<string, T> => {
+  const { [key]: _omitted, ...rest } = record;
+  return rest;
+};
 
 /** The session's update count, to pass to `loadPause` when its lookup returns. */
 export const revisionOf = (sessionId: string): number =>
@@ -100,9 +104,8 @@ const applyUpdate = (
     // One alert per pause: the failure that started it already said so,
     // and a dismissed pause stays dismissed until it changes.
     if (pausedUntil != null && state.dismissedPauses[sessionId] === pausedUntil) return state;
-    if (current?.pausedUntil === pausedUntil && current.phase !== 'started') return state;
-    // A pause never interrupts an attempt still on screen as running.
-    if (current?.phase === 'started') return state;
+    // A pause is said once, and never interrupts an attempt still running.
+    if (current?.phase === 'started' || current?.pausedUntil === pausedUntil) return state;
     return show();
   }
 
@@ -112,8 +115,7 @@ const applyUpdate = (
 
   if (update.phase === 'completed') {
     // Success clears every pause of the session.
-    const { [sessionId]: _dismissed, ...dismissedPauses } = state.dismissedPauses;
-    return show(dismissedPauses);
+    return show(omit(state.dismissedPauses, sessionId));
   }
   return show();
 };
@@ -122,42 +124,26 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
   notices: {},
   dismissedPauses: {},
   revisions: {},
-  pauseChecks: {},
 
   apply: (sessionId, runId, update) =>
     set((state) => {
-      const revisions = { ...state.revisions, [sessionId]: (state.revisions[sessionId] ?? 0) + 1 };
       const { notices, dismissedPauses } = applyUpdate(state, sessionId, runId, update);
-      const shown =
-        notices !== state.notices && (update.phase === 'failed' || update.phase === 'skipped');
-      const pauseChecks = shown
-        ? { ...state.pauseChecks, [sessionId]: (state.pauseChecks[sessionId] ?? 0) + 1 }
-        : state.pauseChecks;
-      return { notices, dismissedPauses, revisions, pauseChecks };
+      const revisions = { ...state.revisions, [sessionId]: (state.revisions[sessionId] ?? 0) + 1 };
+      return { notices, dismissedPauses, revisions };
     }),
 
   endRun: (sessionId, runId) =>
     set((state) => {
       const current = state.notices[sessionId];
       if (current?.phase !== 'started' || current.runId !== runId) return state;
-      const { [sessionId]: _ended, ...notices } = state.notices;
-      return { notices };
+      return { notices: omit(state.notices, sessionId) };
     }),
 
   startRun: (sessionId) =>
     set((state) => {
       const current = state.notices[sessionId];
       if (current?.phase !== 'completed' && current?.phase !== 'cancelled') return state;
-      const { [sessionId]: _old, ...notices } = state.notices;
-      return { notices };
-    }),
-
-  endManual: (sessionId) =>
-    set((state) => {
-      const current = state.notices[sessionId];
-      if (current?.phase !== 'started' || current.trigger !== 'manual') return state;
-      const { [sessionId]: _ended, ...notices } = state.notices;
-      return { notices };
+      return { notices: omit(state.notices, sessionId) };
     }),
 
   loadPause: (sessionId, pausedUntil, now, revision) =>
@@ -166,11 +152,7 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
       if ((state.revisions[sessionId] ?? 0) !== revision) return state;
       const current = state.notices[sessionId];
       const active = pausedUntil != null && pausedUntil > now ? pausedUntil : null;
-      const drop = () => {
-        if (!current) return state;
-        const { [sessionId]: _stale, ...notices } = state.notices;
-        return { notices };
-      };
+      const drop = () => (current ? { notices: omit(state.notices, sessionId) } : state);
       // A skip only says that a pause is on; nothing left to say without one.
       const quiet = active == null || state.dismissedPauses[sessionId] === active;
 
@@ -201,9 +183,8 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
     set((state) => {
       const current = state.notices[sessionId];
       if (!current) return state;
-      const { [sessionId]: _dismissed, ...notices } = state.notices;
       return {
-        notices,
+        notices: omit(state.notices, sessionId),
         dismissedPauses:
           current.pausedUntil != null
             ? { ...state.dismissedPauses, [sessionId]: current.pausedUntil }
@@ -213,12 +194,12 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
 
   clearSession: (sessionId) =>
     set((state) => {
-      const known = [state.notices, state.dismissedPauses, state.revisions, state.pauseChecks];
+      const known = [state.notices, state.dismissedPauses, state.revisions];
       if (!known.some((record) => sessionId in record)) return state;
-      const { [sessionId]: _notice, ...notices } = state.notices;
-      const { [sessionId]: _dismissed, ...dismissedPauses } = state.dismissedPauses;
-      const { [sessionId]: _revision, ...revisions } = state.revisions;
-      const { [sessionId]: _checks, ...pauseChecks } = state.pauseChecks;
-      return { notices, dismissedPauses, revisions, pauseChecks };
+      return {
+        notices: omit(state.notices, sessionId),
+        dismissedPauses: omit(state.dismissedPauses, sessionId),
+        revisions: omit(state.revisions, sessionId),
+      };
     }),
 }));

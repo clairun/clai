@@ -81,10 +81,14 @@ describe('CompactionStatus', () => {
     expect(screen.getByRole('button', { name: 'Dismiss compaction status' })).toHaveFocus();
     await user.keyboard('{Enter}');
     expect(status()).toBeEmptyDOMElement();
+    await act(async () => {});
+    const lookups = compactionPause.mock.calls.length;
 
-    // A later run skipped by the same pause does not bring it back.
+    // A later run skipped by the same pause does not bring it back, or read it again.
     apply({ attemptId: 'a2', phase: 'skipped', pausedUntil: PAUSE });
+    await act(async () => {});
     expect(status()).toBeEmptyDOMElement();
+    expect(compactionPause).toHaveBeenCalledTimes(lookups);
   });
 
   it('drops the pause sentence when the pause ends', async () => {

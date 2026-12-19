@@ -201,7 +201,7 @@ export async function compactWorkspace(workspaceId: string): Promise<{ error?: s
     const notice = sessionId ? useCompactionStatusStore.getState().notices[sessionId] : undefined;
     return { error: manualCompactionError(err, notice === noticeBefore ? undefined : notice) };
   } finally {
-    if (sessionId) useCompactionStatusStore.getState().endManual(sessionId);
+    if (sessionId) useCompactionStatusStore.getState().endRun(sessionId, null);
   }
 }
 
