@@ -87,7 +87,7 @@ describe('CompactionStatus', () => {
     expect(status()).toBeEmptyDOMElement();
   });
 
-  it('drops the pause sentence when the pause ends', () => {
+  it('drops the pause sentence when the pause ends', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(NOW);
     compactionPause.mockResolvedValue(PAUSE);

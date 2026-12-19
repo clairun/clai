@@ -89,10 +89,12 @@ const applyUpdate = (
     pausedUntil,
     runId,
   };
+  const show = (dismissedPauses = state.dismissedPauses): NoticeState => ({
+    notices: { ...state.notices, [sessionId]: notice },
+    dismissedPauses,
+  });
 
-  if (update.phase === 'started') {
-    return { notices: { ...state.notices, [sessionId]: notice } };
-  }
+  if (update.phase === 'started') return show();
 
   if (update.phase === 'skipped') {
     // One alert per pause: the failure that started it already said so,
@@ -101,7 +103,7 @@ const applyUpdate = (
     if (current?.pausedUntil === pausedUntil && current.phase !== 'started') return state;
     // A pause never interrupts an attempt still on screen as running.
     if (current?.phase === 'started') return state;
-    return { notices: { ...state.notices, [sessionId]: notice } };
+    return show();
   }
 
   // Terminal phases. A late terminal event of an older attempt must not
@@ -111,9 +113,9 @@ const applyUpdate = (
   if (update.phase === 'completed') {
     // Success clears every pause of the session.
     const { [sessionId]: _dismissed, ...dismissedPauses } = state.dismissedPauses;
-    return { notices: { ...state.notices, [sessionId]: notice }, dismissedPauses };
+    return show(dismissedPauses);
   }
-  return { notices: { ...state.notices, [sessionId]: notice } };
+  return show();
 };
 
 export const useCompactionStatusStore = create<CompactionStatusState>()((set) => ({
