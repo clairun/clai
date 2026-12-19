@@ -112,6 +112,15 @@ describe('useChatFileActivation', () => {
     ['a backslash', '..\\plot.png'],
     ['a reference inside the workspace', 'reports/../plot.png'],
     ['a line reference', '../plot.png:12'],
+    ['an encoded separator before a line', 'plots%2F%2E%2E:12'],
+    ['leading encoded whitespace', '%20../plot.png'],
+    ['leading encoded whitespace and a line', '%20../plot.png:12'],
+    ['a leading encoded tab before an encoded separator', '%09..%2Fplot.png'],
+    ['a leading encoded no-break space', '%C2%A0../plot.png'],
+    ['trailing encoded whitespace', 'plots/..%20'],
+    ['trailing encoded whitespace and a line', 'plots/..%20:12'],
+    ['whitespace inside a component', 'plots/%20..%20/plot.png'],
+    ['a query after the reference', '%20../plot.png?v=2'],
   ])('refuses %s before asking the backend', async (_label, href) => {
     const { result, openPreview, onError } = setup();
 
@@ -127,6 +136,8 @@ describe('useChatFileActivation', () => {
     ['a root-relative target', '/plots/q3.png'],
     ['an absolute target inside the workspace', '/home/user/ws/plots/q3.png'],
     ['a name with dots', 'plots/q3..final.png'],
+    ['leading encoded whitespace', '%20plots/q3.png'],
+    ['a component starting with dots', 'plots/..q3.png'],
   ])('still opens %s', async (_label, href) => {
     openWorkspaceArtifact.mockResolvedValue('opened');
     const { result, onError } = setup();

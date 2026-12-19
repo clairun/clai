@@ -90,8 +90,12 @@ const decodePath = (href: string): string => {
 export const resolveWorkspaceHref = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   href: string,
+): string => resolveDecoded(location, decodePath(href.trim().replace(/[?#].*$/, '')));
+
+const resolveDecoded = (
+  location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
+  target: string,
 ): string => {
-  const target = decodePath(href.trim().replace(/[?#].*$/, ''));
   const root = location?.rootPath?.replace(/\/+$/, '');
   if (root && (target === root || target.startsWith(`${root}/`))) {
     return resolveWorkspacePath('', target.slice(root.length));
@@ -100,35 +104,50 @@ export const resolveWorkspaceHref = (
 };
 
 /**
- * Whether a file link target, as written, names a `..` component once
- * decoded: `../plot.png`, `%2E%2E/plot.png`, `..%2Fplot.png`, `..\plot.png`.
- * Resolution collapses such components and drops those above the root, so a
- * target that climbs out of the workspace would otherwise reach a same-named
- * file inside it. Both URI decodings are checked, so an encoded separator
- * cannot hide one.
+ * A file link target split into its line and the target resolution reads:
+ * `?query`/`#fragment` dropped, a literal trailing `:line` taken as link
+ * metadata (`%3A` keeps a filename colon), then decoded. `written` is that
+ * target before decoding.
+ */
+const splitFileLink = (href: string): { written: string; target: string; line?: number } => {
+  const link = href.trim().replace(/[?#].*$/, '');
+  const match = /^(.*):([1-9]\d*)$/.exec(link);
+  const line = match ? Number(match[2]) : undefined;
+  const written = match?.[1] && Number.isSafeInteger(line) ? match[1] : link;
+  // decodeURI preserves encoded reserved characters, including a filename colon.
+  const target = decodePath(written.replace(/%3a/gi, ':'));
+  return written === link ? { written, target } : { written, target, line };
+};
+
+/**
+ * Whether a file link target names a `..` component. Resolution collapses
+ * them, dropping those above the root, so a target that climbs out of the
+ * workspace would otherwise reach a same-named file inside it. Checked:
+ * - the components resolution collapses: the decoded target, trimmed, so
+ *   `%20../plot.png` and `plots/..%20:3` count;
+ * - the target as written and fully decoded, split on either slash, so an
+ *   encoded or backslash separator cannot hide one: `%2E%2E/plot.png`,
+ *   `..%2Fplot.png`, `..\plot.png`.
+ * A component counts once trimmed, so `.. ` and `%09..` do too.
  */
 export const hasParentReference = (href: string): boolean => {
-  const target = href.trim().replace(/[?#].*$/, '').replace(/:[1-9]\d*$/, '');
-  const decodings = [target, decodePath(target)];
+  const { written, target } = splitFileLink(href);
+  // resolveWorkspacePath trims the decoded target, then splits it on `/`.
+  const forms = [target.trim(), written, decodePath(written)];
   try {
-    decodings.push(decodeURIComponent(target));
+    forms.push(decodeURIComponent(written));
   } catch {
     // not decodable as a whole; the other forms still apply
   }
-  return decodings.some((form) => form.split(/[\\/]/).includes('..'));
+  return forms.some((form) => form.split(/[\\/]/).some((part) => part.trim() === '..'));
 };
 
-/** A literal trailing `:line` is link metadata; `%3A` keeps a filename colon. */
+/** A file link's workspace path and, from a literal trailing `:line`, its line. */
 export const resolveWorkspaceFileLink = (
   location: Pick<WorkspaceFileLocation, 'basePath' | 'rootPath'> | null,
   href: string,
 ): { path: string; line?: number } => {
-  const target = href.trim().replace(/[?#].*$/, '');
-  const match = /^(.*):([1-9]\d*)$/.exec(target);
-  const line = match ? Number(match[2]) : undefined;
-  // decodeURI preserves encoded reserved characters, including a filename colon.
-  if (match?.[1] && Number.isSafeInteger(line)) {
-    return { path: resolveWorkspaceHref(location, match[1].replace(/%3a/gi, ':')), line };
-  }
-  return { path: resolveWorkspaceHref(location, href.replace(/%3a/gi, ':')) };
+  const { target, line } = splitFileLink(href);
+  const path = resolveDecoded(location, target);
+  return line === undefined ? { path } : { path, line };
 };
