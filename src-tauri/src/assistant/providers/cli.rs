@@ -184,7 +184,7 @@ impl ProviderAdapter for CliAdapter {
         }
 
         let (system_prompt, prompt) = sessionless_prompt_parts(&request);
-        let text = match self.runtime {
+        let summary = match self.runtime {
             CliRuntime::ClaudeCode => {
                 run_claude_summary(connection, working_dir, &system_prompt, &prompt).await?
             }
@@ -196,10 +196,11 @@ impl ProviderAdapter for CliAdapter {
             }
         };
 
-        let events = vec![
-            Ok(ProviderEvent::TextDelta { text }),
-            Ok(ProviderEvent::MessageComplete),
-        ];
+        let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
+        if let Some(reason) = summary.stop_reason {
+            events.push(Ok(ProviderEvent::StopReason { reason }));
+        }
+        events.push(Ok(ProviderEvent::MessageComplete));
         Ok(Box::pin(stream::iter(events)))
     }
 }
@@ -209,7 +210,7 @@ async fn run_claude_summary(
     working_dir: Option<&Path>,
     system_prompt: &str,
     prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<CliSummary, ProviderError> {
     let (mut command, _) = cli_command(connection, &[("ENABLE_TOOL_SEARCH", "false")], working_dir)
         .map_err(ProviderError::RequestFailed)?;
     command
@@ -243,7 +244,7 @@ async fn run_codex_summary(
     working_dir: Option<&Path>,
     system_prompt: &str,
     prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<CliSummary, ProviderError> {
     // Codex reads project config from the cwd unless it is untrusted.
     let cwd = working_dir.ok_or_else(|| {
         ProviderError::RequestFailed("Codex summaries need the workspace folder".to_string())
@@ -284,7 +285,7 @@ async fn run_opencode_summary(
     working_dir: Option<&Path>,
     system_prompt: &str,
     prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<CliSummary, ProviderError> {
     let config = opencode_summary_config_content();
     let (mut command, _) = cli_command(
         connection,
@@ -394,7 +395,7 @@ async fn run_cli_json_command(
 
 /// Feed `prompt` to a CLI summarizer on stdin and collect its stdout.
 ///
-/// The prompt reaches the standalone allowance (79,616 tokens on an unknown
+/// The prompt reaches the standalone allowance (183,616 tokens on an unknown
 /// route, hundreds of KB), far more than a pipe buffer holds, so the order
 /// here is load-bearing: both output pipes are drained concurrently with
 /// the write, and the whole exchange — write, wait, and both reads — sits
@@ -612,29 +613,58 @@ fn role_label(role: &MessageRole) -> &'static str {
     }
 }
 
-fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
+/// A CLI summarizer's answer once the CLI reported a successful finish,
+/// with the stop reason it gave; the caller rejects a budget stop.
+#[derive(Debug, PartialEq, Eq)]
+struct CliSummary {
+    text: String,
+    stop_reason: Option<String>,
+}
+
+/// Claude Code finishes with a `result` event: `subtype` `success` and not
+/// `is_error`. Its `stop_reason`, or a streamed `message_delta` one, tells
+/// whether the text was cut at the output budget.
+fn parse_claude_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
     let mut final_result = None;
+    let mut stop_reason = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
                 let event = value.get("event").unwrap_or(&Value::Null);
-                if event.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                    let delta = event.get("delta").unwrap_or(&Value::Null);
-                    if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+                let delta = event.get("delta").unwrap_or(&Value::Null);
+                match event.get("type").and_then(Value::as_str) {
+                    Some("content_block_delta")
+                        if delta.get("type").and_then(Value::as_str) == Some("text_delta") =>
+                    {
                         if let Some(delta_text) = delta.get("text").and_then(Value::as_str) {
                             text.push_str(delta_text);
                         }
                     }
+                    Some("message_delta") => {
+                        if let Some(reason) = delta.get("stop_reason").and_then(Value::as_str) {
+                            stop_reason = Some(reason.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some("result") => {
-                if value
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                let succeeded = value.get("subtype").and_then(Value::as_str) == Some("success")
+                    && value.get("is_error").and_then(Value::as_bool) == Some(false);
+                if succeeded {
+                    final_result = Some(
+                        value
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    if let Some(reason) = value.get("stop_reason").and_then(Value::as_str) {
+                        stop_reason = Some(reason.to_string());
+                    }
+                } else {
                     error = Some(
                         value
                             .get("errors")
@@ -646,8 +676,6 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
                             .unwrap_or("Claude Code summarizer failed")
                             .to_string(),
                     );
-                } else if let Some(result) = value.get("result").and_then(Value::as_str) {
-                    final_result = Some(result.to_string());
                 }
             }
             Some("error") => {
@@ -662,11 +690,20 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Claude Code", text, final_result, error)
+    let final_result = finished(error, final_result)?;
+    let text = if text.trim().is_empty() {
+        final_result
+    } else {
+        text
+    };
+    Ok(CliSummary { text, stop_reason })
 }
 
-fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
+/// `codex exec --json` finishes with `turn.completed`; it reports a cut
+/// response (`Incomplete response returned`) as `turn.failed`.
+fn parse_codex_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
+    let mut completed = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
@@ -682,6 +719,7 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
                     }
                 }
             }
+            Some("turn.completed") => completed = Some(()),
             Some("turn.failed") => {
                 error = Some(
                     value
@@ -704,11 +742,19 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Codex", text, None, error)
+    finished(error, completed)?;
+    Ok(CliSummary {
+        text,
+        stop_reason: None,
+    })
 }
 
-fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
+/// `opencode run --format json` ends each model step with `step_finish`,
+/// whose `part.reason` is the step's finish reason (`length` when cut). The
+/// summarizer has no tools, so the last step is the answer.
+fn parse_opencode_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
+    let mut finish_reason = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
@@ -720,6 +766,15 @@ fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
                 {
                     text.push_str(part_text);
                 }
+            }
+            Some("step_finish") => {
+                finish_reason = Some(
+                    value
+                        .get("part")
+                        .and_then(|part| part.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                );
             }
             Some("error") => {
                 error = Some(
@@ -733,7 +788,17 @@ fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("OpenCode", text, None, error)
+    let stop_reason = finished(error, finish_reason)?;
+    Ok(CliSummary { text, stop_reason })
+}
+
+/// A reported error wins; without one, the CLI's own finish marker must be
+/// present, or the output is incomplete however much text it carries.
+fn finished<T>(error: Option<String>, finish: Option<T>) -> Result<T, ProviderError> {
+    if let Some(error) = error {
+        return Err(ProviderError::RequestFailed(error));
+    }
+    finish.ok_or_else(ProviderError::incomplete_stream)
 }
 
 fn json_lines(stdout: &str) -> Result<Vec<Value>, ProviderError> {
@@ -750,29 +815,6 @@ fn json_lines(stdout: &str) -> Result<Vec<Value>, ProviderError> {
         );
     }
     Ok(values)
-}
-
-fn parsed_text_or_error(
-    provider: &str,
-    text: String,
-    final_result: Option<String>,
-    error: Option<String>,
-) -> Result<String, ProviderError> {
-    if let Some(error) = error {
-        return Err(ProviderError::RequestFailed(error));
-    }
-
-    let summary = if text.trim().is_empty() {
-        final_result.unwrap_or_default()
-    } else {
-        text
-    };
-    if !summary.trim().is_empty() {
-        return Ok(summary.trim().to_string());
-    }
-    Err(ProviderError::RequestFailed(error.unwrap_or_else(|| {
-        format!("{provider} summarizer produced no text")
-    })))
 }
 
 fn opencode_summary_config_content() -> String {
@@ -1098,10 +1140,16 @@ mod tests {
         let stdout = r#"
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello "}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}}
-{"type":"result","is_error":false,"result":"duplicate final"}
+{"type":"result","subtype":"success","is_error":false,"result":"duplicate final","stop_reason":"end_turn"}
 "#;
 
-        assert_eq!(parse_claude_summary(stdout).unwrap(), "hello world");
+        assert_eq!(
+            parse_claude_summary(stdout).unwrap(),
+            CliSummary {
+                text: "hello world".into(),
+                stop_reason: Some("end_turn".into())
+            }
+        );
     }
 
     #[test]
@@ -1109,9 +1157,16 @@ mod tests {
         let stdout = r#"
 {"type":"item.started","item":{"type":"agent_message","text":"partial"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"final summary"}}
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
 "#;
 
-        assert_eq!(parse_codex_summary(stdout).unwrap(), "final summary");
+        assert_eq!(
+            parse_codex_summary(stdout).unwrap(),
+            CliSummary {
+                text: "final summary".into(),
+                stop_reason: None
+            }
+        );
     }
 
     #[test]
@@ -1119,9 +1174,79 @@ mod tests {
         let stdout = r#"
 {"type":"text","part":{"text":"final "}}
 {"type":"text","part":{"text":"summary"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}
 "#;
 
-        assert_eq!(parse_opencode_summary(stdout).unwrap(), "final summary");
+        assert_eq!(
+            parse_opencode_summary(stdout).unwrap(),
+            CliSummary {
+                text: "final summary".into(),
+                stop_reason: Some("stop".into())
+            }
+        );
+    }
+
+    /// Exit status 0 and text are not enough: without the CLI's own finish
+    /// marker the summary may be cut, so it is incomplete.
+    #[test]
+    fn cli_summaries_without_a_successful_finish_are_incomplete() {
+        let claude_text = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}"#;
+        let cases: [(&str, fn(&str) -> Result<CliSummary, ProviderError>, String); 4] = [
+            (
+                "claude, no result",
+                parse_claude_summary,
+                claude_text.to_string(),
+            ),
+            (
+                "claude, result without success subtype",
+                parse_claude_summary,
+                format!(
+                    "{claude_text}\n{}",
+                    r#"{"type":"result","is_error":false,"result":"partial"}"#
+                ),
+            ),
+            (
+                "codex, no turn.completed",
+                parse_codex_summary,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#
+                    .to_string(),
+            ),
+            (
+                "opencode, no step_finish",
+                parse_opencode_summary,
+                r#"{"type":"text","part":{"text":"partial"}}"#.to_string(),
+            ),
+        ];
+        for (case, parse, stdout) in cases {
+            let error = parse(&stdout).unwrap_err();
+            assert!(error.is_incomplete_stream(), "{case}: {error}");
+        }
+    }
+
+    /// A budget stop the CLI reports is passed on for the summary check to
+    /// reject, wherever the CLI reports it.
+    #[test]
+    fn cli_summaries_report_the_budget_stop() {
+        let claude_result = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut","stop_reason":"max_tokens"}"#;
+        let claude_delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut"}"#;
+        let opencode = r#"{"type":"text","part":{"text":"cut"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"length"}}"#;
+        for (parse, stdout, reason) in [
+            (
+                parse_claude_summary as fn(&str) -> _,
+                claude_result,
+                "max_tokens",
+            ),
+            (parse_claude_summary, claude_delta, "max_tokens"),
+            (parse_opencode_summary, opencode, "length"),
+        ] {
+            let summary = parse(stdout).unwrap();
+            assert_eq!(summary.stop_reason.as_deref(), Some(reason), "{stdout}");
+            assert!(crate::assistant::compaction::is_budget_truncation(reason));
+        }
     }
 
     #[test]
@@ -1162,7 +1287,7 @@ mod tests {
 
     /// A prompt bigger than any pipe buffer, which is the whole point of
     /// these tests; production prompts reach the standalone allowance
-    /// (79,616 tokens on an unknown route), several times this.
+    /// (183,616 tokens on an unknown route), several times this.
     #[cfg(unix)]
     fn oversized_prompt() -> String {
         "x".repeat(96_300)

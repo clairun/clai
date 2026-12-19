@@ -245,6 +245,14 @@ pub(crate) enum AutoCheck {
     NoRoom,
 }
 
+/// Whether the local estimate alone makes automatic compaction due, without
+/// rendering history. A route with no room counts: an attempt would run.
+pub(crate) fn estimate_due(conversation: &RunConversation, budget: &CompactionBudget) -> bool {
+    budget
+        .turn_trigger()
+        .is_none_or(|trigger| conversation.estimated_tokens() >= trigger)
+}
+
 /// Automatic compaction is due when the local estimate reaches the turn
 /// trigger, or earlier when eligible history already renders to 90% of one
 /// summary request, so it can still be summarized in a single call. The
@@ -897,7 +905,10 @@ mod tests {
     }
 
     use super::*;
-    use crate::assistant::compaction_budget::{CompactionBudget, SUMMARY_MAX_OUTPUT_TOKENS};
+    use crate::assistant::compaction_budget::{
+        CompactionBudget, FALLBACK_STANDALONE_ALLOWANCE, FALLBACK_TURN_ALLOWANCE,
+        SUMMARY_MAX_OUTPUT_TOKENS,
+    };
     use crate::assistant::conversation::{join_tool_groups, COMPACTION_METADATA_SOURCE};
     use crate::assistant::token_estimate::message_tokens;
     use crate::assistant::token_estimate::tool_tokens;
@@ -1035,9 +1046,6 @@ mod tests {
 
     #[test]
     fn compaction_output_caps_stay_reconciled() {
-        use crate::assistant::compaction_budget::{
-            FALLBACK_STANDALONE_ALLOWANCE, FALLBACK_TURN_ALLOWANCE,
-        };
         // One wire cap for every provider: thinking and text share it.
         assert_eq!(SUMMARY_MAX_OUTPUT_TOKENS, 16_384);
         // A request at the fallback allowance plus a reply that spends the
@@ -1209,9 +1217,9 @@ mod tests {
         assert!(!should_auto_compact(&many_small, "", &[]));
 
         let few_large = conversation(vec![
-            heavy_msg("a", 30_000),
-            heavy_msg("b", 30_000),
-            heavy_msg("c", 30_000),
+            heavy_msg("a", 60_000),
+            heavy_msg("b", 60_000),
+            heavy_msg("c", 60_000),
         ]);
         assert!(should_auto_compact(&few_large, "", &[]));
     }
@@ -1230,16 +1238,16 @@ mod tests {
     #[test]
     fn a_large_tool_set_does_not_trigger_compaction_on_a_short_history() {
         let short = conversation(filler("f", 6));
-        assert!(!should_auto_compact(&short, "", &tool_set(70_000)));
+        assert!(!should_auto_compact(&short, "", &tool_set(170_000)));
 
-        // 96k - 70k tools = 26k budget; 80% of it is 20.8k.
-        let at_pressure = conversation(vec![heavy_msg("a", 22_000)]);
-        assert!(should_auto_compact(&at_pressure, "", &tool_set(70_000)));
+        // 200k - 170k tools = 30k budget; 80% of it is 24k.
+        let at_pressure = conversation(vec![heavy_msg("a", 25_000)]);
+        assert!(should_auto_compact(&at_pressure, "", &tool_set(170_000)));
 
         // Tools alone exceed the budget: compaction cannot help, so it never
         // runs automatically.
-        let huge = conversation(vec![heavy_msg("a", 90_000)]);
-        assert!(!should_auto_compact(&huge, "", &tool_set(100_000)));
+        let huge = conversation(vec![heavy_msg("a", 190_000)]);
+        assert!(!should_auto_compact(&huge, "", &tool_set(210_000)));
     }
 
     /// The verbatim tail is a quarter of the message budget, capped at 20k:
@@ -1248,9 +1256,9 @@ mod tests {
     #[test]
     fn the_verbatim_tail_scales_with_the_message_budget() {
         assert_eq!(verbatim_tail_tokens("", &[]), VERBATIM_TAIL_MAX_TOKENS);
-        let tail = verbatim_tail_tokens("", &tool_set(70_000));
+        let tail = verbatim_tail_tokens("", &tool_set(174_000));
         assert!((6_000..7_000).contains(&tail), "{tail}");
-        assert_eq!(verbatim_tail_tokens("", &tool_set(100_000)), 0);
+        assert_eq!(verbatim_tail_tokens("", &tool_set(210_000)), 0);
     }
 
     /// An assistant issuing `n` parallel calls whose results each weigh
@@ -1309,7 +1317,7 @@ mod tests {
     fn a_summary_alone_is_never_resummarized() {
         let messages = vec![
             summary_msg("s", &"x".repeat(SUMMARY_BODY_MAX_BYTES)),
-            heavy_msg("only", 90_000),
+            heavy_msg("only", 160_000),
         ];
         let conversation = RunConversation::from_provider_view_for_test(messages);
 
@@ -1381,7 +1389,7 @@ mod tests {
         let plan = plan_compaction(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
         assert_eq!(ids(&plan.messages), vec!["old", "gasst", "gres0"]);
 
-        conversation.apply_compaction(plan.messages.len(), summary_msg("s", "summary"));
+        conversation.apply_compaction("c", plan.messages.len(), summary_msg("s", "summary"));
         assert_eq!(ids(conversation.messages()), vec!["s", "q", "huge"]);
         assert_eq!(conversation.pending_ids(), vec!["q"]);
         assert_token_cache_in_sync(&conversation);
@@ -1438,7 +1446,7 @@ mod tests {
         };
         conversation.refresh_pending(vec![queued.clone(), deleted]);
 
-        conversation.apply_compaction(1, summary_msg("summary", "older history"));
+        conversation.apply_compaction("c", 1, summary_msg("summary", "older history"));
         let edited = AssistantMessage {
             content: vec![text("after")],
             ..queued
@@ -1856,7 +1864,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_summary_is_rejected_not_stored() {
         let conversation = facts(2, 50);
-        let job = SummaryJob::new(&conversation, 0, Some(79_616))
+        let job = SummaryJob::new(&conversation, 0, Some(FALLBACK_STANDALONE_ALLOWANCE))
             .unwrap()
             .unwrap();
         let result = job
@@ -1954,6 +1962,95 @@ mod tests {
         assert!(rendered.contains("[image]"));
         assert!(!rendered.contains("x.png"));
         assert!(rendered.contains("...[clipped; full value in source message row-7]"));
+    }
+
+    /// The 200,000-token fallback at each boundary: the turn trigger with no
+    /// system prompt or tools, the rendered guard on a route whose turn
+    /// trigger is far away, and the assembled summary request against S.
+    #[tokio::test]
+    async fn fallback_boundaries_are_exact() {
+        let fallback = CompactionBudget::new(
+            FALLBACK_TURN_ALLOWANCE,
+            Some(FALLBACK_STANDALONE_ALLOWANCE),
+            "",
+            &[],
+        );
+        for (estimate, due) in [(159_999, false), (160_000, true), (160_001, true)] {
+            // One message costs its text plus four.
+            let mut conversation = conversation(vec![heavy_msg("one", estimate - 4)]);
+            assert_eq!(conversation.estimated_tokens(), estimate);
+            let expected = if due {
+                AutoCheck::Due
+            } else {
+                AutoCheck::NotDue
+            };
+            assert_eq!(
+                auto_compaction_check(&mut conversation, &fallback),
+                expected,
+                "{estimate}"
+            );
+        }
+
+        // Only the oldest row is eligible; the newest stays in the tail.
+        let guard_case =
+            |old: usize| conversation(vec![heavy_msg("old", old), heavy_msg("newest", 19_900)]);
+        let overhead = {
+            let mut probe = guard_case(1_000);
+            fixed_request_tokens(None) + probe.rendered_prefix_tokens(1) - 1_000
+        };
+        let wide_turn =
+            CompactionBudget::new(1_000_000, Some(FALLBACK_STANDALONE_ALLOWANCE), "", &[]);
+        assert_eq!(wide_turn.rendered_trigger(), Some(165_255));
+        for (rendered, due) in [(165_254, false), (165_255, true), (165_256, true)] {
+            let mut conversation = guard_case(rendered - overhead);
+            assert_eq!(
+                fixed_request_tokens(None) + conversation.rendered_prefix_tokens(1),
+                rendered
+            );
+            assert!(conversation.estimated_tokens() < wide_turn.turn_trigger().unwrap());
+            let expected = if due {
+                AutoCheck::Due
+            } else {
+                AutoCheck::NotDue
+            };
+            assert_eq!(
+                auto_compaction_check(&mut conversation, &wide_turn),
+                expected,
+                "{rendered}"
+            );
+        }
+
+        // The whole assembled request against S = 183,616.
+        let request_of = |tokens: usize| {
+            let conversation = facts(1, tokens);
+            let entry = render_message(&conversation.messages()[0]);
+            (
+                conversation,
+                request_tokens(&chunk_request_text(None, &[entry])),
+            )
+        };
+        let base = request_of(1_000).1 - 1_000;
+        for (size, sent) in [(183_616, true), (183_617, false)] {
+            let (conversation, request) = request_of(size - base);
+            assert_eq!(request, size);
+            let recorded = Recorded::default();
+            let result =
+                match SummaryJob::new(&conversation, 0, Some(FALLBACK_STANDALONE_ALLOWANCE)) {
+                    Ok(job) => job
+                        .unwrap()
+                        .prepare(meta(), far_deadline(), recorder(&recorded))
+                        .await
+                        .err(),
+                    Err(kind) => Some(kind.into()),
+                };
+            if sent {
+                assert_eq!(result, None);
+                assert_eq!(recorded.lock().unwrap().len(), 1);
+            } else {
+                assert_eq!(result, Some(CompactionFailureKind::HistoryTooLarge.into()));
+                assert!(recorded.lock().unwrap().is_empty(), "nothing was paid for");
+            }
+        }
     }
 
     /// Eligible rows that render to 90% of S compact early, even far below
@@ -2447,7 +2544,9 @@ mod tests {
         #[tokio::test]
         async fn cli_startup_auto_compaction_excludes_already_pending_row() {
             let (_tmp, pool, session) = db_session().await;
-            let old = add_text(&pool, &session.id, &" a".repeat(100_000)).await;
+            // Due at once (165,000 tokens against the 160,000 trigger),
+            // while the eligible row still fits one summary request.
+            let old = add_text(&pool, &session.id, &" a".repeat(140_000)).await;
             let queued = add_queued(&pool, &session.id, "pending").await;
             let newest = add_text(&pool, &session.id, &" b".repeat(25_000)).await;
 
@@ -2662,8 +2761,11 @@ mod tests {
         async fn consecutive_compactions_chain_from_the_previous_summary_and_survive_restart() {
             let (_tmp, pool, session) = db_session().await;
             let mut raw = Vec::new();
-            for i in 0..12 {
-                raw.push(add_text(&pool, &session.id, &format!("{i}{}", " a".repeat(8_000))).await);
+            // 9,900-token rows: seventeen are due (160,000 trigger), the
+            // 20,000-token tail keeps two and the fifteen eligible ones fit
+            // one summary request.
+            for i in 0..17 {
+                raw.push(add_text(&pool, &session.id, &format!("{i}{}", " a".repeat(9_900))).await);
             }
             let mut conversation = RunConversation::load(&pool, &session.id).await.unwrap();
             assert!(should_auto_compact(&conversation, "", &[]));
@@ -2684,21 +2786,20 @@ mod tests {
             .unwrap()
             .expect("first compaction");
 
-            // 20k tail budget keeps the newest two 8k messages verbatim.
             let raw_ids: Vec<String> = raw.iter().map(|m| m.id.clone()).collect();
-            assert_eq!(calls.lock().unwrap()[0], raw_ids[..10].to_vec());
+            assert_eq!(calls.lock().unwrap()[0], raw_ids[..15].to_vec());
             assert_eq!(
                 first.compaction.source_to_message_id.as_deref(),
-                Some(raw_ids[9].as_str())
+                Some(raw_ids[14].as_str())
             );
             let mut expected = vec![first.summary_message.id.clone()];
-            expected.extend(raw_ids[10..].iter().cloned());
+            expected.extend(raw_ids[15..].iter().cloned());
             assert_eq!(view_ids(&conversation), expected);
             assert!(!should_auto_compact(&conversation, "", &[]));
 
-            for i in 12..22 {
+            for i in 17..32 {
                 let message =
-                    add_text(&pool, &session.id, &format!("{i}{}", " a".repeat(8_000))).await;
+                    add_text(&pool, &session.id, &format!("{i}{}", " a".repeat(9_900))).await;
                 conversation.upsert(message.clone());
                 raw.push(message);
             }
@@ -2721,14 +2822,14 @@ mod tests {
 
             let raw_ids: Vec<String> = raw.iter().map(|m| m.id.clone()).collect();
             let mut expected_input = vec![first.summary_message.id.clone()];
-            expected_input.extend(raw_ids[10..20].iter().cloned());
+            expected_input.extend(raw_ids[15..30].iter().cloned());
             assert_eq!(calls.lock().unwrap()[1], expected_input);
             assert_eq!(
                 second.compaction.source_to_message_id.as_deref(),
-                Some(raw_ids[19].as_str())
+                Some(raw_ids[29].as_str())
             );
             let mut expected_view = vec![second.summary_message.id.clone()];
-            expected_view.extend(raw_ids[20..].iter().cloned());
+            expected_view.extend(raw_ids[30..].iter().cloned());
             assert_eq!(view_ids(&conversation), expected_view);
 
             let reloaded = RunConversation::load(&pool, &session.id).await.unwrap();
@@ -2886,7 +2987,7 @@ mod tests {
             .unwrap()
             .expect("manual compaction");
 
-            // 20k tail budget keeps the newest two 8k messages verbatim.
+            // 20k tail budget keeps the newest two 7k messages verbatim.
             assert_eq!(
                 calls.lock().unwrap()[0],
                 vec![raw[0].id.clone(), raw[1].id.clone()]

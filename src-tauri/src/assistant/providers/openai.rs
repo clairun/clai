@@ -19,7 +19,9 @@ use crate::assistant::types::{
 use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
 use super::sse::{sse_events, SseEvent};
-use super::types::{ProviderAdapter, ProviderError};
+use super::types::{
+    handle_malformed_frames, MalformedFrames, ProviderAdapter, ProviderError, ProviderStream,
+};
 use super::ModelsSource;
 
 pub const OPENAI_PROVIDER_ID: &str = "openai";
@@ -145,36 +147,56 @@ impl ProviderAdapter for OpenAiAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        let api_key = get_api_key(connection)?;
-        let url = endpoint_url(connection, "chat/completions");
-        let brand = catalog::error_code_brand(connection);
-        let body = build_request_body(&request, brand == catalog::GEMINI_ID);
-
-        let client = Client::new();
-        let mut builder = client
-            .post(url)
-            .header("Content-Type", "application/json")
-            .json(&body);
-        if let Some(key) = &api_key {
-            builder = builder.header("Authorization", format!("Bearer {}", key));
-        }
-        for (name, value) in catalog_extra_headers(connection) {
-            builder = builder.header(name, value);
-        }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(ProviderError::Failed(read_failure(&brand, resp).await));
-        }
-
-        let byte_stream = resp.bytes_stream();
-        let event_stream = sse_to_provider_events(byte_stream, brand);
-
-        Ok(Box::pin(event_stream))
+        stream_chat_completion(connection, request, MalformedFrames::Skip).await
     }
+
+    async fn stream_sessionless_completion(
+        &self,
+        connection: &ProviderConnection,
+        request: CompletionRequest,
+        _working_dir: Option<&std::path::Path>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
+        ProviderError,
+    > {
+        stream_chat_completion(connection, request, MalformedFrames::Fail).await
+    }
+}
+
+async fn stream_chat_completion(
+    connection: &ProviderConnection,
+    request: CompletionRequest,
+    malformed: MalformedFrames,
+) -> Result<ProviderStream, ProviderError> {
+    let api_key = get_api_key(connection)?;
+    let url = endpoint_url(connection, "chat/completions");
+    let brand = catalog::error_code_brand(connection);
+    let body = build_request_body(&request, brand == catalog::GEMINI_ID);
+
+    let client = Client::new();
+    let mut builder = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .json(&body);
+    if let Some(key) = &api_key {
+        builder = builder.header("Authorization", format!("Bearer {}", key));
+    }
+    for (name, value) in catalog_extra_headers(connection) {
+        builder = builder.header(name, value);
+    }
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        return Err(ProviderError::Failed(read_failure(&brand, resp).await));
+    }
+
+    let byte_stream = resp.bytes_stream();
+    let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
+
+    Ok(Box::pin(event_stream))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
@@ -583,27 +605,43 @@ struct SseState {
     pending: PendingFinish,
     /// Classifies errors reported inside the stream (`error_code_brand`).
     brand: String,
+    malformed: MalformedFrames,
 }
 
+/// A chat stream, as tests drive it: malformed frames are skipped.
+#[cfg(test)]
 pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
+    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip)
+}
+
+pub(in crate::assistant) fn sse_to_provider_events_with(
+    byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    brand: String,
+    malformed: MalformedFrames,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
         events: sse_events(byte_stream).boxed(),
         is_first: true,
         pending: PendingFinish::default(),
         brand,
+        malformed,
     };
 
     let events = futures::stream::unfold(state, |mut state| async move {
         loop {
             let events = match state.events.next().await {
-                Some(Ok(event)) => parse_sse_frame(
-                    &event,
+                Some(Ok(event)) => handle_malformed_frames(
+                    parse_sse_frame(
+                        &event,
+                        &state.brand,
+                        &mut state.is_first,
+                        &mut state.pending,
+                    ),
+                    state.malformed,
                     &state.brand,
-                    &mut state.is_first,
-                    &mut state.pending,
                 ),
                 Some(Err(error)) => vec![Err(error)],
                 None if state.pending.reason.is_some() => state.pending.complete(),
@@ -715,9 +753,7 @@ fn parse_sse_frame(
         Err(_) if at_eof => {
             events.push(Err(ProviderError::incomplete_stream()));
         }
-        Err(e) => {
-            tracing::warn!("Failed to parse SSE JSON: {} (data: {})", e, data);
-        }
+        Err(_) => events.push(Err(ProviderError::malformed_frame())),
     }
 
     events
@@ -975,6 +1011,43 @@ mod tests {
             Ok(ProviderEvent::TextDelta { text }) if text == "€"
         )));
     }
+
+    /// A chat stream skips an unreadable frame and still completes; a
+    /// summary stream ends at it with a fixed error.
+    #[tokio::test]
+    async fn malformed_frames_are_skipped_in_chat_and_fail_summaries() {
+        let body = "data: {not json SECRET\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+                    data: [DONE]\n\n";
+        let run = |malformed| {
+            sse_to_provider_events_with(
+                futures::stream::iter([Ok(Bytes::from(body))]),
+                "openai".into(),
+                malformed,
+            )
+            .collect::<Vec<_>>()
+        };
+
+        let chat = run(MalformedFrames::Skip).await;
+        assert!(chat
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::TextDelta { text }) if text == "ok")));
+        assert!(matches!(
+            chat.last(),
+            Some(Ok(ProviderEvent::MessageComplete))
+        ));
+
+        let summary = run(MalformedFrames::Fail).await;
+        let Some(Err(error)) = summary.last() else {
+            panic!("expected an error, got {summary:?}");
+        };
+        assert!(error.is_malformed_frame());
+        assert!(!error.to_string().contains("SECRET"));
+        assert!(!summary
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::MessageComplete))));
+    }
+
     fn conn_with_brand(brand: &str) -> ProviderConnection {
         ProviderConnection {
             id: "t".into(),

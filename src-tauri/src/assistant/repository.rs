@@ -336,6 +336,15 @@ pub async fn update_session(
     pool: &DbPool,
     session: &AssistantSession,
 ) -> Result<AssistantSession, String> {
+    update_session_on(pool, session).await?;
+    Ok(session.clone())
+}
+
+/// [`update_session`] on any executor, such as a connection in a transaction.
+pub(crate) async fn update_session_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session: &AssistantSession,
+) -> Result<(), String> {
     sqlx::query(
         r#"
         UPDATE assistant_sessions
@@ -346,11 +355,10 @@ pub async fn update_session(
     .bind(to_json_string(&session.context)?)
     .bind(session.updated_at)
     .bind(&session.id)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|e| format!("Failed to update assistant session: {}", e))?;
-
-    Ok(session.clone())
+    Ok(())
 }
 
 pub async fn list_messages(
@@ -715,9 +723,27 @@ pub async fn create_message_at(
         .begin()
         .await
         .map_err(|e| format!("Failed to start assistant message transaction: {e}"))?;
+    let message = insert_message_on(&mut tx, params, created_at, reserved_order_key).await?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit assistant message: {e}"))?;
+
+    touch_session(pool, &message.session_id).await?;
+
+    Ok(message)
+}
+
+/// Insert a message on `conn`, reserving its order unless one is given.
+/// The caller commits and touches the session.
+pub(crate) async fn insert_message_on(
+    conn: &mut SqliteConnection,
+    params: CreateMessageParams,
+    created_at: i64,
+    reserved_order_key: Option<i64>,
+) -> Result<AssistantMessage, String> {
     let order_key = match reserved_order_key {
         Some(key) => key,
-        None => reserve_message_order_on(&mut tx, &params.session_id).await?,
+        None => reserve_message_order_on(&mut *conn, &params.session_id).await?,
     };
     let message = AssistantMessage {
         id: Uuid::new_v4().to_string(),
@@ -751,15 +777,9 @@ pub async fn create_message_at(
     .bind(params.run_id)
     .bind(message.created_at)
     .bind(message.order_key)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|e| format!("Failed to create assistant message: {}", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit assistant message: {e}"))?;
-
-    touch_session(pool, &message.session_id).await?;
-
     Ok(message)
 }
 
@@ -1245,9 +1265,32 @@ pub async fn create_compaction(
     pool: &DbPool,
     params: CreateCompactionParams,
 ) -> Result<AssistantCompaction, String> {
+    let compaction = new_compaction(Uuid::new_v4().to_string(), params);
+    insert_compaction_on(pool, &compaction).await?;
+    touch_session(pool, &compaction.session_id).await?;
+    Ok(compaction)
+}
+
+/// Insert a compaction already completed with `summary_message_id`, on
+/// `conn`. The caller commits and touches the session.
+pub(crate) async fn insert_completed_compaction_on(
+    conn: &mut SqliteConnection,
+    id: String,
+    params: CreateCompactionParams,
+    summary_message_id: &str,
+) -> Result<AssistantCompaction, String> {
+    let mut compaction = new_compaction(id, params);
+    compaction.status = CompactionStatus::Completed;
+    compaction.summary_message_id = Some(summary_message_id.to_string());
+    compaction.completed_at = Some(compaction.created_at);
+    insert_compaction_on(conn, &compaction).await?;
+    Ok(compaction)
+}
+
+fn new_compaction(id: String, params: CreateCompactionParams) -> AssistantCompaction {
     let now = now_ms();
-    let compaction = AssistantCompaction {
-        id: Uuid::new_v4().to_string(),
+    AssistantCompaction {
+        id,
         session_id: params.session_id,
         trigger: params.trigger,
         strategy: params.strategy,
@@ -1262,8 +1305,13 @@ pub async fn create_compaction(
         created_at: now,
         completed_at: None,
         error: None,
-    };
+    }
+}
 
+async fn insert_compaction_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    compaction: &AssistantCompaction,
+) -> Result<(), String> {
     sqlx::query(
         r#"
         INSERT INTO assistant_compactions
@@ -1288,12 +1336,10 @@ pub async fn create_compaction(
     .bind(compaction.created_at)
     .bind(compaction.completed_at)
     .bind(&compaction.error)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|e| format!("Failed to create assistant compaction: {}", e))?;
-
-    touch_session(pool, &compaction.session_id).await?;
-    Ok(compaction)
+    Ok(())
 }
 
 pub async fn complete_compaction(
@@ -1593,10 +1639,17 @@ fn map_failed_tool_calls(rows: &[sqlx::sqlite::SqliteRow]) -> Result<Vec<ToolInv
 }
 
 async fn touch_session(pool: &DbPool, session_id: &str) -> Result<(), String> {
+    touch_session_on(pool, session_id).await
+}
+
+pub(crate) async fn touch_session_on<'e>(
+    executor: impl SqliteExecutor<'e>,
+    session_id: &str,
+) -> Result<(), String> {
     sqlx::query("UPDATE assistant_sessions SET updated_at = ? WHERE id = ?")
         .bind(now_ms())
         .bind(session_id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map_err(|e| format!("Failed to update assistant session timestamp: {}", e))?;
 

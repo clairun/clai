@@ -8,8 +8,8 @@
 //! Capacities are facts, never guesses: an entry matches an exact protocol,
 //! resolved API root and model, and cites its source. An editable proxy or a
 //! similar display name cannot establish capacity, so anything unmatched
-//! uses the fixed fallbacks, which are what CLAI used before capacities were
-//! known.
+//! uses the fixed fallbacks. A verified limit replaces the fallback even
+//! when it is smaller.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -17,8 +17,11 @@ use std::sync::{LazyLock, Mutex};
 use crate::assistant::token_estimate::{text_tokens, tool_tokens};
 use crate::assistant::types::{ProviderConnection, ToolDefinition};
 
-/// Turn allowance when the route's capacity is unknown.
-pub(crate) const FALLBACK_TURN_ALLOWANCE: usize = 96_000;
+/// Turn allowance when the route's capacity is unknown: an input allowance
+/// with the reply's headroom assumed beyond it. A smaller model the catalog
+/// does not know can reject a request this size; the turn then fails or
+/// recovers through compaction like any context-limit error.
+pub(crate) const FALLBACK_TURN_ALLOWANCE: usize = 200_000;
 /// Output cap every summary request carries; thinking and text share it on
 /// endpoints that bill reasoning against `max_tokens`.
 pub(crate) const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 16_384;
@@ -222,6 +225,9 @@ pub(crate) struct CodexWindowScope {
     session: (String, String),
     /// Connection configuration and thread; must match to apply.
     evidence: String,
+    /// The model the connection asks for; empty when it leaves the choice
+    /// to Codex.
+    requested_model: String,
 }
 
 impl CodexWindowScope {
@@ -231,11 +237,19 @@ impl CodexWindowScope {
         connection: &ProviderConnection,
         thread_id: &str,
     ) -> Self {
+        let model = connection.model_id.trim();
         Self {
             session: (workspace_id.to_string(), session_id.to_string()),
             evidence: format!("{}\u{0}{thread_id}", connection_fingerprint(connection)),
+            requested_model: if model == "default" { "" } else { model }.to_string(),
         }
     }
+}
+
+/// Whether `a` and `b` are the same version of one connection: any edit
+/// changes `updated_at`.
+pub(crate) fn same_connection_version(a: &ProviderConnection, b: &ProviderConnection) -> bool {
+    connection_fingerprint(a) == connection_fingerprint(b)
 }
 
 /// Any edit to the connection changes this, invalidating old evidence.
@@ -285,17 +299,22 @@ pub(crate) fn codex_usable_window(
 }
 
 /// Record the window the active turn reported; a later report replaces it.
-/// `resolved_model` is what Codex said the thread runs; without it the
-/// window is not attributable and is dropped.
+/// `resolved_model` is what Codex said the thread runs. The window counts
+/// only when that is the model the connection asks for: a model Codex chose
+/// from its own config can differ on the next turn, so the session's
+/// evidence is dropped instead.
 pub(crate) fn record_codex_window(
     scope: CodexWindowScope,
     resolved_model: Option<&str>,
     window: usize,
 ) {
-    if resolved_model.is_none_or(|model| model.trim().is_empty()) {
-        return;
+    let verified = !scope.requested_model.is_empty()
+        && resolved_model.map(str::trim) == Some(scope.requested_model.as_str());
+    if verified {
+        windows().insert(scope.session, (scope.evidence, window));
+    } else {
+        windows().remove(&scope.session);
     }
-    windows().insert(scope.session, (scope.evidence, window));
 }
 
 /// Consume the session's evidence: it applies to the next check only when
@@ -309,6 +328,14 @@ pub(crate) fn take_codex_window(scope: &CodexWindowScope) -> Option<usize> {
 /// Forget the session's evidence, e.g. after rotation or a lost thread.
 pub(crate) fn forget_codex_window(workspace_id: &str, session_id: &str) {
     windows().remove(&(workspace_id.to_string(), session_id.to_string()));
+}
+
+/// Called as each turn starts: evidence describes the turn right before
+/// the next Codex turn, so a turn on any other route makes it stale.
+pub(crate) fn note_turn_route(workspace_id: &str, session_id: &str, protocol_id: &str) {
+    if protocol_id != crate::assistant::providers::cli::CODEX_PROVIDER_ID {
+        forget_codex_window(workspace_id, session_id);
+    }
 }
 
 /// Capacity a Codex usable window gives the turn. Codex already reports the
@@ -344,7 +371,7 @@ mod tests {
             usize,
             Option<usize>,
         ); 6] = [
-            (None, None, 96_000, 76_800, Some(79_616)),
+            (None, None, 200_000, 160_000, Some(183_616)),
             (
                 Some(codex_window_capacity(258_400)),
                 None,
@@ -393,10 +420,40 @@ mod tests {
 
     #[test]
     fn rendered_trigger_is_the_first_whole_token_at_ninety_percent() {
-        let at = |s| CompactionBudget::new(96_000, Some(s), "", &[]).rendered_trigger();
+        let at = |s| CompactionBudget::new(200_000, Some(s), "", &[]).rendered_trigger();
+        assert_eq!(at(FALLBACK_STANDALONE_ALLOWANCE), Some(165_255));
         assert_eq!(at(79_616), Some(71_655));
         assert_eq!(at(885_254), Some(796_729));
         assert_eq!(at(10), Some(9));
+    }
+
+    /// The fallback applies only where nothing is verified; a verified
+    /// limit wins even when smaller, each budget on its own.
+    #[test]
+    fn fallback_values_and_smaller_verified_limits() {
+        assert_eq!(FALLBACK_TURN_ALLOWANCE, 200_000);
+        assert_eq!(FALLBACK_STANDALONE_ALLOWANCE, 183_616);
+        let fallback = CompactionBudget::new(
+            turn_allowance(None, None),
+            standalone_allowance(None),
+            "",
+            &[],
+        );
+        assert_eq!(fallback.turn_trigger(), Some(160_000));
+        assert_eq!(fallback.rendered_trigger(), Some(165_255));
+        assert_eq!(fallback.verbatim_tail(), VERBATIM_TAIL_MAX_TOKENS);
+
+        // A verified 64,000-token route: both budgets shrink below the
+        // fallback, each from its own reserve.
+        let small = Some(capacity(64_000, Some(64_000), None));
+        assert_eq!(turn_allowance(small, Some(16_384)), 47_616);
+        assert_eq!(standalone_allowance(small), Some(42_854));
+        // A verified Codex window below the fallback shrinks the turn only;
+        // the separate summary exec keeps the fallback allowance.
+        assert_eq!(
+            turn_allowance(Some(codex_window_capacity(128_000)), None),
+            111_616
+        );
     }
 
     #[test]
@@ -558,11 +615,11 @@ mod tests {
             CodexWindowScope::new("w-window-test", "s1", &conn, "rotated"),
             CodexWindowScope::new("w-window-test", "s1", &edited, "thread"),
         ] {
-            record_codex_window(scope.clone(), Some("m"), 258_400);
+            record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
             assert_eq!(take_codex_window(&other), None);
             assert_eq!(take_codex_window(&scope), None, "taking invalidates");
         }
-        record_codex_window(scope.clone(), Some("m"), 258_400);
+        record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
         assert_eq!(
             take_codex_window(&CodexWindowScope::new(
                 "w-window-test",
@@ -574,5 +631,50 @@ mod tests {
         );
         forget_codex_window("w-window-test", "s1");
         assert_eq!(take_codex_window(&scope), None);
+    }
+
+    /// Codex may run another model than the connection names (its own
+    /// config decides for `default`); such a window is not this route's.
+    #[test]
+    fn codex_window_counts_only_for_the_model_the_connection_asks_for() {
+        let conn = connection("codex", "codex", None, "gpt-6.3-astra");
+        let scope = CodexWindowScope::new("w-model-test", "s1", &conn, "thread");
+        record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
+        // A later turn resolved another model: the earlier evidence goes too.
+        record_codex_window(scope.clone(), Some("gpt-6.2-sol"), 828_400);
+        assert_eq!(take_codex_window(&scope), None);
+
+        let default = connection("codex", "codex", None, "default");
+        let scope = CodexWindowScope::new("w-model-test", "s2", &default, "thread");
+        record_codex_window(scope.clone(), Some("default"), 258_400);
+        record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
+        assert_eq!(take_codex_window(&scope), None);
+    }
+
+    #[test]
+    fn a_turn_on_another_route_drops_the_codex_window() {
+        let conn = connection("codex", "codex", None, "gpt-6.3-astra");
+        let scope = CodexWindowScope::new("w-route-test", "s1", &conn, "thread");
+        record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
+        note_turn_route("w-route-test", "s1", "codex");
+        assert_eq!(take_codex_window(&scope), Some(258_400));
+
+        for protocol in ["openai", "anthropic", "claude-code", "opencode"] {
+            record_codex_window(scope.clone(), Some("gpt-6.3-astra"), 258_400);
+            note_turn_route("w-route-test", "s1", protocol);
+            assert_eq!(take_codex_window(&scope), None, "{protocol}");
+        }
+    }
+
+    #[test]
+    fn same_connection_version_sees_every_edit() {
+        let conn = connection("openai", "openai", None, "m");
+        assert!(same_connection_version(&conn, &conn.clone()));
+        let mut edited = conn.clone();
+        edited.updated_at += 1;
+        assert!(!same_connection_version(&conn, &edited));
+        let mut other_model = conn.clone();
+        other_model.model_id = "n".into();
+        assert!(!same_connection_version(&conn, &other_model));
     }
 }

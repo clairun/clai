@@ -478,6 +478,7 @@ pub async fn assistant_compact_session(
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = emit_event(&app, &workspace_id, session, None, event);
     };
+    let current_connection = || provider_connection(state.inner(), &connection_id).ok();
     let route = AttemptRoute {
         pool: &target_pool,
         connection: &connection,
@@ -485,6 +486,7 @@ pub async fn assistant_compact_session(
         run_id: None,
         summary_order_key: None,
         emit: &emit,
+        current_connection: &current_connection,
     };
     // Manual compaction ignores pauses and keeps the newest 20,000 tokens;
     // only the summary route's allowance matters here.

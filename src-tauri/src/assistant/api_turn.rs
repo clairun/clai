@@ -290,6 +290,8 @@ async fn fail_terminal_api_stream(
 #[async_trait::async_trait]
 trait ApiTurnHost: Sync {
     fn pool(&self) -> &crate::db::DbPool;
+    /// The connection `id` as configured now, `None` once removed.
+    fn provider_connection(&self, id: &str) -> Option<ProviderConnection>;
     fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent);
     async fn fail(
         &self,
@@ -337,6 +339,10 @@ trait ApiTurnHost: Sync {
 impl ApiTurnHost for AssistantDeps {
     fn pool(&self) -> &crate::db::DbPool {
         &self.pool
+    }
+
+    fn provider_connection(&self, id: &str) -> Option<ProviderConnection> {
+        AssistantDeps::provider_connection(self, id)
     }
 
     fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent) {
@@ -600,6 +606,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         deps.emit_event(session, run_id, event);
     };
+    let current_connection = || deps.provider_connection(&connection.id);
     let route = AttemptRoute {
         pool: deps.pool(),
         connection,
@@ -607,6 +614,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
         run_id: Some(run_id),
         summary_order_key: None,
         emit: &emit,
+        current_connection: &current_connection,
     };
     let retry = deps.retry_hooks(session, run_id, &state.tool_context.cancel_token);
     let mut compaction_session = session.clone();
@@ -702,6 +710,7 @@ async fn try_context_limit_recovery(
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = deps.emit(session, Some(run_id), event);
     };
+    let current_connection = || deps.provider_connection(&connection.id);
     let route = AttemptRoute {
         pool: &deps.pool,
         connection,
@@ -709,6 +718,7 @@ async fn try_context_limit_recovery(
         run_id: Some(run_id),
         summary_order_key: None,
         emit: &emit,
+        current_connection: &current_connection,
     };
     let mut compaction_session = session.clone();
     let mut skip_announced = false;
@@ -1000,6 +1010,9 @@ mod tests {
     impl ApiTurnHost for TestHost {
         fn pool(&self) -> &crate::db::DbPool {
             &self.0
+        }
+        fn provider_connection(&self, _: &str) -> Option<ProviderConnection> {
+            None
         }
         fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
         async fn fail(

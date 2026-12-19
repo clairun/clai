@@ -48,6 +48,9 @@ impl ApiTurnHost for EchoHost {
     fn pool(&self) -> &DbPool {
         &self.pool
     }
+    fn provider_connection(&self, _: &str) -> Option<ProviderConnection> {
+        None
+    }
     fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
     async fn fail(
         &self,
@@ -270,6 +273,7 @@ async fn turn_state(pool: &DbPool, session_id: &str, run_id: &str) -> ApiTurnSta
         iteration: 0,
         retried_after_context_compaction: false,
         compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+        compaction_skip_announced: false,
         tool_context: ToolExecutionContext {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),

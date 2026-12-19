@@ -143,8 +143,9 @@ pub struct CompactionUpdate {
     pub trigger: CompactionTrigger,
     pub phase: CompactionPhase,
     pub failure: Option<CompactionFailureKind>,
-    /// False only when a summary row was written or the CLI session rotated
-    /// before the attempt failed.
+    /// False only on `completed`: the summary and a CLI session's rotation
+    /// are stored in one transaction, so an attempt that ends any other way
+    /// leaves history and the CLI session as they were.
     pub history_unchanged: bool,
     /// Epoch ms until which automatic compaction of this route is paused:
     /// set on a failure that started a pause and on `skipped`.

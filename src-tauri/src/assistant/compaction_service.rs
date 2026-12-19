@@ -11,7 +11,9 @@ use crate::assistant::compaction::{
     self, AutoCheck, CompactionError, CompactionMeta, CompactionOutcome, PreparedCompaction,
     SummaryJob, ATTEMPT_DEADLINE, VERBATIM_TAIL_MAX_TOKENS,
 };
-use crate::assistant::compaction_budget::{route_capacity, summary_output_cap, CompactionBudget};
+use crate::assistant::compaction_budget::{
+    route_capacity, same_connection_version, summary_output_cap, CompactionBudget,
+};
 use crate::assistant::compaction_pause;
 use crate::assistant::events::{
     AssistantUiEvent, CompactionFailureKind, CompactionPhase, CompactionUpdate,
@@ -44,30 +46,33 @@ pub async fn load_with_pending_on(
     Ok(conversation)
 }
 
-/// Commit a prepared summary, then update the run's provider view.
+/// Commit a prepared summary without the attempt's checks, then update the
+/// run's provider view.
 #[cfg(test)]
 pub async fn commit_compaction(
     pool: &DbPool,
     conversation: &mut RunConversation,
     prepared: PreparedCompaction,
 ) -> Result<CompactionOutcome, String> {
-    commit_compaction_with_order(pool, conversation, prepared, None)
-        .await
-        .map_err(|failure| failure.error)
+    let consumed = prepared.consumed;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let outcome = write_compaction_on(&mut tx, prepared, None).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    conversation.apply_compaction(
+        &outcome.compaction.id,
+        consumed,
+        outcome.summary_message.clone(),
+    );
+    Ok(outcome)
 }
 
-/// A commit that failed; `wrote` when the summary row already exists.
-struct CommitFailure {
-    error: String,
-    wrote: bool,
-}
-
-async fn commit_compaction_with_order(
-    pool: &DbPool,
-    conversation: &mut RunConversation,
+/// Write the summary row, then its compaction, already completed. The
+/// summary row names the compaction, so the id is chosen first.
+async fn write_compaction_on(
+    conn: &mut SqliteConnection,
     prepared: PreparedCompaction,
     summary_order_key: Option<i64>,
-) -> Result<CompactionOutcome, CommitFailure> {
+) -> Result<CompactionOutcome, String> {
     let PreparedCompaction {
         session_id,
         trigger,
@@ -79,62 +84,48 @@ async fn commit_compaction_with_order(
         model_id,
         input_message_count,
         summary_text,
-        consumed,
+        consumed: _,
     } = prepared;
-    let unwritten = |error: String| CommitFailure {
-        error,
-        wrote: false,
-    };
-    let compaction = repository::create_compaction(
-        pool,
+    let compaction_id = uuid::Uuid::new_v4().to_string();
+    let summary_message = repository::insert_message_on(
+        &mut *conn,
+        CreateMessageParams {
+            session_id: session_id.clone(),
+            role: MessageRole::System,
+            content: vec![ContentPart::Text { text: summary_text }],
+            provider_metadata: Some(serde_json::json!({
+                "source": COMPACTION_METADATA_SOURCE,
+                "compactionId": compaction_id,
+                "trigger": trigger,
+                "strategy": strategy,
+                "sourceFromMessageId": source_from_message_id,
+                "sourceToMessageId": source_to_message_id,
+                "createdAt": chrono::Utc::now().timestamp_millis(),
+            })),
+            run_id: created_run_id.clone(),
+        },
+        repository::now_ms(),
+        summary_order_key,
+    )
+    .await?;
+    let compaction = repository::insert_completed_compaction_on(
+        &mut *conn,
+        compaction_id,
         CreateCompactionParams {
             session_id: session_id.clone(),
-            trigger: trigger.clone(),
-            strategy: strategy.clone(),
-            source_from_message_id: Some(source_from_message_id.clone()),
-            source_to_message_id: Some(source_to_message_id.clone()),
-            created_run_id: created_run_id.clone(),
+            trigger,
+            strategy,
+            source_from_message_id: Some(source_from_message_id),
+            source_to_message_id: Some(source_to_message_id),
+            created_run_id,
             protocol_id,
             model_id,
             input_message_count,
         },
+        &summary_message.id,
     )
-    .await
-    .map_err(unwritten)?;
-    let summary_params = CreateMessageParams {
-        session_id,
-        role: MessageRole::System,
-        content: vec![ContentPart::Text { text: summary_text }],
-        provider_metadata: Some(serde_json::json!({
-            "source": COMPACTION_METADATA_SOURCE,
-            "compactionId": compaction.id,
-            "trigger": trigger,
-            "strategy": strategy,
-            "sourceFromMessageId": source_from_message_id,
-            "sourceToMessageId": source_to_message_id,
-            "createdAt": chrono::Utc::now().timestamp_millis(),
-        })),
-        run_id: created_run_id,
-    };
-    let summary_message = match summary_order_key {
-        Some(order_key) => {
-            repository::create_message_at(
-                pool,
-                summary_params,
-                repository::now_ms(),
-                Some(order_key),
-            )
-            .await
-        }
-        None => repository::create_message(pool, summary_params).await,
-    }
-    .map_err(unwritten)?;
-    // From here a summary row exists; until the compaction completes, the
-    // loader ignores it, but the attempt no longer left history untouched.
-    let compaction = repository::complete_compaction(pool, &compaction.id, &summary_message.id)
-        .await
-        .map_err(|error| CommitFailure { error, wrote: true })?;
-    conversation.apply_compaction(consumed, summary_message.clone());
+    .await?;
+    repository::touch_session_on(&mut *conn, &session_id).await?;
     Ok(CompactionOutcome {
         compaction,
         summary_message,
@@ -167,17 +158,23 @@ pub(crate) struct AttemptRoute<'a> {
     /// Row position for the summary; `None` appends it.
     pub summary_order_key: Option<i64>,
     pub emit: EmitUpdate<'a>,
+    /// The connection as configured now, `None` once removed. A summary is
+    /// stored only while it is the same version as `connection`.
+    pub current_connection: CurrentConnection<'a>,
 }
+
+pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnection> + Send + Sync);
 
 /// Run one compaction attempt of `trigger` against `conversation`.
 ///
-/// Automatic attempts run only when [`compaction::auto_compaction_check`]
-/// finds them due and the route is not paused; `skip_announced` keeps the
-/// `skipped` update to once per run. Manual and recovery attempts ignore
-/// pauses. Every failure except cancellation and `superseded` pauses the
-/// route; any success clears the session's pauses. A CLI session rotates
-/// after commit. Nothing is written unless every summary request completed
-/// within [`ATTEMPT_DEADLINE`] and no other compaction committed meanwhile.
+/// Automatic attempts run only when the route is not paused and
+/// [`compaction::auto_compaction_check`] finds them due; `skip_announced`
+/// keeps the `skipped` update to once per run. Manual and recovery attempts
+/// ignore pauses. Every failure except cancellation and `superseded` pauses
+/// the route; any success clears the session's pauses. Nothing is written
+/// unless every summary request completed within [`ATTEMPT_DEADLINE`], and
+/// the commit, with a CLI session's rotation, is one transaction that
+/// rechecks coverage, route, stop and deadline last.
 pub(crate) async fn run_compaction(
     route: &AttemptRoute<'_>,
     session: &mut AssistantSession,
@@ -199,63 +196,41 @@ pub(crate) async fn run_compaction(
     };
 
     if trigger == CompactionTrigger::Automatic {
-        let check = compaction::auto_compaction_check(conversation, &budget);
-        if check == AutoCheck::NotDue {
-            return AttemptOutcome::NotDue;
-        }
-        match compaction_pause::active_pause(
-            route.pool,
-            &session.id,
-            route.connection,
-            repository::now_ms(),
-        )
-        .await
-        {
-            Ok(Some(paused_until)) => {
-                if !*skip_announced {
-                    *skip_announced = true;
-                    attempt.emit(
-                        session,
-                        CompactionPhase::Skipped,
-                        None,
-                        true,
-                        Some(paused_until),
-                    );
-                }
-                return AttemptOutcome::Paused;
+        // The pause is read before any history is rendered: a paused route
+        // costs one indexed read per request, not a render.
+        if let Some(paused_until) = active_pause(route, session).await {
+            if !compaction::estimate_due(conversation, &budget) {
+                return AttemptOutcome::NotDue;
             }
-            Ok(None) => {}
-            // Fail open: an unreadable pause must not block compaction.
-            Err(_) => tracing::warn!(
-                session_id = %session.id,
-                "Could not read the compaction pause; attempting compaction"
-            ),
-        }
-        if check == AutoCheck::NoRoom {
-            return attempt
-                .fail(
+            if !*skip_announced {
+                *skip_announced = true;
+                attempt.emit(
                     session,
-                    CompactionFailureKind::InsufficientRoom.into(),
+                    CompactionPhase::Skipped,
+                    None,
                     true,
-                )
-                .await;
+                    Some(paused_until),
+                );
+            }
+            return AttemptOutcome::Paused;
+        }
+        match compaction::auto_compaction_check(conversation, &budget) {
+            AutoCheck::NotDue => return AttemptOutcome::NotDue,
+            AutoCheck::NoRoom => {
+                return attempt
+                    .fail(session, CompactionFailureKind::InsufficientRoom.into())
+                    .await
+            }
+            AutoCheck::Due => {}
         }
     }
 
     // The deadline starts before any preparation and is never renewed.
     let deadline = Instant::now() + ATTEMPT_DEADLINE;
-    let base = match repository::latest_completed_compaction(route.pool, &session.id).await {
-        Ok(latest) => latest.map(|compaction| compaction.id),
-        Err(_) => {
-            return attempt
-                .fail(session, CompactionFailureKind::Internal.into(), true)
-                .await
-        }
-    };
     let job = match SummaryJob::new(conversation, verbatim_tail, budget.standalone_allowance) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
-        Err(kind) => return attempt.fail(session, kind.into(), true).await,
+        Err(kind) => return attempt.fail(session, kind.into()).await,
     };
     attempt.emit(session, CompactionPhase::Started, None, true, None);
 
@@ -293,60 +268,17 @@ pub(crate) async fn run_compaction(
     };
     let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(error) => return attempt.fail(session, error, true).await,
+        Err(error) => return attempt.fail(session, error).await,
     };
-    if retry.cancel.is_cancelled() {
-        return attempt
-            .fail(session, CompactionError::Cancelled, true)
-            .await;
-    }
-    if Instant::now() >= deadline {
-        return attempt
-            .fail(session, CompactionFailureKind::TimedOut.into(), true)
-            .await;
-    }
-    match repository::latest_completed_compaction(route.pool, &session.id).await {
-        Ok(latest)
-            if latest.as_ref().map(|compaction| compaction.id.as_str()) == base.as_deref() => {}
-        Ok(_) => {
-            return attempt
-                .fail(session, CompactionFailureKind::Superseded.into(), true)
-                .await
-        }
-        Err(_) => {
-            return attempt
-                .fail(session, CompactionFailureKind::Internal.into(), true)
-                .await
-        }
-    }
-
-    let outcome = match commit_compaction_with_order(
-        route.pool,
-        conversation,
-        prepared,
-        route.summary_order_key,
-    )
-    .await
-    {
+    let outcome = match commit(route, session, conversation, prepared, retry, deadline).await {
         Ok(outcome) => outcome,
-        Err(failure) => {
-            tracing::warn!(
-                session_id = %session.id,
-                wrote = failure.wrote,
-                error = %failure.error,
-                "Committing the compaction failed"
-            );
-            return attempt
-                .fail(
-                    session,
-                    CompactionFailureKind::Internal.into(),
-                    !failure.wrote,
-                )
-                .await;
-        }
+        Err(error) => return attempt.fail(session, error).await,
     };
-    if let Err(error) = compaction_pause::clear_session_pauses(route.pool, &session.id).await {
-        tracing::warn!(session_id = %session.id, error = %error, "Could not clear compaction pauses");
+    if compaction_pause::clear_session_pauses(route.pool, &session.id)
+        .await
+        .is_err()
+    {
+        tracing::warn!(session_id = %session.id, "Could not clear compaction pauses");
     }
     (route.emit)(
         session,
@@ -355,19 +287,111 @@ pub(crate) async fn run_compaction(
             summary_message: outcome.summary_message.clone(),
         },
     );
-    // The summary is committed, but a CLI that kept its old session would
-    // resume the uncompacted thread.
-    if crate::assistant::providers::is_cli_provider(&route.connection.protocol_id)
-        && crate::assistant::cli_session::reset_cli_session_for_rotation(route.pool, session)
-            .await
-            .is_err()
-    {
-        return attempt
-            .fail(session, CompactionFailureKind::Internal.into(), false)
-            .await;
-    }
     attempt.emit(session, CompactionPhase::Completed, None, false, None);
     AttemptOutcome::Committed(outcome)
+}
+
+/// The route's unexpired pause. An unreadable pause must not block
+/// compaction, so it reads as none.
+async fn active_pause(route: &AttemptRoute<'_>, session: &AssistantSession) -> Option<i64> {
+    compaction_pause::active_pause(
+        route.pool,
+        &session.id,
+        route.connection,
+        repository::now_ms(),
+    )
+    .await
+    .inspect_err(|_| {
+        tracing::warn!(
+            session_id = %session.id,
+            "Could not read the compaction pause; attempting compaction"
+        );
+    })
+    .ok()
+    .flatten()
+}
+
+/// Store `prepared` in one IMMEDIATE transaction, rotating a CLI session in
+/// the same transaction so a stored summary never leaves the CLI on its
+/// uncompacted thread. The write lock is held from the coverage read to the
+/// commit, so two attempts cannot both pass the check; stop and deadline
+/// are checked after the writes, just before the commit.
+///
+/// The connection lives in the app config, not this database: an edit
+/// between its read here and the commit, a few writes later, goes unseen.
+async fn commit(
+    route: &AttemptRoute<'_>,
+    session: &mut AssistantSession,
+    conversation: &mut RunConversation,
+    prepared: PreparedCompaction,
+    retry: &RetryHooks<'_>,
+    deadline: Instant,
+) -> Result<CompactionOutcome, CompactionError> {
+    let consumed = prepared.consumed;
+    let mut tx = route
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let latest = repository::latest_completed_compaction_on(&mut *tx, &session.id)
+        .await
+        .map_err(internal)?;
+    let route_unchanged = (route.current_connection)()
+        .is_some_and(|current| same_connection_version(&current, route.connection));
+    if latest.as_ref().map(|compaction| compaction.id.as_str()) != conversation.base_compaction_id()
+        || !route_unchanged
+    {
+        return Err(CompactionFailureKind::Superseded.into());
+    }
+    let outcome = write_compaction_on(&mut tx, prepared, route.summary_order_key)
+        .await
+        .map_err(internal)?;
+    let rotated = rotated_cli_session(route.connection, session);
+    if let Some(rotated) = &rotated {
+        repository::update_session_on(&mut *tx, rotated)
+            .await
+            .map_err(internal)?;
+    }
+    if retry.cancel.is_cancelled() {
+        return Err(CompactionError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(CompactionFailureKind::TimedOut.into());
+    }
+    tx.commit().await.map_err(internal)?;
+    if let Some(rotated) = rotated {
+        *session = rotated;
+    }
+    conversation.apply_compaction(
+        &outcome.compaction.id,
+        consumed,
+        outcome.summary_message.clone(),
+    );
+    Ok(outcome)
+}
+
+/// A database failure while storing: fixed category only, the error text
+/// is neither logged nor shown.
+fn internal<E>(_: E) -> CompactionError {
+    CompactionFailureKind::Internal.into()
+}
+
+/// A CLI session holding a native session id, with that id dropped: the
+/// next turn starts fresh from the stored summary.
+fn rotated_cli_session(
+    connection: &ProviderConnection,
+    session: &AssistantSession,
+) -> Option<AssistantSession> {
+    let holds_id =
+        session.context.cli_session_id.is_some() || session.context.cli_session_provider.is_some();
+    if !crate::assistant::providers::is_cli_provider(&connection.protocol_id) || !holds_id {
+        return None;
+    }
+    let mut rotated = session.clone();
+    rotated.context.cli_session_id = None;
+    rotated.context.cli_session_provider = None;
+    rotated.updated_at = repository::now_ms();
+    Some(rotated)
 }
 
 struct Attempt<'a> {
@@ -403,13 +427,9 @@ impl Attempt<'_> {
     }
 
     /// Report a failed or cancelled attempt; failures other than
-    /// `superseded` pause the route.
-    async fn fail(
-        &self,
-        session: &AssistantSession,
-        error: CompactionError,
-        history_unchanged: bool,
-    ) -> AttemptOutcome {
+    /// `superseded` pause the route. History is unchanged: the commit is
+    /// one transaction.
+    async fn fail(&self, session: &AssistantSession, error: CompactionError) -> AttemptOutcome {
         match error {
             CompactionError::Cancelled => {
                 self.emit(session, CompactionPhase::Cancelled, None, true, None);
@@ -435,14 +455,13 @@ impl Attempt<'_> {
                     run_id = ?self.route.run_id,
                     trigger = ?self.trigger,
                     failure = ?kind,
-                    history_unchanged,
                     "Compaction failed"
                 );
                 self.emit(
                     session,
                     CompactionPhase::Failed,
                     Some(kind),
-                    history_unchanged,
+                    true,
                     paused_until,
                 );
             }
@@ -454,58 +473,107 @@ impl Attempt<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::compaction_budget::{
+        FALLBACK_STANDALONE_ALLOWANCE, FALLBACK_TURN_ALLOWANCE,
+    };
     use crate::assistant::types::{AssistantMessage, AuthMode, CompactionStrategy};
     use axum::{http::StatusCode, routing::post, Router};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::sync::Semaphore;
     use tokio_util::sync::CancellationToken;
 
     const SENTINEL: &str = "SECRET-SENTINEL-7f3a";
-    const S: usize = 79_616;
+    const S: usize = FALLBACK_STANDALONE_ALLOWANCE;
+    const COMPLETE: &str =
+        r#"data: {"choices":[{"delta":{"content":"complete summary"},"finish_reason":"stop"}]}"#;
 
     /// `(phase, failure, history_unchanged, paused)` of one update.
     type Update = (CompactionPhase, Option<CompactionFailureKind>, bool, bool);
 
-    /// A local OpenAI-compatible endpoint: a complete summary while `ok`,
-    /// otherwise a non-transient error whose text carries a secret. With a
-    /// gate, the first request is answered only once the gate's sender
-    /// fires.
+    /// How the fake endpoint answers a summary request.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Complete,
+        /// A non-transient error whose text carries a secret.
+        Reject,
+        /// An unreadable frame carrying a secret, then a complete summary.
+        Malformed,
+        /// Rejects bodies over this many bytes as a context-length error,
+        /// like a model smaller than the fallback assumes.
+        RejectAbove(usize),
+    }
+
+    /// A local OpenAI-compatible endpoint recording each request body. With
+    /// a gate, every request waits for one permit.
     struct Fake {
         calls: Arc<AtomicUsize>,
-        ok: Arc<AtomicBool>,
+        answer: Arc<Mutex<Answer>>,
+        bodies: Arc<Mutex<Vec<String>>>,
         base_url: String,
         server: tokio::task::JoinHandle<()>,
     }
 
-    type Gate = Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>;
+    impl Fake {
+        fn answer(&self, answer: Answer) {
+            *self.answer.lock().unwrap() = answer;
+        }
 
-    async fn fake(gate: Option<Gate>) -> Fake {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn wait_for_calls(&self, n: usize) {
+            while self.calls() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn fake(gate: Option<Arc<Semaphore>>) -> Fake {
         let calls = Arc::new(AtomicUsize::new(0));
-        let ok = Arc::new(AtomicBool::new(false));
-        let (seen, answer) = (calls.clone(), ok.clone());
+        let answer = Arc::new(Mutex::new(Answer::Reject));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let (seen, chosen, recorded) = (calls.clone(), answer.clone(), bodies.clone());
         let router = Router::new().route(
             "/v1/chat/completions",
-            post(move |_body: String| {
-                let (seen, answer, gate) = (seen.clone(), answer.clone(), gate.clone());
+            post(move |body: String| {
+                let (seen, chosen, recorded, gate) =
+                    (seen.clone(), chosen.clone(), recorded.clone(), gate.clone());
                 async move {
                     seen.fetch_add(1, Ordering::SeqCst);
+                    let size = body.len();
+                    recorded.lock().unwrap().push(body);
                     if let Some(gate) = gate {
-                        if let Some(release) = gate.lock().await.take() {
-                            let _ = release.await;
-                        }
+                        gate.acquire().await.unwrap().forget();
                     }
-                    if answer.load(Ordering::SeqCst) {
-                        (
-                            StatusCode::OK,
-                            r#"data: {"choices":[{"delta":{"content":"complete summary"},"finish_reason":"stop"}]}"#
-                                .to_string(),
-                        )
-                    } else {
-                        (
+                    let answer = *chosen.lock().unwrap();
+                    match answer {
+                        Answer::Complete => (StatusCode::OK, COMPLETE.to_string()),
+                        Answer::RejectAbove(limit) if size <= limit => {
+                            (StatusCode::OK, COMPLETE.to_string())
+                        }
+                        Answer::Reject => (
                             StatusCode::BAD_REQUEST,
                             format!(r#"{{"error":{{"message":"rejected {SENTINEL}"}}}}"#),
-                        )
+                        ),
+                        Answer::RejectAbove(_) => (
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                r#"{{"error":{{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens {SENTINEL}"}}}}"#
+                            ),
+                        ),
+                        Answer::Malformed => (
+                            StatusCode::OK,
+                            format!("data: {{broken {SENTINEL}\n\n{COMPLETE}"),
+                        ),
                     }
                 }
             }),
@@ -515,23 +583,25 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Fake {
             calls,
-            ok,
+            answer,
+            bodies,
             base_url,
             server,
         }
     }
 
     struct Harness {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         pool: DbPool,
         session: AssistantSession,
         connection: ProviderConnection,
+        /// What the route hook reports as configured now.
+        current: Arc<Mutex<Option<ProviderConnection>>>,
         events: Arc<Mutex<Vec<AssistantUiEvent>>>,
     }
 
-    /// Two old rows of 15,000 tokens and a short newest one: manual
-    /// compaction (20,000-token tail) covers the first, automatic with a
-    /// tiny budget covers both.
+    /// One row per entry of `rows`, `row-<i>` followed by that many tokens,
+    /// alternating user and assistant.
     async fn harness(base_url: &str, rows: &[usize]) -> Harness {
         let (dir, pool) = crate::db::test_support::workspace_pool().await;
         let session = repository::create_session(&pool, Default::default())
@@ -557,29 +627,34 @@ mod tests {
             .await
             .unwrap();
         }
+        let connection = ProviderConnection {
+            id: "conn".into(),
+            name: "conn".into(),
+            protocol_id: "openai".into(),
+            provider_id: "ollama".into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: Some(base_url.to_string()),
+            secret_ref: "fixture".into(),
+            model_id: "model".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: vec![],
+        };
         Harness {
-            _dir: dir,
+            dir,
             pool,
             session,
-            connection: ProviderConnection {
-                id: "conn".into(),
-                name: "conn".into(),
-                protocol_id: "openai".into(),
-                provider_id: "ollama".into(),
-                auth_mode: AuthMode::DeveloperApiKey,
-                base_url: Some(base_url.to_string()),
-                secret_ref: "fixture".into(),
-                model_id: "model".into(),
-                account_label: None,
-                enabled: true,
-                created_at: 0,
-                updated_at: 0,
-                env: vec![],
-            },
+            current: Arc::new(Mutex::new(Some(connection.clone()))),
+            connection,
             events: Arc::default(),
         }
     }
 
+    /// Two old rows of 15,000 tokens and a short newest one: manual
+    /// compaction (20,000-token tail) covers the first, automatic with a
+    /// tiny budget covers both.
     const ROWS: [usize; 3] = [15_000, 15_000, 30];
 
     /// Due at once: B = 40 tokens.
@@ -587,9 +662,42 @@ mod tests {
         CompactionBudget::new(40, Some(S), "", &[])
     }
 
+    /// The unknown route: A = 200,000, S = 183,616.
+    fn fallback() -> CompactionBudget {
+        CompactionBudget::new(FALLBACK_TURN_ALLOWANCE, Some(S), "", &[])
+    }
+
     impl Harness {
+        /// Load the conversation as a run does, then run one attempt.
         async fn attempt(
             &mut self,
+            trigger: CompactionTrigger,
+            budget: CompactionBudget,
+            cancel: &CancellationToken,
+            skip_announced: &mut bool,
+        ) -> AttemptOutcome {
+            let mut conversation = load_with_pending(&self.pool, &self.session.id)
+                .await
+                .unwrap();
+            let mut session = self.session.clone();
+            let outcome = self
+                .run(
+                    &mut session,
+                    &mut conversation,
+                    trigger,
+                    budget,
+                    cancel,
+                    skip_announced,
+                )
+                .await;
+            self.session = session;
+            outcome
+        }
+
+        async fn run(
+            &self,
+            session: &mut AssistantSession,
+            conversation: &mut RunConversation,
             trigger: CompactionTrigger,
             budget: CompactionBudget,
             cancel: &CancellationToken,
@@ -599,6 +707,8 @@ mod tests {
             let emit = move |_: &AssistantSession, event: AssistantUiEvent| {
                 events.lock().unwrap().push(event);
             };
+            let current = self.current.clone();
+            let current_connection = move || current.lock().unwrap().clone();
             let route = AttemptRoute {
                 pool: &self.pool,
                 connection: &self.connection,
@@ -606,20 +716,23 @@ mod tests {
                 run_id: None,
                 summary_order_key: None,
                 emit: &emit,
+                current_connection: &current_connection,
             };
-            let mut conversation = load_with_pending(&self.pool, &self.session.id)
-                .await
-                .unwrap();
             run_compaction(
                 &route,
-                &mut self.session,
+                session,
                 trigger,
                 budget,
-                &mut conversation,
+                conversation,
                 &RetryHooks::silent(cancel),
                 skip_announced,
             )
             .await
+        }
+
+        fn set_connection(&mut self, connection: ProviderConnection) {
+            *self.current.lock().unwrap() = Some(connection.clone());
+            self.connection = connection;
         }
 
         /// `(phase, failure, history_unchanged, paused)` of each update,
@@ -660,12 +773,107 @@ mod tests {
                 .len()
         }
 
+        async fn compaction_count(&self) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM assistant_compactions WHERE session_id = ?")
+                .bind(&self.session.id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        }
+
+        /// The provider view a later run reconstructs, by id.
+        async fn reloaded_view(&self) -> Vec<String> {
+            view_ids(
+                &load_with_pending(&self.pool, &self.session.id)
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        async fn stored_session(&self) -> AssistantSession {
+            repository::get_session(&self.pool, &self.session.id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        /// History unchanged: every row still there, no compaction, and the
+        /// reconstructed view is still the raw history.
+        async fn assert_history_untouched(&self, rows: usize) {
+            assert_eq!(self.message_count().await, rows);
+            assert_eq!(self.compaction_count().await, 0);
+            assert_eq!(self.reloaded_view().await.len(), rows);
+        }
+
         fn assert_no_secret_in_events(&self) {
             for event in self.events.lock().unwrap().iter() {
                 let json = serde_json::to_string(event).unwrap();
                 assert!(!json.contains(SENTINEL), "{json}");
             }
         }
+    }
+
+    fn view_ids(conversation: &RunConversation) -> Vec<String> {
+        conversation
+            .messages()
+            .iter()
+            .map(|message| message.id.clone())
+            .collect()
+    }
+
+    /// Store another compaction of the first row, as a concurrent attempt
+    /// would.
+    async fn commit_other(pool: &DbPool, session_id: &str) {
+        let rows: Vec<AssistantMessage> =
+            repository::list_messages(pool, session_id).await.unwrap();
+        let other = repository::create_compaction(
+            pool,
+            CreateCompactionParams {
+                session_id: session_id.to_string(),
+                trigger: CompactionTrigger::Manual,
+                strategy: CompactionStrategy::LocalSummary,
+                source_from_message_id: Some(rows[0].id.clone()),
+                source_to_message_id: Some(rows[0].id.clone()),
+                created_run_id: None,
+                protocol_id: "openai".into(),
+                model_id: "model".into(),
+                input_message_count: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let summary = repository::create_message(
+            pool,
+            CreateMessageParams {
+                session_id: session_id.to_string(),
+                role: MessageRole::System,
+                content: vec![ContentPart::Text {
+                    text: "other summary".into(),
+                }],
+                provider_metadata: Some(serde_json::json!({
+                    "source": COMPACTION_METADATA_SOURCE,
+                    "compactionId": other.id,
+                })),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        repository::complete_compaction(pool, &other.id, &summary.id)
+            .await
+            .unwrap();
+    }
+
+    /// `row-<i>` numbers in the order the requests carried them.
+    fn rows_sent(bodies: &[String]) -> Vec<usize> {
+        bodies
+            .iter()
+            .flat_map(|body| body.split("row-").skip(1))
+            .map(|rest| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().unwrap()
+            })
+            .collect()
     }
 
     use CompactionFailureKind as Kind;
@@ -679,7 +887,6 @@ mod tests {
         let provider = fake(None).await;
         let mut h = harness(&provider.base_url, &ROWS).await;
         let cancel = CancellationToken::new();
-        let before = h.message_count().await;
 
         let outcome = h
             .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
@@ -688,17 +895,11 @@ mod tests {
             outcome,
             AttemptOutcome::Failed(CompactionError::Failed(Kind::ProviderError))
         ));
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls(), 1);
         let paused_until = h.pause().await.expect("the route is paused");
         let now = repository::now_ms();
         assert!(paused_until > now + compaction_pause::PAUSE_DURATION_MS - 60_000);
-        assert_eq!(h.message_count().await, before, "nothing written");
-        assert!(
-            repository::latest_completed_compaction(&h.pool, &h.session.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        h.assert_history_untouched(ROWS.len()).await;
 
         // The next run: skipped once, without a provider call.
         let mut announced = false;
@@ -708,7 +909,7 @@ mod tests {
                 .await;
             assert!(matches!(outcome, AttemptOutcome::Paused));
         }
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.calls(), 1);
         assert_eq!(
             h.updates(),
             vec![
@@ -722,7 +923,69 @@ mod tests {
         // Another model on the same connection is not paused.
         h.connection.model_id = "other-model".into();
         assert_eq!(h.pause().await, None);
-        provider.server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_pause_survives_a_restart() {
+        let provider = fake(None).await;
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let cancel = CancellationToken::new();
+        h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
+            .await;
+        h.pool.close().await;
+        h.pool = crate::db::test_support::restart(h.dir.path()).await;
+        let outcome = h
+            .attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false)
+            .await;
+        assert!(matches!(outcome, AttemptOutcome::Paused));
+        assert_eq!(provider.calls(), 1);
+    }
+
+    /// A paused route reads the pause before rendering anything: history
+    /// that only the rendered guard would find due is not rendered, and no
+    /// `skipped` is sent for it.
+    #[tokio::test]
+    async fn a_paused_route_renders_nothing_and_skips_only_when_due() {
+        let provider = fake(None).await;
+        let h = harness(&provider.base_url, &ROWS).await;
+        let cancel = CancellationToken::new();
+        compaction_pause::start_pause(&h.pool, &h.session.id, &h.connection, repository::now_ms())
+            .await
+            .unwrap();
+        // The estimate is far below this turn trigger; the eligible first
+        // row renders above 90% of S = 10,000.
+        let guard_only = CompactionBudget::new(1_000_000, Some(10_000), "", &[]);
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
+        let mut announced = false;
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Automatic,
+                guard_only,
+                &cancel,
+                &mut announced,
+            )
+            .await;
+        assert!(matches!(outcome, AttemptOutcome::NotDue), "{outcome:?}");
+        assert_eq!(conversation.rendered_cache_len_for_test(), 0);
+        assert!(h.updates().is_empty());
+
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Automatic,
+                due(),
+                &cancel,
+                &mut announced,
+            )
+            .await;
+        assert!(matches!(outcome, AttemptOutcome::Paused));
+        assert_eq!(conversation.rendered_cache_len_for_test(), 0);
+        assert_eq!(h.updates(), vec![Some((Phase::Skipped, None, true, true))]);
+        assert_eq!(provider.calls(), 0);
     }
 
     #[tokio::test]
@@ -740,18 +1003,23 @@ mod tests {
         let AttemptOutcome::Failed(error) = outcome else {
             panic!("expected a failure, got {outcome:?}");
         };
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            2,
-            "manual ignores the pause"
-        );
+        assert_eq!(provider.calls(), 2, "manual ignores the pause");
         assert_eq!(error.message(), Kind::ProviderError.message());
         assert!(!error.message().contains(SENTINEL));
 
-        provider.ok.store(true, Ordering::SeqCst);
+        provider.answer(Answer::Complete);
         h.events.lock().unwrap().clear();
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
         let outcome = h
-            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut false,
+            )
             .await;
         let AttemptOutcome::Committed(outcome) = outcome else {
             panic!("expected a commit, got {outcome:?}");
@@ -777,68 +1045,36 @@ mod tests {
             outcome.compaction.source_to_message_id.as_deref(),
             Some(rows[0].id.as_str())
         );
+        // A later run reconstructs exactly the view this run continues with.
+        assert_eq!(h.reloaded_view().await, view_ids(&conversation));
+        assert_eq!(
+            view_ids(&conversation),
+            vec![
+                outcome.summary_message.id.clone(),
+                rows[1].id.clone(),
+                rows[2].id.clone()
+            ]
+        );
         h.assert_no_secret_in_events();
-        provider.server.abort();
     }
 
     #[tokio::test]
     async fn a_compaction_committed_meanwhile_supersedes_the_result_without_a_pause() {
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let gate: Gate = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
-        let provider = fake(Some(gate)).await;
-        provider.ok.store(true, Ordering::SeqCst);
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
         let mut h = harness(&provider.base_url, &ROWS).await;
-        let pool = h.pool.clone();
-        let session_id = h.session.id.clone();
-        let calls = provider.calls.clone();
+        let (pool, session_id) = (h.pool.clone(), h.session.id.clone());
         let cancel = CancellationToken::new();
+        let mut announced = false;
 
-        let concurrent = async move {
-            while calls.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let rows: Vec<AssistantMessage> =
-                repository::list_messages(&pool, &session_id).await.unwrap();
-            let other = repository::create_compaction(
-                &pool,
-                CreateCompactionParams {
-                    session_id: session_id.clone(),
-                    trigger: CompactionTrigger::Manual,
-                    strategy: CompactionStrategy::LocalSummary,
-                    source_from_message_id: Some(rows[0].id.clone()),
-                    source_to_message_id: Some(rows[0].id.clone()),
-                    created_run_id: None,
-                    protocol_id: "openai".into(),
-                    model_id: "model".into(),
-                    input_message_count: 1,
-                },
-            )
-            .await
-            .unwrap();
-            let summary = repository::create_message(
-                &pool,
-                CreateMessageParams {
-                    session_id: session_id.clone(),
-                    role: MessageRole::System,
-                    content: vec![ContentPart::Text {
-                        text: "other summary".into(),
-                    }],
-                    provider_metadata: Some(serde_json::json!({
-                        "source": COMPACTION_METADATA_SOURCE,
-                        "compactionId": other.id,
-                    })),
-                    run_id: None,
-                },
-            )
-            .await
-            .unwrap();
-            repository::complete_compaction(&pool, &other.id, &summary.id)
-                .await
-                .unwrap();
-            release_tx.send(()).unwrap();
+        let concurrent = async {
+            provider.wait_for_calls(1).await;
+            commit_other(&pool, &session_id).await;
+            gate.add_permits(1);
         };
         let (outcome, ()) = tokio::join!(
-            h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false),
+            h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut announced),
             concurrent
         );
 
@@ -854,35 +1090,152 @@ mod tests {
             ]
         );
         assert_eq!(h.pause().await, None);
-        let compactions: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM assistant_compactions WHERE session_id = ?")
-                .bind(&h.session.id)
-                .fetch_one(&h.pool)
-                .await
-                .unwrap();
-        assert_eq!(compactions, 1, "only the concurrent compaction exists");
-        provider.server.abort();
+        assert_eq!(h.compaction_count().await, 1, "only the concurrent one");
+    }
+
+    /// Coverage is checked against the history the attempt summarized, not
+    /// against whatever is latest when the attempt starts.
+    #[tokio::test]
+    async fn history_loaded_before_another_compaction_is_superseded() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let h = harness(&provider.base_url, &ROWS).await;
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        commit_other(&h.pool, &h.session.id).await;
+        let before = h.message_count().await;
+
+        let mut session = h.session.clone();
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+        ));
+        assert_eq!(h.compaction_count().await, 1);
+        assert_eq!(h.message_count().await, before);
+    }
+
+    /// Two attempts summarizing the same history, both answered at once:
+    /// the check and the write are one transaction, so exactly one stores.
+    #[tokio::test]
+    async fn two_concurrent_attempts_store_one_summary() {
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
+        let h = harness(&provider.base_url, &ROWS).await;
+        let cancel = CancellationToken::new();
+        let mut first = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut second = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let (mut session_a, mut session_b) = (h.session.clone(), h.session.clone());
+        let (mut skip_a, mut skip_b) = (false, false);
+
+        let release = async {
+            provider.wait_for_calls(2).await;
+            gate.add_permits(2);
+        };
+        let (a, b, ()) = tokio::join!(
+            h.run(
+                &mut session_a,
+                &mut first,
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut skip_a
+            ),
+            h.run(
+                &mut session_b,
+                &mut second,
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut skip_b
+            ),
+            release
+        );
+        let committed = [&a, &b]
+            .iter()
+            .filter(|outcome| matches!(outcome, AttemptOutcome::Committed(_)))
+            .count();
+        let superseded = [&a, &b]
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+                )
+            })
+            .count();
+        assert_eq!((committed, superseded), (1, 1), "{a:?} {b:?}");
+        assert_eq!(h.compaction_count().await, 1);
+    }
+
+    /// A connection edited while its summary was being written: the
+    /// result is discarded, not stored for a route that no longer exists.
+    #[tokio::test]
+    async fn a_connection_edit_during_the_summary_supersedes_it() {
+        let gate = Arc::new(Semaphore::new(0));
+        let provider = fake(Some(gate.clone())).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let current = h.current.clone();
+        let cancel = CancellationToken::new();
+        let mut announced = false;
+
+        let edit = async {
+            provider.wait_for_calls(1).await;
+            if let Some(connection) = current.lock().unwrap().as_mut() {
+                connection.updated_at += 1;
+            }
+            gate.add_permits(1);
+        };
+        let (outcome, ()) = tokio::join!(
+            h.attempt(CompactionTrigger::Manual, due(), &cancel, &mut announced),
+            edit
+        );
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(h.pause().await, None);
+
+        // A removed connection is not current either.
+        *h.current.lock().unwrap() = None;
+        provider.answer(Answer::Complete);
+        gate.add_permits(1);
+        let outcome = h
+            .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
     }
 
     #[tokio::test]
     async fn a_stopped_attempt_reports_cancelled_and_never_pauses() {
-        let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let gate: Gate = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let gate = Arc::new(Semaphore::new(0));
         let provider = fake(Some(gate)).await;
         let mut h = harness(&provider.base_url, &ROWS).await;
         let cancel = CancellationToken::new();
-        let stop = cancel.clone();
-        let calls = provider.calls.clone();
-        let before = h.message_count().await;
+        let mut announced = false;
 
+        let stop = async {
+            provider.wait_for_calls(1).await;
+            cancel.cancel();
+        };
         let (outcome, ()) = tokio::join!(
-            h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut false),
-            async move {
-                while calls.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                stop.cancel();
-            }
+            h.attempt(CompactionTrigger::Automatic, due(), &cancel, &mut announced),
+            stop
         );
 
         assert!(matches!(
@@ -897,8 +1250,93 @@ mod tests {
             ]
         );
         assert_eq!(h.pause().await, None);
-        assert_eq!(h.message_count().await, before);
-        provider.server.abort();
+        h.assert_history_untouched(ROWS.len()).await;
+    }
+
+    /// The summary is complete, but the stop comes while the commit waits
+    /// for another writer's lock: the final check, under the lock, sees it.
+    #[tokio::test]
+    async fn a_stop_while_the_commit_waits_for_the_lock_stores_nothing() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let lock = crate::db::test_support::hold_write_lock(h.dir.path()).await;
+        let cancel = CancellationToken::new();
+        let mut announced = false;
+
+        let stop = async {
+            provider.wait_for_calls(1).await;
+            // The answer is immediate; the commit is now waiting on the lock.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+            lock.release().await;
+        };
+        let (outcome, ()) = tokio::join!(
+            h.attempt(CompactionTrigger::Manual, due(), &cancel, &mut announced),
+            stop
+        );
+        assert!(
+            matches!(outcome, AttemptOutcome::Failed(CompactionError::Cancelled)),
+            "{outcome:?}"
+        );
+        h.assert_history_untouched(ROWS.len()).await;
+    }
+
+    /// A write that fails halfway leaves nothing: the summary row is rolled
+    /// back with the compaction.
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_partial_history() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        sqlx::query(
+            "CREATE TRIGGER broken BEFORE INSERT ON assistant_compactions \
+             BEGIN SELECT RAISE(FAIL, 'synthetic'); END",
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Automatic,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Internal))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(
+            h.updates().last(),
+            Some(&Some((Phase::Failed, Some(Kind::Internal), true, true)))
+        );
+    }
+
+    /// Summary requests fail on an unreadable frame instead of skipping it,
+    /// and its content reaches no event.
+    #[tokio::test]
+    async fn a_malformed_summary_stream_fails_closed() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Malformed);
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::ProviderError))
+        ));
+        assert_eq!(provider.calls(), 1);
+        h.assert_history_untouched(ROWS.len()).await;
+        h.assert_no_secret_in_events();
     }
 
     #[tokio::test]
@@ -918,7 +1356,7 @@ mod tests {
             outcome,
             AttemptOutcome::Failed(CompactionError::Failed(Kind::InsufficientRoom))
         ));
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls(), 0);
         assert_eq!(
             h.updates(),
             vec![Some((
@@ -928,7 +1366,6 @@ mod tests {
                 true
             ))]
         );
-        provider.server.abort();
     }
 
     #[tokio::test]
@@ -940,14 +1377,306 @@ mod tests {
             .attempt(CompactionTrigger::Manual, due(), &cancel, &mut false)
             .await;
         assert!(matches!(outcome, AttemptOutcome::NothingToCompact));
-        let roomy = CompactionBudget::new(96_000, Some(S), "", &[]);
         let outcome = h
-            .attempt(CompactionTrigger::Automatic, roomy, &cancel, &mut false)
+            .attempt(
+                CompactionTrigger::Automatic,
+                fallback(),
+                &cancel,
+                &mut false,
+            )
             .await;
         assert!(matches!(outcome, AttemptOutcome::NotDue));
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.calls(), 0);
         assert!(h.updates().is_empty());
         assert_eq!(h.pause().await, None);
-        provider.server.abort();
+    }
+
+    /// About 205,000 estimated tokens with a 19,890-token tail on the
+    /// unknown route: due, two summary requests carry every eligible row
+    /// once and in order, and a later run reconstructs the same view.
+    #[tokio::test]
+    async fn the_unknown_route_compacts_a_large_history_in_two_requests() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let mut rows = vec![613; 300];
+        rows.push(19_890);
+        let h = harness(&provider.base_url, &rows).await;
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let estimate = conversation.estimated_tokens();
+        assert!((200_000..210_000).contains(&estimate), "{estimate}");
+
+        let mut session = h.session.clone();
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Automatic,
+                fallback(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        let bodies = provider.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(rows_sent(&bodies), (0..300).collect::<Vec<_>>());
+        assert!(!bodies[0].contains("complete summary"));
+        assert!(
+            bodies[1].contains("complete summary"),
+            "the first is carried"
+        );
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(h.reloaded_view().await, view_ids(&conversation));
+    }
+
+    /// Twice the history: three requests, the most one attempt sends.
+    /// Beyond that, nothing is sent and the failure is visible.
+    #[tokio::test]
+    async fn three_requests_at_most_then_history_too_large() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let mut rows = vec![613; 600];
+        rows.push(19_890);
+        let mut h = harness(&provider.base_url, &rows).await;
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Automatic,
+                fallback(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        let bodies = provider.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(rows_sent(&bodies), (0..600).collect::<Vec<_>>());
+
+        let mut rows = vec![613; 900];
+        rows.push(19_890);
+        let mut h = harness(&provider.base_url, &rows).await;
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Automatic,
+                fallback(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::HistoryTooLarge))
+        ));
+        assert_eq!(provider.calls(), 3, "nothing was sent for it");
+        h.assert_history_untouched(rows.len()).await;
+        assert!(h.pause().await.is_some());
+    }
+
+    /// A model smaller than the 200,000-token fallback rejects the summary
+    /// request: the failure is visible, the route pauses, recovery still
+    /// tries once more, and source history survives every step.
+    #[tokio::test]
+    async fn a_smaller_unknown_model_rejects_without_losing_history() {
+        let provider = fake(None).await;
+        provider.answer(Answer::RejectAbove(100_000));
+        let mut rows = vec![613; 300];
+        rows.push(19_890);
+        let mut h = harness(&provider.base_url, &rows).await;
+        let cancel = CancellationToken::new();
+
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Automatic,
+                fallback(),
+                &cancel,
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::ProviderError))
+        ));
+        assert_eq!(provider.calls(), 1, "no further request after a rejection");
+        assert!(h.pause().await.is_some());
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Automatic,
+                fallback(),
+                &cancel,
+                &mut false,
+            )
+            .await;
+        assert!(matches!(outcome, AttemptOutcome::Paused));
+
+        let outcome = h
+            .attempt(
+                CompactionTrigger::ErrorRecovery,
+                fallback(),
+                &cancel,
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::ProviderError))
+        ));
+        assert_eq!(provider.calls(), 2);
+        h.assert_history_untouched(rows.len()).await;
+        h.assert_no_secret_in_events();
+    }
+
+    /// A stand-in Claude Code CLI: records its stdin under `dir`, answers
+    /// one summary and finishes with `stop_reason`.
+    #[cfg(unix)]
+    async fn fake_claude(dir: &std::path::Path, stop_reason: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("claude");
+        let requests = dir.join("requests");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >> '{}'\nprintf '%s\\n' \
+                 '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"cli summary\"}}}}}}' \
+                 '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"cli summary\",\"stop_reason\":\"{stop_reason}\"}}'\n",
+                requests.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A freshly written script can be briefly busy (ETXTBSY) while
+        // another test's fork still holds the write descriptor.
+        for _ in 0..40 {
+            match std::process::Command::new(&script)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .status()
+            {
+                Err(error) if error.raw_os_error() == Some(26) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => {
+                    result.expect("the stand-in CLI runs");
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&requests);
+        script
+    }
+
+    /// A CLI session that holds a native session id.
+    #[cfg(unix)]
+    async fn cli_harness(stop_reason: &str) -> (Harness, std::path::PathBuf) {
+        let mut h = harness("unused", &ROWS).await;
+        let script = fake_claude(h.dir.path(), stop_reason).await;
+        let mut connection = h.connection.clone();
+        connection.protocol_id = "claude-code".into();
+        connection.provider_id = "claude-code".into();
+        connection.auth_mode = AuthMode::SubscriptionLogin;
+        connection.base_url = Some(script.to_string_lossy().into_owned());
+        h.set_connection(connection);
+        h.session.context.cli_session_id = Some("native-1".into());
+        h.session.context.cli_session_provider = Some("conn".into());
+        h.session = repository::update_session(&h.pool, &h.session)
+            .await
+            .unwrap();
+        let requests = h.dir.path().join("requests");
+        (h, requests)
+    }
+
+    /// The summary and the CLI session's rotation commit together, and the
+    /// next run reconstructs the compacted view.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_summary_commits_with_the_session_rotation() {
+        let (h, requests) = cli_harness("end_turn").await;
+        let mut conversation = load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        let mut session = h.session.clone();
+        let outcome = h
+            .run(
+                &mut session,
+                &mut conversation,
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(session.context.cli_session_id, None);
+        assert_eq!(h.stored_session().await.context.cli_session_id, None);
+        assert_eq!(h.stored_session().await.context.cli_session_provider, None);
+        assert_eq!(h.reloaded_view().await, view_ids(&conversation));
+        let sent = std::fs::read_to_string(requests).unwrap();
+        assert_eq!(rows_sent(&[sent]), vec![0]);
+    }
+
+    /// The rotation fails inside the commit: no summary is stored and the
+    /// CLI keeps the thread that still matches history.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_rotation_stores_no_summary() {
+        let (mut h, _) = cli_harness("end_turn").await;
+        sqlx::query(
+            "CREATE TRIGGER no_rotation BEFORE UPDATE OF context_json ON assistant_sessions \
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+        )
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::Internal))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(
+            h.session.context.cli_session_id.as_deref(),
+            Some("native-1")
+        );
+        assert_eq!(
+            h.stored_session().await.context.cli_session_id.as_deref(),
+            Some("native-1")
+        );
+    }
+
+    /// A CLI that reports its answer was cut at the output budget: the text
+    /// is not a summary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_summary_cut_at_its_budget_is_rejected() {
+        let (mut h, _) = cli_harness("max_tokens").await;
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &CancellationToken::new(),
+                &mut false,
+            )
+            .await;
+        assert!(matches!(
+            outcome,
+            AttemptOutcome::Failed(CompactionError::Failed(Kind::SummaryIncomplete))
+        ));
+        h.assert_history_untouched(ROWS.len()).await;
+        assert_eq!(
+            h.stored_session().await.context.cli_session_id.as_deref(),
+            Some("native-1")
+        );
     }
 }

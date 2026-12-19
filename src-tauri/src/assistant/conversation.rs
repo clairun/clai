@@ -38,6 +38,10 @@ pub struct RunConversation {
     /// What each row adds to a summary request, by id, filled on demand by
     /// [`Self::rendered_prefix_tokens`] and dropped when the row changes.
     rendered: HashMap<String, usize>,
+    /// The latest completed compaction when this view was read, or the one
+    /// this run committed since. A summary of this view may only be stored
+    /// while it is still the latest.
+    base_compaction_id: Option<String>,
 }
 
 impl RunConversation {
@@ -102,7 +106,10 @@ impl RunConversation {
                         joined.insert(0, summary);
                     }
                     return Ok((
-                        Self::from_provider_view(provider_view(joined, latest.as_ref())),
+                        Self::from_provider_view(
+                            provider_view(joined, latest.as_ref()),
+                            latest.as_ref(),
+                        ),
                         "bounded",
                         rows_read,
                     ));
@@ -117,7 +124,10 @@ impl RunConversation {
         let messages = repository::list_messages_on(conn, session_id).await?;
         rows_read += messages.len();
         Ok((
-            Self::from_provider_view(provider_view(join_tool_groups(messages), latest.as_ref())),
+            Self::from_provider_view(
+                provider_view(join_tool_groups(messages), latest.as_ref()),
+                latest.as_ref(),
+            ),
             path,
             rows_read,
         ))
@@ -128,11 +138,18 @@ impl RunConversation {
         messages: &[AssistantMessage],
         latest: Option<&AssistantCompaction>,
     ) -> Self {
-        Self::from_provider_view(provider_view(join_tool_groups(messages.to_vec()), latest))
+        Self::from_provider_view(
+            provider_view(join_tool_groups(messages.to_vec()), latest),
+            latest,
+        )
     }
 
-    fn from_provider_view(messages: Vec<AssistantMessage>) -> Self {
+    fn from_provider_view(
+        messages: Vec<AssistantMessage>,
+        latest: Option<&AssistantCompaction>,
+    ) -> Self {
         Self {
+            base_compaction_id: latest.map(|compaction| compaction.id.clone()),
             tokens: messages
                 .iter()
                 .map(|message| (message.id.clone(), message_tokens(message)))
@@ -145,7 +162,17 @@ impl RunConversation {
 
     #[cfg(test)]
     pub(crate) fn from_provider_view_for_test(messages: Vec<AssistantMessage>) -> Self {
-        Self::from_provider_view(messages)
+        Self::from_provider_view(messages, None)
+    }
+
+    /// How many rows have a cached rendered cost.
+    #[cfg(test)]
+    pub(crate) fn rendered_cache_len_for_test(&self) -> usize {
+        self.rendered.len()
+    }
+
+    pub(crate) fn base_compaction_id(&self) -> Option<&str> {
+        self.base_compaction_id.as_deref()
     }
 
     #[cfg(test)]
@@ -326,7 +353,13 @@ impl RunConversation {
         usize::from(self.summary().is_some())
     }
 
-    pub(crate) fn apply_compaction(&mut self, consumed: usize, summary_message: AssistantMessage) {
+    pub(crate) fn apply_compaction(
+        &mut self,
+        compaction_id: &str,
+        consumed: usize,
+        summary_message: AssistantMessage,
+    ) {
+        self.base_compaction_id = Some(compaction_id.to_string());
         for message in self.messages.drain(..consumed) {
             self.tokens.remove(&message.id);
             self.rendered.remove(&message.id);

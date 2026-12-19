@@ -62,6 +62,20 @@ impl ProviderAdapter for OpenRouterAdapter {
     > {
         OpenAiAdapter.stream_completion(connection, request).await
     }
+
+    async fn stream_sessionless_completion(
+        &self,
+        connection: &ProviderConnection,
+        request: CompletionRequest,
+        working_dir: Option<&std::path::Path>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
+        ProviderError,
+    > {
+        OpenAiAdapter
+            .stream_sessionless_completion(connection, request, working_dir)
+            .await
+    }
 }
 
 async fn validate_openrouter_key(connection: &ProviderConnection) -> Result<(), ProviderError> {

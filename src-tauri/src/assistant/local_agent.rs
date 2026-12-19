@@ -339,6 +339,7 @@ pub async fn run_session_turn(
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = deps.emit(session, Some(&run_id), event);
     };
+    let current_connection = || deps.provider_connection(&connection.id);
     let preflight_route = AttemptRoute {
         pool: &deps.pool,
         connection: &connection,
@@ -346,6 +347,7 @@ pub async fn run_session_turn(
         run_id: Some(&run_id),
         summary_order_key: Some(summary_order_key),
         emit: &emit,
+        current_connection: &current_connection,
     };
     match compaction_service::run_compaction(
         &preflight_route,
@@ -527,6 +529,7 @@ pub async fn run_session_turn(
                     run_id: Some(&run_id),
                     summary_order_key: None,
                     emit: &emit,
+                    current_connection: &current_connection,
                 };
                 match compaction_service::run_compaction(
                     &recovery_route,
@@ -5949,7 +5952,7 @@ mod tests {
             .unwrap();
         let mut summary = summary_message("summary", "Earlier task context");
         summary.session_id = session.id.clone();
-        conversation.apply_compaction(1, summary);
+        conversation.apply_compaction("c", 1, summary);
 
         signals::edit_pending_user_message(
             &pool,
