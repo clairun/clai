@@ -679,7 +679,7 @@ const urlText = (text: string): string => {
 interface FrameBase {
   /** This document's base, which a `srcDoc` frame falls back to. */
   fallback: URL;
-  /** The page's first `<base>` with an href that parses, if any. */
+  /** The page's first `<base>` with an href, if that sets the base. */
   element: Element | null;
   /** The base the frame resolves remote URLs against once `element` is in. */
   base: URL;
@@ -700,14 +700,18 @@ const frameBase = (doc: Document): FrameBase => {
   fallback.hash = '';
   for (const el of doc.getElementsByTagName('base')) {
     if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !el.hasAttribute('href')) continue;
+    let base: URL;
     try {
-      const base = new URL(el.getAttribute('href') ?? '', fallback);
-      base.hash = '';
-      return { fallback, element: el, base };
+      base = new URL(el.getAttribute('href') ?? '', fallback);
     } catch {
-      // An href that isn't a URL leaves the fallback in place.
       break;
     }
+    // As the HTML standard sets a frozen base URL: an href that isn't a
+    // URL, or is a data: or javascript: one, leaves the fallback in place,
+    // and later <base> elements stay ignored.
+    if (base.protocol === 'data:' || base.protocol === 'javascript:') break;
+    base.hash = '';
+    return { fallback, element: el, base };
   }
   return { fallback, element: null, base: fallback };
 };

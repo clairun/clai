@@ -745,6 +745,47 @@ describe('bundleHtmlForPreview on-demand media', () => {
     });
   });
 
+  it.each([
+    { kind: 'data:', href: 'data:text/html,x' },
+    { kind: 'javascript:', href: 'javascript:void(0)' },
+  ])('ignores a $kind <base href> and every later <base>, as the frame does', async ({ href }) => {
+    seedFiles(files);
+    const parent = new URL(document.baseURI);
+    expect(parent.protocol).toBe('http:');
+    // The frame resolves against its http parent, so `//host/a` is http.
+    const html = [
+      `<base href="${href}">`,
+      '<base href="https://cdn.example/">',
+      preloadHint('scheme-relative', '//cdn.example/a.mp4'),
+      responsiveHint('responsive', '//cdn.example/a.mp4 1x'),
+      preloadHint('explicit', 'http://cdn.example/a.mp4#t=1'),
+      preloadHint('https', 'https://cdn.example/a.mp4'),
+      preloadHint('other', '//cdn.example/b.mp4'),
+      responsiveHint('relative', 'logo.png 1x'),
+      deferredList('http://cdn.example/a.mp4'),
+    ].join('');
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(deferred.html, ['scheme-relative', 'explicit', 'https', 'other'])).toEqual({
+      'scheme-relative': false,
+      explicit: false,
+      https: true,
+      other: true,
+    });
+    expect(hintAttributes(deferred.html, 'responsive')).toEqual([]);
+    expect(hintAttributes(deferred.html, 'relative')).toEqual(['imagesrcset', 'imagesizes']);
+    expect(parse(deferred.html).querySelectorAll('.list source')).toHaveLength(0);
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(Object.values(hrefsKept(loaded.html, ['scheme-relative', 'explicit', 'https', 'other']))).toEqual([true, true, true, true]);
+    expect([...parse(loaded.html).querySelectorAll('.list source')].map((s) => s.getAttribute('src'))).toEqual([
+      'data:video/webm;base64,V0VCTQ==',
+      'http://cdn.example/a.mp4',
+    ]);
+  });
+
   it('resolves forms that need the base path against a short <base href>', async () => {
     seedFiles(files);
     // `http:x` on an http base resolves against the base's directory.
