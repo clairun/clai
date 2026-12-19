@@ -1896,12 +1896,14 @@ const Workspace = () => {
   // Delete the file currently open in the preview panel (artifacts only —
   // memory files are protected). Confirmation is the armed two-click on the
   // panel's own delete button. Deletes, closes the panel, and refreshes the
-  // workspace details so the artifact tree/count update promptly.
+  // workspace details so the artifact tree/count update promptly. The button
+  // says "Delete file": the backend refuses a folder rather than removing it
+  // recursively, as it may be when the preview could not read the path.
   const handlePreviewDelete = useCallback(async () => {
     const entry = previewEntry?.entry;
     if (!entry?.path) return;
     try {
-      await deleteWorkspacePath(workspaceId, entry.path);
+      await deleteWorkspacePath(workspaceId, entry.path, { fileOnly: true });
       patchWorkspaceUi({ previewEntry: null });
       await loadDetails();
     } catch (error) {

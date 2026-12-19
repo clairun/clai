@@ -1,5 +1,5 @@
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
@@ -108,6 +108,7 @@ const setWorkspaceSchedulePaused = vi.mocked(workspaceClient.setWorkspaceSchedul
 const importWorkspaceFiles = vi.mocked(workspaceClient.importWorkspaceFiles);
 const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 const deleteWorkspacePath = vi.mocked(workspaceClient.deleteWorkspacePath);
+const listWorkspaceDir = vi.mocked(workspaceClient.listWorkspaceDir);
 const workspaceDeleteAgent = vi.mocked((await import('../api/client')).workspaceDeleteAgent);
 // Taken through `vi.mocked` on the real module, so the fixtures below are
 // checked against the command's actual return types: a page missing
@@ -1611,7 +1612,51 @@ describe('Workspace file preview', () => {
 
     await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(1));
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', ' notes.md', 'chat');
-    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', ' notes.md');
+    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', ' notes.md', { fileOnly: true });
+  });
+
+  it('asks for a file-only delete from the preview even when the read failed', async () => {
+    deleteWorkspacePath.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [data](data)' }] },
+      ])
+    );
+    // The default read fails, as it does for a folder.
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'data' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete file' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(1));
+    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', 'data', { fileOnly: true });
+  });
+
+  it('deletes from the artifacts tree without the file-only restriction', async () => {
+    deleteWorkspacePath.mockClear();
+    onTestFinished(() => listWorkspaceDir.mockImplementation(async () => []));
+    listWorkspaceDir.mockImplementation(async (_workspaceId, path) =>
+      path === ''
+        ? [
+            { path: 'report.md', name: 'report.md', kind: 'file', viewer: 'markdown', size: 1n, updatedAt: 1n, childCount: null },
+            { path: 'data', name: 'data', kind: 'directory', viewer: null, size: null, updatedAt: 1n, childCount: 2n },
+          ]
+        : []
+    );
+    renderWorkspace();
+    await userEvent.click(await screen.findByRole('button', { name: /artifacts/i }));
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete report.md' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete report.md' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete data' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete data' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(2));
+    expect(deleteWorkspacePath.mock.calls).toEqual([
+      ['a', 'report.md'],
+      ['a', 'data'],
+    ]);
   });
 
   it('opens a Markdown link rendered and switches between rendered and source', async () => {
