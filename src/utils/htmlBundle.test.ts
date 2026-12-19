@@ -99,6 +99,53 @@ describe('bundleHtmlForPreview', () => {
     expect(mockRead).toHaveBeenCalledWith('ws', 'reports/assets/img/bg.png');
   });
 
+  it('inlines each supported @import and url() form in place', async () => {
+    seedFiles({
+      'reports/a.css': { mime: 'text/css', text: '.a{}' },
+      'reports/b.css': { mime: 'text/css', text: '.b{}' },
+      'reports/c.css': { mime: 'text/css', text: '.c{}' },
+      'reports/d.css': { mime: 'text/css', text: '.d{}' },
+      'reports/e.png': { mime: 'image/png', base64: 'QUJD' },
+      'reports/f.png': { mime: 'image/png', base64: 'RkZG' },
+    });
+    const css = [
+      '@import "a.css";',
+      "@import 'b.css' screen;",
+      '@IMPORT url(c.css);',
+      '@import url( "d.css" ) print and (min-width: 1px);',
+      '.e{background:url( e.png )}',
+      ".f{background:url('f.png'),URL(\"e.png?v=1\")}",
+      '.g{background:url(data:image/png;base64,AAAA)}',
+      '.h{background:url("https://cdn.example.com/h.png")}',
+    ].join('\n');
+
+    const { html } = await ready('ws', 'reports/page.html', `<style>${css}</style>`);
+
+    expect(parse(html).querySelector('style')!.textContent).toBe([
+      '.a{}',
+      '.b{}',
+      '.c{}',
+      '.d{}',
+      '.e{background:url("data:image/png;base64,QUJD")}',
+      '.f{background:url("data:image/png;base64,RkZG"),url("data:image/png;base64,QUJD")}',
+      '.g{background:url(data:image/png;base64,AAAA)}',
+      '.h{background:url("https://cdn.example.com/h.png")}',
+    ].join('\n'));
+  });
+
+  it('embeds a quoted url() whose name holds spaces, parentheses or the other quote', async () => {
+    seedFiles({
+      "reports/shot (1).png": { mime: 'image/png', base64: 'QUJD' },
+      "reports/it's.png": { mime: 'image/png', base64: 'RkZG' },
+    });
+    const html = `<style>.a{background:url('shot (1).png')}.b{background:url("it's.png")}</style>`;
+
+    const { html: out } = await ready('ws', 'reports/page.html', html);
+
+    expect(parse(out).querySelector('style')!.textContent)
+      .toBe('.a{background:url("data:image/png;base64,QUJD")}.b{background:url("data:image/png;base64,RkZG")}');
+  });
+
   it('leaves absolute and remote references untouched', async () => {
     seedFiles({});
     const html = [
@@ -369,6 +416,20 @@ describe('bundleHtmlForPreview on-demand media', () => {
 
     expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,TVA0');
   });
+
+  it('treats a preload hint with several rel tokens like a plain one', async () => {
+    seedFiles(files);
+    const withHint = `<link rel="preload prefetch" as="video" href="clip.mp4" id="hint">${page}`;
+
+    const deferred = await ready('ws', 'reports/page.html', withHint);
+
+    expect(parse(deferred.html).getElementById('hint')!.hasAttribute('href')).toBe(false);
+    expect(mockRead.mock.calls.map((c) => c[1])).not.toContain('reports/clip.mp4');
+
+    const loaded = await ready('ws', 'reports/page.html', withHint, { includeOnDemandMedia: true });
+
+    expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,TVA0');
+  });
 });
 
 describe('bundleHtmlForPreview limits', () => {
@@ -547,7 +608,7 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
   const mixed = (count: number) => [
     '<link rel="preload" as="video" href="clip.mp4">', // 1, loses its href when deferred
     '<style>.x{background:url(a.png)}</style>', // 2: the element and its url()
-    '<video preload="none" poster="a.png" src="clip.mp4">', // 1, kept in the media pass by its poster
+    '<video preload="none" poster="a.png" src="clip.mp4">', // 1: src and poster count once
     '<source src="clip.mp4">'.repeat(count),
     '</video>',
     '<audio preload="none" src="song.mp3"></audio>', // 1, loses its src when deferred
@@ -595,6 +656,122 @@ describe('bundleHtmlForPreview reference budget with deferred media', () => {
 
     expect(atLimit).toMatchObject({ status: 'ready', onDemandMediaCount: 1 });
     expect(pastLimit.status).toBe('unavailable');
+  });
+
+  // Distinct files, so nothing deferred or read is shared between elements.
+  const posters = (count: number) => Array.from(
+    { length: count },
+    (_, i) => `<video preload=none poster=a.png src=${i}.mp4></video>`,
+  ).join('');
+
+  it.each(modes)('counts each $mode video with a poster and a src once at the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', posters(MAX_REFERENCES), { includeOnDemandMedia });
+
+    expect(result.onDemandMediaCount).toBe(includeOnDemandMedia ? 0 : MAX_REFERENCES);
+  });
+
+  it.each(modes)('rejects one $mode video with a poster past the budget before any read', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', posters(MAX_REFERENCES + 1), { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+    expect(mockRead).not.toHaveBeenCalled();
+  });
+
+  // One reference for the hint besides the <source> children.
+  const hinted = (count: number) => `<link rel="preload prefetch" as="video" href="clip.mp4">${sourcesOnly(count)}`;
+
+  it.each(modes)('counts a $mode preload hint with several rel tokens at the budget', async ({ includeOnDemandMedia }) => {
+    seedFiles(files);
+
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', hinted(MAX_REFERENCES - 1), { includeOnDemandMedia });
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', hinted(MAX_REFERENCES), { includeOnDemandMedia });
+
+    expect(atLimit.status).toBe('ready');
+    expect(pastLimit.status).toBe('unavailable');
+  });
+});
+
+describe('bundleHtmlForPreview reference budget for scripts and nested CSS', () => {
+  it('counts each inline module script, not classic ones, at the budget', async () => {
+    const modules = (count: number) => '<script type="module"></script>'.repeat(count);
+    const classic = '<script>var x = 1;</script>';
+
+    const atLimit = await bundleHtmlForPreview('ws', 'reports/page.html', modules(MAX_REFERENCES) + classic);
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', modules(MAX_REFERENCES + 1));
+
+    expect(atLimit.status).toBe('ready');
+    expect(pastLimit).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+  });
+
+  it('examines each url() of an imported stylesheet once', async () => {
+    // The <link> and the @import are two references besides the url()s.
+    const seed = (count: number) => seedFiles({
+      'reports/outer.css': { mime: 'text/css', text: '@import "inner.css";' },
+      'reports/inner.css': { mime: 'text/css', text: '.x{background:url(a.png)}'.repeat(count) },
+      'reports/a.png': { mime: 'image/png', base64: 'QUJD' },
+    });
+    const html = '<link rel="stylesheet" href="outer.css">';
+
+    seed(MAX_REFERENCES - 2);
+    const atLimit = await ready('ws', 'reports/page.html', html);
+    seed(MAX_REFERENCES - 1);
+    const pastLimit = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+
+    expect(atLimit.html.split('data:image/png;base64,QUJD').length - 1).toBe(MAX_REFERENCES - 2);
+    expect(pastLimit.status).toBe('unavailable');
+  });
+});
+
+describe('bundleHtmlForPreview malformed input', () => {
+  // Each takes at least quadratic time where a failed match rescans what
+  // an earlier one already read.
+  const whitespace = ' \t\n'.repeat(20_000);
+
+  it.each([
+    ['an unterminated url()', `.a{background:url(${whitespace}`],
+    ['an unterminated @import url()', `@import url(${whitespace}`],
+    ['whitespace before a missing semicolon', `@import "a.css"${whitespace}`],
+    ['many url( with no closing parenthesis', 'url(a'.repeat(100_000)],
+    ['many @import with no semicolon', '@import "a.css" '.repeat(40_000)],
+  ])('scans %s in linear time', async (_name, css) => {
+    seedFiles({ 'reports/a.css': { mime: 'text/css', text: '.a{}' } });
+
+    const started = performance.now();
+    const result = await ready('ws', 'reports/page.html', `<style>${css}</style>`);
+    const elapsed = performance.now() - started;
+
+    expect(mockRead).not.toHaveBeenCalled();
+    expect(parse(result.html).querySelector('style')!.textContent).toBe(css);
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('drops a long run of trailing commas from a srcset candidate in linear time', async () => {
+    const commas = ','.repeat(100_000);
+    seedFiles({});
+
+    const started = performance.now();
+    const result = await ready('ws', 'reports/page.html', `<img srcset="a${commas}b,">`);
+    const elapsed = performance.now() - started;
+
+    expect(mockRead).toHaveBeenCalledWith('ws', `reports/a${commas}b`);
+    expect(parse(result.html).querySelector('img')!.getAttribute('srcset')).toBe('');
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it('drops the trailing commas of ordinary srcset candidates', async () => {
+    seedFiles({
+      'reports/a.png': { mime: 'image/png', base64: 'QUJD' },
+      'reports/b.png': { mime: 'image/png', base64: 'QkJC' },
+    });
+
+    const result = await ready('ws', 'reports/page.html', '<img srcset="a.png,,, b.png 2x">');
+
+    expect(parse(result.html).querySelector('img')!.getAttribute('srcset'))
+      .toBe('data:image/png;base64,QUJD, data:image/png;base64,QkJC 2x');
   });
 });
 
