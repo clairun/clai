@@ -265,6 +265,8 @@ const TEXT_LAUNCHER_EXTENSIONS: &[&str] = &[
     // Languages whose installed interpreter runs the file
     "py", "pyw", "pl", "pm", "rb", "rbw", "php", "lua", "tcl", "awk", "ahk", "au3", "r", "jl",
     "groovy", "kts", "exs", "fsx", "csx", "bas", "prg", "applescript",
+    // WebAssembly text, which runtimes such as wasmtime run like a module
+    "wat",
     // Text shortcuts, and setup, settings, project or session files
     "desktop", "kdelnk", "url", "website", "scf", "inf", "reg", "ins", "isp", "its", "osd",
     "asx", "jnlp", "application", "appref-ms", "appinstaller", "settingcontent-ms",
@@ -307,6 +309,8 @@ const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
     "appimage", "app", "jar", "class", "xbap", "gadget", "xll", "wll", "vsto", "vsmacros", "mda",
     "mdz", "fxp", "pcd", "bgi", "chm", "hlp", "pyc", "pyo", "pyz", "pyzw", "vbe", "jse", "scpt",
     "scptd", "workflow", "action", "shortcut",
+    // Excel add-ins, which Excel loads and runs as macros on open
+    "xla", "xlam",
     // Installers, packages and system settings
     "msi", "msp", "mst", "msu", "msix", "msixbundle", "appx", "appxbundle", "diagcab",
     "printerexport", "themepack", "deskthemepack", "pkg", "mpkg", "dmg", "deb", "rpm", "apk",
@@ -873,7 +877,7 @@ mod tests {
         let root = workspace.path();
         // (target, contents, link): each target is a program by its name or
         // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 16] = [
+        let programs: [(&str, &[u8], &str); 18] = [
             ("payload.sh", b"echo hi\n", "plot.png"),
             ("setup.exe", b"plain bytes", "chart.png"),
             ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
@@ -902,6 +906,8 @@ mod tests {
             ),
             ("lib/module.wasm", b"plain bytes", "wasm.png"),
             ("lib/module.dat", b"\0asm\x01\0\0\0", "module.png"),
+            ("addins/tools.xlam", b"PK\x03\x04", "sheet.png"),
+            ("lib/module.wat", b"(module)\n", "text.png"),
         ];
         for (target, contents, link) in programs {
             write(root, target, contents);
@@ -934,6 +940,8 @@ mod tests {
             "rootfs.wsl",
             "go.shortcut",
             "app.wasm",
+            "tools.xlam",
+            "legacy.xla",
         ];
         for link in links {
             symlink(&image, root.join(link)).unwrap();
@@ -942,13 +950,18 @@ mod tests {
             }
         }
         // A script name previews in chat, but is never handed to the OS.
-        symlink(&image, root.join("task.kts")).unwrap();
-        assert_refused(
-            root,
-            "task.kts",
-            ArtifactOpenMode::Manual,
-            "does not open programs",
-        );
+        for link in ["task.kts", "module.wat"] {
+            symlink(&image, root.join(link)).unwrap();
+            let (outcome, dispatched) = open(root, link, ArtifactOpenMode::Chat);
+            assert_eq!(outcome.unwrap(), PREVIEW, "{link}");
+            assert!(dispatched.is_empty(), "{link} dispatched {dispatched:?}");
+            assert_refused(
+                root,
+                link,
+                ArtifactOpenMode::Manual,
+                "does not open programs",
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1173,6 +1186,7 @@ mod tests {
             "etc/Profile",
             "nushell/config.nu",
             "Deploy.NU",
+            "Module.WAT",
         ];
         let text = TEXT_LAUNCHER_EXTENSIONS
             .iter()
@@ -1206,6 +1220,8 @@ mod tests {
             "prog.fxp",
             "addin.mda",
             "link.udl",
+            "Tools.XLAM",
+            "Legacy.Xla",
         ];
         let binary = BINARY_LAUNCHER_EXTENSIONS
             .iter()
@@ -1215,6 +1231,30 @@ mod tests {
             write(root, &rel, b"echo hi\n");
             for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
                 assert_refused(root, &rel, mode, "does not open programs");
+            }
+        }
+    }
+
+    #[test]
+    fn office_documents_open_but_excel_add_ins_never_do() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        // Add-ins and documents share the Office Open XML ZIP layout.
+        let mut ooxml = b"PK\x03\x04".to_vec();
+        ooxml.extend([0u8; 26]);
+        ooxml.extend(b"[Content_Types].xml");
+        for rel in ["Book.xlsx", "Old.xls", "Deck.pptx", "Letter.docx"] {
+            write(root, rel, &ooxml);
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                let (outcome, dispatched) = open(root, rel, mode);
+                assert_eq!(outcome.unwrap(), OPENED, "{rel} {mode:?}");
+                assert_eq!(dispatched, vec![canonical(root, rel)], "{rel} {mode:?}");
+            }
+        }
+        for rel in ["Tools.xlam", "Legacy.xla"] {
+            write(root, rel, &ooxml);
+            for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
+                assert_refused(root, rel, mode, "does not open programs");
             }
         }
     }
