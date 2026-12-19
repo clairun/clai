@@ -790,7 +790,9 @@ const remoteKeys = (base: URL): {
   const baseTail = baseRest.slice(authority.length);
   // A file: base keeps its drive letter for root paths; don't model that.
   const comparable = baseRest.startsWith(authority) && scheme !== 'file:';
-  const hierarchical = base.pathname.startsWith('/');
+  // Only a base without an authority can have an opaque path; one with an
+  // authority and an empty path (`custom://host`) still takes `/x`.
+  const hierarchical = hasAuthority || base.pathname.startsWith('/');
   const pathScheme = special ? scheme : SYNTHETIC_SCHEME;
   const pathBasePrefix = hasAuthority ? `${pathScheme}//${SYNTHETIC_HOST}` : pathScheme;
 

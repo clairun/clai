@@ -789,6 +789,33 @@ describe('bundleHtmlForPreview on-demand media', () => {
     ]);
   });
 
+  it('resolves root- and scheme-relative hints under a custom <base href> with a host and no path', async () => {
+    seedFiles(files);
+    // `custom://host` has no opaque path: `/x` and `//host/x` land on it.
+    const html = [
+      '<base href="custom://host">',
+      preloadHint('scheme-relative', '//host/movie'),
+      preloadHint('root-relative', '/movie'),
+      preloadHint('other-host', '//other/movie'),
+      preloadHint('other-path', '/movie2'),
+      deferredList('custom://host/movie'),
+    ].join('');
+    const ids = ['scheme-relative', 'root-relative', 'other-host', 'other-path'];
+
+    const deferred = await ready('ws', 'reports/page.html', html);
+
+    expect(hrefsKept(deferred.html, ids)).toEqual({
+      'scheme-relative': false,
+      'root-relative': false,
+      'other-host': true,
+      'other-path': true,
+    });
+
+    const loaded = await ready('ws', 'reports/page.html', html, { includeOnDemandMedia: true });
+
+    expect(Object.values(hrefsKept(loaded.html, ids))).toEqual([true, true, true, true]);
+  });
+
   it('resolves forms that need the base path against a short <base href>', async () => {
     seedFiles(files);
     // `http:x` on an http base resolves against the base's directory.
