@@ -2,12 +2,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkspaceFilePreviewPanel, { CodeView, MAX_HIGHLIGHT_CHARS } from './WorkspaceFilePreviewPanel';
+import { MAX_REFERENCES } from '../utils/htmlBundle';
 import type { WorkspaceFileEntry } from '../generated/bindings';
 
 // The real workspace client runs; only the Tauri transport is faked, so the
 // assertions see the exact requests the backend would receive.
 const mockInvoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mockInvoke }));
+// Charts render through a stand-in; only which view the panel picks matters here.
+vi.mock('./Chat/VegaChart', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./Chat/VegaChart')>()),
+  default: ({ source }: { source: string }) => <div data-testid="vega-chart">{source}</div>,
+}));
 
 type ReadRequest = { request: { workspaceId: string; path: string; completeHtml?: boolean } };
 
@@ -94,9 +100,10 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
   });
 
   it('shows the backend error for a non-HTML name that resolves to a page too large to read', async () => {
+    // Tauri rejects with the command's `Err(String)` as a plain string.
     mockInvoke.mockImplementation(async (command: string) => {
       if (command === 'workspace_read_file') {
-        throw new Error('/w/site/page.html is too large to preview completely (more than 10000000 bytes)');
+        throw '/w/site/page.html is too large to preview completely (more than 10000000 bytes)';
       }
       return undefined;
     });
@@ -104,6 +111,43 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
 
     expect(await screen.findByText(/too large to preview completely/)).toBeInTheDocument();
     expect(screen.queryByTitle('site/link.txt preview')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['a Markdown name resolving to HTML', 'notes/doc.md', 'html', '# Doc-marker\n<script>window.ran = 1</script>'],
+    ['an HTML name resolving to Markdown', 'site/page.html', 'markdown', '# Doc-marker'],
+  ])('renders %s as Markdown, never in the script frame', async (_case, path, viewer, content) => {
+    files[path] = content;
+    viewers[path] = viewer;
+    const { container } = render(renderPanel(path));
+
+    expect(await screen.findByRole('heading', { name: 'Doc-marker' })).toBeInTheDocument();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(readRequests()).toEqual([{ workspaceId: 'ws-1', path, completeHtml: true }]);
+  });
+
+  it.each([
+    ['a chart spec name resolving to HTML', 'charts/c.vl.json', 'html'],
+    ['an HTML name resolving to a chart spec', 'site/chart.html', 'vega-lite'],
+  ])('renders %s as a chart, never in the script frame', async (_case, path, viewer) => {
+    files[path] = '{"mark":"bar","data":{"values":[]}}';
+    viewers[path] = viewer;
+    const { container } = render(renderPanel(path));
+
+    expect(await screen.findByTestId('vega-chart')).toHaveTextContent('"mark":"bar"');
+    expect(container.querySelector('iframe')).toBeNull();
+  });
+
+  it('shows the source with the reason when a page has too many references to preview', async () => {
+    files['site/big.html'] = `<style>${'.x{background:url(a.png)}'.repeat(MAX_REFERENCES + 1)}</style><p>end</p>`;
+    assets['site/a.png'] = { mime: 'image/png', base64: 'QUJD' };
+    render(renderPanel('site/big.html'));
+
+    expect(await screen.findByText(/too many to preview\. Its source is shown instead\./, {}, { timeout: 5000 }))
+      .toBeInTheDocument();
+    expect(screen.queryByTitle('site/big.html preview')).not.toBeInTheDocument();
+    expect(screen.getByText(/too long to highlight/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
   });
 
   it('keeps an HTML name that resolves to another file in the HTML views', async () => {

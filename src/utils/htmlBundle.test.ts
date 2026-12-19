@@ -11,8 +11,16 @@ import {
   isWorkspaceRelativeHref,
   MAX_CONCURRENT_READS,
   MAX_EMBEDDED_CHARS,
+  MAX_REFERENCES,
   resolveWorkspacePath,
 } from './htmlBundle';
+
+/** A bundle that must have been prepared; fails the test otherwise. */
+const ready = async (...args: Parameters<typeof bundleHtmlForPreview>) => {
+  const result = await bundleHtmlForPreview(...args);
+  if (result.status !== 'ready') throw new Error(`expected a ready bundle: ${result.error}`);
+  return result;
+};
 
 // Test fixtures are ASCII, so btoa is an adequate (and tsc-clean) base64.
 const b64 = (text: string): string => btoa(text);
@@ -43,7 +51,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<html><head><link rel="stylesheet" href="assets/style.css"></head><body>hi</body></html>';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/2026-05-31.html', html);
+    const { html: out } = await ready('ws', 'reports/2026-05-31.html', html);
 
     expect(out).toContain('<style>body { color: red; }</style>');
     expect(out).not.toContain('<link');
@@ -56,7 +64,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<link rel="stylesheet" href="../shared/base.css">';
 
-    await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    await ready('ws', 'reports/page.html', html);
 
     expect(mockRead).toHaveBeenCalledWith('ws', 'shared/base.css');
   });
@@ -67,7 +75,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<img src="logo.png">';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     expect(out).toContain('src="data:image/png;base64,QUJD"');
   });
@@ -83,7 +91,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<link rel="stylesheet" href="assets/main.css">';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     expect(out).toContain('body{margin:0}'); // @import inlined
     expect(out).toContain('url("data:image/png;base64,QUJD")'); // url() resolved under assets/img
@@ -100,7 +108,7 @@ describe('bundleHtmlForPreview', () => {
       '<a href="#section">jump</a>',
     ].join('');
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     expect(out).toContain('href="https://cdn.example.com/x.css"');
     expect(out).toContain('src="/root/abs.png"');
@@ -125,7 +133,7 @@ describe('bundleHtmlForPreview', () => {
       '<div style="background: url(gone-div.png)" id="div"></div>',
     ].join('');
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await ready('ws', 'reports/page.html', html);
 
     const doc = parse(result.html);
     expect(result.html).not.toMatch(/gone|missing/);
@@ -149,11 +157,10 @@ describe('bundleHtmlForPreview', () => {
     seedFiles({});
     const html = '<link rel="stylesheet" href="missing.css"><img src="gone.png"><img src="gone.png">';
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await ready('ws', 'reports/page.html', html);
 
     expect([...result.failedPaths].sort()).toEqual(['reports/gone.png', 'reports/missing.css']);
     expect(result.omittedCount).toBe(0);
-    expect(result.error).toBeNull();
   });
 
   it('strips ?query / #fragment when resolving but inlines the asset', async () => {
@@ -162,7 +169,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<style>@font-face{src:url(assets/font.woff2?v=2)}</style>';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     expect(out).toContain('url("data:font/woff2;base64,QUJD")');
     expect(mockRead).toHaveBeenCalledWith('ws', 'reports/assets/font.woff2');
@@ -174,7 +181,7 @@ describe('bundleHtmlForPreview', () => {
     });
     const html = '<img src="a.png"><img src="a.png"><img src="a.png">';
 
-    await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    await ready('ws', 'reports/page.html', html);
 
     const readsOfA = mockRead.mock.calls.filter((c) => c[1] === 'reports/a.png');
     expect(readsOfA).toHaveLength(1);
@@ -198,7 +205,7 @@ describe('bundleHtmlForPreview scripts', () => {
       '</head><body><h1>before</h1></body></html>',
     ].join('');
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     const doc = parse(out);
     const deferred = doc.getElementById('deferred')!;
@@ -222,7 +229,7 @@ describe('bundleHtmlForPreview scripts', () => {
     });
     const html = '<body><script src="tricky.js"></script><p id="after">after</p></body>';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const { html: out } = await ready('ws', 'reports/page.html', html);
 
     const doc = parse(out);
     expect(doc.getElementById('leak')).toBeNull();
@@ -234,7 +241,7 @@ describe('bundleHtmlForPreview scripts', () => {
     seedFiles({});
     const html = '<body><script>var t = "</body>";</script><p>x</p></body><!-- </body> -->';
 
-    const { html: out } = await bundleHtmlForPreview('ws', 'reports/page.html', html, { bodyScript: 'window.marker = 1;' });
+    const { html: out } = await ready('ws', 'reports/page.html', html, { bodyScript: 'window.marker = 1;' });
 
     const doc = parse(out);
     const last = doc.body.lastElementChild!;
@@ -251,9 +258,9 @@ describe('bundleHtmlForPreview scripts', () => {
       'reports/classic.js': { mime: 'text/javascript', text: "/* import x from './x.js' */" },
     });
 
-    const external = await bundleHtmlForPreview('ws', 'reports/page.html', '<script type="module" src="main.js"></script>');
-    const inline = await bundleHtmlForPreview('ws', 'reports/page.html', '<script type="module">import("../lib/x.js")</script>');
-    const none = await bundleHtmlForPreview(
+    const external = await ready('ws', 'reports/page.html', '<script type="module" src="main.js"></script>');
+    const inline = await ready('ws', 'reports/page.html', '<script type="module">import("../lib/x.js")</script>');
+    const none = await ready(
       'ws',
       'reports/page.html',
       '<script type="module" src="plain.js"></script><script src="classic.js"></script>'
@@ -286,7 +293,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
   it('defers local preload="none" sources but keeps the poster and ordinary media', async () => {
     seedFiles(files);
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', page);
+    const result = await ready('ws', 'reports/page.html', page);
 
     const doc = parse(result.html);
     // Deferred <source> elements go entirely: one left without `src` fires an error event.
@@ -304,7 +311,7 @@ describe('bundleHtmlForPreview on-demand media', () => {
   it('embeds the deferred sources when asked to', async () => {
     seedFiles(files);
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', page, { includeOnDemandMedia: true });
+    const result = await ready('ws', 'reports/page.html', page, { includeOnDemandMedia: true });
 
     const sources = [...parse(result.html).querySelectorAll('#hero source')];
     expect(sources.map((s) => s.getAttribute('src'))).toEqual([
@@ -319,12 +326,12 @@ describe('bundleHtmlForPreview on-demand media', () => {
     seedFiles(files);
     const withHint = `<link rel="preload" as="video" href="./clip.mp4?v=1" id="hint">${page}`;
 
-    const deferred = await bundleHtmlForPreview('ws', 'reports/page.html', withHint);
+    const deferred = await ready('ws', 'reports/page.html', withHint);
 
     expect(parse(deferred.html).getElementById('hint')!.hasAttribute('href')).toBe(false);
     expect(mockRead.mock.calls.map((c) => c[1])).not.toContain('reports/clip.mp4');
 
-    const loaded = await bundleHtmlForPreview('ws', 'reports/page.html', withHint, { includeOnDemandMedia: true });
+    const loaded = await ready('ws', 'reports/page.html', withHint, { includeOnDemandMedia: true });
 
     expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,TVA0');
   });
@@ -337,7 +344,7 @@ describe('bundleHtmlForPreview limits', () => {
     seedFiles({ 'reports/big.png': { mime: 'image/png', base64 } });
     const html = '<img id="a" src="big.png"><img id="b" src="big.png"><img id="c" src="big.png">';
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await ready('ws', 'reports/page.html', html);
 
     // Counted in the string: parsing ~22 MB back would only slow the test.
     expect(result.html.split('src="data:image/png;base64,').length - 1).toBe(2);
@@ -360,7 +367,7 @@ describe('bundleHtmlForPreview limits', () => {
     const count = 40;
     const html = Array.from({ length: count }, (_, i) => `<img src="img${i}.png"><img src="img${i}.png">`).join('');
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await ready('ws', 'reports/page.html', html);
 
     const fitting = Math.floor(MAX_EMBEDDED_CHARS / base64.length);
     expect(started.length).toBeLessThanOrEqual(fitting + MAX_CONCURRENT_READS);
@@ -376,14 +383,24 @@ describe('bundleHtmlForPreview limits', () => {
 
   it('decodes a text file that does not fit once, however often it is referenced', async () => {
     // 20 MiB of base64 fits the budget; its 15 MiB of decoded text doesn't fit beside it.
-    seedFiles({ 'reports/huge.css': { mime: 'text/css', base64: 'YWFh'.repeat(5 * 1024 * 1024) } });
-    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    const bytes = 15 * 1024 * 1024;
+    seedFiles({ 'reports/huge.css': { mime: 'text/css', base64: 'YWFh'.repeat(bytes / 3) } });
     const html = '<link rel="stylesheet" href="huge.css">'.repeat(3) + '<p>body</p>';
+    // jsdom decodes small inputs of its own (URL hosts), so count only
+    // decodes of this file's bytes.
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    let decodesOfFile = 0;
+    let result: Awaited<ReturnType<typeof ready>>;
+    try {
+      result = await ready('ws', 'reports/page.html', html);
+    } finally {
+      // Read before restoring, which also clears the recorded calls.
+      decodesOfFile = decode.mock.calls
+        .filter(([input]) => ArrayBuffer.isView(input) && input.byteLength === bytes).length;
+      decode.mockRestore();
+    }
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
-
-    expect(decode).toHaveBeenCalledTimes(1);
-    decode.mockRestore();
+    expect(decodesOfFile).toBe(1);
     expect(mockRead).toHaveBeenCalledTimes(1);
     expect(result.omittedCount).toBe(3);
     expect(result.html).not.toContain('huge.css');
@@ -402,7 +419,7 @@ describe('bundleHtmlForPreview limits', () => {
     });
     const html = Array.from({ length: 12 }, (_, i) => `<img src="img${i}.png">`).join('');
 
-    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+    const result = await ready('ws', 'reports/page.html', html);
 
     expect(mockRead).toHaveBeenCalledTimes(12);
     expect(peak).toBe(MAX_CONCURRENT_READS);
@@ -424,6 +441,59 @@ describe('bundleHtmlForPreview limits', () => {
 
     await expect(pending).rejects.toHaveProperty('name', 'AbortError');
     expect(mockRead).toHaveBeenCalledTimes(MAX_CONCURRENT_READS);
+  });
+});
+
+describe('bundleHtmlForPreview reference budget', () => {
+  it('stops at the reference budget in CSS and reads nothing more', async () => {
+    seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } });
+    const html = `<style>${'.x{background:url(a.png)}'.repeat(MAX_REFERENCES + 1)}</style>`;
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('too many to preview') });
+    expect(mockRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops an @import fan-out at the reference budget', async () => {
+    // Ten self-imports per level would be 10^8 imports by the depth limit.
+    seedFiles({ 'reports/fan.css': { mime: 'text/css', text: '@import "fan.css";'.repeat(10) } });
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', '<link rel="stylesheet" href="fan.css">');
+
+    expect(result.status).toBe('unavailable');
+    expect(mockRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops a huge srcset at the reference budget', async () => {
+    seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } });
+    const html = `<img srcset="${'a.png 1x, '.repeat(MAX_REFERENCES + 1)}">`;
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', html);
+
+    expect(result.status).toBe('unavailable');
+    expect(mockRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('previews a page just under the budget', async () => {
+    seedFiles({ 'reports/a.png': { mime: 'image/png', base64: 'QUJD' } });
+    // One reference is the <style> element itself.
+    const html = `<style>${'.x{background:url(a.png)}'.repeat(MAX_REFERENCES - 1)}</style>`;
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(result.html.split('data:image/png;base64,QUJD').length - 1).toBe(MAX_REFERENCES - 1);
+  });
+
+  it('keeps the comma inside a data: URL in srcset', async () => {
+    seedFiles({ 'reports/b.png': { mime: 'image/png', base64: 'QkJC' } });
+    const html = '<img srcset="data:image/png;base64,AAAA 1x, b.png 2x,c.png">';
+
+    const result = await ready('ws', 'reports/page.html', html);
+
+    expect(parse(result.html).querySelector('img')!.getAttribute('srcset'))
+      .toBe('data:image/png;base64,AAAA 1x, data:image/png;base64,QkJC 2x');
+    expect(result.failedPaths).toEqual(['reports/c.png']);
   });
 });
 

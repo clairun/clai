@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { bundleHtmlForPreview, unbundledHtml, MAX_EMBEDDED_CHARS, type HtmlBundle } from '../utils/htmlBundle';
+import { useEffect, useState, type ReactNode } from 'react';
+import { bundleHtmlForPreview, MAX_EMBEDDED_CHARS, type HtmlBundle } from '../utils/htmlBundle';
 import styles from './WorkspaceFilePreviewPanel.module.css';
 
 // postMessage `type` used by the HTML-preview iframe to ask the parent
@@ -94,6 +94,8 @@ interface HtmlPreviewFrameProps {
   path: string;
   content: string;
   onOpenExternal: () => void;
+  /** Shown instead of the frame when the page can't be previewed. */
+  fallback: ReactNode;
 }
 
 interface BuiltBundle {
@@ -111,9 +113,10 @@ const plural = (count: number, one: string, many: string) => `${count} ${count =
 
 /**
  * Renders an HTML artifact in an isolated `srcDoc` iframe after inlining its
- * local files, with a short notice for anything the preview left out.
+ * local files, with a short notice for anything the preview left out, or
+ * `fallback` with the reason when it can't be previewed.
  */
-export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExternal }: HtmlPreviewFrameProps) {
+export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExternal, fallback }: HtmlPreviewFrameProps) {
   // Local `preload="none"` media stays out of the bundle until asked for.
   const [includeMedia, setIncludeMedia] = useState(false);
   const [built, setBuilt] = useState<BuiltBundle | null>(null);
@@ -140,8 +143,8 @@ export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExt
       bodyScript: LINK_INTERCEPTOR_SOURCE,
     })
       .then(done)
-      // The bundler rejects only on abort; anything else still gets a page.
-      .catch((error: unknown) => done(unbundledHtml(content, LINK_INTERCEPTOR_SOURCE, String(error))));
+      // The bundler rejects only on abort, when `done` ignores the result.
+      .catch((error: unknown) => done({ status: 'unavailable', error: String(error) }));
     return () => controller.abort();
   }, [workspaceId, path, content, includeMedia]);
 
@@ -155,8 +158,25 @@ export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExt
     );
   }
 
+  if (bundle.status === 'unavailable') {
+    // Laid out like the Source view, which scrolls in the panel body.
+    return (
+      <>
+        <div className={styles.previewNotice} role="status">
+          <p>{bundle.error} Its source is shown instead.</p>
+          <div className={styles.previewNoticeActions}>
+            <button type="button" className={styles.openExternalButton} onClick={() => onOpenExternal()}>
+              Open with the system app
+            </button>
+          </div>
+        </div>
+        {fallback}
+      </>
+    );
+  }
+
   const showMediaAction = !includeMedia && bundle.onDemandMediaCount > 0;
-  const incomplete = bundle.error !== null || bundle.omittedCount > 0 || bundle.failedPaths.length > 0;
+  const incomplete = bundle.omittedCount > 0 || bundle.failedPaths.length > 0;
   const listed = bundle.failedPaths.slice(0, MAX_LISTED_PATHS);
   // `allow-scripts` lets the page and the link interceptor run. There is
   // deliberately no `allow-same-origin`: the frame keeps a unique origin, so
@@ -171,9 +191,6 @@ export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExt
               Video and audio set to load on demand aren’t embedded yet
               ({plural(bundle.onDemandMediaCount, 'element', 'elements')}). Loading media reloads the page.
             </p>
-          )}
-          {bundle.error !== null && (
-            <p>Local files couldn’t be embedded, so the page is shown as written ({bundle.error}).</p>
           )}
           {bundle.omittedCount > 0 && (
             <p>

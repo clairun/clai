@@ -318,6 +318,7 @@ const renderBody = (
         path={file.path}
         content={file.content}
         onOpenExternal={onOpenExternal}
+        fallback={<CodeView content={file.content} language="markup" />}
       />
     );
   }
@@ -428,13 +429,14 @@ export default function WorkspaceFilePreviewPanel({
         });
       } catch (err) {
         if (cancelled) return;
+        // Tauri rejects with the command's error string.
+        const message = typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to read file.';
         if (isHtml) {
           // An HTML page too large or not UTF-8 can still open in the system
           // app, so show the backend's reason with that action.
-          const message = typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to read file.';
           setFile({ content: '', viewer: 'html', path, error: message });
         } else {
-          setError(err instanceof Error ? err.message : 'Failed to read file.');
+          setError(message);
         }
       } finally {
         if (!cancelled) setLoading(false);
