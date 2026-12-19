@@ -563,16 +563,18 @@ const ELEMENT_PASSES = [
 const ANY_ELEMENT_PASS = ELEMENT_PASSES.join(', ');
 
 /**
- * The elements under `root` in document order, found one at a time, so
+ * The elements in `root` in document order, found one at a time, so
  * nothing is collected up front. The children of the element last
- * returned may change before the next is asked for.
+ * returned may change before the next is asked for. A template's content
+ * is a separate fragment, not among its children.
  */
-function* elementsIn(root: Element): Generator<Element> {
-  let el: Element | null = root;
+function* elementsIn(root: Document | DocumentFragment): Generator<Element> {
+  let el: Element | null = root.firstElementChild;
   while (el) {
     yield el;
     let next: Element | null = el.firstElementChild;
-    for (let at: Element | null = el; !next && at && at !== root; at = at.parentElement) {
+    // Top-level elements have no parent element, so the climb stops in `root`.
+    for (let at: Element | null = el; !next && at; at = at.parentElement) {
       next = at.nextElementSibling;
     }
     el = next;
@@ -595,19 +597,30 @@ const checkApparentTags = (html: string): void => {
  * one for each inline module script, whose text is checked here for local
  * imports. Media deferral then takes elements away from later passes
  * without changing the count, and each pass's element list holds no more
- * than the budget. Every element counts against MAX_ELEMENTS. Returns
- * whether an inline module script appears to import local files.
+ * than the budget. Every element counts against MAX_ELEMENTS, including
+ * those in template contents, nested ones too, which are only counted:
+ * they're inert, and no pass visits them. Returns whether an inline module
+ * script appears to import local files.
  */
 const examineElements = (ctx: BundleContext, doc: Document): boolean => {
   let importsLocal = false;
   let elements = 0;
-  for (const el of elementsIn(doc.documentElement)) {
+  // Template contents still to count; each entry is a counted element's.
+  const templates: DocumentFragment[] = [];
+  const count = (el: Element) => {
     if (++elements > MAX_ELEMENTS) throw new TooManyElements();
+    if (el instanceof HTMLTemplateElement) templates.push(el.content);
+  };
+  for (const el of elementsIn(doc)) {
+    count(el);
     if (el.matches(ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => el.matches(selector)).length);
     if (el.localName === 'script' && !el.hasAttribute('src') && isModuleScript(el)) {
       ctx.examine();
       importsLocal ||= LOCAL_IMPORT_HINT_RE.test(el.textContent ?? '');
     }
+  }
+  for (let content = templates.pop(); content; content = templates.pop()) {
+    for (const el of elementsIn(content)) count(el);
   }
   return importsLocal;
 };
@@ -647,7 +660,7 @@ const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   // Local sources by workspace path, remote ones by remoteKey.
   const deferredUrls = new Set<string>();
   const key = (url: string): string => (isInlinableUrl(url) ? joinPath(baseDir, stripQuery(url)) : remoteKey(url));
-  for (const media of elementsIn(doc.documentElement)) {
+  for (const media of elementsIn(doc)) {
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;

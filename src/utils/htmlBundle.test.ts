@@ -958,6 +958,50 @@ describe('bundleHtmlForPreview element budget', () => {
     expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
     expect(mockRead).not.toHaveBeenCalled();
   }, timeout);
+
+  // In a template, after a start tag, each `</br>` is parsed as a <br>:
+  // elements without apparent opening tags, in content that isn't among
+  // the template's children. The <img> inside is inert and never read.
+  const templates = [
+    {
+      shape: 'a template',
+      // <html>, <head>, <template>, <body> and b.png, plus <div> and a.png in the content.
+      page: (count: number) => `<template><div><img src="a.png">${'</br>'.repeat(count - 7)}</template><img src="b.png">`,
+    },
+    {
+      shape: 'nested templates',
+      // One more: the inner <template>.
+      page: (count: number) => `<template><template><div><img src="a.png">${'</br>'.repeat(count - 8)}</template></template><img src="b.png">`,
+    },
+  ];
+  const withTemplates = templates.flatMap((t) => modes.map((m) => ({ ...t, ...m })));
+  const images = { ...image, 'reports/b.png': { mime: 'image/png', base64: 'QkJC' } };
+
+  // Counted here with querySelectorAll, independently of the bundler's walk.
+  const allElements = (root: ParentNode): number => [...root.querySelectorAll('*')]
+    .reduce((sum, el) => sum + 1 + (el instanceof HTMLTemplateElement ? allElements(el.content) : 0), 0);
+
+  it.each(templates)('builds $shape with as many elements as it claims', ({ page }) => {
+    expect(allElements(parse(page(MAX_ELEMENTS)))).toBe(MAX_ELEMENTS);
+  }, timeout);
+
+  it.each(withTemplates)('previews $shape, $mode, with exactly the most elements', async ({ page, includeOnDemandMedia }) => {
+    seedFiles(images);
+
+    const result = await ready('ws', 'reports/page.html', page(MAX_ELEMENTS), { includeOnDemandMedia });
+
+    expect(requested()).toEqual(['reports/b.png']);
+    expect(result.html).toContain('<img src="a.png">');
+  }, timeout);
+
+  it.each(withTemplates)('shows no preview for $shape, $mode, one element too many, before reading', async ({ page, includeOnDemandMedia }) => {
+    seedFiles(images);
+
+    const result = await bundleHtmlForPreview('ws', 'reports/page.html', page(MAX_ELEMENTS + 1), { includeOnDemandMedia });
+
+    expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
+    expect(mockRead).not.toHaveBeenCalled();
+  }, timeout);
 });
 
 describe('bundleHtmlForPreview reference budget for scripts and nested CSS', () => {
