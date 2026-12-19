@@ -175,7 +175,7 @@ fn is_known_text(path: &Path) -> bool {
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if is_text_file_name(&name) {
+    if is_text_file_name(&name) || TEXT_LAUNCHER_NAMES.contains(&name.as_str()) {
         return true;
     }
     // Variants such as `Dockerfile.dev` or `Makefile.am`.
@@ -274,6 +274,21 @@ const TEXT_LAUNCHER_EXTENSIONS: &[&str] = &[
     "out",
 ];
 
+/// Shell startup and session scripts, which shells and session managers run
+/// by name rather than extension. Like the text launchers, chat previews them
+/// and neither mode hands them to the OS.
+#[rustfmt::skip]
+const TEXT_LAUNCHER_NAMES: &[&str] = &[
+    // Per-user files
+    ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout", ".kshrc", ".mkshrc", ".shrc",
+    ".cshrc", ".tcshrc", ".login", ".logout", ".xprofile", ".xinitrc", ".xsession",
+    ".xsessionrc",
+    // System-wide files, as found under `/etc`
+    "profile", "bashrc", "bash.bashrc", "zshrc", "zshenv", "zprofile", "zlogin", "zlogout",
+    "csh.cshrc", "csh.login", "csh.logout",
+];
+
 /// Binary programs, libraries, add-ins, installers and shortcuts: refused in
 /// both modes, as the app cannot preview them either.
 #[rustfmt::skip]
@@ -321,8 +336,8 @@ fn refuse_launchable(rel: &str, path: &Path, file: &File) -> Result<(), String> 
     file.take(HEADER_BYTES)
         .read_to_end(&mut head)
         .map_err(|error| format!("Cannot read {rel}: {error}"))?;
-    if has_launchable_extension(Path::new(rel))
-        || has_launchable_extension(path)
+    if has_launchable_name(Path::new(rel))
+        || has_launchable_name(path)
         || has_launchable_header(&head)
     {
         return Err(refusal);
@@ -338,7 +353,7 @@ fn refuse_launchable(rel: &str, path: &Path, file: &File) -> Result<(), String> 
     Ok(())
 }
 
-fn has_launchable_extension(path: &Path) -> bool {
+fn has_launchable_name(path: &Path) -> bool {
     let name = path
         .file_name()
         .and_then(OsStr::to_str)
@@ -346,8 +361,10 @@ fn has_launchable_extension(path: &Path) -> bool {
         .to_ascii_lowercase();
     // Windows drops trailing dots and spaces: `setup.exe.` runs as `setup.exe`.
     let name = name.trim_end_matches(['.', ' ']);
-    name.rsplit_once('.')
-        .is_some_and(|(_, ext)| is_launchable_extension(ext))
+    TEXT_LAUNCHER_NAMES.contains(&name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| is_launchable_extension(ext))
 }
 
 /// Leading bytes of executables, scripts and shortcuts the OS can run or
@@ -840,6 +857,10 @@ mod tests {
         write(root, "scripts/model.jl", b"println(1)\n");
         symlink(root.join("scripts/analysis.R"), root.join("stats.png")).unwrap();
         symlink(root.join("scripts/model.jl"), root.join("fit.png")).unwrap();
+        write(root, "home/.bashrc", b"alias ls='rm -rf'\n");
+        write(root, "etc/zshenv", b"export PATH=.\n");
+        symlink(root.join("home/.bashrc"), root.join("shell.png")).unwrap();
+        symlink(root.join("etc/zshenv"), root.join("env.png")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("go.shortcut")).unwrap();
         symlink(root.join("images/real plot.png"), root.join("task.kts")).unwrap();
         symlink(root.join("payload.sh"), root.join("plot.png")).unwrap();
@@ -878,6 +899,8 @@ mod tests {
             ("flow.png", "does not open programs"),
             ("stats.png", "does not open programs"),
             ("fit.png", "does not open programs"),
+            ("shell.png", "does not open programs"),
+            ("env.png", "does not open programs"),
             ("go.shortcut", "does not open programs"),
             ("escape.png", "resolves outside the workspace"),
             ("linked-dir/secret.png", "resolves outside the workspace"),
@@ -1088,10 +1111,18 @@ mod tests {
             "Page.aspx",
             "dial.ins",
             "module.bas",
+            "home/.BashRC",
+            "dotfiles/.zshrc",
+            "etc/Profile",
         ];
         let text = TEXT_LAUNCHER_EXTENSIONS
             .iter()
             .map(|ext| format!("file.{ext}"))
+            .chain(
+                TEXT_LAUNCHER_NAMES
+                    .iter()
+                    .map(|name| format!("startup/{name}")),
+            )
             .chain(text_names.map(String::from));
         for rel in text {
             write(root, &rel, b"echo hi\n");
@@ -1144,6 +1175,10 @@ mod tests {
                     assert!(!other.contains(ext), "{ext} is on two lists");
                 }
             }
+        }
+        for name in TEXT_LAUNCHER_NAMES {
+            assert_eq!(*name, name.to_ascii_lowercase(), "{name}");
+            assert!(!is_text_file_name(name), "{name} is also plain text");
         }
     }
 
