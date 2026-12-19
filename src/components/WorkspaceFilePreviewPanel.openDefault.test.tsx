@@ -26,6 +26,12 @@ const entryFor = (path: string): WorkspaceFileEntry => ({
   preview: null,
 });
 
+// The panel as the workspace page renders it: the page passes a new
+// workspace to the same panel instance on a switch.
+const panelIn = (workspaceId: string, path = 'notes/raw data.txt') => (
+  <WorkspaceFilePreviewPanel workspaceId={workspaceId} kind="artifact" entry={entryFor(path)} onClose={() => {}} />
+);
+
 const renderPanel = (kind: 'artifact' | 'memory' = 'artifact', path = 'notes/raw data.txt') =>
   render(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind={kind} entry={entryFor(path)} onClose={() => {}} />);
 
@@ -147,5 +153,85 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
 
     expect(openWorkspacePath).toHaveBeenCalledWith('ws-1', 'notes/raw data.txt', 'editor');
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+  });
+
+  describe('the same path in another workspace', () => {
+    const path = 'notes/raw data.txt';
+
+    it('is not held up by an open pending in the first workspace, nor released by its answer', async () => {
+      const user = userEvent.setup();
+      const answers: Array<(value: 'opened') => void> = [];
+      openWorkspaceArtifact.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+      const { rerender } = render(panelIn('ws-1'));
+      await screen.findByText('marker-text', { exact: false });
+      const button = screen.getByRole('button', { name: 'Open in default app' });
+      await user.click(button);
+      expect(button).toBeDisabled();
+
+      await act(async () => {
+        rerender(panelIn('ws-2'));
+      });
+      expect(button).toBeEnabled();
+      expect(button).toHaveAttribute('title', 'Open in default app');
+      await user.click(button);
+      expect(openWorkspaceArtifact.mock.calls).toEqual([
+        ['ws-1', path, 'manual'],
+        ['ws-2', path, 'manual'],
+      ]);
+
+      await act(async () => answers[0]?.('opened'));
+      expect(button).toBeDisabled();
+      await act(async () => answers[1]?.('opened'));
+      expect(button).toBeEnabled();
+    });
+
+    it('does not show a failure that arrives after the switch', async () => {
+      const user = userEvent.setup();
+      let fail: (reason: string) => void = () => {};
+      openWorkspaceArtifact.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
+      const { rerender } = render(panelIn('ws-1'));
+      await screen.findByText('marker-text', { exact: false });
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+
+      await act(async () => {
+        rerender(panelIn('ws-2'));
+      });
+      await act(async () => fail('No application is associated with this file'));
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await act(async () => {
+        rerender(panelIn('ws-1'));
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent('No application is associated with this file');
+    });
+
+    it('keeps the failure of each workspace to itself', async () => {
+      const user = userEvent.setup();
+      let failFirst: (reason: string) => void = () => {};
+      openWorkspaceArtifact.mockImplementationOnce(() => new Promise((_resolve, reject) => { failFirst = reject; }));
+      openWorkspaceArtifact.mockRejectedValueOnce('Refusing to open launchable file in ws-2');
+      const { rerender } = render(panelIn('ws-1'));
+      await screen.findByText('marker-text', { exact: false });
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+
+      await act(async () => {
+        rerender(panelIn('ws-2'));
+      });
+      await user.click(screen.getByRole('button', { name: 'Open in default app' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Refusing to open launchable file in ws-2');
+
+      // The first workspace's late failure leaves this one's in place.
+      await act(async () => failFirst('Failed in ws-1'));
+      expect(screen.getByRole('alert')).toHaveTextContent('Refusing to open launchable file in ws-2');
+
+      await act(async () => {
+        rerender(panelIn('ws-1'));
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent('Failed in ws-1');
+      await act(async () => {
+        rerender(panelIn('ws-2'));
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent('Refusing to open launchable file in ws-2');
+    });
   });
 });

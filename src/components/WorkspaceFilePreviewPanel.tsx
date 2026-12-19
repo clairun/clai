@@ -16,6 +16,9 @@ import styles from './WorkspaceFilePreviewPanel.module.css';
 // Markdown, HTML, and Vega-Lite files have a rendered preview and a raw-source view.
 type ViewMode = 'preview' | 'source';
 
+/** One file's "Open in default app" request: in flight, or how it failed. */
+type DefaultAppOpen = { status: 'opening' } | { status: 'failed'; message: string };
+
 // The loaded-file shape this panel renders. `viewer`/`path` mirror the
 // WorkspaceFileContent payload from `readWorkspaceFile`; `error` is set
 // locally when the read fails.
@@ -481,14 +484,17 @@ export default function WorkspaceFilePreviewPanel({
   // resets the affordance.
   const [justCopied, setJustCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  // "Open in default app": the path whose launch is in flight (a second click
-  // waits for it), and the last launch failure. Both name their path, so
-  // switching files drops them by derivation. The failure shows above the
+  // "Open in default app", by workspace and path: a launch in flight (a
+  // second click waits for it) or the last failure. The panel stays mounted
+  // across workspace switches, so keying hides both, by derivation, for
+  // another file or the same path in another workspace, and a late answer
+  // only updates the file it was asked for. The failure shows above the
   // preview instead of replacing it.
-  const [openingPath, setOpeningPath] = useState<string | null>(null);
-  const [openFailure, setOpenFailure] = useState<{ path: string; message: string } | null>(null);
-  const openingDefaultApp = openingPath !== null && openingPath === entry?.path;
-  const openError = openFailure && openFailure.path === entry?.path ? openFailure.message : '';
+  const openKey = entry?.path ? `${workspaceId}\u0000${entry.path}` : null;
+  const [defaultAppOpens, setDefaultAppOpens] = useState<ReadonlyMap<string, DefaultAppOpen>>(() => new Map());
+  const defaultAppOpen = openKey ? defaultAppOpens.get(openKey) : undefined;
+  const openingDefaultApp = defaultAppOpen?.status === 'opening';
+  const openError = defaultAppOpen?.status === 'failed' ? defaultAppOpen.message : '';
   // Maximize the preview to fill the conversation area (keeps the artifacts
   // list + workspace rail visible). View-only; resets when the panel closes.
   const [fullscreen, setFullscreen] = useState(false);
@@ -630,14 +636,22 @@ export default function WorkspaceFilePreviewPanel({
 
   const handleOpenInDefaultApp = async () => {
     const target = entry?.path;
-    if (!target || openingDefaultApp) return;
-    setOpeningPath(target);
-    setOpenFailure(null);
+    const key = openKey;
+    if (!target || !key || openingDefaultApp) return;
+    const settle = (open?: DefaultAppOpen) =>
+      setDefaultAppOpens((opens) => {
+        const next = new Map(opens);
+        if (open) next.set(key, open);
+        else next.delete(key);
+        return next;
+      });
+    settle({ status: 'opening' });
     try {
       await openWorkspaceArtifact(workspaceId, target, 'manual');
+      settle();
     } catch (err) {
-      setOpenFailure({
-        path: target,
+      settle({
+        status: 'failed',
         message:
           typeof err === 'string' && err
             ? err
@@ -645,8 +659,6 @@ export default function WorkspaceFilePreviewPanel({
               ? err.message
               : 'Failed to open in the default app.',
       });
-    } finally {
-      setOpeningPath((current) => (current === target ? null : current));
     }
   };
 
