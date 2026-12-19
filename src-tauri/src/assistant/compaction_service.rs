@@ -2440,6 +2440,8 @@ echo '{"type":"turn.completed"}'
             std::fs::write(root.join("go"), "").unwrap();
         };
         let cancel = CancellationToken::new();
+        let hooks = RetryHooks::silent(&cancel);
+        let mut attempts = RunAttempts::default();
         let (outcome, ()) = tokio::join!(
             run_compaction(
                 &route,
@@ -2447,8 +2449,8 @@ echo '{"type":"turn.completed"}'
                 CompactionTrigger::Automatic,
                 due(),
                 &mut conversation,
-                &RetryHooks::silent(&cancel),
-                &mut RunAttempts::default(),
+                &hooks,
+                &mut attempts,
             ),
             edit
         );
