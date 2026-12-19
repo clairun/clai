@@ -1740,9 +1740,14 @@ fn read_workspace_text(
 fn previews_as_html(requested: &str, viewer: &str) -> bool {
     let lower = requested.to_lowercase();
     let markdown = viewer == "markdown" || lower.ends_with(".md") || lower.ends_with(".markdown");
-    // The panel's `isVegaLiteSpecPath`: `/\.vl\.json$/i` after dropping any
-    // query or fragment.
-    let spec_path = requested.split(['?', '#']).next().unwrap_or_default();
+    // The panel's `isVegaLiteSpecPath`: `/\.vl\.json$/i` after
+    // `replace(/[?#].*$/, '')`, which cuts only at a `?` or `#` with no JS
+    // line terminator after it, i.e. one on the last line.
+    let last_line = requested
+        .rsplit(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or_default();
+    let spec_path = last_line.split(['?', '#']).next().unwrap_or_default();
     let vega_lite = viewer == "vega-lite"
         || spec_path
             .len()
@@ -4573,6 +4578,12 @@ mod tests {
             ("chart.VL.JSON", "html", false),
             ("chart.vl.json?v=1.html", "html", false),
             ("chart.vl.json#top.html", "text", false),
+            ("x.vl.json?x\npage.html", "text", true),
+            ("x?x\nchart.vl.json?view.html", "text", false),
+            ("x.vl.json#x\rpage.html", "text", true),
+            ("x.vl.json?x\u{2028}page.html", "text", true),
+            ("x.vl.json?x\u{2029}page.html", "text", true),
+            ("x#x\u{2028}chart.VL.JSON#view.html", "text", false),
             ("page.json", "html", true),
         ] {
             assert_eq!(
@@ -4614,6 +4625,8 @@ mod tests {
             ("Link.VL.JSON", "page.html", "html", false),
             (".md", "page.html", "html", false),
             (".markdown", ".html", "text", false),
+            ("x.vl.json?x\npage.html", "page.txt", "text", true),
+            ("x?x\nchart.vl.json?view.html", "page.txt", "text", false),
         ] {
             if !target.is_empty() {
                 let link = workspace.path().join(path);
