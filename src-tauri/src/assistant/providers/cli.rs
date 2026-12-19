@@ -31,7 +31,11 @@ pub(crate) const CLAUDE_SETTING_SOURCES_ARGS: [&str; 2] = ["--setting-sources", 
 pub(crate) const OPENCODE_NO_PROJECT_CONFIG_ENV: (&str, &str) =
     ("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
 
-const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall-clock budget for one CLI compaction summary: spawning the CLI, writing
+/// the transcript, and reading its answer. A transcript near
+/// `SUMMARY_TRANSCRIPT_MAX_TOKENS` on a slow or reasoning model can take
+/// several minutes, so the budget is at least ten minutes.
+const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn provider_descriptors() -> Vec<ProviderDescriptor> {
     vec![
@@ -1139,6 +1143,15 @@ mod tests {
         let err = parse_opencode_summary(stdout).unwrap_err().to_string();
 
         assert!(err.contains("provider failed"), "got: {err}");
+    }
+
+    #[test]
+    fn cli_summary_budget_is_at_least_ten_minutes() {
+        assert!(
+            CLI_SUMMARY_TIMEOUT >= Duration::from_secs(600),
+            "compaction summaries of large transcripts need at least 600s, got {}s",
+            CLI_SUMMARY_TIMEOUT.as_secs()
+        );
     }
 
     /// A prompt bigger than any pipe buffer, which is the whole point of
