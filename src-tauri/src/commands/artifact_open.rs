@@ -309,8 +309,9 @@ const BINARY_LAUNCHER_EXTENSIONS: &[&str] = &[
     "appimage", "app", "jar", "class", "xbap", "gadget", "xll", "wll", "vsto", "vsmacros", "mda",
     "mdz", "fxp", "pcd", "bgi", "chm", "hlp", "pyc", "pyo", "pyz", "pyzw", "vbe", "jse", "scpt",
     "scptd", "workflow", "action", "shortcut",
-    // Excel add-ins, which Excel loads and runs as macros on open
-    "xla", "xlam",
+    // Office add-ins (Excel, PowerPoint, Access): opening one loads its
+    // code, subject to the user's macro and trust settings
+    "xla", "xlam", "ppa", "ppam", "accda",
     // Installers, packages and system settings
     "msi", "msp", "mst", "msu", "msix", "msixbundle", "appx", "appxbundle", "diagcab",
     "printerexport", "themepack", "deskthemepack", "pkg", "mpkg", "dmg", "deb", "rpm", "apk",
@@ -877,7 +878,7 @@ mod tests {
         let root = workspace.path();
         // (target, contents, link): each target is a program by its name or
         // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 18] = [
+        let programs: [(&str, &[u8], &str); 20] = [
             ("payload.sh", b"echo hi\n", "plot.png"),
             ("setup.exe", b"plain bytes", "chart.png"),
             ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
@@ -907,6 +908,12 @@ mod tests {
             ("lib/module.wasm", b"plain bytes", "wasm.png"),
             ("lib/module.dat", b"\0asm\x01\0\0\0", "module.png"),
             ("addins/tools.xlam", b"PK\x03\x04", "sheet.png"),
+            ("addins/deck.ppam", b"PK\x03\x04", "slide.png"),
+            (
+                "addins/wizard.accda",
+                b"\0\x01\0\0Standard ACE DB",
+                "form.png",
+            ),
             ("lib/module.wat", b"(module)\n", "text.png"),
         ];
         for (target, contents, link) in programs {
@@ -942,6 +949,9 @@ mod tests {
             "app.wasm",
             "tools.xlam",
             "legacy.xla",
+            "deck.ppam",
+            "old.ppa",
+            "wizard.accda",
         ];
         for link in links {
             symlink(&image, root.join(link)).unwrap();
@@ -1222,6 +1232,9 @@ mod tests {
             "link.udl",
             "Tools.XLAM",
             "Legacy.Xla",
+            "Slides.PPAM",
+            "Old.Ppa",
+            "Wizard.ACCDA",
         ];
         let binary = BINARY_LAUNCHER_EXTENSIONS
             .iter()
@@ -1236,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn office_documents_open_but_excel_add_ins_never_do() {
+    fn office_documents_open_but_office_add_ins_never_do() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
         // Add-ins and documents share the Office Open XML ZIP layout.
@@ -1251,7 +1264,13 @@ mod tests {
                 assert_eq!(dispatched, vec![canonical(root, rel)], "{rel} {mode:?}");
             }
         }
-        for rel in ["Tools.xlam", "Legacy.xla"] {
+        for rel in [
+            "Tools.xlam",
+            "Legacy.xla",
+            "Deck.ppam",
+            "Old.ppa",
+            "Wizard.accda",
+        ] {
             write(root, rel, &ooxml);
             for mode in [ArtifactOpenMode::Chat, ArtifactOpenMode::Manual] {
                 assert_refused(root, rel, mode, "does not open programs");
