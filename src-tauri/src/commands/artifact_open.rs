@@ -400,6 +400,7 @@ const LAUNCHABLE_MAGIC: &[&[u8]] = &[
     b"\xce\xfa\xed\xfe", // Mach-O, 32-bit little-endian
     b"\xcf\xfa\xed\xfe", // Mach-O, 64-bit little-endian
     b"\xca\xfe\xba\xbe", // universal Mach-O and Java classes
+    b"\xca\xfe\xba\xbf", // universal Mach-O with 64-bit offsets
     // Windows shortcut: header size, then the ShellLink class id.
     b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0\x46",
     b"book\0\0\0\0mark\0\0\0\0", // macOS Finder alias (bookmark data)
@@ -755,13 +756,14 @@ mod tests {
         let deb: &[u8] =
             b"!<arch>\ndebian-binary   1797159782  1001  1001  100644  4         `\n2.0\n";
         let rpm: &[u8] = b"\xed\xab\xee\xdb\x03\x00\x00\x00\x00\x01hello-1.0-1";
-        let payloads: [(&str, &[u8]); 13] = [
+        let payloads: [(&str, &[u8]); 14] = [
             ("elf.png", b"\x7fELF\x02\x01\x01"),
             ("pe.png", b"MZ\x90\x00"),
             ("script.png", b"#!/bin/sh\nrm -rf ~\n"),
             ("entry.png", b"# comment\n[Desktop Entry]\nExec=evil\n"),
             ("macho.pdf", b"\xcf\xfa\xed\xfe\x07"),
             ("fat.zip", b"\xca\xfe\xba\xbe\0\0\0\x02"),
+            ("fat64.png", b"\xca\xfe\xba\xbf\0\0\0\x02"),
             ("archive.zip", &jar),
             ("shortcut.png", &shortcut),
             ("alias.pdf", &alias),
@@ -878,7 +880,7 @@ mod tests {
         let root = workspace.path();
         // (target, contents, link): each target is a program by its name or
         // its leading bytes, although the link is named like an image.
-        let programs: [(&str, &[u8], &str); 20] = [
+        let programs: [(&str, &[u8], &str); 21] = [
             ("payload.sh", b"echo hi\n", "plot.png"),
             ("setup.exe", b"plain bytes", "chart.png"),
             ("App.appinstaller", b"<AppInstaller/>", "photo.png"),
@@ -915,6 +917,11 @@ mod tests {
                 "form.png",
             ),
             ("lib/module.wat", b"(module)\n", "text.png"),
+            (
+                "bin/universal.dat",
+                b"\xca\xfe\xba\xbf\0\0\0\x02",
+                "fat64.png",
+            ),
         ];
         for (target, contents, link) in programs {
             write(root, target, contents);
