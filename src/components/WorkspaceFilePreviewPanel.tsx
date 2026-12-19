@@ -776,6 +776,12 @@ export default function WorkspaceFilePreviewPanel({
                 // activation reports 0.
                 if (event.detail <= 1) onOpenInDefaultApp();
               }}
+              onKeyDown={(event) => {
+                // A held Enter repeats its keydown, and the browser clicks the
+                // button on each one once the launch settled. A press is one
+                // request, so the repeats do nothing.
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
+              }}
               disabled={!entry?.path || openingDefaultApp}
               title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
               aria-label="Open in default app"

@@ -69,6 +69,10 @@ const containsImage = (node: HastNodeLike | undefined): boolean =>
     (child) => (child.type === 'element' && child.tagName === 'img') || containsImage(child),
   );
 
+const preventRepeatedEnter = (event: React.KeyboardEvent) => {
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
+};
+
 // A link to a workspace file opens it in the app's preview panel, or, where
 // the location provides `activateFile` (the workspace chat) and the link wraps
 // no image, through that route, which may hand the file to the OS default
@@ -119,6 +123,10 @@ const WorkspaceLink = ({
         else previewFile?.(path);
       }}
       onAuxClick={(event) => event.preventDefault()}
+      // A held Enter repeats its keydown, and the browser clicks the link on
+      // each one: once an open settled, every repeat would open the file
+      // again. A press is one activation, so the repeats do nothing.
+      onKeyDown={activateFile ? preventRepeatedEnter : undefined}
     >
       {children}
     </a>

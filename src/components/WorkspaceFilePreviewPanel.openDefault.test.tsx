@@ -193,6 +193,52 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
   });
 
+  // A keydown as the browser sends it: when nothing prevents its default,
+  // Enter clicks the focused button with a detail of 0. A held key repeats
+  // the keydown with `repeat` set.
+  const pressKey = (target: HTMLElement, key: 'Enter' | ' ', repeat: boolean) => {
+    const keydown = new KeyboardEvent('keydown', { key, code: key === 'Enter' ? 'Enter' : 'Space', repeat, bubbles: true, cancelable: true });
+    fireEvent(target, keydown);
+    if (key === 'Enter' && !keydown.defaultPrevented) fireEvent.click(target, { detail: 0 });
+    return keydown;
+  };
+
+  it('opens once while Enter is held, even after the first open settled', async () => {
+    openWorkspaceArtifact.mockResolvedValue('opened');
+    renderPanel();
+    await screen.findByText('marker-text', { exact: false });
+    const button = screen.getByRole('button', { name: 'Open in default app' });
+    button.focus();
+
+    expect(pressKey(button, 'Enter', false).defaultPrevented).toBe(false);
+    await act(async () => {});
+    expect(button).toBeEnabled();
+    expect(pressKey(button, 'Enter', true).defaultPrevented).toBe(true);
+    expect(pressKey(button, 'Enter', true).defaultPrevented).toBe(true);
+    await act(async () => {});
+    expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+
+    // A separate press, and a click from assistive technology, still open.
+    fireEvent.keyUp(button, { key: 'Enter', code: 'Enter' });
+    expect(pressKey(button, 'Enter', false).defaultPrevented).toBe(false);
+    await act(async () => {});
+    expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+    fireEvent.click(button, { detail: 0 });
+    await act(async () => {});
+    expect(openWorkspaceArtifact).toHaveBeenCalledTimes(3);
+  });
+
+  it('leaves a held Space to the browser', async () => {
+    renderPanel();
+    await screen.findByText('marker-text', { exact: false });
+    const button = screen.getByRole('button', { name: 'Open in default app' });
+    button.focus();
+
+    expect(pressKey(button, ' ', false).defaultPrevented).toBe(false);
+    expect(pressKey(button, ' ', true).defaultPrevented).toBe(false);
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+  });
+
   it('is not offered without a handler from the page', async () => {
     render(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('notes/raw data.txt')} onClose={() => {}} />);
     await screen.findByText('marker-text', { exact: false });

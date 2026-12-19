@@ -235,6 +235,33 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile).not.toHaveBeenCalled();
   });
 
+  // Only the activation route stops a held Enter from clicking again.
+  const heldEnterOn = (target: Element) => {
+    const keydown = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    fireEvent(target, keydown);
+    return keydown;
+  };
+
+  it('stops a held Enter on an activation link', () => {
+    renderIn('[plot](plot.png)');
+
+    expect(heldEnterOn(screen.getByRole('link', { name: 'plot' })).defaultPrevented).toBe(true);
+  });
+
+  it('leaves a held Enter to the browser on the preview route', () => {
+    renderIn('[plot](plot.png)', { activateFile: undefined });
+
+    expect(heldEnterOn(screen.getByRole('link', { name: 'plot' })).defaultPrevented).toBe(false);
+  });
+
+  it('leaves a held Enter to the browser on a link around an image', async () => {
+    renderIn('[![chart](chart.png)](chart.png)');
+    const link = (await screen.findByRole('button', { name: 'chart' })).closest('a');
+
+    expect(link).not.toBeNull();
+    if (link) expect(heldEnterOn(link).defaultPrevented).toBe(false);
+  });
+
   it('keeps every click of a double click on the preview route', async () => {
     const user = userEvent.setup();
     const { openFile } = renderIn('[plot](plot.png)', { activateFile: undefined });

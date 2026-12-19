@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as workspaceClient from '../workspace/client';
 import MarkdownMessage from '../components/Chat/MarkdownMessage';
@@ -38,6 +38,16 @@ const renderChat = (content: string, options: { rootPath?: string } = {}) => {
   };
   render(<Chat />);
   return { openPreview, onError };
+};
+
+// A keydown as the browser sends it: when nothing prevents its default, Enter
+// clicks the focused link with a detail of 0. A held key repeats the keydown
+// with `repeat` set. Returns the keydown.
+const pressKey = (target: HTMLElement, key: 'Enter' | ' ', repeat: boolean) => {
+  const keydown = new KeyboardEvent('keydown', { key, code: key === 'Enter' ? 'Enter' : 'Space', repeat, bubbles: true, cancelable: true });
+  fireEvent(target, keydown);
+  if (key === 'Enter' && !keydown.defaultPrevented) fireEvent.click(target, { detail: 0 });
+  return keydown;
 };
 
 describe('chat file links through the activation route', () => {
@@ -263,6 +273,47 @@ describe('chat file links through the activation route', () => {
       await act(async () => {});
 
       expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+    });
+
+    it('opens once while Enter is held, even after the first open settled', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      renderChat('[report](reports/q3.pdf)');
+      const report = screen.getByRole('link', { name: 'report' });
+      report.focus();
+
+      expect(pressKey(report, 'Enter', false).defaultPrevented).toBe(false);
+      await act(async () => {});
+      expect(pressKey(report, 'Enter', true).defaultPrevented).toBe(true);
+      expect(pressKey(report, 'Enter', true).defaultPrevented).toBe(true);
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens again for a separate Enter press after a held one', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      renderChat('[report](reports/q3.pdf)');
+      const report = screen.getByRole('link', { name: 'report' });
+      report.focus();
+
+      pressKey(report, 'Enter', false);
+      await act(async () => {});
+      pressKey(report, 'Enter', true);
+      fireEvent.keyUp(report, { key: 'Enter', code: 'Enter' });
+      expect(pressKey(report, 'Enter', false).defaultPrevented).toBe(false);
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+    });
+
+    it('leaves a held Space to the browser', () => {
+      renderChat('[report](reports/q3.pdf)');
+      const report = screen.getByRole('link', { name: 'report' });
+      report.focus();
+
+      expect(pressKey(report, ' ', false).defaultPrevented).toBe(false);
+      expect(pressKey(report, ' ', true).defaultPrevented).toBe(false);
+      expect(openWorkspaceArtifact).not.toHaveBeenCalled();
     });
   });
 });
