@@ -188,6 +188,26 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(screen.queryByRole('button', { name: 'Load media' })).not.toBeInTheDocument();
   });
 
+  it('keeps a remote fallback out of the frame until Load media, then puts it after the local source', async () => {
+    const user = userEvent.setup();
+    const fallback = 'http://127.0.0.1:8800/fallback.mp4';
+    files['site/index.html'] = `<video preload="none"><source src="v.webm"><source src="${fallback}"></video>`;
+    assets['site/v.webm'] = { mime: 'video/webm', base64: 'V0VCTQ==' };
+    render(renderPanel('site/index.html'));
+
+    const frame = await screen.findByTitle('site/index.html preview');
+    // Nothing in the frame can be played or preloaded from the network.
+    expect(frame.getAttribute('srcdoc')).not.toContain(fallback);
+
+    await user.click(screen.getByRole('button', { name: 'Load media' }));
+
+    await waitFor(async () => {
+      const doc = await frameDoc('site/index.html');
+      expect([...doc.querySelectorAll('source')].map((source) => source.getAttribute('src')))
+        .toEqual(['data:video/webm;base64,V0VCTQ==', fallback]);
+    });
+  });
+
   it('lists files it could not embed and offers the system app', async () => {
     const user = userEvent.setup();
     files['site/index.html'] = '<img src="missing.png"><p>Body</p>';

@@ -443,9 +443,10 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const result = await ready('ws', 'reports/page.html', page);
 
     const doc = parse(result.html);
-    // Deferred <source> elements go entirely: one left without `src` fires an error event.
-    const sources = [...doc.querySelectorAll('#hero source')];
-    expect(sources.map((s) => s.getAttribute('src'))).toEqual(['https://cdn.example.com/clip.ogv']);
+    // Deferred <source> elements go entirely: one left without `src` fires an
+    // error event. The remote one goes too, or playing would fetch it first.
+    expect(doc.querySelectorAll('#hero source')).toHaveLength(0);
+    expect(result.html).not.toContain('cdn.example.com');
     expect(doc.getElementById('hero')!.getAttribute('poster')).toBe('data:image/png;base64,UE5H');
     expect(doc.getElementById('song')!.getAttribute('src')).toBe('data:audio/mpeg;base64,TVAz');
     expect(doc.getElementById('auto')!.getAttribute('src')).toBe('data:video/mp4;base64,TE9PUA==');
@@ -481,6 +482,50 @@ describe('bundleHtmlForPreview on-demand media', () => {
     const loaded = await ready('ws', 'reports/page.html', withHint, { includeOnDemandMedia: true });
 
     expect(parse(loaded.html).getElementById('hint')!.getAttribute('href')).toBe('data:video/mp4;base64,TVA0');
+  });
+
+  // Playing a list whose local sources were deferred would fetch a remote
+  // fallback, so the whole list waits, and so do preload hints for it.
+  const fallback = 'http://127.0.0.1:8800/fallback.mp4';
+  const mixedLists = [
+    `<link rel="preload" as="video" href="${fallback}" id="hint">`,
+    '<video id="list" preload="none" controls>',
+    `<source src="clip.webm" type="video/webm"><source src="${fallback}" type="video/mp4">`,
+    '</video>',
+    `<audio id="attr" preload="none" src="song.mp3"><source src="${fallback}"></audio>`,
+    `<video id="remote" preload="none"><source src="https://cdn.example.com/only.mp4"></video>`,
+  ].join('');
+
+  it('defers a mixed source list whole, leaving no remote source or hint to fetch', async () => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', mixedLists);
+
+    const doc = parse(result.html);
+    expect(result.html).not.toContain(fallback);
+    expect(doc.querySelectorAll('#list source, #attr source')).toHaveLength(0);
+    expect(doc.getElementById('attr')!.hasAttribute('src')).toBe(false);
+    expect(doc.getElementById('hint')!.hasAttribute('href')).toBe(false);
+    // A list with no local source is left as written.
+    expect(doc.querySelector('#remote source')!.getAttribute('src')).toBe('https://cdn.example.com/only.mp4');
+    expect(result.onDemandMediaCount).toBe(2);
+    expect(mockRead).not.toHaveBeenCalled();
+  });
+
+  it('restores a mixed source list in authored order, local first, when asked to', async () => {
+    seedFiles(files);
+
+    const result = await ready('ws', 'reports/page.html', mixedLists, { includeOnDemandMedia: true });
+
+    const doc = parse(result.html);
+    expect([...doc.querySelectorAll('#list source')].map((s) => s.getAttribute('src'))).toEqual([
+      'data:video/webm;base64,V0VCTQ==',
+      fallback,
+    ]);
+    expect(doc.getElementById('attr')!.getAttribute('src')).toBe('data:audio/mpeg;base64,TVAz');
+    expect(doc.querySelector('#attr source')!.getAttribute('src')).toBe(fallback);
+    expect(doc.getElementById('hint')!.getAttribute('href')).toBe(fallback);
+    expect(result.onDemandMediaCount).toBe(0);
   });
 
   it('treats a preload hint with several rel tokens like a plain one', async () => {

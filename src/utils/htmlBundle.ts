@@ -589,49 +589,47 @@ const examineElements = (ctx: BundleContext, doc: Document): boolean => {
 };
 
 /**
- * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) whose
- * sources are local files: the author asked not to fetch them up front, so
- * drop their local `src` and `<source>` children instead of embedding
- * megabytes of base64. A `<source>` without `src` would fire an error
- * event, so it goes entirely. The poster still renders; the viewer offers to
- * embed them on request. A preload hint for one of those files loses its
- * `href` too, or it would embed the file anyway. Returns how many elements
- * were deferred.
+ * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) with any
+ * local source: the author asked not to fetch them up front, so instead of
+ * embedding megabytes of base64, drop the element's whole source list, its
+ * `src` and every `<source>` child, remote ones too. Otherwise playing it
+ * would fall through to a remote source before the local one is embedded.
+ * The poster still renders; the viewer offers to embed them on request,
+ * which keeps the list as written. A preload hint for one of those
+ * sources loses its `href` too, or it would fetch it anyway. Returns how
+ * many elements were deferred.
  */
 const deferOnDemandMedia = (doc: Document, baseDir: string): number => {
   let deferred = 0;
-  const deferredPaths = new Set<string>();
+  // Local sources by workspace path, remote ones as written.
+  const deferredUrls = new Set<string>();
+  const key = (url: string): string => (isInlinableUrl(url) ? joinPath(baseDir, stripQuery(url)) : url.trim());
   for (const media of elementsIn(doc.documentElement)) {
     if (media.localName !== 'video' && media.localName !== 'audio') continue;
     const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
     if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
-    let local = 0;
-    const src = media.getAttribute('src');
-    if (isInlinableUrl(src)) {
-      deferredPaths.add(joinPath(baseDir, stripQuery(src)));
-      media.removeAttribute('src');
-      local += 1;
+    const sources = [media.getAttribute('src')];
+    for (let child = media.firstElementChild; child; child = child.nextElementSibling) {
+      if (child.localName === 'source') sources.push(child.getAttribute('src'));
     }
+    if (!sources.some(isInlinableUrl)) continue;
+    for (const src of sources) {
+      if (src) deferredUrls.add(key(src));
+    }
+    media.removeAttribute('src');
     // Walked one sibling at a time: a removed child must not end the walk.
     let child = media.firstElementChild;
     while (child) {
       const next = child.nextElementSibling;
-      const childSrc = child.localName === 'source' ? child.getAttribute('src') : null;
-      if (isInlinableUrl(childSrc)) {
-        deferredPaths.add(joinPath(baseDir, stripQuery(childSrc)));
-        child.remove();
-        local += 1;
-      }
+      if (child.localName === 'source') child.remove();
       child = next;
     }
-    if (local > 0) deferred += 1;
+    deferred += 1;
   }
-  if (deferredPaths.size === 0) return deferred;
+  if (deferredUrls.size === 0) return deferred;
   for (const link of doc.querySelectorAll(PRELOAD_SELECTOR)) {
     const href = link.getAttribute('href');
-    if (isInlinableUrl(href) && deferredPaths.has(joinPath(baseDir, stripQuery(href)))) {
-      link.removeAttribute('href');
-    }
+    if (href && deferredUrls.has(key(href))) link.removeAttribute('href');
   }
   return deferred;
 };

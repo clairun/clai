@@ -188,7 +188,7 @@ export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExt
         <div className={styles.previewNotice}>
           {showMediaAction && (
             <p>
-              Video and audio set to load on demand aren’t embedded yet
+              Video and audio set to load on demand aren’t loaded yet
               ({plural(bundle.onDemandMediaCount, 'element', 'elements')}). Loading media reloads the page.
             </p>
           )}
