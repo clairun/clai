@@ -35,6 +35,9 @@ pub struct RunConversation {
     /// Queued user rows still pending delivery, reconciled against the queue
     /// at request boundaries.
     pending_ids: HashSet<String>,
+    /// What each row adds to a summary request, by id, filled on demand by
+    /// [`Self::rendered_prefix_tokens`] and dropped when the row changes.
+    rendered: HashMap<String, usize>,
 }
 
 impl RunConversation {
@@ -136,6 +139,7 @@ impl RunConversation {
                 .collect(),
             messages,
             pending_ids: HashSet::new(),
+            rendered: HashMap::new(),
         }
     }
 
@@ -165,6 +169,23 @@ impl RunConversation {
 
     pub fn messages(&self) -> &[AssistantMessage] {
         &self.messages
+    }
+
+    /// Rendered summary-request cost of the first `len` rows, each counted
+    /// once and cached until the row changes.
+    pub(crate) fn rendered_prefix_tokens(&mut self, len: usize) -> usize {
+        let mut total = 0;
+        for message in &self.messages[..len] {
+            total += match self.rendered.get(&message.id) {
+                Some(tokens) => *tokens,
+                None => {
+                    let tokens = crate::assistant::compaction::rendered_message_tokens(message);
+                    self.rendered.insert(message.id.clone(), tokens);
+                    tokens
+                }
+            };
+        }
+        total
     }
 
     /// Estimated tokens of the whole conversation as the provider receives it.
@@ -243,6 +264,7 @@ impl RunConversation {
     pub fn upsert(&mut self, message: AssistantMessage) {
         self.tokens
             .insert(message.id.clone(), message_tokens(&message));
+        self.rendered.remove(&message.id);
         if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
             *existing = message;
             return;
@@ -259,6 +281,7 @@ impl RunConversation {
     fn remove(&mut self, message_id: &str) {
         self.messages.retain(|message| message.id != message_id);
         self.tokens.remove(message_id);
+        self.rendered.remove(message_id);
         self.pending_ids.remove(message_id);
     }
 
@@ -306,6 +329,7 @@ impl RunConversation {
     pub(crate) fn apply_compaction(&mut self, consumed: usize, summary_message: AssistantMessage) {
         for message in self.messages.drain(..consumed) {
             self.tokens.remove(&message.id);
+            self.rendered.remove(&message.id);
         }
         self.tokens
             .insert(summary_message.id.clone(), message_tokens(&summary_message));

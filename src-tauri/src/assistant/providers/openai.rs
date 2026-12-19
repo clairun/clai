@@ -235,7 +235,7 @@ pub(super) fn endpoint_url(connection: &ProviderConnection, endpoint: &str) -> S
 /// root as written, is used as written. Any other base is read as a server
 /// root serving the API under `/v1`, which is how CLAI has always read stored
 /// custom URLs such as `http://localhost:11434`.
-fn api_root(connection: &ProviderConnection) -> String {
+pub(super) fn api_root(connection: &ProviderConnection) -> String {
     let catalog_base = catalog::get_entry(&connection.provider_id).and_then(|e| e.default_base_url);
     let base = connection
         .base_url

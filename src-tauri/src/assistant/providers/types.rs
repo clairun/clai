@@ -54,6 +54,9 @@ pub fn is_context_limit_error(message: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+const INCOMPLETE_STREAM_MESSAGE: &str =
+    "The provider stream ended before the response was complete.";
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("provider is not configured")]
@@ -70,9 +73,14 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub fn incomplete_stream() -> Self {
-        Self::stream_interrupted(
-            "The provider stream ended before the response was complete.".into(),
-        )
+        Self::stream_interrupted(INCOMPLETE_STREAM_MESSAGE.into())
+    }
+
+    /// Whether this is [`Self::incomplete_stream`]: the stream ended without
+    /// the provider confirming completion.
+    pub fn is_incomplete_stream(&self) -> bool {
+        matches!(self, Self::Failed(failure)
+            if failure.status.is_none() && failure.message == INCOMPLETE_STREAM_MESSAGE)
     }
 
     pub(super) fn stream_interrupted(message: String) -> Self {

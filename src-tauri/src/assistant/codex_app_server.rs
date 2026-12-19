@@ -166,6 +166,10 @@ pub(crate) fn is_server_request(value: &Value) -> bool {
     value.get("method").is_some() && value.get("id").is_some()
 }
 
+/// Token usage of the active turn; its `modelContextWindow` is the usable
+/// window Codex enforces.
+pub(crate) const TOKEN_USAGE_UPDATED: &str = "thread/tokenUsage/updated";
+
 /// A notification carries a `method` and no `id`.
 pub(crate) fn notification_method(value: &Value) -> Option<&str> {
     if value.get("id").is_some() {

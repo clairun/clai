@@ -31,7 +31,22 @@ pub(crate) const CLAUDE_SETTING_SOURCES_ARGS: [&str; 2] = ["--setting-sources", 
 pub(crate) const OPENCODE_NO_PROJECT_CONFIG_ENV: (&str, &str) =
     ("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
 
-const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bound of one summarizer exchange. Compaction also bounds the whole
+/// attempt (`compaction::ATTEMPT_DEADLINE`, the same 600 s, started earlier)
+/// and abandons the exchange when that expires; see [`GroupKillOnDrop`].
+const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Kills the summarizer's process group if the exchange future is dropped
+/// before it finished, as an expired attempt deadline or a Stop does:
+/// `kill_on_drop` reaches only the direct child, not the helpers that hold
+/// its pipes.
+struct GroupKillOnDrop(Option<u32>);
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        crate::assistant::sandbox::runner::kill_process_tree(self.0.take());
+    }
+}
 
 pub fn provider_descriptors() -> Vec<ProviderDescriptor> {
     vec![
@@ -379,14 +394,14 @@ async fn run_cli_json_command(
 
 /// Feed `prompt` to a CLI summarizer on stdin and collect its stdout.
 ///
-/// The prompt reaches `SUMMARY_TRANSCRIPT_MAX_TOKENS` (~92k tokens, hundreds
-/// of KB), far more than a pipe buffer holds, so the order here is
-/// load-bearing: both output pipes are drained concurrently with the write,
-/// and the whole exchange — write, wait, and both reads — sits under one
-/// timeout. Writing first and reading afterwards deadlocks against any child
-/// that stalls before consuming the prompt, and a timeout around `wait()`
-/// alone cannot break it because the hang happens before `wait()` is ever
-/// reached. The reads are inside the budget for the same reason:
+/// The prompt reaches the standalone allowance (79,616 tokens on an unknown
+/// route, hundreds of KB), far more than a pipe buffer holds, so the order
+/// here is load-bearing: both output pipes are drained concurrently with
+/// the write, and the whole exchange — write, wait, and both reads — sits
+/// under one timeout. Writing first and reading afterwards deadlocks against
+/// any child that stalls before consuming the prompt, and a timeout around
+/// `wait()` alone cannot break it because the hang happens before `wait()`
+/// is ever reached. The reads are inside the budget for the same reason:
 /// `read_to_end` only sees EOF when the *last* holder of the write end closes
 /// it, so a grandchild that inherited the pipe would otherwise hang us after
 /// the child has already exited.
@@ -445,6 +460,7 @@ async fn run_cli_json_command_with_timeout(
     // Capture the pid up front: `child.id()` is `None` once the child has been
     // reaped, and the timeout arm needs it to signal the group.
     let child_pid = child.id();
+    let mut abandoned = GroupKillOnDrop(child_pid);
 
     let exchange = async {
         // A write error is usually the child having exited early, in which case
@@ -461,6 +477,9 @@ async fn run_cli_json_command_with_timeout(
     };
 
     let exchange = tokio::time::timeout(timeout, exchange).await;
+    // Finished or timed out: no longer abandoned. The timeout path below
+    // kills the group itself.
+    abandoned.0 = None;
     let Ok((write_error, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();
@@ -1142,8 +1161,8 @@ mod tests {
     }
 
     /// A prompt bigger than any pipe buffer, which is the whole point of
-    /// these tests; production prompts reach `SUMMARY_TRANSCRIPT_MAX_TOKENS`
-    /// (~92k tokens), several times this.
+    /// these tests; production prompts reach the standalone allowance
+    /// (79,616 tokens on an unknown route), several times this.
     #[cfg(unix)]
     fn oversized_prompt() -> String {
         "x".repeat(96_300)
@@ -1241,6 +1260,47 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild survived the timeout - its process group was not reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_cli_summary_kills_its_process_group() {
+        // The compaction deadline or a Stop drops the exchange from outside,
+        // before its own timeout: helpers must not outlive it.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-ran");
+        let script = format!(
+            "( sleep 2; touch '{}' ) & sleep 60",
+            marker.to_str().unwrap()
+        );
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(250),
+            run_cli_json_command_with_timeout(
+                CliRuntime::Codex,
+                command,
+                "small prompt",
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the outer bound must fire first");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the abandoned exchange"
+        );
+    }
+
+    #[test]
+    fn the_cli_summary_bound_matches_the_attempt_deadline() {
+        assert_eq!(
+            CLI_SUMMARY_TIMEOUT,
+            crate::assistant::compaction::ATTEMPT_DEADLINE
         );
     }
 

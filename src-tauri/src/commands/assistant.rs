@@ -1,9 +1,9 @@
-use crate::assistant::cli_session::reset_cli_session_for_rotation;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tokio_util::sync::CancellationToken;
 
-use crate::assistant::compaction;
+use crate::assistant::compaction_budget::CompactionBudget;
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
 use crate::assistant::dispatcher::{self, Kick};
 use crate::assistant::display;
 use crate::assistant::engine::AssistantDeps;
@@ -475,46 +475,66 @@ pub async fn assistant_compact_session(
     // command loads it once and compacts through the same core the runs use.
     let mut conversation =
         crate::assistant::compaction_service::load_with_pending(&target_pool, &session.id).await?;
-    let outcome = crate::assistant::compaction_service::compact_conversation(
-        &target_pool,
-        &session,
-        &connection,
-        summary_working_dir.as_deref(),
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        let _ = emit_event(&app, &workspace_id, session, None, event);
+    };
+    let route = AttemptRoute {
+        pool: &target_pool,
+        connection: &connection,
+        summary_working_dir: summary_working_dir.as_deref(),
+        run_id: None,
+        summary_order_key: None,
+        emit: &emit,
+    };
+    // Manual compaction ignores pauses and keeps the newest 20,000 tokens;
+    // only the summary route's allowance matters here.
+    let budget = CompactionBudget::for_connection(&connection, "", &[]);
+    let outcome = crate::assistant::compaction_service::run_compaction(
+        &route,
+        &mut session,
         CompactionTrigger::Manual,
-        None,
-        compaction::VERBATIM_TAIL_MAX_TOKENS,
+        budget,
         &mut conversation,
         &RetryHooks::silent(&CancellationToken::new()),
-        None,
+        &mut false,
     )
-    .await?;
+    .await;
 
-    let Some(outcome) = outcome else {
-        return Ok(AssistantCompactionResult {
-            compaction: None,
-            summary_message: None,
-        });
-    };
-
-    if crate::assistant::providers::is_cli_provider(&connection.protocol_id) {
-        reset_cli_session_for_rotation(&target_pool, &mut session).await?;
+    match outcome {
+        AttemptOutcome::Committed(outcome) => Ok(AssistantCompactionResult {
+            compaction: Some(outcome.compaction),
+            summary_message: Some(outcome.summary_message),
+        }),
+        AttemptOutcome::NothingToCompact | AttemptOutcome::NotDue | AttemptOutcome::Paused => {
+            Ok(AssistantCompactionResult {
+                compaction: None,
+                summary_message: None,
+            })
+        }
+        // The `failed` update was emitted; the error is a fixed sentence.
+        AttemptOutcome::Failed(error) => Err(error.message().to_string()),
     }
+}
 
-    emit_event(
-        &app,
-        &workspace_id,
-        &session,
-        None,
-        AssistantUiEvent::SessionCompacted {
-            compaction: outcome.compaction.clone(),
-            summary_message: outcome.summary_message.clone(),
-        },
-    )?;
-
-    Ok(AssistantCompactionResult {
-        compaction: Some(outcome.compaction),
-        summary_message: Some(outcome.summary_message),
-    })
+/// When automatic compaction of the session's route (this connection and its
+/// current model) is paused after a failure, the epoch ms the pause ends.
+#[tauri::command]
+pub async fn assistant_compaction_pause(
+    workspace_id: String,
+    session_id: String,
+    connection_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<i64>, String> {
+    let (target_pool, session) =
+        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
+    let connection = provider_connection(state.inner(), &connection_id)?;
+    crate::assistant::compaction_pause::active_pause(
+        &target_pool,
+        &session.id,
+        &connection,
+        repository::now_ms(),
+    )
+    .await
 }
 
 /// Delete a user message that is still waiting in the queue (written while

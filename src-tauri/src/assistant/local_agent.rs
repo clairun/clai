@@ -1,8 +1,7 @@
 use crate::assistant::network::run_state::RunNetwork;
 use crate::assistant::{
-    cli_session::reset_cli_session_for_rotation, conversation::content_text,
-    conversation::tool_groups, conversation::RunConversation, providers::failure::FailureKind,
-    providers::types::is_context_limit_error,
+    conversation::content_text, conversation::tool_groups, conversation::RunConversation,
+    providers::failure::FailureKind, providers::types::is_context_limit_error,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::assistant::codex_app_server;
+use crate::assistant::compaction::CompactionError;
+use crate::assistant::compaction_budget::{self, CompactionBudget};
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::local_mcp::{self, ToolBinding};
@@ -327,45 +329,44 @@ pub async fn run_session_turn(
         ),
     );
     let system_prompt = system_prompt_text(deps, &run_context, &tool_defs, &input.trigger);
-    if compaction::should_auto_compact(&conversation, &system_prompt, &tool_defs) {
-        match compaction_service::compact_conversation(
-            &deps.pool,
-            &session,
-            &connection,
-            Some(&run_context.workspace_root),
-            CompactionTrigger::Automatic,
-            Some(&run_id),
-            compaction::verbatim_tail_tokens(&system_prompt, &tool_defs),
-            &mut conversation,
-            &RetryHooks::silent(&input.cancel_token),
-            Some(summary_order_key),
-        )
-        .await
-        {
-            Ok(Some(outcome)) => {
-                compaction_attempt.record_success();
-                reset_cli_session_for_rotation(&deps.pool, &mut session).await?;
-                let _ = deps.emit(
-                    &session,
-                    Some(&run_id),
-                    AssistantUiEvent::SessionCompacted {
-                        compaction: outcome.compaction,
-                        summary_message: outcome.summary_message,
-                    },
-                );
-            }
-            // Nothing eligible yet; the forced paths can still compact more.
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    run_id = %run_id,
-                    error = %error,
-                    "Automatic CLI session compaction failed"
-                );
-                compaction_attempt.record_failure(&error);
-            }
+    let budget = cli_compaction_budget(
+        &deps.workspace_id,
+        &session,
+        &connection,
+        &system_prompt,
+        &tool_defs,
+    );
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        let _ = deps.emit(session, Some(&run_id), event);
+    };
+    let preflight_route = AttemptRoute {
+        pool: &deps.pool,
+        connection: &connection,
+        summary_working_dir: Some(&run_context.workspace_root),
+        run_id: Some(&run_id),
+        summary_order_key: Some(summary_order_key),
+        emit: &emit,
+    };
+    match compaction_service::run_compaction(
+        &preflight_route,
+        &mut session,
+        CompactionTrigger::Automatic,
+        budget,
+        &mut conversation,
+        &RetryHooks::silent(&input.cancel_token),
+        &mut false,
+    )
+    .await
+    {
+        AttemptOutcome::Committed(_) => compaction_attempt.record_success(),
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            compaction_attempt.record_failure(kind.message());
         }
+        // Nothing eligible yet; the forced paths can still compact more.
+        AttemptOutcome::NotDue
+        | AttemptOutcome::Paused
+        | AttemptOutcome::NothingToCompact
+        | AttemptOutcome::Failed(CompactionError::Cancelled) => {}
     }
 
     let mcp_runtime = local_mcp::ensure_started(&deps.app).await?;
@@ -519,32 +520,31 @@ pub async fn run_session_turn(
                     "{} reported a context limit; compacting local history and restarting with a fresh session",
                     provider_runtime.display_name()
                 );
-                match compaction_service::compact_for_context_limit_recovery(
-                    &deps.pool,
-                    &session,
-                    &connection,
-                    Some(&run_context.workspace_root),
-                    &run_id,
+                let recovery_route = AttemptRoute {
+                    pool: &deps.pool,
+                    connection: &connection,
+                    summary_working_dir: Some(&run_context.workspace_root),
+                    run_id: Some(&run_id),
+                    summary_order_key: None,
+                    emit: &emit,
+                };
+                match compaction_service::run_compaction(
+                    &recovery_route,
+                    &mut session,
+                    CompactionTrigger::ErrorRecovery,
+                    budget,
                     &mut conversation,
                     &RetryHooks::silent(&input.cancel_token),
+                    &mut false,
                 )
                 .await
                 {
-                    Ok(Some(outcome)) => {
+                    AttemptOutcome::Committed(_) => {
                         compaction_attempt.record_success();
-                        reset_cli_session_for_rotation(&deps.pool, &mut session).await?;
-                        let _ = deps.emit(
-                            &session,
-                            Some(&run_id),
-                            AssistantUiEvent::SessionCompacted {
-                                compaction: outcome.compaction,
-                                summary_message: outcome.summary_message,
-                            },
-                        );
                         recoveries_used.compact = true;
                         continue;
                     }
-                    Ok(None) => {
+                    AttemptOutcome::NothingToCompact => {
                         tracing::warn!(
                             session_id = %session.id,
                             run_id = %run_id,
@@ -552,15 +552,12 @@ pub async fn run_session_turn(
                         );
                         compaction_attempt.record_nothing_to_compact();
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            session_id = %session.id,
-                            run_id = %run_id,
-                            error = %error,
-                            "Context-limit CLI recovery compaction failed"
-                        );
-                        compaction_attempt.record_failure(&error);
+                    AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+                        compaction_attempt.record_failure(kind.message());
                     }
+                    AttemptOutcome::Failed(CompactionError::Cancelled)
+                    | AttemptOutcome::NotDue
+                    | AttemptOutcome::Paused => {}
                 }
             }
             None => {}
@@ -815,6 +812,43 @@ fn is_session_lost_error(provider_runtime: CliProviderRuntime, message: &str) ->
     }
 }
 
+/// Compaction budget of a CLI turn. Codex's usable window counts only when
+/// the immediately preceding turn of this thread, connection and session
+/// reported it; otherwise, and for the other CLIs, the fallback applies.
+/// The summary request always gets the fallback allowance: `codex exec`
+/// ignores the user's config, so its window is not the turn's.
+fn cli_compaction_budget(
+    workspace_id: &str,
+    session: &AssistantSession,
+    connection: &ProviderConnection,
+    system_prompt: &str,
+    tools: &[crate::assistant::types::ToolDefinition],
+) -> CompactionBudget {
+    let window = (connection.protocol_id == crate::assistant::providers::cli::CODEX_PROVIDER_ID)
+        .then_some(session.context.cli_session_id.as_deref())
+        .flatten()
+        .and_then(|thread_id| {
+            compaction_budget::take_codex_window(&compaction_budget::CodexWindowScope::new(
+                workspace_id,
+                &session.id,
+                connection,
+                thread_id,
+            ))
+        });
+    if window.is_none() {
+        compaction_budget::forget_codex_window(workspace_id, &session.id);
+    }
+    CompactionBudget::new(
+        compaction_budget::turn_allowance(
+            window.map(compaction_budget::codex_window_capacity),
+            None,
+        ),
+        compaction_budget::standalone_allowance(None),
+        system_prompt,
+        tools,
+    )
+}
+
 fn should_recover_cli_context_limit(message: &str) -> bool {
     is_context_limit_error(message)
 }
@@ -827,12 +861,13 @@ fn cli_failure_notice(
     stderr: Option<&str>,
     compaction_attempt: &compaction::CompactionAttempt,
 ) -> (String, Option<FailureKind>) {
-    let message = if should_recover_cli_context_limit(&message) {
-        compaction::context_limit_failure_message(provider_name, &message, compaction_attempt)
-    } else {
-        message
-    };
     let kind = cli_failure_kind(&message);
+    if should_recover_cli_context_limit(&message) {
+        // Fixed text only: the CLI's message and stderr can echo request
+        // content.
+        let notice = compaction::context_limit_failure_message(provider_name, compaction_attempt);
+        return (notice, kind);
+    }
     (with_stderr(message, stderr), kind)
 }
 
@@ -2024,6 +2059,12 @@ async fn run_codex_turn_app_server(
     let thread_request = aps::thread_request(3, &codex, &thread_options, &effective_config)
         .map_err(LocalAgentRunError::failed)?;
     let thread_result = aps_request_await(&mut transport, cancel_token, thread_request).await?;
+    // The model Codex resolved for the thread; a context window is only
+    // attributable when it is known.
+    let resolved_model = thread_result
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if let Some(thread_id) = thread_result
         .get("thread")
         .and_then(|t| t.get("id"))
@@ -2193,6 +2234,25 @@ async fn run_codex_turn_app_server(
         let Some(method) = aps::notification_method(&message) else {
             continue;
         };
+        if method == aps::TOKEN_USAGE_UPDATED {
+            if let Some(window) = compaction_budget::codex_usable_window(
+                message.get("params").unwrap_or(&Value::Null),
+                &thread_id,
+                active_turn_id.as_deref(),
+            ) {
+                compaction_budget::record_codex_window(
+                    compaction_budget::CodexWindowScope::new(
+                        &deps.workspace_id,
+                        &session.id,
+                        connection,
+                        &thread_id,
+                    ),
+                    resolved_model.as_deref(),
+                    window,
+                );
+            }
+            continue;
+        }
         let turn_done = handle_app_server_notification(
             deps,
             session,
@@ -6412,9 +6472,33 @@ mod tests {
             .expect_err("a failed exit");
         assert_eq!(first_recovery(&error), Some(Recovery::Compact));
         let (shown, _) = notice(error);
-        assert!(shown.ends_with(&format!(
-            "Provider error: Codex exited with status {status}\n--- stderr ---\n{TURN_START_TOO_LARGE}"
-        )));
+        assert!(shown.starts_with("Codex could not complete"), "{shown}");
+        assert!(!shown.contains("exited with status"), "{shown}");
+        assert!(!shown.contains(TURN_START_TOO_LARGE), "{shown}");
+    }
+
+    #[test]
+    fn cli_context_limit_notice_repeats_no_provider_text_or_stderr() {
+        const SENTINEL: &str = "SECRET-SENTINEL-7f3a";
+        let reported = format!("prompt is too long: {SENTINEL}");
+        let stderr_line = format!("echo of the request {SENTINEL}");
+        for attempt in [
+            compaction::CompactionAttempt::NotAttempted,
+            compaction::CompactionAttempt::NothingToCompact,
+            compaction::CompactionAttempt::Failed(
+                crate::assistant::events::CompactionFailureKind::TimedOut
+                    .message()
+                    .to_string(),
+            ),
+        ] {
+            let error = turn_failure(Some(&reported), None, &[&stderr_line]);
+            let LocalAgentRunError::Failed { message, stderr } = error else {
+                panic!("expected a failure");
+            };
+            let (shown, _) = cli_failure_notice("Codex", message, stderr.as_deref(), &attempt);
+            assert!(shown.starts_with("Codex could not complete"), "{shown}");
+            assert!(!shown.contains(SENTINEL), "{shown}");
+        }
     }
 
     #[test]

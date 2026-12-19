@@ -58,6 +58,12 @@ pub fn connection_supports_images(connection: &ProviderConnection) -> bool {
     )
 }
 
+/// The versioned API root an HTTP connection sends to, for protocols whose
+/// root identifies the endpoint; `None` for the rest.
+pub(crate) fn api_root(connection: &ProviderConnection) -> Option<String> {
+    (connection.protocol_id == openai::OPENAI_PROVIDER_ID).then(|| openai::api_root(connection))
+}
+
 /// Where a connection's models are listed, per its catalog entry
 /// (`catalog::entry_for_connection`).
 enum ModelsSource {

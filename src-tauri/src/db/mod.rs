@@ -257,6 +257,7 @@ mod tests {
             "assistant_messages",
             "assistant_runs",
             "assistant_tool_calls",
+            "assistant_compaction_pauses",
             "workspace_tasks",
         ] {
             let exists: bool = sqlx::query_scalar::<_, i64>(

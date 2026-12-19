@@ -7,6 +7,9 @@ use futures::{StreamExt, TryFutureExt};
 use std::sync::Arc;
 use tauri::Manager;
 
+use crate::assistant::compaction::CompactionError;
+use crate::assistant::compaction_budget::CompactionBudget;
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::network::run_state::RunNetwork;
@@ -505,6 +508,7 @@ async fn start_api_turn(
         iteration: 0,
         retried_after_context_compaction: false,
         compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+        compaction_skip_announced: false,
         tool_context,
     };
 
@@ -562,6 +566,8 @@ struct ApiTurnState {
     iteration: usize,
     retried_after_context_compaction: bool,
     compaction_attempt: compaction::CompactionAttempt,
+    /// A `skipped` compaction update was already sent during this run.
+    compaction_skip_announced: bool,
     tool_context: ToolExecutionContext,
 }
 
@@ -588,44 +594,48 @@ async fn prepare_api_request<H: ApiTurnHost>(
     state
         .conversation
         .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
-    if compaction::should_auto_compact(&state.conversation, &system_prompt_text, tool_defs) {
-        match compaction_service::compact_conversation(
-            deps.pool(),
-            session,
-            connection,
-            None,
-            CompactionTrigger::Automatic,
-            Some(run_id),
-            compaction::verbatim_tail_tokens(&system_prompt_text, tool_defs),
-            &mut state.conversation,
-            &deps.retry_hooks(session, run_id, &state.tool_context.cancel_token),
-            None,
-        )
-        .await
-        {
-            Ok(Some(outcome)) => {
-                state.compaction_attempt.record_success();
-                deps.emit_event(
-                    session,
-                    run_id,
-                    AssistantUiEvent::SessionCompacted {
-                        compaction: outcome.compaction,
-                        summary_message: outcome.summary_message,
-                    },
-                );
-            }
-            // Nothing eligible yet; the forced paths can still compact more.
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    run_id = %run_id,
-                    error = %error,
-                    "Automatic assistant history compaction failed"
-                );
-                state.compaction_attempt.record_failure(&error);
-            }
+    // Recomputed on every request from the connection in use, so a model or
+    // connection switch applies its own limits to all remaining history.
+    let budget = CompactionBudget::for_connection(connection, &system_prompt_text, tool_defs);
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        deps.emit_event(session, run_id, event);
+    };
+    let route = AttemptRoute {
+        pool: deps.pool(),
+        connection,
+        summary_working_dir: None,
+        run_id: Some(run_id),
+        summary_order_key: None,
+        emit: &emit,
+    };
+    let retry = deps.retry_hooks(session, run_id, &state.tool_context.cancel_token);
+    let mut compaction_session = session.clone();
+    let outcome = compaction_service::run_compaction(
+        &route,
+        &mut compaction_session,
+        CompactionTrigger::Automatic,
+        budget,
+        &mut state.conversation,
+        &retry,
+        &mut state.compaction_skip_announced,
+    )
+    .await;
+    let summarized = match outcome {
+        AttemptOutcome::NotDue | AttemptOutcome::Paused => false,
+        AttemptOutcome::Committed(_) => {
+            state.compaction_attempt.record_success();
+            true
         }
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            state.compaction_attempt.record_failure(kind.message());
+            true
+        }
+        // Nothing eligible yet; the forced paths can still compact more.
+        AttemptOutcome::NothingToCompact | AttemptOutcome::Failed(CompactionError::Cancelled) => {
+            true
+        }
+    };
+    if summarized {
         // Summarization may have waited while the user edited or deleted queued input.
         let (new_order_key, pending) =
             signals::list_open_content_for_request(deps.pool(), &session.id).await?;
@@ -686,30 +696,38 @@ async fn try_context_limit_recovery(
     cancel: &tokio_util::sync::CancellationToken,
     state: &mut ApiTurnState,
 ) -> Result<bool, AssistantEngineError> {
-    match compaction_service::compact_for_context_limit_recovery(
-        &deps.pool,
-        session,
+    // Recovery keeps only the mandatory rows; the summary route's allowance
+    // does not depend on the turn's system prompt or tools.
+    let budget = CompactionBudget::for_connection(connection, "", &[]);
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        let _ = deps.emit(session, Some(run_id), event);
+    };
+    let route = AttemptRoute {
+        pool: &deps.pool,
         connection,
-        None,
-        run_id,
+        summary_working_dir: None,
+        run_id: Some(run_id),
+        summary_order_key: None,
+        emit: &emit,
+    };
+    let mut compaction_session = session.clone();
+    let mut skip_announced = false;
+    match compaction_service::run_compaction(
+        &route,
+        &mut compaction_session,
+        CompactionTrigger::ErrorRecovery,
+        budget,
         &mut state.conversation,
         &run_retry_hooks(deps, session, run_id, cancel),
+        &mut skip_announced,
     )
     .await
     {
-        Ok(Some(outcome)) => {
+        AttemptOutcome::Committed(_) => {
             state.compaction_attempt.record_success();
-            let _ = deps.emit(
-                session,
-                Some(run_id),
-                AssistantUiEvent::SessionCompacted {
-                    compaction: outcome.compaction,
-                    summary_message: outcome.summary_message,
-                },
-            );
             return Ok(true);
         }
-        Ok(None) => {
+        AttemptOutcome::NothingToCompact => {
             tracing::warn!(
                 session_id = %session.id,
                 run_id = %run_id,
@@ -717,15 +735,12 @@ async fn try_context_limit_recovery(
             );
             state.compaction_attempt.record_nothing_to_compact();
         }
-        Err(error) => {
-            tracing::warn!(
-                session_id = %session.id,
-                run_id = %run_id,
-                error = %error,
-                "Context-limit recovery compaction failed"
-            );
-            state.compaction_attempt.record_failure(&error);
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            state.compaction_attempt.record_failure(kind.message());
         }
+        AttemptOutcome::Failed(CompactionError::Cancelled)
+        | AttemptOutcome::NotDue
+        | AttemptOutcome::Paused => {}
     }
     Ok(false)
 }
@@ -1106,6 +1121,7 @@ mod tests {
             iteration: 0,
             retried_after_context_compaction: false,
             compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            compaction_skip_announced: false,
             tool_context: ToolExecutionContext {
                 session_id: session.id.clone(),
                 run_id: run.id.clone(),
@@ -2701,7 +2717,35 @@ mod tests {
         let attempt = compaction::CompactionAttempt::Failed("summariser died".to_string());
         let text = failure_message_with_compaction_context("prompt is too long", &attempt);
         assert!(text.contains("summariser died"), "{text}");
-        assert!(text.contains("prompt is too long"), "{text}");
+        assert!(!text.contains("prompt is too long"), "{text}");
+    }
+
+    #[test]
+    fn context_limit_failures_repeat_no_provider_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-7f3a";
+        let provider_message = format!("provider request failed: prompt is too long: {SENTINEL}");
+        for attempt in [
+            compaction::CompactionAttempt::NotAttempted,
+            compaction::CompactionAttempt::NothingToCompact,
+            compaction::CompactionAttempt::Failed(
+                crate::assistant::events::CompactionFailureKind::ProviderError
+                    .message()
+                    .to_string(),
+            ),
+        ] {
+            let failure = failure_message_with_compaction_context(&provider_message, &attempt);
+            assert!(
+                failure.starts_with("The request could not complete"),
+                "{failure}"
+            );
+            assert!(!failure.contains(SENTINEL), "{failure}");
+            let returned = provider_error_with_compaction_context(
+                ProviderError::RequestFailed(provider_message.clone()),
+                &provider_message,
+                failure,
+            );
+            assert!(!returned.to_string().contains(SENTINEL), "{returned}");
+        }
     }
 
     #[test]
@@ -2718,7 +2762,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.contains("summariser died"), "{text}");
-        assert!(text.contains("prompt is too long"), "{text}");
+        assert!(!text.contains("prompt is too long"), "{text}");
     }
 
     #[test]
@@ -3188,7 +3232,7 @@ fn failure_message_with_compaction_context(
     attempt: &compaction::CompactionAttempt,
 ) -> String {
     if is_context_limit_error(provider_message) {
-        compaction::context_limit_failure_message("The request", provider_message, attempt)
+        compaction::context_limit_failure_message("The request", attempt)
     } else {
         provider_message.to_string()
     }

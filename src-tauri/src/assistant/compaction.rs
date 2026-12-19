@@ -2,66 +2,70 @@ use futures::{StreamExt, TryFutureExt};
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
+use std::time::Duration;
+use tokio::time::Instant;
 
+use crate::assistant::compaction_budget::CompactionBudget;
+pub(crate) use crate::assistant::compaction_budget::VERBATIM_TAIL_MAX_TOKENS;
 use crate::assistant::conversation::{tool_groups, RunConversation};
+use crate::assistant::events::CompactionFailureKind;
 use crate::assistant::providers;
 use crate::assistant::providers::retry::{retry_transient, RetryHooks, RetryStop};
 use crate::assistant::providers::types::{ProviderError, ProviderStream};
-use crate::assistant::token_estimate::{json_string, text_tokens, tool_tokens};
+use crate::assistant::token_estimate::{json_string, text_tokens};
 use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantSession, CompactionStrategy, CompactionTrigger,
     CompletionRequest, ContentPart, MessageRole, ProviderConnection, ProviderEvent,
-    ProviderInputMessage, ToolDefinition,
+    ProviderInputMessage,
 };
 
-/// Estimated input tokens a request may hold before automatic compaction
-/// runs. CLAI knows no per-model context capacity, so this is one engineering
-/// default rather than a model limit: it is the whole input allowance, and
-/// leaves a 128k-token context room for the 16k compaction reply cap and for
-/// the estimator's error against the provider's own tokenizer. Models with
-/// smaller windows fall back to forced context-limit recovery, which uses
-/// the same compactor.
-const ESTIMATED_INPUT_BUDGET_TOKENS: usize = 96_000;
-/// Cap on the newest history a compaction keeps verbatim; see
-/// [`verbatim_tail_tokens`]. The newest group is kept regardless.
-pub(crate) const VERBATIM_TAIL_MAX_TOKENS: usize = 20_000;
-/// The one `max_tokens` cap every compaction summary request carries, for
-/// every provider: thinking and text share it, because some endpoints
-/// (MiniMax's Anthropic-compatible API, reasoning models behind LiteLLM)
-/// bill reasoning tokens against the same `max_tokens` as text. Providers
-/// that stop naturally just see a generous ceiling. The 16k value is exactly
-/// the reply headroom `ESTIMATED_INPUT_BUDGET_TOKENS` documents against a
-/// 128k context.
-const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 16_384;
-/// Transcript the summarizer request may carry: the input budget less the
-/// whole output cap, so a reply that spends the entire cap still keeps the
-/// request inside the budget. Same unit as the trigger, so a compaction
-/// that fires can be summarized without dropping most of its own input.
-const SUMMARY_TRANSCRIPT_MAX_TOKENS: usize =
-    ESTIMATED_INPUT_BUDGET_TOKENS - SUMMARY_MAX_OUTPUT_TOKENS as usize;
-const SUMMARY_TOOL_CALL_MAX_CHARS: usize = 4_000;
-const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 8_000;
-/// Hard budget for the summary body we store back into the conversation:
-/// the invariant that stored summaries stay *compact*, distinct from the
-/// wire cap. `SUMMARY_MAX_OUTPUT_TOKENS` is headroom for providers that
-/// bill thinking against `max_tokens`, not license for a longer summary --
-/// and it is only a *request* (on the CLI path it is advisory prose in the
-/// prompt, `providers/cli.rs`), so nothing enforces it. A summary that
-/// spends the headroom is clamped here by design, at the single point where
-/// a summary becomes durable: an oversized summary is not self-limiting --
-/// it is replayed on every following turn and re-injected into every fresh
-/// CLI session until the next compaction folds it away.
-///
-/// The number is pinned by two neighbours, not by taste:
-/// * with the preamble it must stay under a third of
-///   `SUMMARY_TRANSCRIPT_MAX_TOKENS`, the head slice of
-///   `transcript_for_summary`, even at one token per character, or the *next*
-///   compaction pass drops this summary's own tail into its omitted middle —
-///   this is what keeps a longer model output from making compaction
-///   self-defeating;
-/// * it stays well under `CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES` (64_000), so
-///   the CLI fresh-session clamp never has to re-cut a summary we produced.
-const SUMMARY_MESSAGE_MAX_CHARS: usize = 24_000;
+/// Wall-clock bound of one compaction attempt: every summary request,
+/// provider retry and backoff, and the checks before commit share it. It is
+/// not renewed by progress.
+pub(crate) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(600);
+/// Summary requests one attempt may make, each carrying the previous one's
+/// summary forward. More would compound latency and loss.
+pub(crate) const MAX_SUMMARY_REQUESTS: usize = 3;
+const SUMMARY_TOOL_CALL_MAX_BYTES: usize = 4_000;
+const SUMMARY_TOOL_RESULT_MAX_BYTES: usize = 8_000;
+/// Largest summary body CLAI stores or carries into the next request, in
+/// UTF-8 bytes, before the preamble. A longer summary is rejected, never
+/// cut: it is replayed on every later turn, and a cut would silently drop
+/// part of it. The instructions ask for about half of this.
+pub(crate) const SUMMARY_BODY_MAX_BYTES: usize = 24_000;
+/// Role labels, message framing and CLI prompt wrappers around a summary
+/// request's instructions and content.
+const REQUEST_FRAMING_TOKENS: usize = 64;
+
+/// Why an attempt produced no compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionError {
+    Failed(CompactionFailureKind),
+    /// The run was stopped; history is unchanged.
+    Cancelled,
+}
+
+impl CompactionError {
+    /// Fixed user-facing sentence; carries no provider text.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Failed(kind) => kind.message(),
+            Self::Cancelled => "Compaction was cancelled.",
+        }
+    }
+}
+
+impl From<CompactionFailureKind> for CompactionError {
+    fn from(kind: CompactionFailureKind) -> Self {
+        Self::Failed(kind)
+    }
+}
+
+impl std::fmt::Display for CompactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
 
 /// What automatic compaction achieved during a run.
 ///
@@ -111,20 +115,10 @@ impl CompactionAttempt {
 /// User-facing text for a run that hit the provider's context limit.
 ///
 /// Detection stays with the caller (`is_context_limit_error`); `subject` names
-/// what failed, e.g. "Claude Code" or "The request". When nothing is known
-/// about compaction and the provider already told the user to run `/compact`,
-/// the provider message is passed through unchanged — there is nothing to add.
-pub fn context_limit_failure_message(
-    subject: &str,
-    provider_message: &str,
-    attempt: &CompactionAttempt,
-) -> String {
-    if matches!(attempt, CompactionAttempt::NotAttempted)
-        && provider_message.contains("run `/compact`")
-    {
-        return provider_message.to_string();
-    }
-
+/// what failed, e.g. "Claude Code" or "The request". The text is fixed: the
+/// provider's own message is never repeated, since it can echo request
+/// content. Failures recorded in `attempt` are fixed category sentences.
+pub fn context_limit_failure_message(subject: &str, attempt: &CompactionAttempt) -> String {
     let (diagnosis, remedy) = match attempt {
         CompactionAttempt::NotAttempted => (
             "CLAI tried automatic compaction when possible.".to_string(),
@@ -143,7 +137,7 @@ pub fn context_limit_failure_message(
 
     format!(
         "{subject} could not complete because the conversation context is too large for the \
-         provider's current turn limit. {diagnosis} {remedy}\n\nProvider error: {provider_message}"
+         provider's current turn limit. {diagnosis} {remedy}"
     )
 }
 
@@ -167,15 +161,6 @@ pub struct PreparedCompaction {
     pub(crate) consumed: usize,
 }
 
-/// Tokens the conversation may occupy in a request: the input budget less
-/// the system prompt and the tool definitions. `None` when those leave no
-/// room: compaction only shrinks messages, so it cannot help.
-fn message_budget(system_prompt: &str, tools: &[ToolDefinition]) -> Option<usize> {
-    ESTIMATED_INPUT_BUDGET_TOKENS
-        .checked_sub(text_tokens(system_prompt) + tool_tokens(tools))
-        .filter(|budget| *budget > 0)
-}
-
 /// Choose what a compaction summarizes: `[standing summary] + the oldest
 /// complete tool groups`, keeping the newest groups verbatim within
 /// `verbatim_tail_tokens` (the newest group always). Pending queued rows
@@ -187,6 +172,24 @@ fn plan_compaction(
     conversation: &RunConversation,
     verbatim_tail_tokens: usize,
 ) -> Option<CompactionPlan> {
+    let (summary_len, groups) = eligible_groups(conversation, verbatim_tail_tokens)?;
+    let consumed = groups.last()?.end;
+    let messages = conversation.messages()[..consumed].to_vec();
+    Some(CompactionPlan {
+        source_from_message_id: messages[0].id.clone(),
+        source_to_message_id: messages[consumed - 1].id.clone(),
+        has_summary: summary_len == 1,
+        groups,
+        messages,
+    })
+}
+
+/// Whether a standing summary leads the view, and the eligible raw groups as
+/// ranges of the view; `None` when no raw group is eligible.
+fn eligible_groups(
+    conversation: &RunConversation,
+    verbatim_tail_tokens: usize,
+) -> Option<(usize, Vec<Range<usize>>)> {
     let summary_len = usize::from(conversation.summary().is_some());
     let tail = &conversation.messages()[summary_len..];
     let groups = tool_groups(tail);
@@ -213,158 +216,420 @@ fn plan_compaction(
             .expect("groups partition the tail");
         keep_from = keep_from.min(pending_group);
     }
-    let cut = groups[keep_from].start;
-    if cut == 0 {
+    if groups[keep_from].start == 0 {
         return None;
     }
-
-    let messages = conversation.messages()[..summary_len + cut].to_vec();
-    Some(CompactionPlan {
-        source_from_message_id: messages[0].id.clone(),
-        source_to_message_id: tail[cut - 1].id.clone(),
-        messages,
-    })
+    let eligible = groups[..keep_from]
+        .iter()
+        .map(|group| group.start + summary_len..group.end + summary_len)
+        .collect();
+    Some((summary_len, eligible))
 }
 struct CompactionPlan {
     /// `[standing summary] + eligible raw prefix`: the summarizer input.
     messages: Vec<AssistantMessage>,
+    /// The raw prefix's tool groups, as ranges of `messages`.
+    groups: Vec<Range<usize>>,
+    has_summary: bool,
     source_from_message_id: String,
     /// The last raw message the new summary covers.
     source_to_message_id: String,
 }
 
-/// Newest complete tool groups a compaction keeps verbatim: a quarter of the
-/// message budget, capped at `VERBATIM_TAIL_MAX_TOKENS`, so a fat tool set
-/// that shrinks the budget also shrinks what survives a compaction instead
-/// of leaving the trigger lit with nothing eligible.
-pub fn verbatim_tail_tokens(system_prompt: &str, tools: &[ToolDefinition]) -> usize {
-    message_budget(system_prompt, tools)
-        .map_or(0, |budget| (budget / 4).min(VERBATIM_TAIL_MAX_TOKENS))
+/// Whether automatic compaction should run before the next turn request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoCheck {
+    NotDue,
+    Due,
+    /// The system prompt and tools leave no room for any history.
+    NoRoom,
 }
 
-/// Automatic compaction fires at 80% of the message budget, so a compacted
-/// request has headroom instead of compacting again on the next iteration.
+/// Automatic compaction is due when the local estimate reaches the turn
+/// trigger, or earlier when eligible history already renders to 90% of one
+/// summary request, so it can still be summarized in a single call. The
+/// rendered size uses per-row cached costs.
+pub(crate) fn auto_compaction_check(
+    conversation: &mut RunConversation,
+    budget: &CompactionBudget,
+) -> AutoCheck {
+    let Some(trigger) = budget.turn_trigger() else {
+        return AutoCheck::NoRoom;
+    };
+    if conversation.estimated_tokens() >= trigger {
+        return AutoCheck::Due;
+    }
+    let Some(guard) = budget.rendered_trigger() else {
+        return AutoCheck::NotDue;
+    };
+    let Some(consumed) = eligible_groups(conversation, budget.verbatim_tail())
+        .and_then(|(_, groups)| groups.last().map(|group| group.end))
+    else {
+        return AutoCheck::NotDue;
+    };
+    let rendered = fixed_request_tokens(None) + conversation.rendered_prefix_tokens(consumed);
+    if rendered >= guard {
+        AutoCheck::Due
+    } else {
+        AutoCheck::NotDue
+    }
+}
+
+/// Automatic trigger on the fallback route, local estimate only.
+#[cfg(test)]
 pub fn should_auto_compact(
     conversation: &RunConversation,
     system_prompt: &str,
-    tools: &[ToolDefinition],
+    tools: &[crate::assistant::types::ToolDefinition],
 ) -> bool {
-    let Some(budget) = message_budget(system_prompt, tools) else {
-        return false;
-    };
-    conversation.estimated_tokens() >= budget / 5 * 4
+    fallback_budget(system_prompt, tools)
+        .turn_trigger()
+        .is_some_and(|trigger| conversation.estimated_tokens() >= trigger)
 }
 
-/// Summarize the eligible prefix and return the data needed to commit it.
-/// The conversation and database remain untouched until the caller commits.
-#[allow(clippy::too_many_arguments)]
-pub async fn prepare_compaction(
-    session: &AssistantSession,
-    connection: &ProviderConnection,
-    summary_working_dir: Option<&Path>,
-    trigger: CompactionTrigger,
-    run_id: Option<&str>,
-    verbatim_tail_tokens: usize,
-    conversation: &RunConversation,
-    retry: &RetryHooks<'_>,
-) -> Result<Option<PreparedCompaction>, String> {
-    prepare_with(
-        &session.id,
-        &connection.protocol_id,
-        &connection.model_id,
-        trigger,
-        run_id,
-        verbatim_tail_tokens,
-        conversation,
-        |messages| async move {
-            summarize_window(
-                session,
-                connection,
-                summary_working_dir,
-                run_id,
-                &messages,
-                retry,
+/// Verbatim tail on the fallback route.
+#[cfg(test)]
+pub fn verbatim_tail_tokens(
+    system_prompt: &str,
+    tools: &[crate::assistant::types::ToolDefinition],
+) -> usize {
+    fallback_budget(system_prompt, tools).verbatim_tail()
+}
+
+#[cfg(test)]
+fn fallback_budget(
+    system_prompt: &str,
+    tools: &[crate::assistant::types::ToolDefinition],
+) -> CompactionBudget {
+    use crate::assistant::compaction_budget::{
+        FALLBACK_STANDALONE_ALLOWANCE, FALLBACK_TURN_ALLOWANCE,
+    };
+    CompactionBudget::new(
+        FALLBACK_TURN_ALLOWANCE,
+        Some(FALLBACK_STANDALONE_ALLOWANCE),
+        system_prompt,
+        tools,
+    )
+}
+
+/// One summary request of an attempt.
+pub(crate) struct SummaryChunk {
+    /// 0 for the first request.
+    pub index: usize,
+    /// Plan rows this request covers, oldest first.
+    pub messages: Vec<AssistantMessage>,
+    /// The whole user content of the request, previous summary included.
+    pub request_text: String,
+}
+
+/// The rows a compaction will cover, cut into units no request splits: each
+/// raw tool group, the standing summary joined to the first so a summary is
+/// never summarized alone.
+pub(crate) struct SummaryJob {
+    plan: CompactionPlan,
+    /// Ranges of `plan.messages`.
+    units: Vec<Range<usize>>,
+    /// Rendered transcript entry per plan message.
+    rendered: Vec<String>,
+    /// Token cost of each unit, separators included.
+    costs: Vec<usize>,
+    standalone_allowance: usize,
+}
+
+impl SummaryJob {
+    /// `Ok(None)` when nothing is eligible. Fails before any provider call
+    /// when even an optimistic packing (empty carried summaries) needs more
+    /// than [`MAX_SUMMARY_REQUESTS`] or a unit cannot fit one request.
+    pub(crate) fn new(
+        conversation: &RunConversation,
+        verbatim_tail_tokens: usize,
+        standalone_allowance: Option<usize>,
+    ) -> Result<Option<Self>, CompactionFailureKind> {
+        let Some(plan) = plan_compaction(conversation, verbatim_tail_tokens) else {
+            return Ok(None);
+        };
+        let allowance = standalone_allowance.ok_or(CompactionFailureKind::InsufficientRoom)?;
+        let rendered: Vec<String> = plan.messages.iter().map(render_message).collect();
+        let mut units = plan.groups.clone();
+        if plan.has_summary {
+            units[0].start = 0;
+        }
+        let costs: Vec<usize> = units
+            .iter()
+            .map(|unit| {
+                rendered[unit.clone()]
+                    .iter()
+                    .map(String::as_str)
+                    .map(entry_tokens)
+                    .sum()
+            })
+            .collect();
+        let first_room = room(allowance, None).ok_or(CompactionFailureKind::InsufficientRoom)?;
+        let later_room =
+            room(allowance, Some("")).ok_or(CompactionFailureKind::InsufficientRoom)?;
+        if pack_units(&costs, first_room, later_room, MAX_SUMMARY_REQUESTS).is_none() {
+            return Err(CompactionFailureKind::HistoryTooLarge);
+        }
+        Ok(Some(Self {
+            plan,
+            units,
+            rendered,
+            costs,
+            standalone_allowance: allowance,
+        }))
+    }
+
+    /// Summarize every unit in order with at most [`MAX_SUMMARY_REQUESTS`]
+    /// calls, each carrying the previous summary, all before `deadline`.
+    /// Nothing is written: the caller commits the result.
+    pub(crate) async fn prepare<F, Fut>(
+        &self,
+        meta: CompactionMeta<'_>,
+        deadline: Instant,
+        mut summarize: F,
+    ) -> Result<PreparedCompaction, CompactionError>
+    where
+        F: FnMut(SummaryChunk) -> Fut,
+        Fut: Future<Output = Result<String, CompactionError>>,
+    {
+        let mut carry: Option<String> = None;
+        let mut next = 0;
+        let mut requests = 0;
+        while next < self.units.len() {
+            let carried_room_error = if carry.is_some() {
+                CompactionFailureKind::SummaryTooLarge
+            } else {
+                CompactionFailureKind::HistoryTooLarge
+            };
+            if requests == MAX_SUMMARY_REQUESTS {
+                return Err(CompactionFailureKind::HistoryTooLarge.into());
+            }
+            let space =
+                room(self.standalone_allowance, carry.as_deref()).ok_or(carried_room_error)?;
+            let mut end = next;
+            let mut used = 0;
+            while end < self.units.len() && used + self.costs[end] <= space {
+                used += self.costs[end];
+                end += 1;
+            }
+            // The per-entry costs are estimates of a joined text: recount the
+            // assembled request and give back whole units until it fits.
+            end = end.max(next + 1);
+            let request_text = loop {
+                if end == next {
+                    return Err(carried_room_error.into());
+                }
+                let rows = self.units[next].start..self.units[end - 1].end;
+                let text = chunk_request_text(carry.as_deref(), &self.rendered[rows]);
+                if request_tokens(&text) <= self.standalone_allowance {
+                    break text;
+                }
+                end -= 1;
+            };
+            // Pay for this request only if the rest can still fit the
+            // remaining ones.
+            let later_room = room(self.standalone_allowance, Some("")).unwrap_or(0);
+            if pack_units(
+                &self.costs[end..],
+                later_room,
+                later_room,
+                MAX_SUMMARY_REQUESTS - requests - 1,
             )
-            .await
-        },
-    )
-    .await
+            .is_none()
+            {
+                return Err(CompactionFailureKind::HistoryTooLarge.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(CompactionFailureKind::TimedOut.into());
+            }
+            let rows = self.units[next].start..self.units[end - 1].end;
+            let chunk = SummaryChunk {
+                index: requests,
+                messages: self.plan.messages[rows].to_vec(),
+                request_text,
+            };
+            let reply = tokio::time::timeout_at(deadline, summarize(chunk))
+                .await
+                .map_err(|_| CompactionError::from(CompactionFailureKind::TimedOut))??;
+            carry = Some(checked_summary_body(&reply)?);
+            next = end;
+            requests += 1;
+        }
+        if Instant::now() >= deadline {
+            return Err(CompactionFailureKind::TimedOut.into());
+        }
+        let body = carry.ok_or(CompactionFailureKind::Internal)?;
+        let strategy = if providers::is_cli_provider(meta.protocol_id) {
+            CompactionStrategy::SessionRotationSummary
+        } else {
+            CompactionStrategy::LocalSummary
+        };
+        Ok(PreparedCompaction {
+            session_id: meta.session_id.to_string(),
+            trigger: meta.trigger,
+            strategy,
+            source_from_message_id: self.plan.source_from_message_id.clone(),
+            source_to_message_id: self.plan.source_to_message_id.clone(),
+            created_run_id: meta.run_id.map(str::to_string),
+            protocol_id: meta.protocol_id.to_string(),
+            model_id: meta.model_id.to_string(),
+            input_message_count: self.plan.messages.len() as i64,
+            summary_text: summary_message_text(&body),
+            consumed: self.plan.messages.len(),
+        })
+    }
 }
 
-pub async fn prepare_context_limit_recovery(
-    session: &AssistantSession,
-    connection: &ProviderConnection,
-    summary_working_dir: Option<&Path>,
-    run_id: &str,
-    conversation: &RunConversation,
-    retry: &RetryHooks<'_>,
-) -> Result<Option<PreparedCompaction>, String> {
-    prepare_compaction(
-        session,
-        connection,
-        summary_working_dir,
-        CompactionTrigger::ErrorRecovery,
-        Some(run_id),
-        0,
-        conversation,
-        retry,
-    )
-    .await
+/// Identity of the compaction being prepared.
+pub(crate) struct CompactionMeta<'a> {
+    pub session_id: &'a str,
+    pub protocol_id: &'a str,
+    pub model_id: &'a str,
+    pub trigger: CompactionTrigger,
+    pub run_id: Option<&'a str>,
 }
 
+/// Greedy split of consecutive unit `costs` into requests with the given
+/// rooms. Returns each request's end index, or `None` when a unit does not
+/// fit an empty request or more than `max_requests` are needed.
+fn pack_units(
+    costs: &[usize],
+    first_room: usize,
+    later_room: usize,
+    max_requests: usize,
+) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    let mut next = 0;
+    while next < costs.len() {
+        if ends.len() == max_requests {
+            return None;
+        }
+        let room = if ends.is_empty() {
+            first_room
+        } else {
+            later_room
+        };
+        let start = next;
+        let mut used = 0;
+        while next < costs.len() && used + costs[next] <= room {
+            used += costs[next];
+            next += 1;
+        }
+        if next == start {
+            return None;
+        }
+        ends.push(next);
+    }
+    Some(ends)
+}
+
+/// Estimated tokens left for transcript entries in a request carrying
+/// `carry`. Entry costs are counted separately, so the joined text can come
+/// out a few tokens off: packing allows that slack, and the assembled
+/// request's exact count decides.
+fn room(standalone_allowance: usize, carry: Option<&str>) -> Option<usize> {
+    standalone_allowance
+        .checked_sub(fixed_request_tokens(carry))
+        .filter(|room| *room > 0)
+        .map(|room| room + PACKING_SLACK_TOKENS)
+}
+
+const PACKING_SLACK_TOKENS: usize = 8;
+
+const TRANSCRIPT_HEADER: &str = "Transcript to summarize:\n\n";
+const CARRY_HEADER: &str = "Summary of the earlier part of this transcript, written in a previous step. Your summary replaces it, so keep everything in it that still matters:\n\n";
+const CARRY_CONTINUES: &str = "\n\nTranscript continues:\n\n";
+
+fn chunk_request_text(carry: Option<&str>, entries: &[String]) -> String {
+    let transcript = entries.join("\n\n");
+    match carry {
+        Some(carry) => format!("{CARRY_HEADER}{carry}{CARRY_CONTINUES}{transcript}"),
+        None => format!("{TRANSCRIPT_HEADER}{transcript}"),
+    }
+}
+
+/// The whole summary request with `request_text` as its content.
+fn request_tokens(request_text: &str) -> usize {
+    text_tokens(SUMMARY_SYSTEM_PROMPT) + text_tokens(request_text) + REQUEST_FRAMING_TOKENS
+}
+
+/// Everything in a request but its transcript entries.
+fn fixed_request_tokens(carry: Option<&str>) -> usize {
+    let content = match carry {
+        Some(carry) => {
+            text_tokens(CARRY_HEADER) + text_tokens(carry) + text_tokens(CARRY_CONTINUES)
+        }
+        None => text_tokens(TRANSCRIPT_HEADER),
+    };
+    text_tokens(SUMMARY_SYSTEM_PROMPT) + REQUEST_FRAMING_TOKENS + content
+}
+
+/// One rendered transcript entry and the separator after it.
+fn entry_tokens(entry: &str) -> usize {
+    text_tokens(entry) + 1
+}
+
+/// What `message` adds to a summary request, cached per row by
+/// [`RunConversation::rendered_prefix_tokens`].
+pub(crate) fn rendered_message_tokens(message: &AssistantMessage) -> usize {
+    entry_tokens(&render_message(message))
+}
+
+/// A summary body fit to store or carry: trimmed, non-empty and within
+/// [`SUMMARY_BODY_MAX_BYTES`].
+fn checked_summary_body(summary: &str) -> Result<String, CompactionError> {
+    let body = summary.trim();
+    if body.is_empty() {
+        return Err(CompactionFailureKind::SummaryEmpty.into());
+    }
+    if body.len() > SUMMARY_BODY_MAX_BYTES {
+        return Err(CompactionFailureKind::SummaryTooLarge.into());
+    }
+    Ok(body.to_string())
+}
+
+/// Send one summary request to the connection's own provider and model,
+/// without tools or a session, retrying transient failures.
 #[allow(clippy::too_many_arguments)]
-async fn prepare_with<F, Fut>(
-    session_id: &str,
-    protocol_id: &str,
-    model_id: &str,
-    trigger: CompactionTrigger,
-    run_id: Option<&str>,
-    verbatim_tail_tokens: usize,
-    conversation: &RunConversation,
-    summarize: F,
-) -> Result<Option<PreparedCompaction>, String>
-where
-    F: FnOnce(Vec<AssistantMessage>) -> Fut,
-    Fut: Future<Output = Result<String, String>>,
-{
-    let Some(plan) = plan_compaction(conversation, verbatim_tail_tokens) else {
-        return Ok(None);
-    };
-    let strategy = if providers::is_cli_provider(protocol_id) {
-        CompactionStrategy::SessionRotationSummary
-    } else {
-        CompactionStrategy::LocalSummary
-    };
-
-    let summary = summarize(plan.messages.clone()).await?;
-    let summary_text = summary_message_text(&summary);
-
-    Ok(Some(PreparedCompaction {
-        session_id: session_id.to_string(),
-        trigger,
-        strategy,
-        source_from_message_id: plan.source_from_message_id,
-        source_to_message_id: plan.source_to_message_id,
-        created_run_id: run_id.map(str::to_string),
-        protocol_id: protocol_id.to_string(),
-        model_id: model_id.to_string(),
-        input_message_count: plan.messages.len() as i64,
-        summary_text,
-        consumed: plan.messages.len(),
-    }))
-}
-
-async fn summarize_window(
+pub(crate) async fn summarize_chunk(
     session: &AssistantSession,
     connection: &ProviderConnection,
     summary_working_dir: Option<&Path>,
     source_run_id: Option<&str>,
-    messages: &[AssistantMessage],
+    request_text: String,
+    output_cap: u32,
     retry: &RetryHooks<'_>,
-) -> Result<String, String> {
-    let adapter = providers::resolve_connection_adapter(connection).map_err(|e| e.to_string())?;
-    let transcript = transcript_for_summary(messages);
-    let request = CompletionRequest {
+) -> Result<String, CompactionError> {
+    let adapter = providers::resolve_connection_adapter(connection)
+        .map_err(|_| CompactionError::from(CompactionFailureKind::ProviderError))?;
+    let request = summary_request(session, connection, source_run_id, request_text, output_cap);
+    let (summary, stop_reason) = retry_transient(retry, || {
+        adapter
+            .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
+            .and_then(collect_summary)
+    })
+    .await
+    .map_err(|stop| match stop {
+        RetryStop::Failed(error) if error.is_incomplete_stream() => {
+            CompactionFailureKind::SummaryIncomplete.into()
+        }
+        RetryStop::Failed(_) => CompactionFailureKind::ProviderError.into(),
+        RetryStop::Cancelled => CompactionError::Cancelled,
+    })?;
+    finish_summary(summary, stop_reason.as_deref())
+}
+
+/// API routes carry the output cap, which also bounds reasoning on
+/// endpoints that bill it against `max_tokens`. CLI routes get no token
+/// guidance: the instructions already ask for a byte length.
+fn summary_request(
+    session: &AssistantSession,
+    connection: &ProviderConnection,
+    source_run_id: Option<&str>,
+    request_text: String,
+    output_cap: u32,
+) -> CompletionRequest {
+    CompletionRequest {
         run_id: compaction_summary_run_id(session, source_run_id),
         session_id: session.id.clone(),
         model_id: connection.model_id.clone(),
@@ -377,26 +642,15 @@ async fn summarize_window(
             },
             ProviderInputMessage {
                 role: MessageRole::User,
-                content: vec![ContentPart::Text { text: transcript }],
+                content: vec![ContentPart::Text { text: request_text }],
             },
         ],
         tools: Vec::new(),
         temperature: None,
-        max_output_tokens: Some(SUMMARY_MAX_OUTPUT_TOKENS),
+        max_output_tokens: (!providers::is_cli_provider(&connection.protocol_id))
+            .then_some(output_cap),
         images: Default::default(),
-    };
-
-    let (summary, stop_reason) = retry_transient(retry, || {
-        adapter
-            .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
-            .and_then(collect_summary)
-    })
-    .await
-    .map_err(|stop| match stop {
-        RetryStop::Failed(error) => error.to_string(),
-        RetryStop::Cancelled => "Compaction was cancelled".to_string(),
-    })?;
-    finish_summary(summary, stop_reason.as_deref())
+    }
 }
 
 /// The text stays private to this attempt until the provider confirms completion.
@@ -434,16 +688,13 @@ pub(crate) fn is_budget_truncation(reason: &str) -> bool {
 /// model can still spend the whole shared cap on thinking (`max_tokens` stop
 /// reason, often with little or no text), which is what the observed
 /// MiniMax/LiteLLM failures looked like before the cap covered thinking.
-fn finish_summary(text: String, stop_reason: Option<&str>) -> Result<String, String> {
-    if let Some(reason) = stop_reason.filter(|r| is_budget_truncation(r)) {
-        return Err(format!(
-            "Compaction summary was truncated at the output-token limit (stop reason \
-             `{reason}`) and was discarded instead of stored"
-        ));
+fn finish_summary(text: String, stop_reason: Option<&str>) -> Result<String, CompactionError> {
+    if stop_reason.is_some_and(is_budget_truncation) {
+        return Err(CompactionFailureKind::SummaryIncomplete.into());
     }
     let summary = text.trim().to_string();
     if summary.is_empty() {
-        return Err("Compaction summary was empty".to_string());
+        return Err(CompactionFailureKind::SummaryEmpty.into());
     }
     Ok(summary)
 }
@@ -461,7 +712,7 @@ fn compaction_summary_run_id(session: &AssistantSession, source_run_id: Option<&
 
 const SUMMARY_SYSTEM_PROMPT: &str = r#"Summarize the previous conversation so another assistant can continue it with minimal context.
 
-Write only prose conclusions and durable state.
+Write only prose conclusions and durable state. Put binding instructions, constraints and their source ids first. Aim for about 12,000 bytes; never exceed 20,000 bytes. A summary that is too long is discarded.
 
 Preserve:
 - user goals and constraints
@@ -470,7 +721,9 @@ Preserve:
 - stable evidence references when exact details may matter, using opaque ids from the transcript such as `source message <id>` or `assistant_tool_calls row <id>`
 - any instructions that remain binding
 
-Do not copy command arguments, invocation syntax, raw JSON, transcript markers, XML-like wrappers, or tool-result payloads. If prior tool activity matters, summarize the outcome in ordinary words and cite a source id for later lookup with `history_query`.
+If the request starts with a summary of earlier transcript, your summary replaces it: keep what still matters from it.
+
+Do not copy command arguments, invocation syntax, raw JSON, transcript markers, XML-like wrappers, or tool-result payloads. If prior tool activity matters, summarize the outcome in ordinary words and cite a source id for later lookup with `history_query`. Clipped tool values name the source message holding the full value.
 
 Do not include filler, greetings, or obsolete intermediate details. Do not invent facts. Write a compact but complete continuation summary."#;
 
@@ -484,105 +737,23 @@ const SUMMARY_MESSAGE_PREAMBLE: &str =
      result) is in `.clai/data.sqlite` — query it with the read-only \
      `history_query` tool (no approval needed) to recover specifics.";
 
-/// Inserted where an over-budget summary was cut, so the next summarizer pass
-/// (and any human reading the thread) can tell the gap from a model omission.
-const SUMMARY_BODY_OMISSION_MARKER: &str =
-    "\n\n[... middle of this summary omitted: it exceeded the stored-summary budget ...]\n\n";
-
-fn summary_message_text(summary: &str) -> String {
-    format!(
-        "{}\n\n{}",
-        SUMMARY_MESSAGE_PREAMBLE,
-        clamp_summary_body(summary)
-    )
+/// The stored summary message: the preamble, then the checked body.
+fn summary_message_text(body: &str) -> String {
+    format!("{SUMMARY_MESSAGE_PREAMBLE}\n\n{body}")
 }
 
-/// Keep the head and the tail of an oversized summary rather than only the
-/// head. `SUMMARY_SYSTEM_PROMPT` constrains what a summary contains, not the
-/// order it says it in, so we cannot know which end carries the "what to do
-/// next" part: keeping both ends is the hedge, keeping one is a bet.
-fn clamp_summary_body(summary: &str) -> String {
-    let trimmed = summary.trim();
-    if trimmed.len() <= SUMMARY_MESSAGE_MAX_CHARS {
-        return trimmed.to_string();
-    }
-
-    // The marker is part of what we store, so it comes out of the budget: the
-    // result never exceeds SUMMARY_MESSAGE_MAX_CHARS.
-    let content_budget = SUMMARY_MESSAGE_MAX_CHARS - SUMMARY_BODY_OMISSION_MARKER.len();
-    let head_len = content_budget / 2;
-    let tail_len = content_budget - head_len;
-    format!(
-        "{}{}{}",
-        safe_prefix(trimmed, head_len),
-        SUMMARY_BODY_OMISSION_MARKER,
-        safe_suffix(trimmed, tail_len)
-    )
-}
-
-/// The rendered transcript, or its head and tail when it exceeds
-/// `SUMMARY_TRANSCRIPT_MAX_TOKENS`: the cut is measured in the same tokens as
-/// the trigger, so a compaction that fires is summarized nearly whole.
-fn transcript_for_summary(messages: &[AssistantMessage]) -> String {
-    let rendered = render_transcript(messages);
-    let encoding = tiktoken_rs::cl100k_base_singleton();
-    let tokens = encoding.encode_ordinary(&rendered);
-    if tokens.len() <= SUMMARY_TRANSCRIPT_MAX_TOKENS {
-        return format!("Transcript to summarize:\n\n{}", rendered);
-    }
-
-    let head_len = SUMMARY_TRANSCRIPT_MAX_TOKENS / 3;
-    let tail_len = SUMMARY_TRANSCRIPT_MAX_TOKENS - head_len;
-    let decode = |tokens: &[tiktoken_rs::Rank]| {
-        let bytes = encoding.decode_bytes(tokens).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
+/// One transcript entry: a `[role message id]` header, then the content.
+/// Thinking is dropped, images become a placeholder, and tool arguments and
+/// results are clipped with a pointer to the source row.
+fn render_message(message: &AssistantMessage) -> String {
+    let role = match message.role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
     };
-    let head = decode(&tokens[..head_len]);
-    let tail = decode(&tokens[tokens.len() - tail_len..]);
-    format!(
-        "Transcript to summarize. The middle was omitted because it exceeded the summarizer budget; preserve all concrete information visible here.\n\n{}\n\n[... middle omitted during compaction ...]\n\n{}",
-        head, tail
-    )
-}
-
-fn render_transcript(messages: &[AssistantMessage]) -> String {
-    render_messages(
-        messages,
-        SUMMARY_TOOL_CALL_MAX_CHARS,
-        SUMMARY_TOOL_RESULT_MAX_CHARS,
-    )
-    .join("\n\n")
-}
-
-/// Render each message to a standalone string (with a `[role message id]`
-/// header), capping tool payloads at the given sizes. Returns one entry per
-/// message so callers can select whole messages without cutting mid-message.
-fn render_messages(
-    messages: &[AssistantMessage],
-    tool_call_max: usize,
-    tool_result_max: usize,
-) -> Vec<String> {
-    messages
-        .iter()
-        .map(|message| {
-            let role = match message.role {
-                MessageRole::System => "system",
-                MessageRole::User => "user",
-                MessageRole::Assistant => "assistant",
-                MessageRole::Tool => "tool",
-            };
-            let body = render_content_parts(&message.content, tool_call_max, tool_result_max);
-            format!("[{} message {}]\n{}", role, message.id, body)
-        })
-        .collect()
-}
-
-fn render_content_parts(
-    content: &[ContentPart],
-    tool_call_max: usize,
-    tool_result_max: usize,
-) -> String {
-    content
+    let body = message
+        .content
         .iter()
         .filter_map(|part| match part {
             ContentPart::Text { text } => Some(text.clone()),
@@ -594,11 +765,11 @@ fn render_content_parts(
             } => Some(format!(
                 "[tool call: {} {}]",
                 tool_name,
-                truncate_json(arguments, tool_call_max)
+                clipped_json(arguments, SUMMARY_TOOL_CALL_MAX_BYTES, &message.id)
             )),
             ContentPart::ToolResult { payload, .. } => Some(format!(
                 "[tool result: {}]",
-                truncate_json(payload, tool_result_max)
+                clipped_json(payload, SUMMARY_TOOL_RESULT_MAX_BYTES, &message.id)
             )),
             // The summariser doesn't need pixels — a placeholder keeps the
             // turn structure without shipping image bytes (and the summary
@@ -606,16 +777,71 @@ fn render_content_parts(
             ContentPart::Image { .. } => Some("[image]".to_string()),
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    format!("[{} message {}]\n{}", role, message.id, body)
 }
 
-fn truncate_json(value: &serde_json::Value, max_chars: usize) -> String {
+fn clipped_json(value: &serde_json::Value, max_bytes: usize, message_id: &str) -> String {
     let rendered = json_string(value);
-    if rendered.len() <= max_chars {
+    if rendered.len() <= max_bytes {
         rendered
     } else {
-        format!("{}...[truncated]", safe_prefix(&rendered, max_chars))
+        format!(
+            "{}...[clipped; full value in source message {message_id}]",
+            safe_prefix(&rendered, max_bytes)
+        )
     }
+}
+
+/// One-request preparation on the fallback route with an injected
+/// summarizer, for tests that predate multi-request attempts.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_with<F, Fut>(
+    session_id: &str,
+    protocol_id: &str,
+    model_id: &str,
+    trigger: CompactionTrigger,
+    run_id: Option<&str>,
+    verbatim_tail_tokens: usize,
+    conversation: &RunConversation,
+    summarize: F,
+) -> Result<Option<PreparedCompaction>, String>
+where
+    F: FnOnce(Vec<AssistantMessage>) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    let job = match SummaryJob::new(
+        conversation,
+        verbatim_tail_tokens,
+        Some(crate::assistant::compaction_budget::FALLBACK_STANDALONE_ALLOWANCE),
+    ) {
+        Ok(Some(job)) => job,
+        Ok(None) => return Ok(None),
+        Err(kind) => return Err(kind.message().to_string()),
+    };
+    let mut summarize = Some(summarize);
+    job.prepare(
+        CompactionMeta {
+            session_id,
+            protocol_id,
+            model_id,
+            trigger,
+            run_id,
+        },
+        Instant::now() + ATTEMPT_DEADLINE,
+        |chunk| {
+            let reply = summarize.take().expect("one summary request")(chunk.messages);
+            async move {
+                reply
+                    .await
+                    .map_err(|_| CompactionError::from(CompactionFailureKind::ProviderError))
+            }
+        },
+    )
+    .await
+    .map(Some)
+    .map_err(|error| error.message().to_string())
 }
 
 fn safe_prefix(value: &str, max_bytes: usize) -> &str {
@@ -627,17 +853,6 @@ fn safe_prefix(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
-}
-
-fn safe_suffix(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut start = value.len().saturating_sub(max_bytes);
-    while start < value.len() && !value.is_char_boundary(start) {
-        start += 1;
-    }
-    &value[start..]
 }
 
 #[cfg(test)]
@@ -682,8 +897,11 @@ mod tests {
     }
 
     use super::*;
+    use crate::assistant::compaction_budget::{CompactionBudget, SUMMARY_MAX_OUTPUT_TOKENS};
     use crate::assistant::conversation::{join_tool_groups, COMPACTION_METADATA_SOURCE};
     use crate::assistant::token_estimate::message_tokens;
+    use crate::assistant::token_estimate::tool_tokens;
+    use crate::assistant::types::ToolDefinition;
     use crate::assistant::types::{ContentPart, MessageRole};
     use crate::db::DbPool;
 
@@ -743,18 +961,26 @@ mod tests {
                 cancel: &cancel,
                 on_retry: Box::new(|notice| notices.lock().unwrap().push(notice.attempt)),
             };
-            let summary =
-                summarize_window(&session, &connection, None, None, &messages, &hooks).await;
+            let summary = summarize_chunk(
+                &session,
+                &connection,
+                None,
+                None,
+                render_message(&messages[0]),
+                SUMMARY_MAX_OUTPUT_TOKENS,
+                &hooks,
+            )
+            .await;
             server.abort();
             if recover {
                 assert_eq!(summary.unwrap(), "complete summary");
             } else {
                 let expected = if explicit_error {
-                    "Overloaded"
+                    CompactionFailureKind::ProviderError
                 } else {
-                    "before the response was complete"
+                    CompactionFailureKind::SummaryIncomplete
                 };
-                assert!(summary.unwrap_err().contains(expected));
+                assert_eq!(summary.unwrap_err(), CompactionError::Failed(expected));
             }
             let bodies = bodies.lock().unwrap();
             assert_eq!(bodies.len(), if recover { 2 } else { 3 });
@@ -769,19 +995,23 @@ mod tests {
 
     #[test]
     fn truncated_summary_is_rejected_instead_of_stored() {
-        // Partial text cut at the budget: discarded, with the provider's
-        // reason in the error.
-        let err = finish_summary("partial summary".to_string(), Some("max_tokens")).unwrap_err();
-        assert!(err.contains("max_tokens"), "{err}");
-        assert!(err.contains("discarded"), "{err}");
-
+        let incomplete = CompactionError::Failed(CompactionFailureKind::SummaryIncomplete);
+        // Partial text cut at the budget: discarded.
+        assert_eq!(
+            finish_summary("partial summary".to_string(), Some("max_tokens")),
+            Err(incomplete)
+        );
         // The observed MiniMax starvation shape: thinking consumed the whole
         // budget, no text at all. The truncation cause wins over "empty".
-        let err = finish_summary(String::new(), Some("max_tokens")).unwrap_err();
-        assert!(err.contains("max_tokens"), "{err}");
-
+        assert_eq!(
+            finish_summary(String::new(), Some("max_tokens")),
+            Err(incomplete)
+        );
         // OpenAI's spelling of the same cutoff.
-        assert!(finish_summary("partial".to_string(), Some("length")).is_err());
+        assert_eq!(
+            finish_summary("partial".to_string(), Some("length")),
+            Err(incomplete)
+        );
     }
 
     #[test]
@@ -798,30 +1028,29 @@ mod tests {
         );
         // No stop reason + no text stays the empty-summary failure.
         assert_eq!(
-            finish_summary(String::new(), None).unwrap_err(),
-            "Compaction summary was empty"
+            finish_summary(String::new(), None),
+            Err(CompactionError::Failed(CompactionFailureKind::SummaryEmpty))
         );
     }
 
     #[test]
     fn compaction_output_caps_stay_reconciled() {
-        // One wire cap for every provider — thinking and text share it, so
-        // there is no per-provider thinking allowance to consult anymore
-        // (the catalog field is gone; differentiation cannot reappear
-        // without reintroducing it).
+        use crate::assistant::compaction_budget::{
+            FALLBACK_STANDALONE_ALLOWANCE, FALLBACK_TURN_ALLOWANCE,
+        };
+        // One wire cap for every provider: thinking and text share it.
         assert_eq!(SUMMARY_MAX_OUTPUT_TOKENS, 16_384);
-        // A reply that spends the entire cap still fits the input budget.
-        assert!(
-            SUMMARY_TRANSCRIPT_MAX_TOKENS + SUMMARY_MAX_OUTPUT_TOKENS as usize
-                <= ESTIMATED_INPUT_BUDGET_TOKENS
+        // A request at the fallback allowance plus a reply that spends the
+        // entire cap still fits the fallback turn allowance.
+        assert_eq!(
+            FALLBACK_STANDALONE_ALLOWANCE + SUMMARY_MAX_OUTPUT_TOKENS as usize,
+            FALLBACK_TURN_ALLOWANCE
         );
-        // The stored-summary invariant keeps the next pass from being
-        // self-defeating: a standing summary (clamp + preamble, worst case
-        // one token per character) fits inside the head slice the next
-        // transcript cut keeps.
+        // A standing summary at the byte limit (worst case one token per
+        // byte) leaves most of a fallback request for new history.
         assert!(
-            SUMMARY_MESSAGE_MAX_CHARS + SUMMARY_MESSAGE_PREAMBLE.len() + 2
-                < SUMMARY_TRANSCRIPT_MAX_TOKENS / 3
+            SUMMARY_BODY_MAX_BYTES + SUMMARY_MESSAGE_PREAMBLE.len() + 2
+                < FALLBACK_STANDALONE_ALLOWANCE / 3
         );
     }
 
@@ -1079,7 +1308,7 @@ mod tests {
     #[test]
     fn a_summary_alone_is_never_resummarized() {
         let messages = vec![
-            summary_msg("s", &"x".repeat(SUMMARY_MESSAGE_MAX_CHARS)),
+            summary_msg("s", &"x".repeat(SUMMARY_BODY_MAX_BYTES)),
             heavy_msg("only", 90_000),
         ];
         let conversation = RunConversation::from_provider_view_for_test(messages);
@@ -1366,115 +1595,416 @@ mod tests {
         assert!(conversation.summary().is_none());
     }
 
-    /// The transcript cap is measured in the trigger's tokens: an oversized
-    /// transcript is cut to `SUMMARY_TRANSCRIPT_MAX_TOKENS` plus the fixed
-    /// framing, keeping both ends.
-    #[test]
-    fn the_summary_transcript_stays_within_its_token_budget() {
-        let view: Vec<AssistantMessage> = (0..40)
+    // --- Summary requests: coverage, limits and the shared deadline ---------
+
+    fn meta() -> CompactionMeta<'static> {
+        CompactionMeta {
+            session_id: "s",
+            protocol_id: "openai",
+            model_id: "m",
+            trigger: CompactionTrigger::Automatic,
+            run_id: None,
+        }
+    }
+
+    /// `n` user messages of about `tokens` tokens, each carrying `fact-<i>`,
+    /// then one newest message that always stays verbatim.
+    fn facts(n: usize, tokens: usize) -> RunConversation {
+        let mut messages: Vec<AssistantMessage> = (0..n)
             .map(|i| {
                 msg(
                     &format!("m{i}"),
                     MessageRole::User,
-                    vec![text(
-                        &format!("{i} ").repeat(SUMMARY_TRANSCRIPT_MAX_TOKENS / 16),
-                    )],
+                    vec![text(&format!("fact-{i}{}", " a".repeat(tokens)))],
                 )
             })
             .collect();
-        let rendered = render_transcript(&view);
-        assert!(text_tokens(&rendered) > SUMMARY_TRANSCRIPT_MAX_TOKENS);
+        messages.push(msg("newest", MessageRole::User, vec![text("newest")]));
+        conversation(messages)
+    }
 
-        let transcript = transcript_for_summary(&view);
+    fn unit_cost(conversation: &RunConversation, id: &str) -> usize {
+        let message = conversation
+            .messages()
+            .iter()
+            .find(|message| message.id == id)
+            .unwrap();
+        rendered_message_tokens(message)
+    }
 
-        let framing_tokens = text_tokens(
-            "Transcript to summarize. The middle was omitted because it exceeded the summarizer budget; preserve all concrete information visible here.\n\n\n\n[... middle omitted during compaction ...]\n\n",
-        );
-        // Re-encoding the decoded head and tail can shift a few tokens at
-        // their edges; the slack covers that, not a second cut rule.
-        let tokens = text_tokens(&transcript);
-        assert!(
-            tokens <= SUMMARY_TRANSCRIPT_MAX_TOKENS + framing_tokens + 8,
-            "{tokens} tokens exceed the budget plus framing"
-        );
-        assert!(
-            tokens >= SUMMARY_TRANSCRIPT_MAX_TOKENS - 16,
-            "{tokens} tokens: the cut dropped more than the middle"
-        );
-        // Both ends survive: the cut takes the middle, not the tail.
-        assert!(transcript.contains("[user message m0]"));
-        assert!(transcript.contains("[user message m39]"));
-        assert!(transcript.contains("[... middle omitted during compaction ...]"));
+    /// An allowance that holds three of `facts(_, 200)`'s messages per
+    /// request after the first, with a carried summary like `carry-1`.
+    fn three_per_request(conversation: &RunConversation) -> usize {
+        let unit = (0..9)
+            .map(|i| unit_cost(conversation, &format!("m{i}")))
+            .max()
+            .unwrap();
+        fixed_request_tokens(Some("carry-1")) + 3 * unit + 2
+    }
+
+    type Recorded = std::sync::Arc<std::sync::Mutex<Vec<(Vec<String>, String)>>>;
+
+    /// Records each request's rows and text; answers `carry-<n>`.
+    fn recorder(
+        recorded: &Recorded,
+    ) -> impl FnMut(SummaryChunk) -> std::future::Ready<Result<String, CompactionError>> {
+        let recorded = recorded.clone();
+        move |chunk| {
+            let mut recorded = recorded.lock().unwrap();
+            recorded.push((
+                chunk.messages.iter().map(|m| m.id.clone()).collect(),
+                chunk.request_text,
+            ));
+            std::future::ready(Ok(format!("carry-{}", recorded.len())))
+        }
+    }
+
+    fn far_deadline() -> Instant {
+        Instant::now() + ATTEMPT_DEADLINE
     }
 
     #[test]
-    fn a_small_summary_transcript_is_not_cut() {
-        let view = filler("f", 4);
-
-        let transcript = transcript_for_summary(&view);
-
-        assert!(transcript.starts_with("Transcript to summarize:\n\n"));
-        assert!(!transcript.contains("middle omitted"));
-        assert!(transcript.contains("[user message f0]"));
-        assert!(transcript.contains("[assistant message f3]"));
+    fn packing_respects_rooms_and_the_request_limit() {
+        assert_eq!(pack_units(&[3, 3, 3], 6, 6, 3), Some(vec![2, 3]));
+        assert_eq!(pack_units(&[3, 3, 3], 9, 1, 3), Some(vec![3]));
+        assert_eq!(pack_units(&[3, 3, 3], 8, 3, 3), Some(vec![2, 3]));
+        assert_eq!(pack_units(&[3, 3, 3, 3], 3, 3, 3), None, "a fourth request");
+        assert_eq!(pack_units(&[3, 7], 10, 6, 3), Some(vec![2]));
+        assert_eq!(
+            pack_units(&[3, 7], 3, 6, 3),
+            None,
+            "a unit larger than its request"
+        );
+        assert_eq!(pack_units(&[], 0, 0, 0), Some(vec![]));
     }
 
-    // --- R-comp.7: the stored summary is bounded --------------------------------
+    #[tokio::test]
+    async fn three_requests_cover_every_row_in_order_and_carry_each_summary() {
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .expect("eligible");
+        let recorded = Recorded::default();
 
-    #[test]
-    fn a_summary_exactly_at_the_budget_is_stored_verbatim() {
-        let body = "a".repeat(SUMMARY_MESSAGE_MAX_CHARS);
-        let out = summary_message_text(&body);
+        let prepared = job
+            .prepare(meta(), far_deadline(), recorder(&recorded))
+            .await
+            .expect("three requests fit");
 
-        assert!(out.ends_with(&body), "the body must not be touched");
-        assert!(!out.contains(SUMMARY_BODY_OMISSION_MARKER));
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        let covered: Vec<String> = recorded.iter().flat_map(|(ids, _)| ids.clone()).collect();
+        let expected: Vec<String> = (0..9).map(|i| format!("m{i}")).collect();
+        assert_eq!(covered, expected, "every eligible row once, in order");
+        for (i, (_, request)) in recorded.iter().enumerate() {
+            assert!(request_tokens(request) <= allowance, "request {i} over S");
+            if i == 0 {
+                assert!(request.starts_with(TRANSCRIPT_HEADER));
+            } else {
+                assert!(request.starts_with(CARRY_HEADER));
+                assert!(request.contains(&format!("carry-{i}")), "request {i}");
+            }
+        }
+        for fact in ["fact-0", "fact-4", "fact-8"] {
+            let holders = recorded.iter().filter(|(_, r)| r.contains(fact)).count();
+            assert_eq!(holders, 1, "{fact} reaches exactly one request");
+        }
+        assert_eq!(prepared.source_from_message_id, "m0");
+        assert_eq!(prepared.source_to_message_id, "m8");
+        assert_eq!(prepared.consumed, 9);
+        assert!(prepared.summary_text.ends_with("\n\ncarry-3"));
+        assert!(prepared.summary_text.starts_with(SUMMARY_MESSAGE_PREAMBLE));
+    }
+
+    #[tokio::test]
+    async fn the_standing_summary_and_whole_tool_groups_stay_together() {
+        let mut messages = vec![summary_msg("standing", "earlier facts")];
+        messages.extend(tool_group("a", 2));
+        messages.extend(tool_group("b", 3));
+        messages.push(msg("newest", MessageRole::User, vec![text("newest")]));
+        let conversation = RunConversation::from_provider_view_for_test(messages);
+        // Room for the first unit (summary and first group) alone, so the
+        // second group needs its own request.
+        let first_unit: usize = ["standing", "aasst", "ares0", "ares1"]
+            .iter()
+            .map(|id| unit_cost(&conversation, id))
+            .sum();
+        let allowance = fixed_request_tokens(None) + first_unit + 2;
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .expect("eligible");
+        let recorded = Recorded::default();
+        job.prepare(meta(), far_deadline(), recorder(&recorded))
+            .await
+            .unwrap();
+        let recorded = recorded.lock().unwrap();
+        let requests: Vec<Vec<String>> = recorded.iter().map(|(ids, _)| ids.clone()).collect();
+        assert_eq!(
+            requests,
+            vec![
+                vec!["standing", "aasst", "ares0", "ares1"],
+                vec!["basst", "bres0", "bres1", "bres2"],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fourth_request_or_an_oversized_group_fails_before_any_call() {
+        let conversation = facts(12, 200);
+        let allowance = three_per_request(&conversation);
+        assert_eq!(
+            SummaryJob::new(&conversation, 0, Some(allowance)).err(),
+            Some(CompactionFailureKind::HistoryTooLarge)
+        );
+
+        let conversation = facts(1, 2_000);
+        let allowance = fixed_request_tokens(None) + 1_000;
+        assert_eq!(
+            SummaryJob::new(&conversation, 0, Some(allowance)).err(),
+            Some(CompactionFailureKind::HistoryTooLarge)
+        );
+
+        assert_eq!(
+            SummaryJob::new(&conversation, 0, None).err(),
+            Some(CompactionFailureKind::InsufficientRoom)
+        );
+        assert_eq!(
+            SummaryJob::new(&conversation, 0, Some(fixed_request_tokens(None))).err(),
+            Some(CompactionFailureKind::InsufficientRoom)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_of_exactly_s_is_sent_and_one_token_more_is_not() {
+        let conversation = facts(1, 300);
+        let entry = render_message(&conversation.messages()[0]);
+        let exact = request_tokens(&chunk_request_text(None, &[entry]));
+
+        let recorded = Recorded::default();
+        let job = SummaryJob::new(&conversation, 0, Some(exact))
+            .unwrap()
+            .unwrap();
+        job.prepare(meta(), far_deadline(), recorder(&recorded))
+            .await
+            .expect("a request of exactly S fits");
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+
+        let recorded = Recorded::default();
+        let result = match SummaryJob::new(&conversation, 0, Some(exact - 1)) {
+            Ok(job) => job
+                .unwrap()
+                .prepare(meta(), far_deadline(), recorder(&recorded))
+                .await
+                .err(),
+            Err(kind) => Some(kind.into()),
+        };
+        assert_eq!(result, Some(CompactionFailureKind::HistoryTooLarge.into()));
+        assert!(recorded.lock().unwrap().is_empty(), "nothing was paid for");
+    }
+
+    #[tokio::test]
+    async fn a_carried_summary_that_leaves_no_room_stops_the_attempt() {
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .unwrap();
+        let mut calls = 0;
+        let result = job
+            .prepare(meta(), far_deadline(), |_| {
+                calls += 1;
+                // Within the byte limit, but far larger than S in tokens.
+                std::future::ready(Ok("word ".repeat(4_000)))
+            })
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(CompactionFailureKind::SummaryTooLarge.into())
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]
-    fn an_oversized_summary_is_clamped_and_keeps_both_ends() {
-        let body = format!(
-            "{}{}{}",
-            "HEAD-MARKER",
-            "x".repeat(SUMMARY_MESSAGE_MAX_CHARS * 4),
-            "TAIL-MARKER"
+    fn summary_bodies_are_limited_in_utf8_bytes_and_never_cut() {
+        assert_eq!(
+            checked_summary_body(&"a".repeat(SUMMARY_BODY_MAX_BYTES)).map(|b| b.len()),
+            Ok(SUMMARY_BODY_MAX_BYTES)
         );
-
-        let clamped = clamp_summary_body(&body);
-
-        assert!(
-            clamped.len() <= SUMMARY_MESSAGE_MAX_CHARS,
-            "clamped to {} bytes, budget is {}",
-            clamped.len(),
-            SUMMARY_MESSAGE_MAX_CHARS
+        let too_large = Err(CompactionError::Failed(
+            CompactionFailureKind::SummaryTooLarge,
+        ));
+        assert_eq!(
+            checked_summary_body(&"a".repeat(SUMMARY_BODY_MAX_BYTES + 1)),
+            too_large
         );
-        assert!(clamped.starts_with("HEAD-MARKER"), "head was dropped");
-        assert!(clamped.ends_with("TAIL-MARKER"), "tail was dropped");
-        assert!(
-            clamped.contains(SUMMARY_BODY_OMISSION_MARKER),
-            "cut is silent"
+        // '€' is three bytes: 8,000 of them are exactly the limit.
+        let euros = "\u{20ac}".repeat(SUMMARY_BODY_MAX_BYTES / 3);
+        assert_eq!(checked_summary_body(&euros), Ok(euros.clone()));
+        assert_eq!(checked_summary_body(&format!("{euros}a")), too_large);
+        // Surrounding whitespace is not counted, and nothing else is empty.
+        assert_eq!(
+            checked_summary_body(&format!("  {euros}\n")),
+            Ok(euros.clone())
+        );
+        assert_eq!(
+            checked_summary_body(" \n "),
+            Err(CompactionError::Failed(CompactionFailureKind::SummaryEmpty))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_summary_is_rejected_not_stored() {
+        let conversation = facts(2, 50);
+        let job = SummaryJob::new(&conversation, 0, Some(79_616))
+            .unwrap()
+            .unwrap();
+        let result = job
+            .prepare(meta(), far_deadline(), |_| {
+                std::future::ready(Ok("b".repeat(SUMMARY_BODY_MAX_BYTES + 1)))
+            })
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(CompactionFailureKind::SummaryTooLarge.into())
+        );
+    }
+
+    /// Two 250 s requests and a third that needs 101 s overrun the shared
+    /// 600 s; 99 s does not. Virtual time.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_is_shared_by_every_request_of_an_attempt() {
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .unwrap();
+        for (third, succeeds) in [(99, true), (101, false)] {
+            let started = Instant::now();
+            let result = job
+                .prepare(meta(), started + ATTEMPT_DEADLINE, |chunk| {
+                    let secs = if chunk.index < 2 { 250 } else { third };
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                        Ok(format!("carry-{}", chunk.index))
+                    }
+                })
+                .await;
+            if succeeds {
+                assert!(result.is_ok(), "{third} s: {:?}", result.err());
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(CompactionFailureKind::TimedOut.into()),
+                    "{third} s"
+                );
+                assert_eq!(started.elapsed(), ATTEMPT_DEADLINE, "stops at the deadline");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_ends_the_attempt() {
+        let conversation = facts(9, 200);
+        let allowance = three_per_request(&conversation);
+        let job = SummaryJob::new(&conversation, 0, Some(allowance))
+            .unwrap()
+            .unwrap();
+        let mut calls = 0;
+        let result = job
+            .prepare(meta(), far_deadline(), |_| {
+                calls += 1;
+                std::future::ready(Err(CompactionError::Cancelled))
+            })
+            .await;
+        assert_eq!(result.err(), Some(CompactionError::Cancelled));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn rendering_drops_thinking_and_pixels_and_points_clipped_values_to_their_source() {
+        let message = msg(
+            "row-7",
+            MessageRole::Assistant,
+            vec![
+                ContentPart::Thinking {
+                    text: "private reasoning".into(),
+                    signature: None,
+                },
+                ContentPart::Image {
+                    id: "img".into(),
+                    path: "/tmp/x.png".into(),
+                    media_type: "image/png".into(),
+                    filename: None,
+                    width: None,
+                    height: None,
+                },
+                ContentPart::ToolUse {
+                    tool_call_id: "c".into(),
+                    provider_call_id: None,
+                    tool_name: "probe".into(),
+                    arguments: serde_json::json!({ "big": "€".repeat(2_000) }),
+                    thought_signature: None,
+                },
+            ],
+        );
+        let rendered = render_message(&message);
+        assert!(rendered.starts_with("[assistant message row-7]\n"));
+        assert!(!rendered.contains("private reasoning"));
+        assert!(rendered.contains("[image]"));
+        assert!(!rendered.contains("x.png"));
+        assert!(rendered.contains("...[clipped; full value in source message row-7]"));
+    }
+
+    /// Eligible rows that render to 90% of S compact early, even far below
+    /// the turn trigger; one token less does not.
+    #[test]
+    fn the_rendered_guard_fires_at_ninety_percent_of_s() {
+        let mut messages: Vec<AssistantMessage> =
+            (0..4).map(|i| heavy_msg(&format!("old{i}"), 500)).collect();
+        messages.push(heavy_msg("newest", 25_000));
+        let mut conversation = conversation(messages);
+        let rendered = fixed_request_tokens(None) + conversation.rendered_prefix_tokens(4);
+        // ceil(0.9 * s) == rendered for this s, and rendered + 1 for s + 1.
+        let s = rendered * 10 / 9;
+        let budget = |s| CompactionBudget::new(10_000_000, Some(s), "", &[]);
+        assert_eq!(budget(s).rendered_trigger(), Some(rendered));
+        assert_eq!(budget(s + 1).rendered_trigger(), Some(rendered + 1));
+        assert!(conversation.estimated_tokens() < budget(s).turn_trigger().unwrap());
+
+        assert_eq!(
+            auto_compaction_check(&mut conversation, &budget(s)),
+            AutoCheck::Due
+        );
+        assert_eq!(
+            auto_compaction_check(&mut conversation, &budget(s + 1)),
+            AutoCheck::NotDue
+        );
+        // No room for history at all is reported, not looped on.
+        let fixed = "word ".repeat(100);
+        let no_room = CompactionBudget::new(text_tokens(&fixed), Some(s), &fixed, &[]);
+        assert_eq!(
+            auto_compaction_check(&mut conversation, &no_room),
+            AutoCheck::NoRoom
         );
     }
 
     #[test]
-    fn clamping_an_oversized_summary_keeps_the_recovery_preamble() {
-        let out = summary_message_text(&"y".repeat(SUMMARY_MESSAGE_MAX_CHARS * 3));
-
-        assert!(out.starts_with(SUMMARY_MESSAGE_PREAMBLE));
-        assert!(out.contains("history_query"));
+    fn the_rendered_cost_cache_follows_row_changes() {
+        let mut conversation = conversation(filler("f", 4));
+        let before = conversation.rendered_prefix_tokens(2);
+        let mut edited = conversation.messages()[0].clone();
+        edited.content = vec![text(&" longer".repeat(50))];
+        conversation.upsert(edited.clone());
+        let after = conversation.rendered_prefix_tokens(2);
+        assert_eq!(
+            after - before,
+            rendered_message_tokens(&edited) - unit_cost_of(&filler("f", 1)[0])
+        );
     }
 
-    #[test]
-    fn clamping_does_not_split_a_multi_byte_character() {
-        // '€' is 3 bytes, so both cut points land mid-character.
-        let body = "\u{20ac}".repeat(SUMMARY_MESSAGE_MAX_CHARS);
-
-        let clamped = clamp_summary_body(&body);
-
-        let without_marker = clamped.replace(SUMMARY_BODY_OMISSION_MARKER, "");
-        assert!(
-            without_marker.chars().all(|c| c == '\u{20ac}'),
-            "a cut landed inside a character"
-        );
+    fn unit_cost_of(message: &AssistantMessage) -> usize {
+        rendered_message_tokens(message)
     }
 
     #[test]
@@ -1488,28 +2018,10 @@ mod tests {
 
     // --- R-comp.6: context-limit failure text ---------------------------------
 
-    const CTX_ERROR: &str = "input length and `max_tokens` exceed context limit";
-
     #[test]
-    fn context_limit_message_passes_through_when_the_provider_already_advises_compacting() {
-        let provider = "Context low · run `/compact` to compact & continue";
-        assert_eq!(
-            context_limit_failure_message(
-                "Claude Code",
-                provider,
-                &CompactionAttempt::NotAttempted
-            ),
-            provider,
-            "nothing is known about compaction and the provider already said what to do"
-        );
-    }
-
-    #[test]
-    fn context_limit_message_without_an_attempt_keeps_the_provider_error() {
-        let text =
-            context_limit_failure_message("Codex", CTX_ERROR, &CompactionAttempt::NotAttempted);
+    fn context_limit_message_without_an_attempt_advises_compacting() {
+        let text = context_limit_failure_message("Codex", &CompactionAttempt::NotAttempted);
         assert!(text.starts_with("Codex could not complete"), "{text}");
-        assert!(text.contains(CTX_ERROR), "{text}");
         assert!(
             text.contains("Run `/compact` or start a new thread"),
             "{text}"
@@ -1518,51 +2030,29 @@ mod tests {
 
     #[test]
     fn context_limit_message_reports_a_history_that_cannot_shrink() {
-        let text = context_limit_failure_message(
-            "The request",
-            CTX_ERROR,
-            &CompactionAttempt::NothingToCompact,
-        );
+        let text =
+            context_limit_failure_message("The request", &CompactionAttempt::NothingToCompact);
         assert!(text.contains("found nothing it could summarize"), "{text}");
         assert!(text.contains("start a new thread"), "{text}");
         assert!(
             !text.contains("Run `/compact` or"),
             "compacting again cannot help, so it must not be the advice: {text}"
         );
-        assert!(text.contains(CTX_ERROR), "{text}");
     }
 
     #[test]
-    fn context_limit_message_surfaces_the_compaction_error_verbatim() {
-        // The point of R-comp.6: before this, the summariser error was
-        // `warn!`-and-dropped and the user only ever saw CTX_ERROR.
+    fn context_limit_message_names_the_compaction_failure_category() {
+        // Before R-comp.6 the summariser error was `warn!`-and-dropped; the
+        // run now names what failed, as a fixed category sentence.
+        let kind = CompactionFailureKind::TimedOut;
         let text = context_limit_failure_message(
             "The request",
-            CTX_ERROR,
-            &CompactionAttempt::Failed("summary request failed: 401 Unauthorized".to_string()),
+            &CompactionAttempt::Failed(kind.message().to_string()),
         );
         assert!(text.contains("Automatic compaction failed"), "{text}");
-        assert!(
-            text.contains("summary request failed: 401 Unauthorized"),
-            "{text}"
-        );
-        assert!(
-            text.contains(CTX_ERROR),
-            "provider error must survive: {text}"
-        );
-    }
-
-    #[test]
-    fn a_failed_compaction_overrides_the_providers_compact_advice() {
-        // `/compact` runs the same summariser that just failed, so passing the
-        // provider's advice through unchanged would send the user in a circle.
-        let text = context_limit_failure_message(
-            "Claude Code",
-            "Context low · run `/compact` to compact & continue",
-            &CompactionAttempt::Failed("claude exited with status 1".to_string()),
-        );
-        assert!(text.contains("claude exited with status 1"), "{text}");
+        assert!(text.contains(kind.message()), "{text}");
         assert!(text.contains("start a new thread"), "{text}");
+        assert!(!text.contains("Provider error"), "{text}");
     }
 
     #[test]
@@ -1570,10 +2060,13 @@ mod tests {
         // A transient summariser error followed by a compaction that worked:
         // the history did shrink, so blaming compaction would be misdirection.
         let mut attempt = CompactionAttempt::NotAttempted;
-        attempt.record_failure("summary request failed: 429");
+        attempt.record_failure(CompactionFailureKind::ProviderError.message());
         attempt.record_success();
-        let text = context_limit_failure_message("The request", CTX_ERROR, &attempt);
-        assert!(!text.contains("429"), "compaction later succeeded: {text}");
+        let text = context_limit_failure_message("The request", &attempt);
+        assert!(
+            !text.contains("failed"),
+            "compaction later succeeded: {text}"
+        );
         assert!(
             text.contains("Run `/compact` or start a new thread"),
             "{text}"

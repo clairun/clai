@@ -6,8 +6,8 @@ use ts_rs::TS;
 use crate::assistant::display;
 use crate::assistant::tools::ask_user::AskUserOption;
 use crate::assistant::types::{
-    AssistantCompaction, AssistantMessage, AssistantRun, AssistantSession, MessageId, RunId,
-    ToolInvocation,
+    AssistantCompaction, AssistantMessage, AssistantRun, AssistantSession, CompactionTrigger,
+    MessageId, RunId, ToolInvocation,
 };
 use crate::assistant::workspace_tasks_repo::WorkspaceTaskResponse;
 
@@ -42,6 +42,11 @@ pub enum AssistantUiEvent {
     SessionCompacted {
         compaction: AssistantCompaction,
         summary_message: AssistantMessage,
+    },
+    /// Progress of one compaction attempt, manual or automatic; see
+    /// [`CompactionUpdate`]. Shown outside the transcript.
+    CompactionUpdate {
+        update: CompactionUpdate,
     },
     RunQueued {
         run: AssistantRun,
@@ -125,6 +130,92 @@ pub enum AssistantUiEvent {
         reason: RunSkipReason,
         active_run_id: Option<RunId>,
     },
+}
+
+/// One step of a compaction attempt. Carries fixed categories only: never
+/// provider text, payloads or secrets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "bindings.ts")]
+pub struct CompactionUpdate {
+    /// Shared by every update of one attempt.
+    pub attempt_id: String,
+    pub trigger: CompactionTrigger,
+    pub phase: CompactionPhase,
+    pub failure: Option<CompactionFailureKind>,
+    /// False only when a summary row was written or the CLI session rotated
+    /// before the attempt failed.
+    pub history_unchanged: bool,
+    /// Epoch ms until which automatic compaction of this route is paused:
+    /// set on a failure that started a pause and on `skipped`.
+    pub paused_until: Option<i64>,
+    pub connection_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "bindings.ts")]
+pub enum CompactionPhase {
+    /// Eligible history was found; the first summary request follows.
+    Started,
+    /// Committed (and, for CLI, the session rotated); follows
+    /// `session_compacted`.
+    Completed,
+    /// Terminal failure; see `failure`.
+    Failed,
+    /// The run was stopped during the attempt; history is unchanged.
+    Cancelled,
+    /// An automatic attempt was suppressed by an unexpired pause. Sent at
+    /// most once per run.
+    Skipped,
+}
+
+/// Why a compaction attempt failed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "bindings.ts")]
+pub enum CompactionFailureKind {
+    /// The shared attempt deadline expired.
+    TimedOut,
+    /// A summary exceeded the stored-summary byte limit, or a carried summary
+    /// left the next request no room.
+    SummaryTooLarge,
+    SummaryEmpty,
+    /// Cut at the output-token budget, or the stream ended early.
+    SummaryIncomplete,
+    /// The history needs more summary requests than allowed, or one group
+    /// alone does not fit a summary request.
+    HistoryTooLarge,
+    /// The system prompt and tools leave no room, or the summary route
+    /// cannot hold its instructions.
+    InsufficientRoom,
+    /// The route changed or another compaction committed first; the result
+    /// was discarded. Never pauses.
+    Superseded,
+    ProviderError,
+    Internal,
+}
+
+impl CompactionFailureKind {
+    /// Fixed user-facing sentence; carries no provider text.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TimedOut => "Compaction timed out.",
+            Self::SummaryTooLarge => "Compaction produced a summary that was too long to keep.",
+            Self::SummaryEmpty => "Compaction produced an empty summary.",
+            Self::SummaryIncomplete => "Compaction produced an incomplete summary.",
+            Self::HistoryTooLarge => {
+                "The history is too large to summarize with this model; switch to a model with a larger context or start a new thread."
+            }
+            Self::InsufficientRoom => {
+                "This model has no room left for the conversation after its instructions and tools."
+            }
+            Self::Superseded => "Compaction was superseded by a newer change and was discarded.",
+            Self::ProviderError => "The provider failed while summarizing the conversation.",
+            Self::Internal => "Compaction failed while saving its result.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
