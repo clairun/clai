@@ -274,6 +274,10 @@ async fn turn_state(pool: &DbPool, session_id: &str, run_id: &str) -> ApiTurnSta
         retried_after_context_compaction: false,
         compaction_attempt: compaction::CompactionAttempt::NotAttempted,
         compaction_attempts: Default::default(),
+        compaction_session: repository::get_session(pool, session_id)
+            .await
+            .unwrap()
+            .expect("session"),
         tool_context: ToolExecutionContext {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),

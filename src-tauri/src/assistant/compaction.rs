@@ -1,4 +1,4 @@
-use futures::{StreamExt, TryFutureExt};
+use futures::StreamExt;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
@@ -619,16 +619,31 @@ where
         .map_err(|_| CompactionError::from(CompactionFailureKind::ProviderError))?;
     let request = summary_request(session, connection, source_run_id, request_text, output_cap);
     let (adapter, request, still_current) = (&adapter, &request, &still_current);
-    // A stale check ends the retries as a value, not a provider error.
+    // A stale check ends the retries as a value, not a provider error. A
+    // CLI checks after its own preparation, which can wait (Codex probes its
+    // version), just before the summarizer starts.
     let sent = retry_transient(retry, || async move {
-        if let Err(stale) = still_current().await {
-            return Ok(Err(stale));
-        }
-        adapter
-            .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
-            .and_then(collect_summary)
-            .await
-            .map(Ok)
+        let stream = if providers::is_cli_provider(&connection.protocol_id) {
+            let launched = providers::cli::stream_gated_summary(
+                connection,
+                request.clone(),
+                summary_working_dir,
+                still_current,
+            )
+            .await?;
+            match launched {
+                Ok(stream) => stream,
+                Err(stale) => return Ok(Err(stale)),
+            }
+        } else {
+            if let Err(stale) = still_current().await {
+                return Ok(Err(stale));
+            }
+            adapter
+                .stream_sessionless_completion(connection, request.clone(), summary_working_dir)
+                .await?
+        };
+        collect_summary(stream).await.map(Ok)
     })
     .await
     .map_err(|stop| match stop {

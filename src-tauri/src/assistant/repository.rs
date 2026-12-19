@@ -1004,26 +1004,38 @@ pub async fn active_run_id(pool: &DbPool, session_id: &str) -> Result<Option<Str
     .map_err(|e| format!("Failed to check for active runs: {}", e))
 }
 
-/// Whether a non-terminal run other than `own_run_id` belongs to the
-/// session; with `None`, whether any does.
-pub(crate) async fn other_active_run_on<'e>(
+/// Whether `run_id` is the session's only non-terminal run; with `None`,
+/// whether the session has none. A run that ended, even with its token
+/// still live in memory, no longer owns the session.
+pub(crate) async fn owns_session_on<'e>(
     executor: impl SqliteExecutor<'e>,
     session_id: &str,
-    own_run_id: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<bool, String> {
     sqlx::query_scalar(&format!(
         r#"
-        SELECT EXISTS (
+        SELECT NOT EXISTS (
             SELECT 1
             FROM assistant_runs
             WHERE session_id = ?
               AND status IN {ACTIVE_RUN_STATUSES}
               AND id IS NOT ?
+        ) AND (
+            ? IS NULL OR EXISTS (
+                SELECT 1
+                FROM assistant_runs
+                WHERE session_id = ?
+                  AND status IN {ACTIVE_RUN_STATUSES}
+                  AND id = ?
+            )
         )
         "#
     ))
     .bind(session_id)
-    .bind(own_run_id)
+    .bind(run_id)
+    .bind(run_id)
+    .bind(session_id)
+    .bind(run_id)
     .fetch_one(executor)
     .await
     .map_err(|e| format!("Failed to check for active runs: {}", e))

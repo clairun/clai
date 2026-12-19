@@ -9,6 +9,7 @@
 
 use crate::assistant::types::ProviderConnection;
 use crate::db::DbPool;
+use sqlx::SqliteConnection;
 
 /// How long automatic compaction stays paused after a failure.
 pub const PAUSE_DURATION_MS: i64 = 30 * 60 * 1000;
@@ -39,24 +40,21 @@ pub async fn active_pause(
 
 /// Pause the route for [`PAUSE_DURATION_MS`] from `now_ms`, replacing any
 /// earlier pause of it, and drop the session's expired pauses. Returns the
-/// expiry.
-pub async fn start_pause(
-    pool: &DbPool,
+/// expiry. The caller owns the transaction, so it can check in the same
+/// one that the failure still applies.
+pub async fn start_pause_on(
+    conn: &mut SqliteConnection,
     session_id: &str,
     connection: &ProviderConnection,
     now_ms: i64,
 ) -> Result<i64, String> {
     let paused_until = now_ms.saturating_add(PAUSE_DURATION_MS);
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| format!("Failed to pause compaction: {e}"))?;
     sqlx::query(
         "DELETE FROM assistant_compaction_pauses WHERE session_id = ? AND paused_until <= ?",
     )
     .bind(session_id)
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|e| format!("Failed to pause compaction: {e}"))?;
     sqlx::query(
@@ -69,12 +67,9 @@ pub async fn start_pause(
     .bind(&connection.id)
     .bind(model_key(connection))
     .bind(paused_until)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(|e| format!("Failed to pause compaction: {e}"))?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to pause compaction: {e}"))?;
     Ok(paused_until)
 }
 
@@ -124,7 +119,9 @@ mod tests {
         let b = route("conn-b", "model-1");
         let now = 1_000_000;
 
-        let until = start_pause(&pool, &session.id, &a, now).await.unwrap();
+        let until = start_pause_on(&mut pool.acquire().await.unwrap(), &session.id, &a, now)
+            .await
+            .unwrap();
         assert_eq!(until, now + PAUSE_DURATION_MS);
         assert_eq!(
             active_pause(&pool, &session.id, &a, now).await.unwrap(),
@@ -154,9 +151,18 @@ mod tests {
         );
 
         // A later failure restarts the pause from its own time.
-        let later = start_pause(&pool, &session.id, &a, now + 10).await.unwrap();
+        let later = start_pause_on(
+            &mut pool.acquire().await.unwrap(),
+            &session.id,
+            &a,
+            now + 10,
+        )
+        .await
+        .unwrap();
         assert_eq!(later, now + 10 + PAUSE_DURATION_MS);
-        start_pause(&pool, &session.id, &b, now).await.unwrap();
+        start_pause_on(&mut pool.acquire().await.unwrap(), &session.id, &b, now)
+            .await
+            .unwrap();
 
         // Rows hold only the scope and the expiry: no error text.
         let stored: Vec<(String, String, String, i64)> = sqlx::query_as(

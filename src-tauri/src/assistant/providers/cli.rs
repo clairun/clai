@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -11,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::assistant::auth::env_vars::{resolve_env_value, EnvSecrets};
 use crate::assistant::auth::Vault;
 use crate::assistant::codex_app_server;
-use crate::assistant::providers::types::{ProviderAdapter, ProviderError};
+use crate::assistant::providers::types::{ProviderAdapter, ProviderError, ProviderStream};
 use crate::assistant::types::{
     AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
     ProviderConnection, ProviderDescriptor, ProviderEvent, ProviderInputMessage,
@@ -176,41 +177,90 @@ impl ProviderAdapter for CliAdapter {
         Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
         ProviderError,
     > {
-        if !request.tools.is_empty() {
-            return Err(ProviderError::NotImplemented);
-        }
-        if !request.images.is_empty() {
-            return Err(ProviderError::NotImplemented);
-        }
-
-        let (system_prompt, prompt) = sessionless_prompt_parts(&request);
-        let summary = match self.runtime {
-            CliRuntime::ClaudeCode => {
-                run_claude_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-            CliRuntime::Codex => {
-                run_codex_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-            CliRuntime::OpenCode => {
-                run_opencode_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-        };
-
-        let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
-        if let Some(reason) = summary.stop_reason {
-            events.push(Ok(ProviderEvent::StopReason { reason }));
-        }
-        events.push(Ok(ProviderEvent::MessageComplete));
-        Ok(Box::pin(stream::iter(events)))
+        let launched =
+            stream_cli_summary(self.runtime, connection, request, working_dir, || async {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .await?;
+        Ok(launched.unwrap_or_else(|never| match never {}))
     }
 }
 
-async fn run_claude_summary(
+/// A sessionless summary on a CLI connection, as
+/// [`ProviderAdapter::stream_sessionless_completion`] runs it, except that
+/// `before_launch` is awaited after every preparation step, including
+/// Codex's version probe, immediately before the summarizer process
+/// starts. Its error is returned with nothing launched.
+pub(crate) async fn stream_gated_summary<G, Fut, E>(
+    connection: &ProviderConnection,
+    request: CompletionRequest,
+    working_dir: Option<&Path>,
+    before_launch: G,
+) -> Result<Result<ProviderStream, E>, ProviderError>
+where
+    G: Fn() -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+{
+    let runtime =
+        CliRuntime::for_provider_id(&connection.protocol_id).ok_or(ProviderError::NotConfigured)?;
+    stream_cli_summary(runtime, connection, request, working_dir, before_launch).await
+}
+
+async fn stream_cli_summary<G, Fut, E>(
+    runtime: CliRuntime,
+    connection: &ProviderConnection,
+    request: CompletionRequest,
+    working_dir: Option<&Path>,
+    before_launch: G,
+) -> Result<Result<ProviderStream, E>, ProviderError>
+where
+    G: Fn() -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+{
+    if !request.tools.is_empty() {
+        return Err(ProviderError::NotImplemented);
+    }
+    if !request.images.is_empty() {
+        return Err(ProviderError::NotImplemented);
+    }
+
+    let (system_prompt, prompt) = sessionless_prompt_parts(&request);
+    let (command, prompt) = match runtime {
+        CliRuntime::ClaudeCode => (
+            claude_summary_command(connection, working_dir, &system_prompt)?,
+            prompt,
+        ),
+        CliRuntime::Codex => (
+            codex_summary_command(connection, working_dir, &system_prompt).await?,
+            prompt,
+        ),
+        CliRuntime::OpenCode => {
+            opencode_summary_command(connection, working_dir, &system_prompt, &prompt)?
+        }
+    };
+    if let Err(stop) = before_launch().await {
+        return Ok(Err(stop));
+    }
+    let output = run_cli_json_command(runtime, command, &prompt).await?;
+    let summary = match runtime {
+        CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
+        CliRuntime::Codex => parse_codex_summary(&output)?,
+        CliRuntime::OpenCode => parse_opencode_summary(&output)?,
+    };
+
+    let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
+    if let Some(reason) = summary.stop_reason {
+        events.push(Ok(ProviderEvent::StopReason { reason }));
+    }
+    events.push(Ok(ProviderEvent::MessageComplete));
+    Ok(Ok(Box::pin(stream::iter(events))))
+}
+
+fn claude_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
-    prompt: &str,
-) -> Result<CliSummary, ProviderError> {
+) -> Result<tokio::process::Command, ProviderError> {
     let (mut command, _) = cli_command(connection, &[("ENABLE_TOOL_SEARCH", "false")], working_dir)
         .map_err(ProviderError::RequestFailed)?;
     command
@@ -234,17 +284,14 @@ async fn run_claude_summary(
     if !model.is_empty() && model != "default" {
         command.arg("--model").arg(model);
     }
-
-    let output = run_cli_json_command(CliRuntime::ClaudeCode, command, prompt).await?;
-    parse_claude_summary(&output)
+    Ok(command)
 }
 
-async fn run_codex_summary(
+async fn codex_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
-    prompt: &str,
-) -> Result<CliSummary, ProviderError> {
+) -> Result<tokio::process::Command, ProviderError> {
     // Codex reads project config from the cwd unless it is untrusted.
     let cwd = working_dir.ok_or_else(|| {
         ProviderError::RequestFailed("Codex summaries need the workspace folder".to_string())
@@ -275,17 +322,17 @@ async fn run_codex_summary(
         command.arg("--model").arg(model);
     }
     command.arg("-");
-
-    let output = run_cli_json_command(CliRuntime::Codex, command, prompt).await?;
-    parse_codex_summary(&output)
+    Ok(command)
 }
 
-async fn run_opencode_summary(
+/// The command and the prompt to feed it: OpenCode takes the system
+/// instructions inside the prompt.
+fn opencode_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
     prompt: &str,
-) -> Result<CliSummary, ProviderError> {
+) -> Result<(tokio::process::Command, String), ProviderError> {
     let config = opencode_summary_config_content();
     let (mut command, _) = cli_command(
         connection,
@@ -317,8 +364,7 @@ async fn run_opencode_summary(
     } else {
         format!("System instructions:\n{system_prompt}\n\nUser request:\n{prompt}")
     };
-    let output = run_cli_json_command(CliRuntime::OpenCode, command, &prompt).await?;
-    parse_opencode_summary(&output)
+    Ok((command, prompt))
 }
 
 /// Where a provider connection's env var secrets live in the vault.
@@ -735,9 +781,17 @@ fn parse_codex_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     })
 }
 
+/// The AI SDK finish reasons OpenCode reports that name an outcome: `stop`
+/// is a finished answer, and the summary's caller rejects the others by
+/// name. `other` and `unknown` name none.
+const OPENCODE_FINISH_REASONS: [&str; 5] =
+    ["stop", "length", "content-filter", "tool-calls", "error"];
+
 /// `opencode run --format json` ends each model step with `step_finish`,
 /// whose `part.reason` is the step's finish reason (`length` when cut). The
-/// summarizer has no tools, so the last step is the answer.
+/// summarizer has no tools, so the last step is the answer. A missing,
+/// non-text or unrecognized reason (not in [`OPENCODE_FINISH_REASONS`])
+/// leaves the output incomplete, so partial text is never a summary.
 fn parse_opencode_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
     let mut finish_reason = None;
@@ -774,8 +828,13 @@ fn parse_opencode_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
             _ => {}
         }
     }
-    let stop_reason = finished(error, finish_reason)?;
-    Ok(CliSummary { text, stop_reason })
+    let stop_reason = finished(error, finish_reason)?
+        .filter(|reason| OPENCODE_FINISH_REASONS.contains(&reason.as_str()))
+        .ok_or_else(ProviderError::incomplete_stream)?;
+    Ok(CliSummary {
+        text,
+        stop_reason: Some(stop_reason),
+    })
 }
 
 /// A reported error wins; without one, the CLI's own finish marker must be
@@ -1170,6 +1229,23 @@ mod tests {
                 stop_reason: Some("stop".into())
             }
         );
+    }
+
+    /// OpenCode's last `step_finish` must name an outcome: a reason that is
+    /// missing, not text, or names none leaves the partial text unfinished.
+    #[test]
+    fn opencode_summaries_need_a_recognized_finish_reason() {
+        let text = r#"{"type":"text","part":{"text":"PARTIAL-ONLY"}}"#;
+        for part in [
+            r#"{"type":"step-finish"}"#,
+            r#"{"type":"step-finish","reason":42}"#,
+            r#"{"type":"step-finish","reason":"unknown-fixture"}"#,
+            r#"{"type":"step-finish","reason":"other"}"#,
+        ] {
+            let stdout = format!("{text}\n{{\"type\":\"step_finish\",\"part\":{part}}}");
+            let error = parse_opencode_summary(&stdout).unwrap_err();
+            assert!(error.is_incomplete_stream(), "{part}: {error}");
+        }
     }
 
     /// Exit status 0 and text are not enough: without the CLI's own finish
