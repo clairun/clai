@@ -96,8 +96,14 @@ const WorkspaceLink = ({
         // the component tree; they are not clicks on this link.
         if (!(event.target instanceof Node && event.currentTarget.contains(event.target))) return;
         event.preventDefault();
-        if (activateFile) activateFile({ path, line, href });
-        else if (line) previewFile?.(path, line);
+        if (activateFile) {
+          // The later clicks of a double click are not new activations: the
+          // first one's open may already have finished. Keyboard activation
+          // reports 0.
+          if (event.detail <= 1) activateFile({ path, line, href });
+          return;
+        }
+        if (line) previewFile?.(path, line);
         else previewFile?.(path);
       }}
       onAuxClick={(event) => event.preventDefault()}

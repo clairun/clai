@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as workspaceClient from '../workspace/client';
 import MarkdownMessage from '../components/Chat/MarkdownMessage';
@@ -73,5 +73,46 @@ describe('chat file links through the activation route', () => {
     expect(openWorkspaceArtifact).toHaveBeenCalledWith('ws-1', 'plots/q3.png', 'chat');
     await waitFor(() => expect(openPreview).toHaveBeenCalledWith('plots/q3.png', 3));
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  describe('repeated activation', () => {
+    it('opens once for a double click, even after the first open settled', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      renderChat('[report](reports/q3.pdf)');
+
+      await user.dblClick(screen.getByRole('link', { name: 'report' }));
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens again for a later, separate click', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      renderChat('[report](reports/q3.pdf)');
+      const report = screen.getByRole('link', { name: 'report' });
+
+      await user.click(report);
+      await act(async () => {});
+      await user.click(report);
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+    });
+
+    it('opens again for each Enter once the previous open settled', async () => {
+      openWorkspaceArtifact.mockResolvedValue('opened');
+      const user = userEvent.setup();
+      renderChat('[report](reports/q3.pdf)');
+
+      screen.getByRole('link', { name: 'report' }).focus();
+      await user.keyboard('{Enter}');
+      await act(async () => {});
+      await user.keyboard('{Enter}');
+      await act(async () => {});
+
+      expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
+    });
   });
 });

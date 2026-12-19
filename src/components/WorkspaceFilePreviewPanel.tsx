@@ -767,7 +767,12 @@ export default function WorkspaceFilePreviewPanel({
             <button
               type="button"
               className={styles.iconButton}
-              onClick={() => void handleOpenInDefaultApp()}
+              onClick={(event) => {
+                // The later clicks of a double click are not new requests:
+                // the first launch may already have returned. Keyboard
+                // activation reports 0.
+                if (event.detail <= 1) void handleOpenInDefaultApp();
+              }}
               disabled={!entry?.path || openingDefaultApp}
               title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
               aria-label="Open in default app"

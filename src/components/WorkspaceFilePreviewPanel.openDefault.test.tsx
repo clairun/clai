@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import * as workspaceClient from '../workspace/client';
 import WorkspaceFilePreviewPanel from './WorkspaceFilePreviewPanel';
@@ -153,6 +153,24 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
 
     expect(openWorkspacePath).toHaveBeenCalledWith('ws-1', 'notes/raw data.txt', 'editor');
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+  });
+
+  it('opens once for the second click of a double click that lands after the first open settled', async () => {
+    const user = userEvent.setup();
+    openWorkspaceArtifact.mockResolvedValue('opened');
+    renderPanel();
+    await screen.findByText('marker-text', { exact: false });
+    const button = screen.getByRole('button', { name: 'Open in default app' });
+
+    await user.click(button);
+    await act(async () => {});
+    expect(button).toBeEnabled();
+    fireEvent.click(button, { detail: 2 });
+    expect(openWorkspaceArtifact).toHaveBeenCalledTimes(1);
+
+    // A later, separate click is a new request.
+    await user.click(button);
+    expect(openWorkspaceArtifact).toHaveBeenCalledTimes(2);
   });
 
   describe('the same path in another workspace', () => {

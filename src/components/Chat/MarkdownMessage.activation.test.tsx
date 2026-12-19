@@ -205,6 +205,27 @@ describe('MarkdownMessage — chat file activation', () => {
     expect(openFile).toHaveBeenCalledWith('charts/plot.png', 3);
   });
 
+  it('activates once for a double click and again for a later click', async () => {
+    const user = userEvent.setup();
+    const { openFile, activateFile } = renderIn('[plot](plot.png)');
+    const plot = screen.getByRole('link', { name: 'plot' });
+
+    await user.dblClick(plot);
+    expect(activateFile).toHaveBeenCalledTimes(1);
+    await user.click(plot);
+    expect(activateFile).toHaveBeenCalledTimes(2);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps every click of a double click on the preview route', async () => {
+    const user = userEvent.setup();
+    const { openFile } = renderIn('[plot](plot.png)', { activateFile: undefined });
+
+    await user.dblClick(screen.getByRole('link', { name: 'plot' }));
+
+    expect(openFile.mock.calls).toEqual([['plot.png'], ['plot.png']]);
+  });
+
   it('keeps resolving parent references on the preview route', async () => {
     const user = userEvent.setup();
     const { openFile } = renderIn('[plot](../plot.png)', { activateFile: undefined, basePath: 'docs/readme.md' });

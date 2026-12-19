@@ -35,8 +35,9 @@ const errorText = (err: unknown, path: string): string => {
  * - A link whose target climbs with `..` is refused before anything is asked:
  *   resolution would quietly turn `../plot.png` into the workspace's own
  *   `plot.png`.
- * - Activating a file whose open is still pending sends nothing new, so a
- *   double click opens it once, but its answer serves the newer activation.
+ * - Activating a file whose open is still pending sends nothing new, but its
+ *   answer serves the newer activation. (The link itself ignores the later
+ *   clicks of a double click.)
  * - A preview answer is applied only for the latest request, in the
  *   workspace and view it was asked from: a slow answer never replaces where
  *   the user has gone since.
