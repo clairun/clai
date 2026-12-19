@@ -1803,7 +1803,8 @@ describe('Workspace file preview', () => {
     await userEvent.click(within(panel).getByRole('button', { name: 'Preview' }));
     expect(panel.querySelector('[data-preview-line="2"]')).toBeNull();
     await userEvent.click(link);
-    expect(panel.querySelector('[data-preview-line="2"]')).toBeInTheDocument();
+    // The repeat activation reads the file again before showing the line.
+    await waitFor(() => expect(panel.querySelector('[data-preview-line="2"]')).toBeInTheDocument());
   });
 });
 

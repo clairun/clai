@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import * as workspaceClient from '../workspace/client';
 import * as codeRenderer from './Chat/codeRenderer';
 import WorkspaceFilePreviewPanel from './WorkspaceFilePreviewPanel';
@@ -83,9 +83,12 @@ describe('WorkspaceFilePreviewPanel highlighting', () => {
       viewer: 'json',
       content: FILES[filePath]!.content,
     }));
-    // Source text without the inline line numbers.
+    // Source text without the inline line numbers; null while a read is
+    // in flight and no source is shown.
     const shownSource = (container: HTMLElement) => {
-      const code = container.querySelector('pre code')!.cloneNode(true) as HTMLElement;
+      const shown = container.querySelector('pre code');
+      if (!shown) return null;
+      const code = shown.cloneNode(true) as HTMLElement;
       code.querySelectorAll('.linenumber').forEach((number) => number.remove());
       return code.textContent;
     };
@@ -98,6 +101,7 @@ describe('WorkspaceFilePreviewPanel highlighting', () => {
     rerender(
       <WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entryFor('data/report.json')} line={1} navigationId={1} onClose={() => {}} />,
     );
-    expect(shownSource(container)).toBe('{"marker":"json-value"}');
+    // A new activation reads the file again before showing it.
+    await waitFor(() => expect(shownSource(container)).toBe('{"marker":"json-value"}'));
   });
 });
