@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CompactionFailureKind } from '../generated/bindings';
-import { BUSY_RUN_ERROR, describeCompaction, formatPauseTime, manualCompactionError } from './compactionCopy';
+import {
+  BUSY_RUN_ERROR,
+  compactionLabel,
+  describeCompaction,
+  formatPauseTime,
+  manualCompactionError,
+} from './compactionCopy';
 import type { CompactionNotice } from './compactionStatusStore';
 
 const NOW = 1_800_000_000_000;
@@ -30,6 +36,25 @@ const KINDS: CompactionFailureKind[] = [
   'provider_error',
   'internal',
 ];
+
+describe('compactionLabel', () => {
+  it('names the reason in a few words, one per failure kind', () => {
+    expect(compactionLabel(notice(), NOW)).toBe('Compaction timed out');
+    const labels = KINDS.map((failure) => compactionLabel(notice({ failure }), NOW));
+    expect(new Set(labels).size).toBe(KINDS.length);
+    expect(compactionLabel(notice({ phase: 'started', failure: null }), NOW)).toBeNull();
+  });
+
+  it('keeps an active pause in sight, saying "paused" once', () => {
+    const until = formatPauseTime(PAUSE);
+    expect(compactionLabel(notice({ pausedUntil: PAUSE }), NOW)).toBe(`Compaction timed out · paused until ${until}`);
+    expect(compactionLabel(notice({ phase: 'skipped', failure: null, pausedUntil: PAUSE }), NOW)).toBe(
+      `Automatic compaction paused until ${until}`
+    );
+    // An expired pause is not mentioned.
+    expect(compactionLabel(notice({ pausedUntil: PAUSE }), PAUSE)).toBe('Compaction timed out');
+  });
+});
 
 describe('describeCompaction', () => {
   it('states the failure, that history is unchanged, and until when retries pause', () => {

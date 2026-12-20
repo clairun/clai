@@ -1,66 +1,64 @@
 /* Session-level compaction status, pinned under the conversation (outside
    the scrolled transcript). The region stays mounted so the live region
-   announces each change. */
+   announces each change, and takes no room while it shows nothing.
+   --chat-card-clip is how much of the conversation's left edge a pane
+   narrower than it hides (Workspace .chatFirstContent). */
 .region {
   flex-shrink: 0;
-  padding: 0 16px;
-}
-
-.status {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  margin: 0 0 8px;
-  padding: 6px 8px 6px 12px;
-  border: 1px solid var(--color-border-light);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-elevated);
+  padding: 0 16px 0 calc(16px + var(--chat-card-clip, 0px));
   color: var(--color-text-secondary);
   font-size: 12px;
   line-height: 1.45;
 }
 
-.status[data-tone='progress'] {
-  color: var(--color-text-tertiary);
-}
-
-/* A failure is a warning, not an error: the conversation carries on and
-   history stays as it was unless the text says otherwise. */
-.status[data-tone='warning'] {
-  border-color: var(--color-warning-border);
-  background: color-mix(in srgb, var(--color-warning-bg) 60%, var(--color-bg-elevated));
-  color: var(--color-text-primary);
+.region[data-tone] {
+  margin-bottom: 8px;
 }
 
 .text {
-  flex: 1;
   min-width: 0;
-  padding-top: 2px;
 }
 
-.dismiss {
+/* 2px still track about as wide as the timer: a third full while the
+   attempt runs, full on success. Nothing moves: WebKitGTK repaints the
+   whole window on the CPU for any animation. */
+.bar {
   flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
+  width: 2.5em;
+  height: 2px;
+  border-radius: 1px;
 }
 
-.dismiss:hover {
-  background: var(--color-overlay-08);
-  color: var(--color-text-primary);
+/* Hangs just under the timer, against the footer's .runningClock, whose
+   left edge is the timer's; out of flow, so the footer keeps its height. */
+.bar.underTimer {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  margin-top: 2px;
+  font-size: 12px;
 }
 
-.dismiss:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 1px;
+.bar[data-tone='progress'] {
+  background: linear-gradient(
+    to right,
+    var(--color-accent) 33%,
+    rgba(var(--color-accent-rgb), 0.2) 33%
+  );
+}
+
+.bar[data-tone='success'] {
+  background: var(--color-accent);
+}
+
+/* A failure is a warning, not an error: the conversation carries on. */
+.bar[data-tone='warning'] {
+  background: var(--color-warning);
+}
+
+.bar[data-tone='neutral'] {
+  background: var(--color-border-medium);
 }

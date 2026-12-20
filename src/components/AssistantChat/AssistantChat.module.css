@@ -67,13 +67,28 @@
    repaint is a full-window cairo/pixman blit on the CPU, so a spin that is on
    screen for the whole of every run cost ~56 repaints/sec (~13% of a core) to
    turn one 22px mark. The adjacent 1s clock carries the same meaning for
-   ~1 repaint/sec. */
+   ~1 repaint/sec.
+   In a pane narrower than the workspace conversation, whose left edge then
+   hides by --chat-card-clip (Workspace .chatFirstContent), the left padding
+   keeps the face and timer 4px inside the visible strip past the list's
+   16px padding. */
 .runningIndicator {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
   padding: 12px 4px;
+  padding-left: max(4px, calc(var(--chat-card-clip, 0px) - 12px));
+}
+
+/* Timer and the statuses beside it. Positioned so a status can hang a bar
+   right under the timer without changing the footer's measured height. */
+.runningClock {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
 /* Elapsed time next to the face. */

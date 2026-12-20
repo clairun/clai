@@ -22,6 +22,8 @@ const update = (over: Partial<Omit<CompactionUpdate, 'pausedUntil'>> & { pausedU
 
 const store = () => useCompactionStatusStore.getState();
 const notice = () => store().notices[S];
+/** Clear the session's notice, as the status line does once it has been shown. */
+const expireShown = () => store().expire(S, notice()!);
 
 beforeEach(() => {
   useCompactionStatusStore.setState(useCompactionStatusStore.getInitialState());
@@ -91,9 +93,9 @@ describe('compaction status store', () => {
       expect(notice()).toBe(failed);
     });
 
-    it('stays quiet for a dismissed pause across runs, and speaks again for a new pause', () => {
+    it('stays quiet for a pause already shown, across runs, and speaks again for a new pause', () => {
       store().apply(S, 'run-1', update({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE }));
-      store().dismiss(S);
+      expireShown();
       expect(notice()).toBeUndefined();
 
       store().apply(S, 'run-2', update({ attemptId: 'a2', phase: 'skipped', pausedUntil: PAUSE }));
@@ -112,9 +114,9 @@ describe('compaction status store', () => {
       expect(notice()).toBe(first);
     });
 
-    it('lets success forget a dismissed pause', () => {
+    it('lets success forget a pause already shown', () => {
       store().apply(S, 'run-1', update({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE }));
-      store().dismiss(S);
+      expireShown();
       store().apply(S, null, update({ attemptId: 'm1', trigger: 'manual', phase: 'completed' }));
       expect(store().dismissedPauses[S]).toBeUndefined();
     });
@@ -180,7 +182,7 @@ describe('compaction status store', () => {
         'run-2',
         update({ attemptId: 'a2', phase: 'failed', failure: 'provider_error', pausedUntil: PAUSE + 1 })
       );
-      store().dismiss(S);
+      expireShown();
       store().loadPause(S, PAUSE, NOW, beforeFailure);
       expect(notice()).toBeUndefined();
 
@@ -201,12 +203,20 @@ describe('compaction status store', () => {
       expect(notice()).toMatchObject({ phase: 'completed', pausedUntil: null });
     });
 
-    it('respects a dismissed pause', () => {
+    it('stays quiet for a pause already shown', () => {
       store().loadPause(S, PAUSE, NOW, revisionOf(S));
-      store().dismiss(S);
+      expireShown();
       store().loadPause(S, PAUSE, NOW, revisionOf(S));
       expect(notice()).toBeUndefined();
     });
+  });
+
+  it('expires only the notice that was shown, not a newer one', () => {
+    store().apply(S, 'run-1', update({ phase: 'failed', failure: 'timed_out' }));
+    const shown = notice()!;
+    store().apply(S, 'run-2', update({ attemptId: 'a2' }));
+    store().expire(S, shown);
+    expect(notice()).toMatchObject({ attemptId: 'a2', phase: 'started' });
   });
 
   it('ends a manual attempt when the command returns, leaving outcomes alone', () => {
@@ -221,7 +231,7 @@ describe('compaction status store', () => {
 
   it('forgets a removed session entirely', () => {
     store().apply(S, 'run-1', update({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE }));
-    store().dismiss(S);
+    expireShown();
     store().apply('sess-2', 'run-9', update());
     store().clearSession(S);
     expect(store().notices).toEqual({ 'sess-2': expect.objectContaining({ phase: 'started' }) });

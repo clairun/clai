@@ -245,6 +245,10 @@
   display: flex;
   flex-direction: column;
   transition: padding-right 220ms ease-out;
+  /* 100cqw inside is the width the chat card's own 100% resolves against,
+     so .chatFirstContent can tell how much of the card it hides. Its width
+     comes from the flex row, never its content, so containment is free. */
+  container-type: inline-size;
 }
 
 /* When the file-preview panel is open, the chat compresses so both can be
@@ -819,6 +823,12 @@
      shrink moved the bottom after the nudge fired). */
   margin-bottom: var(--terminal-height, 80px);
   transition: margin-left 220ms ease-out;
+  /* How much of the card's left edge the pane hides (the floor regime
+     above), from the same width as the margin: content that must stay
+     readable, like the compaction status and the running footer, pads past
+     it. It settles with the margin; mid-transition it may lead the margin's
+     220ms ease by a few pixels. */
+  --chat-card-clip: max(0px, var(--chat-min-width, 420px) - 100cqw);
 }
 
 /* Without a card edge, scrolled text would run hard into the header: fade

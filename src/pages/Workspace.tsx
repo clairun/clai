@@ -20,7 +20,7 @@ import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
-import CompactionStatus from '../components/AssistantChat/CompactionStatus';
+import CompactionStatus, { CompactionTimerBar } from '../components/AssistantChat/CompactionStatus';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
@@ -1433,6 +1433,11 @@ const ChatFirstLayout = ({
   // wears the Main's face. Keyed on the roster, which keeps one reference
   // across polls (`useStableRoster`): the footer is memoized on this prop.
   const mainFace = useMemo(() => mainIdentity(taskRoster.find((agent) => agent.isDefault)), [taskRoster]);
+  // The running timer's compaction bar. Memoized: the footer memoizes on it.
+  const compactionTimerBar = useMemo(
+    () => (sessionId ? <CompactionTimerBar sessionId={sessionId} /> : null),
+    [sessionId]
+  );
   // Streaming deltas are the highest-frequency store updates (many per
   // second). Subscribing here — instead of in the Workspace page shell —
   // scopes each delta's re-render to the chat area only.
@@ -1502,6 +1507,7 @@ const ChatFirstLayout = ({
             runFailure={failure}
             runStartedAt={runStartedAt}
             runRetry={runRetry}
+            runningStatus={compactionTimerBar}
             runningIdentity={mainFace}
             queuedMessageIds={queuedMessageIds}
             onDeleteQueuedMessage={onDeleteQueuedMessage}
@@ -1514,7 +1520,12 @@ const ChatFirstLayout = ({
             owner={owner}
           />
           {sessionId && (
-            <CompactionStatus workspaceId={workspaceId} sessionId={sessionId} routeKey={compactionRouteKey} />
+            <CompactionStatus
+              workspaceId={workspaceId}
+              sessionId={sessionId}
+              routeKey={compactionRouteKey}
+              timerShown={isStreaming}
+            />
           )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
           <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
