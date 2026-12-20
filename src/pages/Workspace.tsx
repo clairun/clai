@@ -1471,6 +1471,9 @@ const ChatFirstLayout = ({
       const width = Math.max(rect.right - visibleLeft, Math.min(420, pane.width));
       style.setProperty('--chat-card-center', `${visibleLeft + width / 2}px`);
       style.setProperty('--chat-card-width', `${width}px`);
+      // The card's own content insets by its hidden part (the compaction
+      // status and running footer read it).
+      node.style.setProperty('--chat-card-clip', `${visibleLeft - rect.left}px`);
     };
     const schedule = () => {
       if (raf == null) raf = window.requestAnimationFrame(publish);
@@ -1486,6 +1489,7 @@ const ChatFirstLayout = ({
       if (raf != null) window.cancelAnimationFrame(raf);
       style.removeProperty('--chat-card-center');
       style.removeProperty('--chat-card-width');
+      node.style.removeProperty('--chat-card-clip');
     };
   }, [composerElement]);
 

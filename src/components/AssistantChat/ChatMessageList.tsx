@@ -459,10 +459,9 @@ interface RunningIndicatorProps {
  * agent whose session this is, wearing its running expression, plus an
  * elapsed timer, so it's clear whose run is progressing and that it is.
  *
- * Nothing here animates except a compaction bar passed in as `status`,
- * which runs only while compacting: the face is drawn with `ring={false}`
- * so the status ring's spin never starts (the repaint budget this protects
- * is documented on `.runningIndicator` in the stylesheet). The
+ * Nothing here animates, and nothing should: the face is drawn with
+ * `ring={false}` so the status ring's spin never starts (the repaint budget
+ * this protects is documented on `.runningIndicator` in the stylesheet). The
  * clock's 1s tick carries the "still alive" meaning for a fraction of the
  * cost, and carries it more honestly: a spinner keeps turning when the
  * backend is wedged, whereas a clock that stops has actually told you

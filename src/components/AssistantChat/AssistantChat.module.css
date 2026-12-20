@@ -61,20 +61,24 @@
 }
 
 /* Running indicator at bottom of chat — left-aligned with the conversation.
-   Deliberately static: no continuous `animation` in this block or its
-   children. The face is an AgentAvatar drawn with `ring={false}` for the
-   same reason — its running ring spins. On GTK3 + webkit2gtk-4.1 every
+   Deliberately static: no `animation` in this block or its children, and none
+   should be added. The face is an AgentAvatar drawn with `ring={false}` for
+   the same reason — its running ring spins. On GTK3 + webkit2gtk-4.1 every
    repaint is a full-window cairo/pixman blit on the CPU, so a spin that is on
    screen for the whole of every run cost ~56 repaints/sec (~13% of a core) to
    turn one 22px mark. The adjacent 1s clock carries the same meaning for
-   ~1 repaint/sec. The one exception, the compaction bar under the clock,
-   moves in a few steps per second and only while compacting. */
+   ~1 repaint/sec.
+   In a pane narrower than the workspace conversation, whose left edge then
+   hides by --chat-card-clip (Workspace .chatFirstContent), the left padding
+   keeps the face and timer 4px inside the visible strip past the list's
+   16px padding. */
 .runningIndicator {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 10px;
   padding: 12px 4px;
+  padding-left: max(4px, calc(var(--chat-card-clip, 0px) - 12px));
 }
 
 /* Timer and the statuses beside it. Positioned so a status can hang a bar

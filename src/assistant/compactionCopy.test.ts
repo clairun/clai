@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CompactionFailureKind } from '../generated/bindings';
-import { BUSY_RUN_ERROR, describeCompaction, formatPauseTime, manualCompactionError } from './compactionCopy';
+import {
+  BUSY_RUN_ERROR,
+  compactionLabel,
+  describeCompaction,
+  formatPauseTime,
+  manualCompactionError,
+} from './compactionCopy';
 import type { CompactionNotice } from './compactionStatusStore';
 
 const NOW = 1_800_000_000_000;
@@ -30,6 +36,15 @@ const KINDS: CompactionFailureKind[] = [
   'provider_error',
   'internal',
 ];
+
+describe('compactionLabel', () => {
+  it('names the reason in a few words, one per failure kind', () => {
+    expect(compactionLabel(notice({ pausedUntil: PAUSE }))).toBe('Compaction timed out');
+    const labels = KINDS.map((failure) => compactionLabel(notice({ failure })));
+    expect(new Set(labels).size).toBe(KINDS.length);
+    expect(compactionLabel(notice({ phase: 'started', failure: null }))).toBeNull();
+  });
+});
 
 describe('describeCompaction', () => {
   it('states the failure, that history is unchanged, and until when retries pause', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import { compactionPause } from '../../assistant/client';
-import { describeCompaction } from '../../assistant/compactionCopy';
+import { compactionLabel, describeCompaction } from '../../assistant/compactionCopy';
 import { revisionOf, useCompactionStatusStore } from '../../assistant/compactionStatusStore';
 import type { SettingsEvent } from '../../utils/settingsEvents';
 import { getOrCreateWorkspaceSession } from '../../workspace/client';
@@ -10,8 +10,8 @@ import styles from './CompactionStatus.module.css';
 /** setTimeout's ceiling; a longer pause is re-checked when this fires. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** How long an outcome stays: success only fades the bar, other outcomes are read. */
-const SUCCESS_MS = 1_000;
+/** How long an outcome stays: success only fills the bar, other outcomes are read. */
+const SUCCESS_MS = 3_000;
 const OUTCOME_MS = 8_000;
 
 /** Saves that can change the session's connection or its model. */
@@ -36,9 +36,9 @@ interface CompactionStatusProps {
 /**
  * The session's compaction status, pinned under the conversation and
  * mounted for the session's whole life, so its live region, expiry and pause
- * reads carry on as runs start and end. A thin animated bar while an attempt
- * runs (under the timer instead while one shows), which fades on success or
- * turns amber beside a short explanation on failure, then clears by itself.
+ * reads carry on as runs start and end. A thin still bar, a third full while
+ * an attempt runs (under the timer instead while one shows), full on
+ * success, or amber beside a few words on failure; then it clears by itself.
  * A polite status, never an alert: the conversation carries on regardless,
  * and nothing asks for a click.
  */
@@ -103,25 +103,40 @@ const CompactionStatus = ({
   // An outcome reached while another session is open shows when this one does.
   useEffect(() => {
     if (!notice || notice.phase === 'started') return undefined;
+    const success = notice.phase === 'completed';
     const id = window.setTimeout(
       () => expire(sessionId, notice),
-      notice.phase === 'completed' ? SUCCESS_MS : OUTCOME_MS
+      success ? SUCCESS_MS : OUTCOME_MS
     );
-    return () => window.clearTimeout(id);
+    return () => {
+      window.clearTimeout(id);
+      // A success seen once has said everything: leaving the session ends it
+      // instead of replaying it on return. A no-op once a newer notice
+      // replaced it.
+      if (success) expire(sessionId, notice);
+    };
   }, [sessionId, notice, expire]);
 
   const description = notice ? describeCompaction(notice, now) : null;
   const tone = description?.tone;
-  // Progress and success are told by a bar alone; screen readers still hear them.
-  const quiet = tone === 'progress' || tone === 'success';
-  const shown = description && !(quiet && timerShown) ? tone : undefined;
+  // A running or successful attempt is told by a bar alone, under the timer
+  // while one shows; an outcome to read adds a few words. Screen readers
+  // hear the full sentence either way.
+  const shown =
+    description && !(timerShown && (tone === 'progress' || tone === 'success')) ? tone : undefined;
+  const label = notice && description ? compactionLabel(notice) : null;
 
   // The live region stays mounted, so screen readers announce each new
   // sentence once.
   return (
     <div className={styles.region} data-tone={shown}>
       {shown && <span className={styles.bar} data-tone={shown} aria-hidden="true" />}
-      <span className={quiet ? 'sr-only' : styles.text} role="status">
+      {label && (
+        <span className={styles.text} aria-hidden="true">
+          {label}
+        </span>
+      )}
+      <span className="sr-only" role="status">
         {description?.text}
       </span>
     </div>
@@ -129,8 +144,9 @@ const CompactionStatus = ({
 };
 
 /**
- * The bar under the running timer while an attempt runs or has just
- * succeeded. Decoration only: `CompactionStatus` speaks and clears it.
+ * The bar under the running timer while an attempt runs (a third full) or
+ * has just succeeded (full). Decoration only: `CompactionStatus` speaks and
+ * clears it.
  */
 export const CompactionTimerBar = ({ sessionId }: { sessionId: string }) => {
   const phase = useCompactionStatusStore((state) => state.notices[sessionId]?.phase);

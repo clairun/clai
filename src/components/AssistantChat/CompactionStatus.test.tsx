@@ -39,7 +39,7 @@ const apply = (over: Record<string, unknown>, sessionId = S) =>
 const status = () => screen.getByRole('status');
 /** The tone the region shows, or null when it shows nothing. */
 const tone = () => status().parentElement?.getAttribute('data-tone') ?? null;
-const bar = () => status().parentElement?.querySelector('[aria-hidden="true"]') ?? null;
+const bar = () => status().parentElement?.querySelector('span[data-tone]') ?? null;
 /** Let setTimeout run on the fake clock too. */
 const fakeTimers = () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -77,7 +77,7 @@ describe('CompactionStatus', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
-  it('keeps a running attempt on screen, then fades it out on success', async () => {
+  it('keeps a running attempt on screen, then fills it on success and clears it after 3 s', async () => {
     fakeTimers();
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     await act(async () => {});
@@ -89,9 +89,24 @@ describe('CompactionStatus', () => {
     expect(tone()).toBe('success');
     expect(status()).toHaveTextContent('Conversation history compacted.');
     expect(status()).toHaveClass('sr-only');
-    act(() => vi.advanceTimersByTime(1_000));
+    act(() => vi.advanceTimersByTime(2_999));
+    expect(tone()).toBe('success');
+    act(() => vi.advanceTimersByTime(1));
     expect(tone()).toBeNull();
     expect(bar()).toBeNull();
+    expect(status()).toBeEmptyDOMElement();
+  });
+
+  it('does not replay a success once the session was left', async () => {
+    const { rerender } = render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+    await act(async () => {});
+    apply({ phase: 'completed' });
+    expect(tone()).toBe('success');
+
+    rerender(<CompactionStatus workspaceId="ws" sessionId="sess-2" routeKey="c1" />);
+    rerender(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+    await act(async () => {});
+    expect(tone()).toBeNull();
     expect(status()).toBeEmptyDOMElement();
   });
 
@@ -122,7 +137,7 @@ describe('CompactionStatus', () => {
     apply({ phase: 'failed', failure: 'timed_out' });
     expect(tone()).toBe('warning');
     expect(bar()).not.toBeNull();
-    expect(status()).not.toHaveClass('sr-only');
+    expect(screen.getByText('Compaction timed out')).toBeInTheDocument();
 
     // The run ends: same region, same countdown.
     act(() => vi.advanceTimersByTime(5_000));
@@ -168,7 +183,9 @@ describe('CompactionStatus', () => {
     expect(status()).toHaveTextContent(
       `Compaction timed out. History unchanged. Automatic compaction paused until ${formatPauseTime(PAUSE)}.`
     );
-    expect(status()).not.toHaveClass('sr-only');
+    // A few words on screen; the full sentence for screen readers.
+    expect(screen.getByText('Compaction timed out')).toHaveAttribute('aria-hidden', 'true');
+    expect(status()).toHaveClass('sr-only');
     expect(tone()).toBe('warning');
     expect(screen.queryByRole('button')).toBeNull();
 

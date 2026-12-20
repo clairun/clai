@@ -73,6 +73,36 @@ export const describeCompaction = (notice: CompactionNotice, now: number): Compa
   }
 };
 
+const FAILURE_LABELS: Record<CompactionFailureKind, string> = {
+  timed_out: 'Compaction timed out',
+  summary_too_large: 'Compaction summary too long',
+  summary_empty: 'Compaction summary empty',
+  summary_incomplete: 'Compaction summary incomplete',
+  history_too_large: 'History too large to compact',
+  insufficient_room: 'No room to compact',
+  superseded: 'Compaction discarded',
+  provider_error: 'Compaction provider error',
+  internal: 'Compaction failed',
+};
+
+/**
+ * The few words shown for an outcome that needs reading, beside the full
+ * sentence that `describeCompaction` gives screen readers; null when the
+ * bar alone says it (running, succeeded).
+ */
+export const compactionLabel = (notice: CompactionNotice): string | null => {
+  switch (notice.phase) {
+    case 'failed':
+      return (notice.failure && FAILURE_LABELS[notice.failure]) ?? 'Compaction failed';
+    case 'cancelled':
+      return 'Compaction cancelled';
+    case 'skipped':
+      return 'Automatic compaction paused';
+    default:
+      return null;
+  }
+};
+
 /** The backend's only manual-compaction refusal worth repeating verbatim. */
 export const BUSY_RUN_ERROR = 'Wait for the current assistant run to finish before compacting.';
 

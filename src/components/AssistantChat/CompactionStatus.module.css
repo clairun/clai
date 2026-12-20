@@ -1,13 +1,15 @@
 /* Session-level compaction status, pinned under the conversation (outside
    the scrolled transcript). The region stays mounted so the live region
-   announces each change, and takes no room while it shows nothing. */
+   announces each change, and takes no room while it shows nothing.
+   --chat-card-clip is how much of the conversation's left edge a pane
+   narrower than it hides (Workspace .chatFirstContent). */
 .region {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 16px;
-  color: var(--color-text-tertiary);
+  padding: 0 16px 0 calc(16px + var(--chat-card-clip, 0px));
+  color: var(--color-text-secondary);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -20,22 +22,14 @@
   min-width: 0;
 }
 
-/* A failure is a warning, not an error: the conversation carries on and
-   history stays as it was unless the text says otherwise. */
-.region[data-tone='warning'] .text {
-  color: var(--color-text-secondary);
-}
-
-/* 2px track about as wide as the timer, with a segment stepping through it
-   while the attempt runs. */
+/* 2px still track about as wide as the timer: a third full while the
+   attempt runs, full on success. Nothing moves: WebKitGTK repaints the
+   whole window on the CPU for any animation. */
 .bar {
-  position: relative;
   flex-shrink: 0;
   width: 2.5em;
   height: 2px;
-  overflow: hidden;
   border-radius: 1px;
-  background: rgba(var(--color-accent-rgb), 0.2);
 }
 
 /* Hangs just under the timer, against the footer's .runningClock, whose
@@ -48,53 +42,23 @@
   font-size: 12px;
 }
 
-/* steps(): WebKitGTK repaints the whole window on the CPU, so a smooth slide
-   cost ~20% of a core; eight positions over 2 s repaint about 4 times a
-   second instead, still visibly moving. */
-.bar[data-tone='progress']::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  width: 40%;
-  border-radius: inherit;
-  background: var(--color-accent);
-  animation: compaction-slide 2s steps(8) infinite;
+.bar[data-tone='progress'] {
+  background: linear-gradient(
+    to right,
+    var(--color-accent) 33%,
+    rgba(var(--color-accent-rgb), 0.2) 33%
+  );
 }
 
-/* Success fills the bar and fades it out; the status clears it after. */
 .bar[data-tone='success'] {
   background: var(--color-accent);
-  animation: compaction-fade 0.8s ease-out forwards;
 }
 
+/* A failure is a warning, not an error: the conversation carries on. */
 .bar[data-tone='warning'] {
   background: var(--color-warning);
 }
 
 .bar[data-tone='neutral'] {
   background: var(--color-border-medium);
-}
-
-@keyframes compaction-slide {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(250%);
-  }
-}
-
-@keyframes compaction-fade {
-  to {
-    opacity: 0;
-  }
-}
-
-/* No stepping: a still, full bar says the same. The global rule already
-   shortens the fade. */
-@media (prefers-reduced-motion: reduce) {
-  .bar[data-tone='progress']::after {
-    width: 100%;
-    animation: none;
-  }
 }
