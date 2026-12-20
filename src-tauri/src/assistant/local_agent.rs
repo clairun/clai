@@ -120,7 +120,6 @@ fn opencode_host_env(config_content: &str) -> [(&'static str, &str); 10] {
 
 const CLI_FRESH_CONTEXT_MAX_MESSAGES: usize = 16;
 const CLI_FRESH_CONTEXT_MAX_CHARS: usize = 32_000;
-const CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES: usize = 64_000;
 const CLI_FRESH_CONTEXT_MESSAGE_MAX_CHARS: usize = 6_000;
 const CLI_FRESH_CONTEXT_TOOL_JSON_MAX_CHARS: usize = 1_200;
 
@@ -3335,15 +3334,12 @@ fn fresh_cli_session_context_prompt(
     recent_messages: &[AssistantMessage],
     prompt: &str,
 ) -> String {
-    let summary = summary
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| truncate_cli_context_head_tail(value, CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES));
+    // Replayed whole: compaction already decided whether to shorten it.
+    let summary = summary.map(str::trim).filter(|value| !value.is_empty());
     let recent_context = render_cli_fresh_context(recent_messages);
     tracing::info!(
         target: "clai::cli_session",
         compacted_summary_chars = summary
-            .as_deref()
             .map(|value| value.chars().count())
             .unwrap_or_default(),
         recent_context_chars = recent_context.chars().count(),
@@ -3354,7 +3350,7 @@ fn fresh_cli_session_context_prompt(
         "This is a new CLI session. CLAI has carried forward the conversation context below. Continue from it; do not treat the current prompt in isolation.",
     );
 
-    if let Some(summary) = summary.as_deref() {
+    if let Some(summary) = summary {
         out.push_str("\n\nEarlier compacted summary:\n");
         out.push_str(summary);
     }
@@ -3516,27 +3512,6 @@ fn truncate_cli_context_text(value: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}{}", &value[..end], SUFFIX)
-}
-
-fn truncate_cli_context_head_tail(value: &str, max_bytes: usize) -> String {
-    const OMITTED: &str = "\n\n[... middle of oversized compacted summary omitted ...]\n\n";
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    if max_bytes <= OMITTED.len() {
-        return truncate_cli_context_text(OMITTED, max_bytes);
-    }
-
-    let content_budget = max_bytes - OMITTED.len();
-    let head_budget = content_budget * 2 / 3;
-    let tail_budget = content_budget - head_budget;
-    let head = truncate_cli_context_text(value, head_budget);
-    let tail_start = value.len().saturating_sub(tail_budget);
-    let mut tail_start = tail_start;
-    while tail_start < value.len() && !value.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    format!("{head}{OMITTED}{}", &value[tail_start..])
 }
 
 fn queued_messages_prompt(messages: &[AssistantMessage]) -> String {
@@ -6311,18 +6286,14 @@ mod tests {
     }
 
     #[test]
-    fn fresh_cli_session_context_bounds_summary_and_preserves_both_ends() {
-        let summary = format!(
-            "SUMMARY_HEAD{}SUMMARY_TAIL",
-            "é".repeat(CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES)
-        );
+    fn fresh_cli_session_context_replays_the_whole_summary() {
+        // Far above the former 64,000-byte replay clip, multibyte throughout.
+        let summary = format!("SUMMARY_HEAD{}SUMMARY_TAIL", "é".repeat(100_000));
 
         let prompt = fresh_cli_session_context_prompt(Some(&summary), &[], "continue");
 
-        assert!(prompt.contains("SUMMARY_HEAD"));
-        assert!(prompt.contains("SUMMARY_TAIL"));
-        assert!(prompt.contains("middle of oversized compacted summary omitted"));
-        assert!(prompt.len() < CLI_FRESH_CONTEXT_SUMMARY_MAX_BYTES + 1_000);
+        assert!(prompt.contains(&format!("Earlier compacted summary:\n{summary}\n\n")));
+        assert!(!prompt.contains("omitted"));
     }
 
     #[test]
