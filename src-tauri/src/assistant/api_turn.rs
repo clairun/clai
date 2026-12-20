@@ -7,6 +7,9 @@ use futures::{StreamExt, TryFutureExt};
 use std::sync::Arc;
 use tauri::Manager;
 
+use crate::assistant::compaction::CompactionError;
+use crate::assistant::compaction_budget::CompactionBudget;
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::network::run_state::RunNetwork;
@@ -287,6 +290,8 @@ async fn fail_terminal_api_stream(
 #[async_trait::async_trait]
 trait ApiTurnHost: Sync {
     fn pool(&self) -> &crate::db::DbPool;
+    /// The connection `id` as configured now, `None` once removed.
+    fn provider_connection(&self, id: &str) -> Option<ProviderConnection>;
     fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent);
     async fn fail(
         &self,
@@ -334,6 +339,10 @@ trait ApiTurnHost: Sync {
 impl ApiTurnHost for AssistantDeps {
     fn pool(&self) -> &crate::db::DbPool {
         &self.pool
+    }
+
+    fn provider_connection(&self, id: &str) -> Option<ProviderConnection> {
+        AssistantDeps::provider_connection(self, id)
     }
 
     fn emit_event(&self, session: &AssistantSession, run_id: &str, event: AssistantUiEvent) {
@@ -498,15 +507,7 @@ async fn start_api_turn(
         run_network,
     };
 
-    // The run's conversation, read from the database once. Every row this run
-    // persists below is appended to it; history is not re-read per iteration.
-    let mut state = ApiTurnState {
-        conversation: RunConversation::load(&deps.pool, &session.id).await?,
-        iteration: 0,
-        retried_after_context_compaction: false,
-        compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-        tool_context,
-    };
+    let mut state = ApiTurnState::load(&deps.pool, session, tool_context).await?;
 
     // Persist the trigger message as a run boundary marker so the LLM can see
     // where one run ends and the next begins. Without this, the LLM sees old
@@ -562,7 +563,35 @@ struct ApiTurnState {
     iteration: usize,
     retried_after_context_compaction: bool,
     compaction_attempt: compaction::CompactionAttempt,
+    /// What this run's compaction attempts learned.
+    compaction_attempts: RunAttempts,
+    /// The session as the last committed compaction left it, without the
+    /// native CLI session id it drops. Later attempts compare against this,
+    /// so the run's own commit does not read as a replaced CLI session.
+    compaction_session: AssistantSession,
     tool_context: ToolExecutionContext,
+}
+
+impl ApiTurnState {
+    /// The run's conversation, read from the database once. Every row this
+    /// run persists is appended to it; history is not re-read per iteration.
+    /// Queued rows are marked pending in the same snapshot, so one the user
+    /// deletes before the first request is dropped from it.
+    async fn load(
+        pool: &crate::db::DbPool,
+        session: &AssistantSession,
+        tool_context: ToolExecutionContext,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            conversation: compaction_service::load_with_pending(pool, &session.id).await?,
+            iteration: 0,
+            retried_after_context_compaction: false,
+            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            compaction_attempts: RunAttempts::default(),
+            compaction_session: session.clone(),
+            tool_context,
+        })
+    }
 }
 
 async fn prepare_api_request<H: ApiTurnHost>(
@@ -588,44 +617,50 @@ async fn prepare_api_request<H: ApiTurnHost>(
     state
         .conversation
         .refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
-    if compaction::should_auto_compact(&state.conversation, &system_prompt_text, tool_defs) {
-        match compaction_service::compact_conversation(
-            deps.pool(),
-            session,
-            connection,
-            None,
-            CompactionTrigger::Automatic,
-            Some(run_id),
-            compaction::verbatim_tail_tokens(&system_prompt_text, tool_defs),
-            &mut state.conversation,
-            &deps.retry_hooks(session, run_id, &state.tool_context.cancel_token),
-            None,
-        )
-        .await
-        {
-            Ok(Some(outcome)) => {
-                state.compaction_attempt.record_success();
-                deps.emit_event(
-                    session,
-                    run_id,
-                    AssistantUiEvent::SessionCompacted {
-                        compaction: outcome.compaction,
-                        summary_message: outcome.summary_message,
-                    },
-                );
-            }
-            // Nothing eligible yet; the forced paths can still compact more.
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    run_id = %run_id,
-                    error = %error,
-                    "Automatic assistant history compaction failed"
-                );
-                state.compaction_attempt.record_failure(&error);
-            }
+    // Recomputed on every request from the connection in use, so a model or
+    // connection switch applies its own limits to all remaining history.
+    let budget = CompactionBudget::for_connection(connection, &system_prompt_text, tool_defs);
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        deps.emit_event(session, run_id, event);
+    };
+    let current_connection = || deps.provider_connection(&connection.id);
+    let route = AttemptRoute {
+        pool: deps.pool(),
+        connection,
+        summary_working_dir: None,
+        run_id: Some(run_id),
+        summary_order_key: None,
+        emit: &emit,
+        current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
+    };
+    let retry = deps.retry_hooks(session, run_id, &state.tool_context.cancel_token);
+    let outcome = compaction_service::run_compaction(
+        &route,
+        &mut state.compaction_session,
+        CompactionTrigger::Automatic,
+        budget,
+        &mut state.conversation,
+        &retry,
+        &mut state.compaction_attempts,
+    )
+    .await;
+    let summarized = match outcome {
+        AttemptOutcome::NotDue | AttemptOutcome::Paused => false,
+        AttemptOutcome::Committed(_) => {
+            state.compaction_attempt.record_success();
+            true
         }
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            state.compaction_attempt.record_failure(kind.message());
+            true
+        }
+        // Nothing eligible yet; the forced paths can still compact more.
+        AttemptOutcome::NothingToCompact | AttemptOutcome::Failed(CompactionError::Cancelled) => {
+            true
+        }
+    };
+    if summarized {
         // Summarization may have waited while the user edited or deleted queued input.
         let (new_order_key, pending) =
             signals::list_open_content_for_request(deps.pool(), &session.id).await?;
@@ -686,30 +721,39 @@ async fn try_context_limit_recovery(
     cancel: &tokio_util::sync::CancellationToken,
     state: &mut ApiTurnState,
 ) -> Result<bool, AssistantEngineError> {
-    match compaction_service::compact_for_context_limit_recovery(
-        &deps.pool,
-        session,
+    // Recovery keeps only the mandatory rows; the summary route's allowance
+    // does not depend on the turn's system prompt or tools.
+    let budget = CompactionBudget::for_connection(connection, "", &[]);
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        let _ = deps.emit(session, Some(run_id), event);
+    };
+    let current_connection = || deps.provider_connection(&connection.id);
+    let route = AttemptRoute {
+        pool: &deps.pool,
         connection,
-        None,
-        run_id,
+        summary_working_dir: None,
+        run_id: Some(run_id),
+        summary_order_key: None,
+        emit: &emit,
+        current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
+    };
+    match compaction_service::run_compaction(
+        &route,
+        &mut state.compaction_session,
+        CompactionTrigger::ErrorRecovery,
+        budget,
         &mut state.conversation,
         &run_retry_hooks(deps, session, run_id, cancel),
+        &mut state.compaction_attempts,
     )
     .await
     {
-        Ok(Some(outcome)) => {
+        AttemptOutcome::Committed(_) => {
             state.compaction_attempt.record_success();
-            let _ = deps.emit(
-                session,
-                Some(run_id),
-                AssistantUiEvent::SessionCompacted {
-                    compaction: outcome.compaction,
-                    summary_message: outcome.summary_message,
-                },
-            );
             return Ok(true);
         }
-        Ok(None) => {
+        AttemptOutcome::NothingToCompact => {
             tracing::warn!(
                 session_id = %session.id,
                 run_id = %run_id,
@@ -717,15 +761,12 @@ async fn try_context_limit_recovery(
             );
             state.compaction_attempt.record_nothing_to_compact();
         }
-        Err(error) => {
-            tracing::warn!(
-                session_id = %session.id,
-                run_id = %run_id,
-                error = %error,
-                "Context-limit recovery compaction failed"
-            );
-            state.compaction_attempt.record_failure(&error);
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            state.compaction_attempt.record_failure(kind.message());
         }
+        AttemptOutcome::Failed(CompactionError::Cancelled)
+        | AttemptOutcome::NotDue
+        | AttemptOutcome::Paused => {}
     }
     Ok(false)
 }
@@ -979,14 +1020,34 @@ mod tests {
     use crate::assistant::types::ContentPart;
     use crate::assistant::types::SessionContext;
 
-    struct TestHost(crate::db::DbPool);
+    struct TestHost {
+        pool: crate::db::DbPool,
+        /// The connection as configured now.
+        current: Arc<std::sync::Mutex<Option<ProviderConnection>>>,
+        events: std::sync::Mutex<Vec<AssistantUiEvent>>,
+    }
+
+    impl TestHost {
+        fn new(pool: crate::db::DbPool) -> Self {
+            Self {
+                pool,
+                current: Arc::default(),
+                events: std::sync::Mutex::default(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl ApiTurnHost for TestHost {
         fn pool(&self) -> &crate::db::DbPool {
-            &self.0
+            &self.pool
         }
-        fn emit_event(&self, _: &AssistantSession, _: &str, _: AssistantUiEvent) {}
+        fn provider_connection(&self, _: &str) -> Option<ProviderConnection> {
+            self.current.lock().unwrap().clone()
+        }
+        fn emit_event(&self, _: &AssistantSession, _: &str, event: AssistantUiEvent) {
+            self.events.lock().unwrap().push(event);
+        }
         async fn fail(
             &self,
             _: &AssistantSession,
@@ -1057,7 +1118,7 @@ mod tests {
         use std::sync::{atomic::AtomicBool, Mutex};
 
         let (_tmp, pool) = workspace_pool().await;
-        let host = TestHost(pool.clone());
+        let host = TestHost::new(pool.clone());
         let session = repository::create_session(&pool, SessionContext::default())
             .await
             .unwrap();
@@ -1106,6 +1167,8 @@ mod tests {
             iteration: 0,
             retried_after_context_compaction: false,
             compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            compaction_attempts: RunAttempts::default(),
+            compaction_session: session.clone(),
             tool_context: ToolExecutionContext {
                 session_id: session.id.clone(),
                 run_id: run.id.clone(),
@@ -1213,6 +1276,308 @@ mod tests {
             older.iter().map(|m| &m.id).collect::<Vec<_>>(),
             [&reply.id, &first.id]
         );
+    }
+
+    /// A local OpenAI-compatible summary endpoint that counts its requests.
+    /// With `edit`, it also edits `current` on each, as a user saving the
+    /// connection mid-summary would.
+    async fn summary_endpoint(
+        current: Arc<std::sync::Mutex<Option<ProviderConnection>>>,
+        edit: bool,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if edit {
+                    current.lock().unwrap().as_mut().unwrap().updated_at += 1;
+                }
+                async {
+                    r#"data: {"choices":[{"delta":{"content":"summary"},"finish_reason":"stop"}]}"#
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base_url, calls, server)
+    }
+
+    /// A fresh run's state over the session's stored history.
+    async fn api_state(
+        pool: &crate::db::DbPool,
+        session: &AssistantSession,
+        run_id: &str,
+    ) -> ApiTurnState {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        let tool_context = ToolExecutionContext {
+            session_id: session.id.clone(),
+            run_id: run_id.to_string(),
+            tool_call_id: None,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            run_context: Arc::new(RunContext::default()),
+            had_warnings: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::new(Mutex::new(Vec::new())),
+            run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
+            run_network: Arc::new(RunNetwork::default()),
+        };
+        ApiTurnState::load(pool, session, tool_context)
+            .await
+            .unwrap()
+    }
+
+    /// A session with `context` whose history, about 165,000 estimated
+    /// tokens, is due against the 160,000-token trigger of the unknown
+    /// route; a running run owns it.
+    async fn due_session_with_run(
+        pool: &crate::db::DbPool,
+        context: SessionContext,
+    ) -> (AssistantSession, crate::assistant::types::AssistantRun) {
+        session_with_run(pool, context, &[55_000, 55_000, 55_000, 10]).await
+    }
+
+    /// A session with one delivered row of about each of `rows` tokens,
+    /// alternating user and assistant, owned by a running run.
+    async fn session_with_run(
+        pool: &crate::db::DbPool,
+        context: SessionContext,
+        rows: &[usize],
+    ) -> (AssistantSession, crate::assistant::types::AssistantRun) {
+        use crate::assistant::repository::{create_message, create_run, CreateRunParams};
+        use crate::assistant::types::RunStatus;
+
+        let session = repository::create_session(pool, context).await.unwrap();
+        for (i, &tokens) in rows.iter().enumerate() {
+            let role = if i % 2 == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            };
+            let params = CreateMessageParams {
+                session_id: session.id.clone(),
+                role,
+                content: vec![text(&format!("row-{i}{}", " a".repeat(tokens)))],
+                provider_metadata: None,
+                run_id: None,
+            };
+            create_message(pool, params).await.unwrap();
+        }
+        let run_params = CreateRunParams {
+            session_id: session.id.clone(),
+            status: RunStatus::Running,
+            trigger: RunTrigger::UserMessage,
+            connection_id: "conn".into(),
+            protocol_id: "openai".into(),
+            model_id: "model".into(),
+            error: None,
+        };
+        let run = create_run(pool, run_params).await.unwrap();
+        (session, run)
+    }
+
+    /// An OpenAI-compatible connection on the unknown route.
+    fn summary_connection(base_url: String) -> ProviderConnection {
+        ProviderConnection {
+            id: "conn".into(),
+            name: "conn".into(),
+            protocol_id: "openai".into(),
+            provider_id: "ollama".into(),
+            auth_mode: crate::assistant::types::AuthMode::DeveloperApiKey,
+            base_url: Some(base_url),
+            secret_ref: "fixture".into(),
+            model_id: "model".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        }
+    }
+
+    fn system_input() -> ProviderInputMessage {
+        ProviderInputMessage {
+            role: MessageRole::System,
+            content: vec![text("system")],
+        }
+    }
+
+    async fn compaction_count(pool: &crate::db::DbPool, session_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM assistant_compactions WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A tool loop on the unknown route whose connection is edited while
+    /// the first iteration's summary is generated: that summary is
+    /// discarded, and the later iterations, still on the run's original
+    /// connection and conversation, send no summary request at all.
+    #[tokio::test]
+    async fn a_run_pays_for_at_most_one_summary_on_a_stale_route() {
+        use crate::assistant::events::CompactionFailureKind;
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        let (session, run) = due_session_with_run(&pool, SessionContext::default()).await;
+        let host = TestHost::new(pool.clone());
+        let (base_url, calls, server) = summary_endpoint(host.current.clone(), true).await;
+        let connection = summary_connection(base_url);
+        *host.current.lock().unwrap() = Some(connection.clone());
+        let mut state = api_state(&pool, &session, &run.id).await;
+        let system = system_input();
+
+        for _ in 0..3 {
+            let (request, _, _) = prepare_api_request(
+                &host,
+                &session,
+                &connection,
+                &run.id,
+                &system,
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            // Nothing was stored: the request still carries every row.
+            assert_eq!(request.messages.len(), 5);
+            // The edit during the first request stops the attempt before
+            // its next request, and later iterations send none.
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        server.abort();
+
+        let failures: Vec<_> = host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AssistantUiEvent::CompactionUpdate { update } => update.failure,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures, vec![CompactionFailureKind::Superseded]);
+        assert_eq!(compaction_count(&pool, &session.id).await, 0);
+    }
+
+    /// Queued input the user deletes before the run's first request is
+    /// not sent, on a turn that compacts first and on one that does not.
+    /// The queued row that remains is sent once and never summarized, and
+    /// delivered history is kept.
+    #[tokio::test]
+    async fn queued_input_deleted_before_the_first_request_is_not_sent() {
+        use crate::assistant::repository::create_user_message_with_content;
+
+        for (rows, due) in [
+            (&[10][..], false),
+            (&[55_000, 55_000, 55_000, 10][..], true),
+        ] {
+            let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+            let (session, run) = session_with_run(&pool, SessionContext::default(), rows).await;
+            let host = TestHost::new(pool.clone());
+            let (base_url, _, server) = summary_endpoint(host.current.clone(), false).await;
+            let connection = summary_connection(base_url);
+            *host.current.lock().unwrap() = Some(connection.clone());
+            let mut queued = Vec::new();
+            for label in ["KEEP-QUEUED", "DROP-QUEUED"] {
+                let content = vec![text(label)];
+                let message = create_user_message_with_content(
+                    &pool,
+                    session.id.clone(),
+                    content,
+                    Some("conn"),
+                )
+                .await
+                .unwrap();
+                queued.push(message);
+            }
+            let mut state = api_state(&pool, &session, &run.id).await;
+            let deleted = signals::delete_pending_user_message(&pool, &session.id, &queued[1].id);
+            assert!(deleted.await.unwrap());
+
+            let (request, delivered, _) = prepare_api_request(
+                &host,
+                &session,
+                &connection,
+                &run.id,
+                &system_input(),
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            let sent: String = request
+                .messages
+                .iter()
+                .map(|m| content_text(&m.content))
+                .collect();
+            assert_eq!(sent.matches("KEEP-QUEUED").count(), 1, "due={due}");
+            assert!(!sent.contains("DROP-QUEUED"), "due={due}");
+            assert!(
+                sent.contains(&format!("row-{}", rows.len() - 1)),
+                "due={due}"
+            );
+            assert_eq!(delivered, vec![queued[0].id.clone()]);
+            assert_eq!(compaction_count(&pool, &session.id).await, i64::from(due));
+        }
+    }
+
+    /// A session switched from Claude Code to an API connection and
+    /// compacted there: the run's state and the stored session both lose
+    /// the native CLI session, so a later Claude turn starts a fresh
+    /// session from the summary and the tail instead of resuming a thread
+    /// that has neither.
+    #[tokio::test]
+    async fn an_api_compaction_drops_the_native_cli_session() {
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        let context = SessionContext {
+            cli_session_id: Some("native-1".into()),
+            cli_session_provider: Some("claude-conn".into()),
+            ..SessionContext::default()
+        };
+        let (session, run) = due_session_with_run(&pool, context).await;
+        let host = TestHost::new(pool.clone());
+        let (base_url, _, server) = summary_endpoint(host.current.clone(), false).await;
+        let connection = summary_connection(base_url);
+        *host.current.lock().unwrap() = Some(connection.clone());
+        let mut state = api_state(&pool, &session, &run.id).await;
+
+        prepare_api_request(
+            &host,
+            &session,
+            &connection,
+            &run.id,
+            &system_input(),
+            &[],
+            &mut state,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(compaction_count(&pool, &session.id).await, 1);
+        let stored = repository::get_session(&pool, &session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        for context in [&state.compaction_session.context, &stored.context] {
+            assert_eq!(context.cli_session_id, None);
+            assert_eq!(context.cli_session_provider, None);
+        }
     }
 
     #[tokio::test]
@@ -2701,7 +3066,35 @@ mod tests {
         let attempt = compaction::CompactionAttempt::Failed("summariser died".to_string());
         let text = failure_message_with_compaction_context("prompt is too long", &attempt);
         assert!(text.contains("summariser died"), "{text}");
-        assert!(text.contains("prompt is too long"), "{text}");
+        assert!(!text.contains("prompt is too long"), "{text}");
+    }
+
+    #[test]
+    fn context_limit_failures_repeat_no_provider_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-7f3a";
+        let provider_message = format!("provider request failed: prompt is too long: {SENTINEL}");
+        for attempt in [
+            compaction::CompactionAttempt::NotAttempted,
+            compaction::CompactionAttempt::NothingToCompact,
+            compaction::CompactionAttempt::Failed(
+                crate::assistant::events::CompactionFailureKind::ProviderError
+                    .message()
+                    .to_string(),
+            ),
+        ] {
+            let failure = failure_message_with_compaction_context(&provider_message, &attempt);
+            assert!(
+                failure.starts_with("The request could not complete"),
+                "{failure}"
+            );
+            assert!(!failure.contains(SENTINEL), "{failure}");
+            let returned = provider_error_with_compaction_context(
+                ProviderError::RequestFailed(provider_message.clone()),
+                &provider_message,
+                failure,
+            );
+            assert!(!returned.to_string().contains(SENTINEL), "{returned}");
+        }
     }
 
     #[test]
@@ -2718,7 +3111,7 @@ mod tests {
 
         let text = error.to_string();
         assert!(text.contains("summariser died"), "{text}");
-        assert!(text.contains("prompt is too long"), "{text}");
+        assert!(!text.contains("prompt is too long"), "{text}");
     }
 
     #[test]
@@ -3188,7 +3581,7 @@ fn failure_message_with_compaction_context(
     attempt: &compaction::CompactionAttempt,
 ) -> String {
     if is_context_limit_error(provider_message) {
-        compaction::context_limit_failure_message("The request", provider_message, attempt)
+        compaction::context_limit_failure_message("The request", attempt)
     } else {
         provider_message.to_string()
     }

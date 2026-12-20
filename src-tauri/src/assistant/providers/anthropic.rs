@@ -19,7 +19,10 @@ use crate::assistant::types::{
 use super::catalog;
 use super::failure::{anthropic_refusal, classify_stream_error, read_failure};
 use super::sse::{sse_events, SseEvent};
-use super::types::{ProviderAdapter, ProviderError};
+use super::types::{
+    handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
+    ProviderStream, SessionlessSend,
+};
 use super::ModelsSource;
 
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
@@ -144,31 +147,53 @@ impl ProviderAdapter for AnthropicAdapter {
         ProviderError,
     > {
         let api_key = get_api_key(connection)?;
-        let url = endpoint_url(connection, "messages");
-        let body = build_request_body(connection, &request);
-
-        let client = Client::new();
-        let resp = client
-            .post(&url)
-            .header("x-api-key", &api_key)
-            .header("anthropic-version", ANTHROPIC_API_VERSION)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            let brand = catalog::error_code_brand(connection);
-            return Err(ProviderError::Failed(read_failure(&brand, resp).await));
-        }
-
-        let byte_stream = resp.bytes_stream();
-        let event_stream =
-            sse_to_provider_events(byte_stream, catalog::error_code_brand(connection));
-
-        Ok(Box::pin(event_stream))
+        stream_messages(connection, api_key, request, MalformedFrames::Skip).await
     }
+
+    async fn prepare_sessionless_completion(
+        &self,
+        connection: &ProviderConnection,
+        request: CompletionRequest,
+        _working_dir: Option<&std::path::Path>,
+    ) -> Result<SessionlessSend, ProviderError> {
+        let connection = connection.clone();
+        let reading = connection.clone();
+        let api_key = read_off_worker(move || get_api_key(&reading)).await?;
+        Ok(Box::pin(async move {
+            stream_messages(&connection, api_key, request, MalformedFrames::Fail).await
+        }))
+    }
+}
+
+async fn stream_messages(
+    connection: &ProviderConnection,
+    api_key: String,
+    request: CompletionRequest,
+    malformed: MalformedFrames,
+) -> Result<ProviderStream, ProviderError> {
+    let url = endpoint_url(connection, "messages");
+    let body = build_request_body(connection, &request);
+
+    let client = Client::new();
+    let resp = client
+        .post(&url)
+        .header("x-api-key", &api_key)
+        .header("anthropic-version", ANTHROPIC_API_VERSION)
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+
+    let brand = catalog::error_code_brand(connection);
+    if !resp.status().is_success() {
+        return Err(ProviderError::Failed(read_failure(&brand, resp).await));
+    }
+
+    let byte_stream = resp.bytes_stream();
+    let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
+
+    Ok(Box::pin(event_stream))
 }
 
 fn get_api_key(connection: &ProviderConnection) -> Result<String, ProviderError> {
@@ -424,6 +449,7 @@ struct SseState {
     tool_calls: ToolBatch,
     /// Classifies errors reported inside the stream (`error_code_brand`).
     brand: String,
+    malformed: MalformedFrames,
 }
 
 #[derive(Default)]
@@ -440,25 +466,40 @@ struct PartialToolCall {
     closed: bool,
 }
 
+/// A chat stream, as tests drive it: malformed frames are skipped.
+#[cfg(test)]
 pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
+) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
+    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip)
+}
+
+fn sse_to_provider_events_with(
+    byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    brand: String,
+    malformed: MalformedFrames,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
         events: sse_events(byte_stream).boxed(),
         emitted_start: false,
         tool_calls: ToolBatch::default(),
         brand,
+        malformed,
     };
 
     let events = futures::stream::unfold(state, |mut state| async move {
         loop {
             let events = match state.events.next().await {
-                Some(Ok(event)) => parse_sse_frame(
-                    &event,
+                Some(Ok(event)) => handle_malformed_frames(
+                    parse_sse_frame(
+                        &event,
+                        &state.brand,
+                        &mut state.emitted_start,
+                        &mut state.tool_calls,
+                    ),
+                    state.malformed,
                     &state.brand,
-                    &mut state.emitted_start,
-                    &mut state.tool_calls,
                 ),
                 Some(Err(error)) => vec![Err(error)],
                 None => return None,
@@ -510,14 +551,9 @@ fn parse_sse_frame(
 
     let json: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
-        Err(e) => {
+        Err(_) => {
             if !data.is_empty() {
-                tracing::warn!(
-                    "Failed to parse Anthropic SSE JSON: {} (event: {}, data: {})",
-                    e,
-                    event_type,
-                    data
-                );
+                events.push(Err(ProviderError::malformed_frame()));
             }
             return events;
         }
@@ -985,6 +1021,43 @@ mod tests {
             event,
             Ok(ProviderEvent::TextDelta { text }) if text == "€"
         )));
+    }
+
+    /// A chat stream skips an unreadable frame and still completes; a
+    /// summary stream ends at it with a fixed error.
+    #[tokio::test]
+    async fn malformed_frames_are_skipped_in_chat_and_fail_summaries() {
+        let body = "event: message_start\ndata: {\"message\":{}}\n\n\
+                    event: content_block_delta\ndata: {not json SECRET\n\n\
+                    event: content_block_delta\ndata: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+                    event: message_stop\ndata: {}\n\n";
+        let run = |malformed| {
+            sse_to_provider_events_with(
+                futures::stream::iter([Ok(Bytes::from(body))]),
+                "anthropic".into(),
+                malformed,
+            )
+            .collect::<Vec<_>>()
+        };
+
+        let chat = run(MalformedFrames::Skip).await;
+        assert!(chat
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::TextDelta { text }) if text == "ok")));
+        assert!(matches!(
+            chat.last(),
+            Some(Ok(ProviderEvent::MessageComplete))
+        ));
+
+        let summary = run(MalformedFrames::Fail).await;
+        let Some(Err(error)) = summary.last() else {
+            panic!("expected an error, got {summary:?}");
+        };
+        assert!(error.is_malformed_frame());
+        assert!(!error.to_string().contains("SECRET"));
+        assert!(!summary
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::MessageComplete))));
     }
 
     /// A tool call whose message ends without `message_stop`.

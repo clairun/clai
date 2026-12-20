@@ -20,6 +20,7 @@ import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
+import CompactionStatus from '../components/AssistantChat/CompactionStatus';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
@@ -1403,6 +1404,8 @@ interface ChatFirstLayoutProps {
   onOpenTask: (taskId: string) => void;
   /** The latest polled tasks, read when a request card draws its asker. */
   loadedTasks: () => readonly WorkspaceTaskResponse[];
+  /** The workspace's provider selection as a string, so the compaction pause is re-read when it changes. */
+  compactionRouteKey: string;
 }
 
 const ChatFirstLayout = ({
@@ -1424,6 +1427,7 @@ const ChatFirstLayout = ({
   taskRoster,
   onOpenTask,
   loadedTasks,
+  compactionRouteKey,
 }: ChatFirstLayoutProps) => {
   // The workspace chat is always the Main's session, so its in-flight footer
   // wears the Main's face. Keyed on the roster, which keeps one reference
@@ -1509,6 +1513,9 @@ const ChatFirstLayout = ({
             onOpenTask={onOpenTask}
             owner={owner}
           />
+          {sessionId && (
+            <CompactionStatus workspaceId={workspaceId} sessionId={sessionId} routeKey={compactionRouteKey} />
+          )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
           <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
           <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
@@ -2444,6 +2451,7 @@ const Workspace = () => {
             taskRoster={chatRoster}
             onOpenTask={openTask}
             loadedTasks={loadedTasks}
+            compactionRouteKey={details?.providerConnectionIds.join(',') ?? ''}
           />
         </div>
 

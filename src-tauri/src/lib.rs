@@ -541,6 +541,7 @@ pub fn run() {
             commands::assistant::assistant_send_message,
             commands::assistant::assistant_connection_supports_images,
             commands::assistant::assistant_compact_session,
+            commands::assistant::assistant_compaction_pause,
             commands::assistant::assistant_delete_queued_message,
             commands::assistant::assistant_edit_queued_message,
             commands::assistant::assistant_submit_user_input,

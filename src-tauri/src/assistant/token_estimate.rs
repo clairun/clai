@@ -10,9 +10,18 @@ pub(crate) fn text_tokens(text: &str) -> usize {
     tiktoken_rs::cl100k_base_singleton().count_ordinary(text)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Messages [`message_tokens`] counted on this thread, for tests that
+    /// check no row is counted after Stop or a deadline.
+    pub(crate) static MESSAGES_COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A message as the provider receives it: text and thinking, tool calls and
 /// results at full size, a fixed allowance per image, plus framing.
 pub(crate) fn message_tokens(message: &AssistantMessage) -> usize {
+    #[cfg(test)]
+    MESSAGES_COUNTED.with(|counted| counted.set(counted.get() + 1));
     message
         .content
         .iter()

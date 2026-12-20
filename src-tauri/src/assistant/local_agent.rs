@@ -1,8 +1,7 @@
 use crate::assistant::network::run_state::RunNetwork;
 use crate::assistant::{
-    cli_session::reset_cli_session_for_rotation, conversation::content_text,
-    conversation::tool_groups, conversation::RunConversation, providers::failure::FailureKind,
-    providers::types::is_context_limit_error,
+    conversation::content_text, conversation::tool_groups, conversation::RunConversation,
+    providers::failure::FailureKind, providers::types::is_context_limit_error,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,12 +12,15 @@ use std::sync::{Arc, Mutex};
 const STDERR_TAIL_LINES: usize = 20;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::assistant::codex_app_server;
+use crate::assistant::compaction::CompactionError;
+use crate::assistant::compaction_budget::{self, CompactionBudget};
+use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
 use crate::assistant::engine::{AssistantDeps, AssistantEngineError, RunTurnInput};
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::local_mcp::{self, ToolBinding};
@@ -327,45 +329,52 @@ pub async fn run_session_turn(
         ),
     );
     let system_prompt = system_prompt_text(deps, &run_context, &tool_defs, &input.trigger);
-    if compaction::should_auto_compact(&conversation, &system_prompt, &tool_defs) {
-        match compaction_service::compact_conversation(
-            &deps.pool,
-            &session,
-            &connection,
-            Some(&run_context.workspace_root),
-            CompactionTrigger::Automatic,
-            Some(&run_id),
-            compaction::verbatim_tail_tokens(&system_prompt, &tool_defs),
-            &mut conversation,
-            &RetryHooks::silent(&input.cancel_token),
-            Some(summary_order_key),
-        )
-        .await
-        {
-            Ok(Some(outcome)) => {
-                compaction_attempt.record_success();
-                reset_cli_session_for_rotation(&deps.pool, &mut session).await?;
-                let _ = deps.emit(
-                    &session,
-                    Some(&run_id),
-                    AssistantUiEvent::SessionCompacted {
-                        compaction: outcome.compaction,
-                        summary_message: outcome.summary_message,
-                    },
-                );
-            }
-            // Nothing eligible yet; the forced paths can still compact more.
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    run_id = %run_id,
-                    error = %error,
-                    "Automatic CLI session compaction failed"
-                );
-                compaction_attempt.record_failure(&error);
-            }
+    let budget = cli_compaction_budget(
+        &deps.workspace_id,
+        &session,
+        &connection,
+        &system_prompt,
+        &tool_defs,
+    );
+    let emit = |session: &AssistantSession, event: AssistantUiEvent| {
+        let _ = deps.emit(session, Some(&run_id), event);
+    };
+    let current_connection = || deps.provider_connection(&connection.id);
+    let preflight_route = AttemptRoute {
+        pool: &deps.pool,
+        connection: &connection,
+        summary_working_dir: Some(&run_context.workspace_root),
+        run_id: Some(&run_id),
+        summary_order_key: Some(summary_order_key),
+        emit: &emit,
+        current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
+    };
+    match compaction_service::run_compaction(
+        &preflight_route,
+        &mut session,
+        CompactionTrigger::Automatic,
+        budget,
+        &mut conversation,
+        &RetryHooks::silent(&input.cancel_token),
+        &mut RunAttempts::default(),
+    )
+    .await
+    {
+        AttemptOutcome::Committed(_) => compaction_attempt.record_success(),
+        AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+            compaction_attempt.record_failure(kind.message());
         }
+        // Nothing eligible yet; the forced paths can still compact more.
+        AttemptOutcome::NotDue
+        | AttemptOutcome::Paused
+        | AttemptOutcome::NothingToCompact
+        | AttemptOutcome::Failed(CompactionError::Cancelled) => {}
+    }
+    // A Stop during compaction ends the run before the CLI starts.
+    if input.cancel_token.is_cancelled() {
+        cancel_run(deps, &session, &run_id).await?;
+        return Ok(());
     }
 
     let mcp_runtime = local_mcp::ensure_started(&deps.app).await?;
@@ -403,6 +412,10 @@ pub async fn run_session_turn(
     let mut claude_tool_calls = ClaudeToolCalls::default();
 
     let run_result = loop {
+        // Recovery restarts the CLI; after a Stop it must not.
+        if input.cancel_token.is_cancelled() {
+            break Err(LocalAgentRunError::Cancelled);
+        }
         let attempt = match provider_runtime {
             CliProviderRuntime::ClaudeCode => {
                 let (cli_session_id, is_new_session) =
@@ -519,32 +532,38 @@ pub async fn run_session_turn(
                     "{} reported a context limit; compacting local history and restarting with a fresh session",
                     provider_runtime.display_name()
                 );
-                match compaction_service::compact_for_context_limit_recovery(
-                    &deps.pool,
-                    &session,
-                    &connection,
-                    Some(&run_context.workspace_root),
-                    &run_id,
+                let recovery_route = AttemptRoute {
+                    pool: &deps.pool,
+                    connection: &connection,
+                    summary_working_dir: Some(&run_context.workspace_root),
+                    run_id: Some(&run_id),
+                    summary_order_key: None,
+                    emit: &emit,
+                    current_connection: &current_connection,
+                    deadline: compaction::attempt_deadline(),
+                };
+                let outcome = compaction_service::run_compaction(
+                    &recovery_route,
+                    &mut session,
+                    CompactionTrigger::ErrorRecovery,
+                    budget,
                     &mut conversation,
                     &RetryHooks::silent(&input.cancel_token),
+                    &mut RunAttempts::default(),
                 )
-                .await
-                {
-                    Ok(Some(outcome)) => {
+                .await;
+                // Stopped during recovery: the run is cancelled, not failed
+                // with the context-limit error it was recovering from.
+                if input.cancel_token.is_cancelled() {
+                    break Err(LocalAgentRunError::Cancelled);
+                }
+                match outcome {
+                    AttemptOutcome::Committed(_) => {
                         compaction_attempt.record_success();
-                        reset_cli_session_for_rotation(&deps.pool, &mut session).await?;
-                        let _ = deps.emit(
-                            &session,
-                            Some(&run_id),
-                            AssistantUiEvent::SessionCompacted {
-                                compaction: outcome.compaction,
-                                summary_message: outcome.summary_message,
-                            },
-                        );
                         recoveries_used.compact = true;
                         continue;
                     }
-                    Ok(None) => {
+                    AttemptOutcome::NothingToCompact => {
                         tracing::warn!(
                             session_id = %session.id,
                             run_id = %run_id,
@@ -552,15 +571,12 @@ pub async fn run_session_turn(
                         );
                         compaction_attempt.record_nothing_to_compact();
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            session_id = %session.id,
-                            run_id = %run_id,
-                            error = %error,
-                            "Context-limit CLI recovery compaction failed"
-                        );
-                        compaction_attempt.record_failure(&error);
+                    AttemptOutcome::Failed(CompactionError::Failed(kind)) => {
+                        compaction_attempt.record_failure(kind.message());
                     }
+                    AttemptOutcome::Failed(CompactionError::Cancelled)
+                    | AttemptOutcome::NotDue
+                    | AttemptOutcome::Paused => {}
                 }
             }
             None => {}
@@ -578,26 +594,14 @@ pub async fn run_session_turn(
         }
         Err(LocalAgentRunError::Cancelled) => cancel_run(deps, &session, &run_id).await,
         Err(LocalAgentRunError::Failed { message, stderr }) => {
-            let (message, error_kind) = cli_failure_notice(
-                provider_runtime.display_name(),
+            let (message, error_kind) = cli_run_failure(
+                provider_runtime,
+                &session.id,
+                &run_id,
                 message,
                 stderr.as_deref(),
                 &compaction_attempt,
             );
-            if error_kind == Some(FailureKind::UsageLimit) {
-                // A usage limit is a non-retryable failure (the user must
-                // wait until the stated reset time), distinct from a transient
-                // crash. Log it as such so it's diagnosable; the provider's
-                // message is already user-facing so we pass it through unchanged.
-                tracing::warn!(
-                    target: "clai::usage_limit",
-                    provider = provider_runtime.metadata_source(),
-                    run_id = %run_id,
-                    "{} reported a usage limit: {}",
-                    provider_runtime.display_name(),
-                    message
-                );
-            }
             fail_run(deps, &session, &run_id, &message, error_kind).await?;
             discard_if_unanswered(deps, &session, &run_id, &assistant_slot).await;
             Err(AssistantEngineError::Provider(
@@ -815,8 +819,72 @@ fn is_session_lost_error(provider_runtime: CliProviderRuntime, message: &str) ->
     }
 }
 
+/// Compaction budget of a CLI turn. Codex's usable window counts only when
+/// the immediately preceding turn of this thread, connection and session
+/// reported it; otherwise, and for the other CLIs, the fallback applies.
+/// The summary request always gets the fallback allowance: `codex exec`
+/// ignores the user's config, so its window is not the turn's.
+fn cli_compaction_budget(
+    workspace_id: &str,
+    session: &AssistantSession,
+    connection: &ProviderConnection,
+    system_prompt: &str,
+    tools: &[crate::assistant::types::ToolDefinition],
+) -> CompactionBudget {
+    let window = (connection.protocol_id == crate::assistant::providers::cli::CODEX_PROVIDER_ID)
+        .then_some(session.context.cli_session_id.as_deref())
+        .flatten()
+        .and_then(|thread_id| {
+            compaction_budget::take_codex_window(&compaction_budget::CodexWindowScope::new(
+                workspace_id,
+                &session.id,
+                connection,
+                thread_id,
+            ))
+        });
+    if window.is_none() {
+        compaction_budget::forget_codex_window(workspace_id, &session.id);
+    }
+    CompactionBudget::new(
+        compaction_budget::turn_allowance(
+            window.map(compaction_budget::codex_window_capacity),
+            None,
+        ),
+        compaction_budget::standalone_allowance(None),
+        system_prompt,
+        tools,
+    )
+}
+
 fn should_recover_cli_context_limit(message: &str) -> bool {
     is_context_limit_error(message)
+}
+
+/// [`cli_failure_notice`], logging a usage limit by category and IDs. A
+/// usage limit is a non-retryable failure (the user must wait until the
+/// stated reset time), distinct from a transient crash. The provider's
+/// message and stderr can echo request content, so they reach the user
+/// through the notice only.
+fn cli_run_failure(
+    provider: CliProviderRuntime,
+    session_id: &str,
+    run_id: &str,
+    message: String,
+    stderr: Option<&str>,
+    compaction_attempt: &compaction::CompactionAttempt,
+) -> (String, Option<FailureKind>) {
+    let (notice, kind) =
+        cli_failure_notice(provider.display_name(), message, stderr, compaction_attempt);
+    if kind == Some(FailureKind::UsageLimit) {
+        tracing::warn!(
+            target: "clai::usage_limit",
+            provider = provider.metadata_source(),
+            session_id,
+            run_id,
+            "CLI provider reported a usage limit"
+        );
+    }
+    (notice, kind)
 }
 
 /// The user-facing message and kind of a failed CLI run, classified from the
@@ -827,12 +895,13 @@ fn cli_failure_notice(
     stderr: Option<&str>,
     compaction_attempt: &compaction::CompactionAttempt,
 ) -> (String, Option<FailureKind>) {
-    let message = if should_recover_cli_context_limit(&message) {
-        compaction::context_limit_failure_message(provider_name, &message, compaction_attempt)
-    } else {
-        message
-    };
     let kind = cli_failure_kind(&message);
+    if should_recover_cli_context_limit(&message) {
+        // Fixed text only: the CLI's message and stderr can echo request
+        // content.
+        let notice = compaction::context_limit_failure_message(provider_name, compaction_attempt);
+        return (notice, kind);
+    }
     (with_stderr(message, stderr), kind)
 }
 
@@ -2024,6 +2093,12 @@ async fn run_codex_turn_app_server(
     let thread_request = aps::thread_request(3, &codex, &thread_options, &effective_config)
         .map_err(LocalAgentRunError::failed)?;
     let thread_result = aps_request_await(&mut transport, cancel_token, thread_request).await?;
+    // The model Codex resolved for the thread; a context window is only
+    // attributable when it is known.
+    let resolved_model = thread_result
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if let Some(thread_id) = thread_result
         .get("thread")
         .and_then(|t| t.get("id"))
@@ -2193,6 +2268,25 @@ async fn run_codex_turn_app_server(
         let Some(method) = aps::notification_method(&message) else {
             continue;
         };
+        if method == aps::TOKEN_USAGE_UPDATED {
+            if let Some(window) = compaction_budget::codex_usable_window(
+                message.get("params").unwrap_or(&Value::Null),
+                &thread_id,
+                active_turn_id.as_deref(),
+            ) {
+                compaction_budget::record_codex_window(
+                    compaction_budget::CodexWindowScope::new(
+                        &deps.workspace_id,
+                        &session.id,
+                        connection,
+                        &thread_id,
+                    ),
+                    resolved_model.as_deref(),
+                    window,
+                );
+            }
+            continue;
+        }
         let turn_done = handle_app_server_notification(
             deps,
             session,
@@ -5229,18 +5323,32 @@ fn spawn_stderr_logger(
     stderr: tokio::process::ChildStderr,
     tail: Arc<Mutex<VecDeque<String>>>,
 ) {
-    tauri::async_runtime::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::warn!(run_id = %run_id, provider = %provider_name, stderr = %line, "CLI provider stderr");
-            if let Ok(mut buffer) = tail.lock() {
-                if buffer.len() == STDERR_TAIL_LINES {
-                    buffer.pop_front();
-                }
-                buffer.push_back(line);
+    tauri::async_runtime::spawn(log_stderr(run_id, provider_name, stderr, tail));
+}
+
+/// Keeps the last [`STDERR_TAIL_LINES`] lines of `stderr` in `tail` for the
+/// run's failure message. The lines can echo the prompt, the history or a
+/// credential, so the log records only how many there were.
+async fn log_stderr(
+    run_id: String,
+    provider_name: &'static str,
+    stderr: impl AsyncRead + Unpin,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut lines = BufReader::new(stderr).lines();
+    let mut count = 0_usize;
+    while let Ok(Some(line)) = lines.next_line().await {
+        count += 1;
+        if let Ok(mut buffer) = tail.lock() {
+            if buffer.len() == STDERR_TAIL_LINES {
+                buffer.pop_front();
             }
+            buffer.push_back(line);
         }
-    });
+    }
+    if count > 0 {
+        tracing::warn!(run_id = %run_id, provider = %provider_name, lines = count, "CLI provider wrote to stderr");
+    }
 }
 
 enum LocalAgentRunError {
@@ -5339,6 +5447,67 @@ mod cli_tool_call_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI stderr can echo the prompt or a credential: the log counts the
+    /// lines without their text, and the run keeps them for its failure
+    /// message.
+    #[tokio::test]
+    async fn cli_stderr_is_logged_without_its_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-5312";
+        let logs = crate::assistant::providers::failure::tests::CapturedLogs::default();
+        let _guard = logs.capture();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = format!("warning {SENTINEL}\nsecond line\n");
+
+        log_stderr("run-1".into(), "claude", stderr.as_bytes(), tail.clone()).await;
+
+        let logged = logs.text();
+        assert!(logged.contains("CLI provider wrote to stderr"), "{logged}");
+        assert!(logged.contains("lines=2"), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
+        let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(kept, [format!("warning {SENTINEL}"), "second line".into()]);
+    }
+
+    /// A usage limit, reported by the CLI or found only in the stderr of a
+    /// failed exit, is logged without the provider's text or stderr; the
+    /// user still sees both.
+    #[test]
+    fn cli_usage_limits_are_logged_without_provider_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-886";
+        let logs = crate::assistant::providers::failure::tests::CapturedLogs::default();
+        let _guard = logs.capture();
+        let reported = format!("Usage limit exceeded. {SENTINEL}");
+        let stderr = format!("Usage limit exceeded {SENTINEL}");
+        let failures = [
+            turn_failure(Some(&reported), None, &[stderr.as_str()]),
+            turn_failure(None, Some("exit status: 7"), &[stderr.as_str()]),
+        ];
+        for failure in failures {
+            let LocalAgentRunError::Failed { message, stderr } = failure else {
+                panic!("expected a failure");
+            };
+            let (shown, kind) = cli_run_failure(
+                CliProviderRuntime::ClaudeCode,
+                "session-1",
+                "run-1",
+                message,
+                stderr.as_deref(),
+                &compaction::CompactionAttempt::NothingToCompact,
+            );
+            assert_eq!(kind, Some(FailureKind::UsageLimit));
+            assert!(shown.contains(SENTINEL), "{shown}");
+        }
+        let logged = logs.text();
+        assert_eq!(
+            logged
+                .matches("CLI provider reported a usage limit")
+                .count(),
+            2
+        );
+        assert!(logged.contains("session_id=\"session-1\""), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
+    }
 
     /// `exec` and `exec resume` run isolated, like an app-server thread.
     #[test]
@@ -5889,7 +6058,7 @@ mod tests {
             .unwrap();
         let mut summary = summary_message("summary", "Earlier task context");
         summary.session_id = session.id.clone();
-        conversation.apply_compaction(1, summary);
+        conversation.apply_compaction("c", 1, summary);
 
         signals::edit_pending_user_message(
             &pool,
@@ -6412,9 +6581,33 @@ mod tests {
             .expect_err("a failed exit");
         assert_eq!(first_recovery(&error), Some(Recovery::Compact));
         let (shown, _) = notice(error);
-        assert!(shown.ends_with(&format!(
-            "Provider error: Codex exited with status {status}\n--- stderr ---\n{TURN_START_TOO_LARGE}"
-        )));
+        assert!(shown.starts_with("Codex could not complete"), "{shown}");
+        assert!(!shown.contains("exited with status"), "{shown}");
+        assert!(!shown.contains(TURN_START_TOO_LARGE), "{shown}");
+    }
+
+    #[test]
+    fn cli_context_limit_notice_repeats_no_provider_text_or_stderr() {
+        const SENTINEL: &str = "SECRET-SENTINEL-7f3a";
+        let reported = format!("prompt is too long: {SENTINEL}");
+        let stderr_line = format!("echo of the request {SENTINEL}");
+        for attempt in [
+            compaction::CompactionAttempt::NotAttempted,
+            compaction::CompactionAttempt::NothingToCompact,
+            compaction::CompactionAttempt::Failed(
+                crate::assistant::events::CompactionFailureKind::TimedOut
+                    .message()
+                    .to_string(),
+            ),
+        ] {
+            let error = turn_failure(Some(&reported), None, &[&stderr_line]);
+            let LocalAgentRunError::Failed { message, stderr } = error else {
+                panic!("expected a failure");
+            };
+            let (shown, _) = cli_failure_notice("Codex", message, stderr.as_deref(), &attempt);
+            assert!(shown.starts_with("Codex could not complete"), "{shown}");
+            assert!(!shown.contains(SENTINEL), "{shown}");
+        }
     }
 
     #[test]

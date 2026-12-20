@@ -116,13 +116,15 @@ impl fmt::Display for ProviderFailure {
 
 /// Reads a non-success `response` into a failure, classified with `brand`'s
 /// error codes (`catalog::error_code_brand`).
+///
+/// The log names the brand, status and category only: the provider's
+/// message, the body and the URL can echo the prompt or a credential.
 pub async fn read_failure(brand: &str, response: reqwest::Response) -> ProviderFailure {
-    let url = response.url().to_string();
     let status = response.status().as_u16();
     let retry_after = retry_after(response.headers());
     let body = response.text().await.unwrap_or_default();
     let failure = classify_http(brand, status, retry_after, &body);
-    tracing::warn!(%url, brand, ?failure, "Provider returned an error");
+    tracing::warn!(brand, status, kind = ?failure.kind, "Provider returned an error");
     failure
 }
 
@@ -164,8 +166,8 @@ pub fn classify_http(
 /// An error event inside a stream: `envelope` holds `error` as an HTTP error
 /// body would (OpenRouter's chunk, Anthropic's `error` event). The stream
 /// opened with HTTP 200, so a status the error names only helps classify it.
+/// Logged as [`read_failure`] is, without the envelope.
 pub fn classify_stream_error(brand: &str, envelope: &Value) -> ProviderFailure {
-    tracing::warn!(brand, %envelope, "Provider reported an error inside the stream");
     let (provider_code, message) = error_fields(envelope);
     let message = message
         .filter(|message| !message.is_empty())
@@ -173,6 +175,12 @@ pub fn classify_stream_error(brand: &str, envelope: &Value) -> ProviderFailure {
         .to_string();
     let status = stream_error_status(&envelope["error"]);
     let kind = classify(brand, status, false, provider_code.as_deref(), &message);
+    tracing::warn!(
+        brand,
+        ?status,
+        ?kind,
+        "Provider reported an error inside the stream"
+    );
     ProviderFailure {
         provider_code,
         ..ProviderFailure::in_stream(kind, message)
@@ -414,7 +422,7 @@ fn error_fields(json: &Value) -> (Option<String>, Option<&str>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use FailureKind::*;
 
@@ -692,5 +700,78 @@ mod tests {
         for (code, _) in ZAI_ERROR_CODES {
             assert!(seen.insert(code), "Z.ai lists {code} twice");
         }
+    }
+
+    /// Everything logged on this thread while the guard lives.
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        pub(crate) fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let logs = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(move || logs.clone())
+                    .finish(),
+            )
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// A provider can echo the prompt or a credential in its error text, the
+    /// request URL or a stream's error envelope. Logs name the category and
+    /// status only; the failure itself still carries the text for the
+    /// callers that show or classify it.
+    #[tokio::test]
+    async fn provider_failures_are_logged_without_provider_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-4c1e";
+        let logs = CapturedLogs::default();
+        let _guard = logs.capture();
+
+        let response = reqwest::ResponseBuilderExt::url(
+            http::Response::builder().status(400),
+            reqwest::Url::parse(&format!("https://api.example.test/v1?key={SENTINEL}")).unwrap(),
+        )
+        .body(zai(
+            "1261",
+            &format!("Prompt exceeds max length {SENTINEL}"),
+        ))
+        .unwrap();
+        let http_failure = read_failure("zai", reqwest::Response::from(response)).await;
+        let stream_failure = classify_stream_error(
+            "anthropic",
+            &serde_json::from_str(&anthropic(
+                "invalid_request_error",
+                &format!("prompt is too long {SENTINEL}"),
+            ))
+            .unwrap(),
+        );
+
+        assert!(http_failure.message.contains(SENTINEL));
+        assert!(stream_failure.message.contains(SENTINEL));
+        let text = logs.text();
+        assert!(text.contains("Provider returned an error"), "{text}");
+        assert!(text.contains("400"), "{text}");
+        assert!(
+            text.contains("Provider reported an error inside the stream"),
+            "{text}"
+        );
+        assert!(!text.contains(SENTINEL), "{text}");
     }
 }
