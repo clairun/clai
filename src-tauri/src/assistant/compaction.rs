@@ -545,29 +545,10 @@ impl SummaryJob {
         }
         interrupts.check()?;
         let mut body = carry.ok_or(CompactionFailureKind::Internal)?;
-        // Every complete summary is kept. One that leaves the turn no room
-        // is shortened once, best effort, with time left to commit; the
-        // second result is kept whatever its size, and any ordinary failure
-        // keeps the first.
-        if !shortened && requests < MAX_SUMMARY_REQUESTS && !self.fits_turn(&body) {
-            let cutoff = interrupts
-                .deadline
-                .checked_sub(COMMIT_RESERVE)
-                .unwrap_or_else(Instant::now);
-            match self
-                .shorten(&body, requests, cutoff, interrupts, &mut summarize)
-                .await
-            {
-                Ok(Some(shorter)) => body = shorter,
-                Err(
-                    error @ (CompactionError::Cancelled
-                    | CompactionError::Failed(
-                        CompactionFailureKind::Superseded | CompactionFailureKind::Internal,
-                    )),
-                ) => return Err(error),
-                Ok(None) | Err(_) => {}
-            }
-            interrupts.check()?;
+        if !shortened {
+            body = self
+                .fit_turn(body, requests, interrupts, &mut summarize)
+                .await?;
         }
         let strategy = if providers::is_cli_provider(meta.protocol_id) {
             CompactionStrategy::SessionRotationSummary
@@ -622,6 +603,46 @@ impl SummaryJob {
             }
             end -= 1;
         }
+    }
+
+    /// The complete summary to store after `requests` requests. Every
+    /// complete summary is kept; one that leaves the turn no room is
+    /// shortened once, best effort, with time left to commit. The second
+    /// result is kept whatever its size, and any ordinary failure keeps
+    /// `body`; Stop, supersession and storage failures end the attempt.
+    async fn fit_turn<F, Fut>(
+        &self,
+        body: String,
+        requests: usize,
+        interrupts: &Interrupts,
+        summarize: &mut F,
+    ) -> Result<String, CompactionError>
+    where
+        F: FnMut(SummaryChunk) -> Fut,
+        Fut: Future<Output = Result<String, CompactionError>>,
+    {
+        if requests == MAX_SUMMARY_REQUESTS || self.fits_turn(&body) {
+            return Ok(body);
+        }
+        let cutoff = interrupts
+            .deadline
+            .checked_sub(COMMIT_RESERVE)
+            .unwrap_or_else(Instant::now);
+        let body = match self
+            .shorten(&body, requests, cutoff, interrupts, summarize)
+            .await
+        {
+            Ok(Some(shorter)) => shorter,
+            Err(
+                error @ (CompactionError::Cancelled
+                | CompactionError::Failed(
+                    CompactionFailureKind::Superseded | CompactionFailureKind::Internal,
+                )),
+            ) => return Err(error),
+            Ok(None) | Err(_) => body,
+        };
+        interrupts.check()?;
+        Ok(body)
     }
 
     /// Whether the stored summary of `body` and the retained conversation
