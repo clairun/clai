@@ -1433,6 +1433,20 @@ const ChatFirstLayout = ({
   // wears the Main's face. Keyed on the roster, which keeps one reference
   // across polls (`useStableRoster`): the footer is memoized on this prop.
   const mainFace = useMemo(() => mainIdentity(taskRoster.find((agent) => agent.isDefault)), [taskRoster]);
+  // Compaction status under the running timer while a run streams; pinned
+  // under the conversation otherwise. Memoized: the footer memoizes on it.
+  const timerCompaction = useMemo(
+    () =>
+      sessionId ? (
+        <CompactionStatus
+          workspaceId={workspaceId}
+          sessionId={sessionId}
+          routeKey={compactionRouteKey}
+          underTimer
+        />
+      ) : null,
+    [workspaceId, sessionId, compactionRouteKey]
+  );
   // Streaming deltas are the highest-frequency store updates (many per
   // second). Subscribing here — instead of in the Workspace page shell —
   // scopes each delta's re-render to the chat area only.
@@ -1502,6 +1516,7 @@ const ChatFirstLayout = ({
             runFailure={failure}
             runStartedAt={runStartedAt}
             runRetry={runRetry}
+            runningStatus={timerCompaction}
             runningIdentity={mainFace}
             queuedMessageIds={queuedMessageIds}
             onDeleteQueuedMessage={onDeleteQueuedMessage}
@@ -1513,7 +1528,7 @@ const ChatFirstLayout = ({
             onOpenTask={onOpenTask}
             owner={owner}
           />
-          {sessionId && (
+          {sessionId && !isStreaming && (
             <CompactionStatus workspaceId={workspaceId} sessionId={sessionId} routeKey={compactionRouteKey} />
           )}
           <AskUserPanel sessionId={sessionId} asker={asker} />

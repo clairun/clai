@@ -1,37 +1,58 @@
-/* Session-level compaction status, pinned under the conversation (outside
-   the scrolled transcript). The region stays mounted so the live region
-   announces each change, and takes no room while there is nothing to show.
-   The left padding lines the bar up under the running timer: the list's
-   16px side padding, the running footer's 4px, its 22px face and 10px gap
-   (AssistantChat.module.css .activityList and .runningIndicator). */
-.region {
-  flex-shrink: 0;
+/* Session-level compaction status. While a run streams it sits beside the
+   running timer (.underTimer); otherwise it is pinned under the conversation
+   (.region). Either way the live region stays mounted so it announces each
+   change, and nothing takes room while there is nothing to show. */
+.region,
+.underTimer {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 16px 0 52px;
+  min-width: 0;
   color: var(--color-text-tertiary);
   font-size: 12px;
   line-height: 1.45;
+}
+
+.region {
+  flex-shrink: 0;
+  padding: 0 16px;
 }
 
 .region[data-tone] {
   margin-bottom: 8px;
 }
 
-/* 2px track with a segment sliding through it while the attempt runs. It is
-   on screen only while compacting, so its repaints are bounded by that
-   (the running footer itself stays static, see .runningIndicator). */
+/* The bar hangs just under the timer, positioned against the footer's
+   .runningClock (whose left edge is the timer's), and the text keeps to one
+   line: the footer's height never changes, so the list need not re-measure. */
+.underTimer .bar {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  margin-top: 2px;
+}
+
+.underTimer .text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 2px track about as wide as the timer, with a segment stepping through it
+   while the attempt runs. */
 .bar {
   position: relative;
   flex-shrink: 0;
-  width: 96px;
+  width: 2.5em;
   height: 2px;
   overflow: hidden;
   border-radius: 1px;
   background: rgba(var(--color-accent-rgb), 0.2);
 }
 
+/* steps(): WebKitGTK repaints the whole window on the CPU, so a smooth slide
+   cost ~20% of a core; eight positions over 2 s repaint about 4 times a
+   second instead, still visibly moving. */
 .bar::after {
   content: '';
   position: absolute;
@@ -39,35 +60,31 @@
   width: 40%;
   border-radius: inherit;
   background: var(--color-accent);
-  animation: compaction-slide 1.6s ease-in-out infinite;
+  animation: compaction-slide 2s steps(8) infinite;
 }
 
 /* Success fills the bar and fades it out; the store clears it after. */
-.region[data-tone='success'] .bar {
+[data-tone='success'] > .bar {
   background: var(--color-accent);
   animation: compaction-fade 0.8s ease-out forwards;
 }
 
-.region[data-tone='warning'] .bar {
+[data-tone='warning'] > .bar {
   background: var(--color-warning);
 }
 
-.region[data-tone='neutral'] .bar {
+[data-tone='neutral'] > .bar {
   background: var(--color-border-medium);
 }
 
-.region:not([data-tone='progress']) .bar::after {
+:not([data-tone='progress']) > .bar::after {
   display: none;
 }
 
 /* A failure is a warning, not an error: the conversation carries on and
    history stays as it was unless the text says otherwise. */
-.region[data-tone='warning'] .text {
+[data-tone='warning'] > .text {
   color: var(--color-text-secondary);
-}
-
-.text {
-  min-width: 0;
 }
 
 @keyframes compaction-slide {
@@ -85,7 +102,7 @@
   }
 }
 
-/* No sliding: a still, full bar says the same. The global rule already
+/* No stepping: a still, full bar says the same. The global rule already
    shortens the fade. */
 @media (prefers-reduced-motion: reduce) {
   .bar::after {

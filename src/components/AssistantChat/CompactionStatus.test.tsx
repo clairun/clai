@@ -103,6 +103,20 @@ describe('CompactionStatus', () => {
     expect(tone()).toBe('progress');
   });
 
+  it('beside the timer, shows the same bar and failure text and announces them', async () => {
+    render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" underTimer />);
+    await act(async () => {});
+    apply({ phase: 'started' });
+    expect(tone()).toBe('progress');
+    expect(bar()).not.toBeNull();
+    expect(status()).toHaveClass('sr-only');
+
+    apply({ phase: 'failed', failure: 'provider_error' });
+    expect(tone()).toBe('warning');
+    expect(status()).toHaveTextContent('Compaction failed: the provider returned an error. History unchanged.');
+    expect(status()).not.toHaveClass('sr-only');
+  });
+
   it('reports failure, unchanged history and the pause in sight, then clears it by itself', async () => {
     fakeTimers();
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);

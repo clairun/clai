@@ -1195,6 +1195,26 @@ describe('ChatMessageList', () => {
     expect(screen.queryByText(/tokens/)).toBeNull();
   });
 
+  it('hangs a passed status beside the running timer, only while the run streams', () => {
+    const messages: AssistantMessage[] = [msg({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'hi' }] })];
+    const status = <span data-testid="compaction" />;
+    const list = (isStreaming: boolean) => (
+      <ChatMessageList workspaceId="ws-1"
+        messages={messages}
+        isStreaming={isStreaming}
+        runStartedAt={Date.now() - 8000}
+        runningIdentity={RUNNING_IDENTITY}
+        runningStatus={status}
+      />
+    );
+    const { rerender } = render(list(true));
+    // Same container as the timer: the status positions its bar against it.
+    expect(screen.getByTestId('compaction').parentElement).toBe(screen.getByText(/^0:0\d$/).parentElement);
+
+    rerender(list(false));
+    expect(screen.queryByTestId('compaction')).toBeNull();
+  });
+
   it('names a pending provider retry in the running footer, then the attempt once the wait is over', () => {
     vi.useFakeTimers({ now: 1_000_000 });
     try {

@@ -25,16 +25,28 @@ interface CompactionStatusProps {
   sessionId: string;
   /** Changes when the workspace's provider selection does, to re-read its pause. */
   routeKey: string;
+  /**
+   * Rendered beside the running timer: the bar hangs under the timer and the
+   * text stays on one line, so the footer keeps its height. Otherwise the
+   * status stands alone under the conversation (a manual `/compact` runs
+   * with no timer).
+   */
+  underTimer?: boolean;
 }
 
 /**
- * The session's compaction status, outside the transcript and lined up
- * under the running timer: a thin animated bar while an attempt runs, which fades
+ * The session's compaction status, under the running timer or the
+ * conversation: a thin animated bar while an attempt runs, which fades
  * on success or turns amber with a short explanation on failure, then
  * clears by itself. A polite status, never an alert: the conversation
  * carries on regardless, and nothing asks for a click.
  */
-const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatusProps) => {
+const CompactionStatus = ({
+  workspaceId,
+  sessionId,
+  routeKey,
+  underTimer = false,
+}: CompactionStatusProps) => {
   const notice = useCompactionStatusStore((state) => state.notices[sessionId]);
   const expire = useCompactionStatusStore((state) => state.expire);
   // A failure or skip states the pause of the route it ran on, which may
@@ -105,7 +117,7 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
   // The live region stays mounted, so screen readers announce each new
   // sentence once.
   return (
-    <div className={styles.region} data-tone={tone}>
+    <div className={underTimer ? styles.underTimer : styles.region} data-tone={tone}>
       {description && <span className={styles.bar} aria-hidden="true" />}
       <span className={quiet ? 'sr-only' : styles.text} role="status">
         {description?.text}
