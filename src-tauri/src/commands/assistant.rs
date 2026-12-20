@@ -471,12 +471,16 @@ pub async fn assistant_compact_session(
     }
 
     let summary_working_dir = state.workspace_root(&workspace_id);
-    // The attempt's deadline also covers loading and counting its history.
+    // The attempt's deadline also covers loading its history, whose rows are
+    // counted only as the attempt plans, between its Stop and deadline checks.
     let deadline = crate::assistant::compaction::attempt_deadline();
     // No run owns this session's conversation while it is idle, so the manual
     // command loads it once and compacts through the same core the runs use.
-    let mut conversation =
-        crate::assistant::compaction_service::load_with_pending(&target_pool, &session.id).await?;
+    let mut conversation = crate::assistant::compaction_service::load_uncounted_with_pending(
+        &target_pool,
+        &session.id,
+    )
+    .await?;
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = emit_event(&app, &workspace_id, session, None, event);
     };

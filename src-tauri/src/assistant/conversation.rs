@@ -49,13 +49,18 @@ impl RunConversation {
     #[cfg(test)]
     pub async fn load(pool: &DbPool, session_id: &str) -> Result<Self, String> {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-        let conversation = Self::load_on(&mut tx, session_id).await?;
+        let mut conversation = Self::load_uncounted_on(&mut tx, session_id).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        conversation.count_tokens();
         Ok(conversation)
     }
 
-    /// Load from the caller's read transaction.
-    pub async fn load_on(conn: &mut SqliteConnection, session_id: &str) -> Result<Self, String> {
+    /// Load from the caller's read transaction, with no row's token cost
+    /// counted yet: see [`Self::count_tokens`].
+    pub async fn load_uncounted_on(
+        conn: &mut SqliteConnection,
+        session_id: &str,
+    ) -> Result<Self, String> {
         let started = std::time::Instant::now();
         let (conversation, path, rows_read) = Self::load_history_on(conn, session_id).await?;
         tracing::debug!(
@@ -140,10 +145,12 @@ impl RunConversation {
         messages: &[AssistantMessage],
         latest: Option<&AssistantCompaction>,
     ) -> Self {
-        Self::from_provider_view(
+        let mut conversation = Self::from_provider_view(
             provider_view(join_tool_groups(messages.to_vec()), latest),
             latest,
-        )
+        );
+        conversation.count_tokens();
+        conversation
     }
 
     fn from_provider_view(
@@ -152,10 +159,7 @@ impl RunConversation {
     ) -> Self {
         Self {
             base_compaction_id: latest.map(|compaction| compaction.id.clone()),
-            tokens: messages
-                .iter()
-                .map(|message| (message.id.clone(), message_tokens(message)))
-                .collect(),
+            tokens: HashMap::new(),
             messages,
             pending_ids: HashSet::new(),
             rendered: HashMap::new(),
@@ -164,7 +168,9 @@ impl RunConversation {
 
     #[cfg(test)]
     pub(crate) fn from_provider_view_for_test(messages: Vec<AssistantMessage>) -> Self {
-        Self::from_provider_view(messages, None)
+        let mut conversation = Self::from_provider_view(messages, None);
+        conversation.count_tokens();
+        conversation
     }
 
     /// How many rows have a cached rendered cost.
@@ -185,11 +191,29 @@ impl RunConversation {
             .collect()
     }
 
-    pub(crate) fn cached_message_tokens(&self, message: &AssistantMessage) -> usize {
-        self.tokens
-            .get(&message.id)
-            .copied()
-            .unwrap_or_else(|| message_tokens(message))
+    /// Count the token cost of every row that has none cached.
+    pub(crate) fn count_tokens(&mut self) {
+        for message in &self.messages {
+            if !self.tokens.contains_key(&message.id) {
+                self.tokens
+                    .insert(message.id.clone(), message_tokens(message));
+            }
+        }
+    }
+
+    /// The token cost of `message`, cached or counted now. `interrupts` is
+    /// checked before a row is counted, so none is counted after Stop or
+    /// expiry.
+    pub(crate) fn message_tokens_checked(
+        &self,
+        message: &AssistantMessage,
+        interrupts: &Interrupts,
+    ) -> Result<usize, CompactionError> {
+        if let Some(tokens) = self.tokens.get(&message.id) {
+            return Ok(*tokens);
+        }
+        interrupts.check()?;
+        Ok(message_tokens(message))
     }
 
     pub(crate) fn is_pending(&self, message_id: &str) -> bool {
@@ -304,8 +328,14 @@ impl RunConversation {
     /// `order_key` order `list_messages` returns, and re-join tool groups the
     /// same way `from_history` does.
     pub fn upsert(&mut self, message: AssistantMessage) {
-        self.tokens
-            .insert(message.id.clone(), message_tokens(&message));
+        let (id, tokens) = (message.id.clone(), message_tokens(&message));
+        self.place(message);
+        self.tokens.insert(id, tokens);
+    }
+
+    /// [`Self::upsert`] without counting the row: its cached costs are dropped.
+    fn place(&mut self, message: AssistantMessage) {
+        self.tokens.remove(&message.id);
         self.rendered.remove(&message.id);
         if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
             *existing = message;
@@ -331,6 +361,12 @@ impl RunConversation {
     /// row by id, newcomers are inserted, and a previously pending row that
     /// is neither pending nor delivered by this run was deleted by the user.
     pub fn refresh_pending(&mut self, pending: Vec<AssistantMessage>) {
+        self.reconcile_pending(pending);
+        self.count_tokens();
+    }
+
+    /// [`Self::refresh_pending`] without counting the rows it records.
+    pub(crate) fn reconcile_pending(&mut self, pending: Vec<AssistantMessage>) {
         let fresh: HashSet<String> = pending.iter().map(|message| message.id.clone()).collect();
         let deleted: Vec<String> = self
             .messages
@@ -344,7 +380,7 @@ impl RunConversation {
             self.remove(id);
         }
         for message in pending {
-            self.upsert(message);
+            self.place(message);
         }
         self.pending_ids = fresh;
     }

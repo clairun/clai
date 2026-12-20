@@ -29,8 +29,19 @@ use tokio_util::sync::CancellationToken;
 
 /// Load a conversation with queued rows marked pending before any compaction cut.
 pub async fn load_with_pending(pool: &DbPool, session_id: &str) -> Result<RunConversation, String> {
+    let mut conversation = load_uncounted_with_pending(pool, session_id).await?;
+    conversation.count_tokens();
+    Ok(conversation)
+}
+
+/// [`load_with_pending`] with no row's token cost counted, for a manual
+/// attempt: it counts only the rows it plans with, under its deadline.
+pub(crate) async fn load_uncounted_with_pending(
+    pool: &DbPool,
+    session_id: &str,
+) -> Result<RunConversation, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let conversation = load_with_pending_on(&mut tx, session_id).await?;
+    let conversation = load_uncounted_with_pending_on(&mut tx, session_id).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(conversation)
 }
@@ -41,9 +52,18 @@ pub async fn load_with_pending_on(
     conn: &mut SqliteConnection,
     session_id: &str,
 ) -> Result<RunConversation, String> {
-    let mut conversation = RunConversation::load_on(&mut *conn, session_id).await?;
+    let mut conversation = load_uncounted_with_pending_on(conn, session_id).await?;
+    conversation.count_tokens();
+    Ok(conversation)
+}
+
+async fn load_uncounted_with_pending_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+) -> Result<RunConversation, String> {
+    let mut conversation = RunConversation::load_uncounted_on(&mut *conn, session_id).await?;
     let pending = crate::assistant::signals::list_open_content_on(&mut *conn, session_id).await?;
-    conversation.refresh_pending(pending.into_iter().map(|queued| queued.message).collect());
+    conversation.reconcile_pending(pending.into_iter().map(|queued| queued.message).collect());
     Ok(conversation)
 }
 
@@ -841,7 +861,8 @@ mod tests {
     }
 
     impl Harness {
-        /// Load the conversation as a run does, then run one attempt.
+        /// Load the conversation as the trigger's caller does, then run one
+        /// attempt: a run counts every row, the manual command none.
         async fn attempt(
             &mut self,
             trigger: CompactionTrigger,
@@ -849,9 +870,12 @@ mod tests {
             cancel: &CancellationToken,
             run_attempts: &mut RunAttempts,
         ) -> AttemptOutcome {
-            let mut conversation = load_with_pending(&self.pool, &self.session.id)
-                .await
-                .unwrap();
+            let mut conversation = if trigger == CompactionTrigger::Manual {
+                load_uncounted_with_pending(&self.pool, &self.session.id).await
+            } else {
+                load_with_pending(&self.pool, &self.session.id).await
+            }
+            .unwrap();
             let mut session = self.session.clone();
             let outcome = self
                 .run(
@@ -1182,17 +1206,34 @@ mod tests {
         assert_eq!(provider.calls(), 0);
     }
 
-    /// The manual command starts the attempt's clock before it loads the
-    /// history, so time spent loading counts: an attempt that begins past
-    /// its deadline sends and stores nothing and pauses the route as timed
-    /// out. With nothing to compact it is still a silent no-op.
+    /// A manual attempt whose deadline passed while its history loaded
+    /// counts no row, sends and stores nothing and pauses the route as
+    /// timed out, even with a tail larger than the verbatim tail and a
+    /// queued row. With nothing to compact it is still a silent no-op.
     #[tokio::test]
     async fn a_manual_deadline_spent_loading_sends_nothing() {
+        let counted = || crate::assistant::token_estimate::MESSAGES_COUNTED.with(|n| n.get());
         let provider = fake(None).await;
         provider.answer(Answer::Complete);
         let cancel = CancellationToken::new();
-        let mut h = harness(&provider.base_url, &ROWS).await;
+        let rows = [[15_000, 15_000].as_slice(), &[500; 60]].concat();
+        let mut h = harness(&provider.base_url, &rows).await;
+        repository::create_user_message_with_content(
+            &h.pool,
+            h.session.id.clone(),
+            vec![ContentPart::Text {
+                text: "queued".into(),
+            }],
+            Some("conn"),
+        )
+        .await
+        .unwrap();
+        let before = counted();
+        load_with_pending(&h.pool, &h.session.id).await.unwrap();
+        assert_eq!(counted() - before, rows.len() + 1, "a run counts every row");
+
         h.deadline = Some(Instant::now());
+        let before = counted();
         let outcome = h
             .attempt(
                 CompactionTrigger::Manual,
@@ -1201,6 +1242,7 @@ mod tests {
                 &mut RunAttempts::default(),
             )
             .await;
+        assert_eq!(counted(), before, "no row is counted after expiry");
         assert!(
             matches!(
                 outcome,
@@ -1210,13 +1252,14 @@ mod tests {
         );
         assert_eq!(provider.calls(), 0);
         assert_eq!(h.compaction_count().await, 0);
-        assert_eq!(h.message_count().await, ROWS.len());
+        assert_eq!(h.message_count().await, rows.len() + 1);
         let timed_out = Some((Phase::Failed, Some(Kind::TimedOut), true, true));
         assert_eq!(h.updates(), vec![timed_out]);
         assert!(h.pause().await.is_some());
 
         let mut idle = harness(&provider.base_url, &[30]).await;
         idle.deadline = Some(Instant::now());
+        let before = counted();
         let outcome = idle
             .attempt(
                 CompactionTrigger::Manual,
@@ -1229,6 +1272,7 @@ mod tests {
             matches!(outcome, AttemptOutcome::NothingToCompact),
             "{outcome:?}"
         );
+        assert_eq!(counted(), before);
         assert!(idle.updates().is_empty());
     }
 

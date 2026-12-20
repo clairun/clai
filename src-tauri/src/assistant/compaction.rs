@@ -193,63 +193,87 @@ pub struct PreparedCompaction {
 /// are never summarized: they are delivered verbatim by the next request
 /// and marked delivered by id, so the cut stops at the first of them.
 /// `None` when no raw message is eligible: a summary is never
-/// re-summarized on its own.
+/// re-summarized on its own. After Stop or expiry nothing more is counted
+/// or copied.
 fn plan_compaction(
     conversation: &RunConversation,
     verbatim_tail_tokens: usize,
-) -> Option<CompactionPlan> {
-    let (summary_len, groups) = eligible_groups(conversation, verbatim_tail_tokens)?;
-    let consumed = groups.last()?.end;
+    interrupts: &Interrupts,
+) -> Result<Option<CompactionPlan>, CompactionError> {
+    let Some((summary_len, groups)) =
+        eligible_groups(conversation, verbatim_tail_tokens, interrupts)?
+    else {
+        return Ok(None);
+    };
+    let Some(last) = groups.last() else {
+        return Ok(None);
+    };
+    let consumed = last.end;
+    interrupts.check()?;
     let messages = conversation.messages()[..consumed].to_vec();
-    Some(CompactionPlan {
+    Ok(Some(CompactionPlan {
         source_from_message_id: messages[0].id.clone(),
         source_to_message_id: messages[consumed - 1].id.clone(),
         has_summary: summary_len == 1,
         groups,
         messages,
-    })
+    }))
 }
 
 /// Whether a standing summary leads the view, and the eligible raw groups as
-/// ranges of the view; `None` when no raw group is eligible.
+/// ranges of the view; `None` when no raw group is eligible. Only the groups
+/// the tail walk reaches are counted, each row through
+/// [`RunConversation::message_tokens_checked`].
 fn eligible_groups(
     conversation: &RunConversation,
     verbatim_tail_tokens: usize,
-) -> Option<(usize, Vec<Range<usize>>)> {
+    interrupts: &Interrupts,
+) -> Result<Option<(usize, Vec<Range<usize>>)>, CompactionError> {
     let summary_len = usize::from(conversation.summary().is_some());
     let tail = &conversation.messages()[summary_len..];
     let groups = tool_groups(tail);
-    let newest = groups.last()?;
-    let tokens: Vec<usize> = tail
-        .iter()
-        .map(|message| conversation.cached_message_tokens(message))
-        .collect();
-    let group_tokens = |group: &Range<usize>| tokens[group.clone()].iter().sum::<usize>();
-
-    let mut kept = group_tokens(newest);
-    let mut keep_from = groups.len() - 1;
-    while keep_from > 0 && kept + group_tokens(&groups[keep_from - 1]) <= verbatim_tail_tokens {
-        keep_from -= 1;
-        kept += group_tokens(&groups[keep_from]);
-    }
-    if let Some(first_pending) = tail
+    let pending_group = tail
         .iter()
         .position(|message| conversation.is_pending(&message.id))
-    {
-        let pending_group = groups
+        .map(|first_pending| {
+            groups
+                .iter()
+                .position(|group| group.contains(&first_pending))
+                .expect("groups partition the tail")
+        });
+    // The newest group and every group from the first pending row on stay.
+    let newest = match groups.len().checked_sub(1) {
+        Some(newest) if newest > 0 && pending_group != Some(0) => newest,
+        _ => return Ok(None),
+    };
+    let group_tokens = |group: &Range<usize>| {
+        tail[group.clone()]
             .iter()
-            .position(|group| group.contains(&first_pending))
-            .expect("groups partition the tail");
+            .map(|message| conversation.message_tokens_checked(message, interrupts))
+            .sum::<Result<usize, CompactionError>>()
+    };
+
+    let mut kept = group_tokens(&groups[newest])?;
+    let mut keep_from = newest;
+    while keep_from > 0 {
+        let older = group_tokens(&groups[keep_from - 1])?;
+        if kept + older > verbatim_tail_tokens {
+            break;
+        }
+        keep_from -= 1;
+        kept += older;
+    }
+    if let Some(pending_group) = pending_group {
         keep_from = keep_from.min(pending_group);
     }
     if groups[keep_from].start == 0 {
-        return None;
+        return Ok(None);
     }
     let eligible = groups[..keep_from]
         .iter()
         .map(|group| group.start + summary_len..group.end + summary_len)
         .collect();
-    Some((summary_len, eligible))
+    Ok(Some((summary_len, eligible)))
 }
 struct CompactionPlan {
     /// `[standing summary] + eligible raw prefix`: the summarizer input.
@@ -298,7 +322,7 @@ pub(crate) fn auto_compaction_check(
     let Some(guard) = budget.rendered_trigger() else {
         return Ok(AutoCheck::NotDue);
     };
-    let Some(consumed) = eligible_groups(conversation, budget.verbatim_tail())
+    let Some(consumed) = eligible_groups(conversation, budget.verbatim_tail(), interrupts)?
         .and_then(|(_, groups)| groups.last().map(|group| group.end))
     else {
         return Ok(AutoCheck::NotDue);
@@ -385,7 +409,7 @@ impl SummaryJob {
         standalone_allowance: Option<usize>,
         interrupts: &Interrupts,
     ) -> Result<Option<Self>, CompactionError> {
-        let Some(plan) = plan_compaction(conversation, verbatim_tail_tokens) else {
+        let Some(plan) = plan_compaction(conversation, verbatim_tail_tokens, interrupts)? else {
             return Ok(None);
         };
         let allowance = standalone_allowance.ok_or(CompactionFailureKind::InsufficientRoom)?;
@@ -1285,6 +1309,10 @@ mod tests {
         msg(id, MessageRole::User, vec![text(&" a".repeat(tokens))])
     }
 
+    fn plan(conversation: &RunConversation, verbatim_tail_tokens: usize) -> Option<CompactionPlan> {
+        plan_compaction(conversation, verbatim_tail_tokens, &no_interrupts()).unwrap()
+    }
+
     fn ids(messages: &[AssistantMessage]) -> Vec<&str> {
         messages.iter().map(|m| m.id.as_str()).collect()
     }
@@ -1406,7 +1434,7 @@ mod tests {
         messages.extend(tool_group("g2", 2));
         let conversation = conversation(messages);
 
-        let plan = plan_compaction(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
+        let plan = plan(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
 
         // g2 + `mid` fit in 20k; g1 (~15k) does not, and it moves whole.
         assert_eq!(
@@ -1421,7 +1449,7 @@ mod tests {
     fn the_newest_group_is_kept_even_when_it_alone_exceeds_the_tail_budget() {
         let conversation = conversation(vec![heavy_msg("a", 100), heavy_msg("huge", 40_000)]);
 
-        let plan = plan_compaction(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
+        let plan = plan(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
 
         assert_eq!(ids(&plan.messages), vec!["a"]);
     }
@@ -1432,7 +1460,7 @@ mod tests {
         messages.extend(tool_group("g", 2));
         let conversation = conversation(messages);
 
-        let plan = plan_compaction(&conversation, 0).expect("plan");
+        let plan = plan(&conversation, 0).expect("plan");
 
         assert_eq!(ids(&plan.messages), vec!["f0", "f1", "f2", "f3"]);
     }
@@ -1446,8 +1474,8 @@ mod tests {
         let conversation = RunConversation::from_provider_view_for_test(messages);
 
         assert!(should_auto_compact(&conversation, "", &[]));
-        assert!(plan_compaction(&conversation, VERBATIM_TAIL_MAX_TOKENS).is_none());
-        assert!(plan_compaction(&conversation, 0).is_none());
+        assert!(plan(&conversation, VERBATIM_TAIL_MAX_TOKENS).is_none());
+        assert!(plan(&conversation, 0).is_none());
         assert_eq!(conversation.summary().map(|m| m.id.as_str()), Some("s"));
     }
 
@@ -1510,7 +1538,7 @@ mod tests {
 
         // `huge` alone exceeds the tail budget, so without the pending pin
         // the cut would fall right before it and swallow `q`.
-        let plan = plan_compaction(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
+        let plan = plan(&conversation, VERBATIM_TAIL_MAX_TOKENS).expect("plan");
         assert_eq!(ids(&plan.messages), vec!["old", "gasst", "gres0"]);
 
         conversation.apply_compaction("c", plan.messages.len(), summary_msg("s", "summary"));
@@ -2452,7 +2480,7 @@ mod tests {
     /// the same repository writes and `RunConversation` calls.
     mod run_flow {
         use super::super::*;
-        use super::{compact_with, ids, text, tool_result_msg, tool_use_msg};
+        use super::{compact_with, ids, plan, text, tool_result_msg, tool_use_msg};
         use crate::assistant::repository;
         use crate::assistant::repository::{
             complete_compaction, create_compaction, create_message, create_run, create_session,
@@ -2940,19 +2968,19 @@ mod tests {
                     result_y.id.clone()
                 ]
             );
-            assert!(plan_compaction(&conversation, 0).is_none());
+            assert!(plan(&conversation, 0).is_none());
             let reloaded =
                 crate::assistant::compaction_service::load_with_pending(&pool, &session.id)
                     .await
                     .unwrap();
             assert_eq!(view_ids(&reloaded), view_ids(&conversation));
-            assert!(plan_compaction(&reloaded, 0).is_none());
+            assert!(plan(&reloaded, 0).is_none());
 
             // If the failed request's pending pin were removed, the only
             // eligible prefix would contain the queued row; the large newest
             // assistant/tool group would still be sent in full.
             conversation.mark_delivered(std::slice::from_ref(&queued.id));
-            let unpinned = plan_compaction(&conversation, 0).expect("unpinned plan");
+            let unpinned = plan(&conversation, 0).expect("unpinned plan");
             assert_eq!(
                 ids(&unpinned.messages),
                 vec![outcome.summary_message.id.as_str(), queued.id.as_str()]
