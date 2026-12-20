@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 
 import type { CompactionUpdate } from '../../generated/bindings';
 import { useCompactionStatusStore } from '../../assistant/compactionStatusStore';
@@ -38,6 +37,14 @@ const apply = (over: Record<string, unknown>, sessionId = S) =>
   act(() => useCompactionStatusStore.getState().apply(sessionId, 'run-1', update(over)));
 
 const status = () => screen.getByRole('status');
+/** The tone the region shows, or null when it shows nothing. */
+const tone = () => status().parentElement?.getAttribute('data-tone') ?? null;
+const bar = () => status().parentElement?.querySelector('[aria-hidden="true"]') ?? null;
+/** Let setTimeout run on the fake clock too. */
+const fakeTimers = () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  vi.setSystemTime(NOW);
+};
 
 beforeEach(() => {
   // Pauses are compared with the clock: pin it so PAUSE stays in the future.
@@ -63,24 +70,60 @@ describe('CompactionStatus', () => {
 
     apply({ phase: 'started' });
     expect(status()).toHaveTextContent(/^Compacting older history/);
+    // The bar says it; the sentence is for screen readers only.
+    expect(tone()).toBe('progress');
+    expect(bar()).not.toBeNull();
+    expect(status()).toHaveClass('sr-only');
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
-  it('reports failure, unchanged history and the pause, then dismisses by keyboard', async () => {
-    const user = userEvent.setup();
+  it('keeps a running attempt on screen, then fades it out on success', async () => {
+    fakeTimers();
+    render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+    await act(async () => {});
+    apply({ phase: 'started' });
+    act(() => vi.advanceTimersByTime(60 * 60_000));
+    expect(tone()).toBe('progress');
+
+    apply({ phase: 'completed' });
+    expect(tone()).toBe('success');
+    expect(status()).toHaveTextContent('Conversation history compacted.');
+    expect(status()).toHaveClass('sr-only');
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(tone()).toBeNull();
+    expect(bar()).toBeNull();
+    expect(status()).toBeEmptyDOMElement();
+  });
+
+  it('shows a manual attempt with no run in progress', async () => {
+    render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
+    await act(async () => {});
+    act(() => useCompactionStatusStore.getState().apply(S, null, update({ trigger: 'manual' })));
+    expect(status()).toHaveTextContent('Compacting the conversation…');
+    expect(tone()).toBe('progress');
+  });
+
+  it('reports failure, unchanged history and the pause in sight, then clears it by itself', async () => {
+    fakeTimers();
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     await act(async () => {});
     // The failing model is still the current one.
     compactionPause.mockResolvedValue(PAUSE);
+    apply({ phase: 'started' });
     apply({ phase: 'failed', failure: 'timed_out', pausedUntil: PAUSE });
     await act(async () => {});
     expect(status()).toHaveTextContent(
       `Compaction timed out. History unchanged. Automatic compaction paused until ${formatPauseTime(PAUSE)}.`
     );
+    expect(status()).not.toHaveClass('sr-only');
+    expect(tone()).toBe('warning');
+    expect(screen.queryByRole('button')).toBeNull();
 
-    await user.tab();
-    expect(screen.getByRole('button', { name: 'Dismiss compaction status' })).toHaveFocus();
-    await user.keyboard('{Enter}');
+    act(() => vi.advanceTimersByTime(7_999));
+    expect(tone()).toBe('warning');
+    act(() => vi.advanceTimersByTime(1));
     expect(status()).toBeEmptyDOMElement();
+    expect(tone()).toBeNull();
     await act(async () => {});
     const lookups = compactionPause.mock.calls.length;
 
@@ -91,31 +134,36 @@ describe('CompactionStatus', () => {
     expect(compactionPause).toHaveBeenCalledTimes(lookups);
   });
 
-  it('drops the pause sentence when the pause ends', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    vi.setSystemTime(NOW);
-    compactionPause.mockResolvedValue(PAUSE);
+  it('drops the pause sentence when the pause ends while shown', async () => {
+    fakeTimers();
+    const soon = NOW + 5_000;
+    compactionPause.mockResolvedValue(soon);
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
-    apply({ phase: 'failed', failure: 'summary_incomplete', pausedUntil: PAUSE });
+    apply({ phase: 'failed', failure: 'summary_incomplete', pausedUntil: soon });
     await act(async () => {});
     expect(status()).toHaveTextContent(/paused until/);
 
-    act(() => vi.advanceTimersByTime(PAUSE - NOW - 1));
+    act(() => vi.advanceTimersByTime(4_999));
     expect(status()).toHaveTextContent(/paused until/);
     act(() => vi.advanceTimersByTime(1));
     expect(status()).toHaveTextContent('Compaction failed: the summary was cut off before it finished. History unchanged.');
     expect(status()).not.toHaveTextContent(/paused/);
   });
 
-  it('shows a pause read on load, and hides it when it expires', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    vi.setSystemTime(NOW);
+  it('shows a pause read on load once, then keeps it quiet on later reads', async () => {
+    fakeTimers();
     compactionPause.mockResolvedValue(PAUSE);
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     await act(async () => {});
     expect(status()).toHaveTextContent(`Automatic compaction paused until ${formatPauseTime(PAUSE)}.`);
+    expect(tone()).toBe('neutral');
 
-    act(() => vi.advanceTimersByTime(PAUSE - NOW));
+    act(() => vi.advanceTimersByTime(8_000));
+    expect(status()).toBeEmptyDOMElement();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('workspace-settings-changed'));
+    });
+    expect(compactionPause).toHaveBeenCalledTimes(2);
     expect(status()).toBeEmptyDOMElement();
   });
 

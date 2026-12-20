@@ -1,66 +1,95 @@
 /* Session-level compaction status, pinned under the conversation (outside
    the scrolled transcript). The region stays mounted so the live region
-   announces each change. */
+   announces each change, and takes no room while there is nothing to show.
+   The left padding lines the bar up under the running timer: the list's
+   16px side padding, the running footer's 4px, its 22px face and 10px gap
+   (AssistantChat.module.css .activityList and .runningIndicator). */
 .region {
   flex-shrink: 0;
-  padding: 0 16px;
-}
-
-.status {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  margin: 0 0 8px;
-  padding: 6px 8px 6px 12px;
-  border: 1px solid var(--color-border-light);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-elevated);
-  color: var(--color-text-secondary);
+  padding: 0 16px 0 52px;
+  color: var(--color-text-tertiary);
   font-size: 12px;
   line-height: 1.45;
 }
 
-.status[data-tone='progress'] {
-  color: var(--color-text-tertiary);
+.region[data-tone] {
+  margin-bottom: 8px;
+}
+
+/* 2px track with a segment sliding through it while the attempt runs. It is
+   on screen only while compacting, so its repaints are bounded by that
+   (the running footer itself stays static, see .runningIndicator). */
+.bar {
+  position: relative;
+  flex-shrink: 0;
+  width: 96px;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: rgba(var(--color-accent-rgb), 0.2);
+}
+
+.bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  animation: compaction-slide 1.6s ease-in-out infinite;
+}
+
+/* Success fills the bar and fades it out; the store clears it after. */
+.region[data-tone='success'] .bar {
+  background: var(--color-accent);
+  animation: compaction-fade 0.8s ease-out forwards;
+}
+
+.region[data-tone='warning'] .bar {
+  background: var(--color-warning);
+}
+
+.region[data-tone='neutral'] .bar {
+  background: var(--color-border-medium);
+}
+
+.region:not([data-tone='progress']) .bar::after {
+  display: none;
 }
 
 /* A failure is a warning, not an error: the conversation carries on and
    history stays as it was unless the text says otherwise. */
-.status[data-tone='warning'] {
-  border-color: var(--color-warning-border);
-  background: color-mix(in srgb, var(--color-warning-bg) 60%, var(--color-bg-elevated));
-  color: var(--color-text-primary);
+.region[data-tone='warning'] .text {
+  color: var(--color-text-secondary);
 }
 
 .text {
-  flex: 1;
   min-width: 0;
-  padding-top: 2px;
 }
 
-.dismiss {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-tertiary);
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
+@keyframes compaction-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
 }
 
-.dismiss:hover {
-  background: var(--color-overlay-08);
-  color: var(--color-text-primary);
+@keyframes compaction-fade {
+  to {
+    opacity: 0;
+  }
 }
 
-.dismiss:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 1px;
+/* No sliding: a still, full bar says the same. The global rule already
+   shortens the fade. */
+@media (prefers-reduced-motion: reduce) {
+  .bar::after {
+    width: 100%;
+    animation: none;
+  }
 }

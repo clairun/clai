@@ -35,7 +35,7 @@ export interface CompactionNotice {
 
 interface CompactionStatusState {
   notices: Record<string, CompactionNotice>;
-  /** Pause expiry the user dismissed, per session: a later skip of the same pause stays quiet. */
+  /** Pause expiry already shown and cleared, per session: a later skip of the same pause stays quiet. */
   dismissedPauses: Record<string, number>;
   /**
    * Count of updates received per session, ignored ones included; a pause
@@ -56,7 +56,8 @@ interface CompactionStatusState {
    * that started at `revision` (read it with `revisionOf` before the lookup).
    */
   loadPause: (sessionId: string, pausedUntil: number | null, now: number, revision: number) => void;
-  dismiss: (sessionId: string) => void;
+  /** `notice` was shown long enough: clear it, unless a newer notice replaced it. */
+  expire: (sessionId: string, notice: CompactionNotice) => void;
   clearSession: (sessionId: string) => void;
 }
 
@@ -102,7 +103,7 @@ const applyUpdate = (
 
   if (update.phase === 'skipped') {
     // One alert per pause: the failure that started it already said so,
-    // and a dismissed pause stays dismissed until it changes.
+    // and a pause already shown stays quiet until it changes.
     if (pausedUntil != null && state.dismissedPauses[sessionId] === pausedUntil) return state;
     // A pause is said once, and never interrupts an attempt still running.
     if (current?.phase === 'started' || current?.pausedUntil === pausedUntil) return state;
@@ -179,15 +180,14 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set) =>
       return { notices: { ...state.notices, [sessionId]: notice } };
     }),
 
-  dismiss: (sessionId) =>
+  expire: (sessionId, notice) =>
     set((state) => {
-      const current = state.notices[sessionId];
-      if (!current) return state;
+      if (state.notices[sessionId] !== notice) return state;
       return {
         notices: omit(state.notices, sessionId),
         dismissedPauses:
-          current.pausedUntil != null
-            ? { ...state.dismissedPauses, [sessionId]: current.pausedUntil }
+          notice.pausedUntil != null
+            ? { ...state.dismissedPauses, [sessionId]: notice.pausedUntil }
             : state.dismissedPauses,
       };
     }),

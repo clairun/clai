@@ -10,6 +10,10 @@ import styles from './CompactionStatus.module.css';
 /** setTimeout's ceiling; a longer pause is re-checked when this fires. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** How long an outcome stays: success only fades the bar, other outcomes are read. */
+const SUCCESS_MS = 1_000;
+const OUTCOME_MS = 8_000;
+
 /** Saves that can change the session's connection or its model. */
 const ROUTE_EVENTS: SettingsEvent[] = [
   'assistant-provider-connections-changed',
@@ -24,13 +28,15 @@ interface CompactionStatusProps {
 }
 
 /**
- * The session's compaction status, outside the transcript: an attempt in
- * progress, its outcome, and an active automatic-compaction pause. A
- * polite status, never an alert: the conversation carries on regardless.
+ * The session's compaction status, outside the transcript and lined up
+ * under the running timer: a thin animated bar while an attempt runs, which fades
+ * on success or turns amber with a short explanation on failure, then
+ * clears by itself. A polite status, never an alert: the conversation
+ * carries on regardless, and nothing asks for a click.
  */
 const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatusProps) => {
   const notice = useCompactionStatusStore((state) => state.notices[sessionId]);
-  const dismiss = useCompactionStatusStore((state) => state.dismiss);
+  const expire = useCompactionStatusStore((state) => state.expire);
   // A failure or skip states the pause of the route it ran on, which may
   // have been switched away from meanwhile: each one shown asks for a fresh
   // read. A read never shows an attempt, so reads cannot chain.
@@ -80,27 +86,30 @@ const CompactionStatus = ({ workspaceId, sessionId, routeKey }: CompactionStatus
     return () => window.clearTimeout(id);
   }, [pausedUntil, now]);
 
-  const description = notice ? describeCompaction(notice, now) : null;
+  // Every outcome clears itself once shown; only a running attempt stays.
+  // An outcome reached while another session is open shows when this one does.
+  useEffect(() => {
+    if (!notice || notice.phase === 'started') return undefined;
+    const id = window.setTimeout(
+      () => expire(sessionId, notice),
+      notice.phase === 'completed' ? SUCCESS_MS : OUTCOME_MS
+    );
+    return () => window.clearTimeout(id);
+  }, [sessionId, notice, expire]);
 
-  // The live region wraps only the sentence and stays mounted, so screen
-  // readers announce each new sentence once without the button's name.
+  const description = notice ? describeCompaction(notice, now) : null;
+  const tone = description?.tone;
+  // Progress and success are told by the bar alone; screen readers still hear them.
+  const quiet = tone === 'progress' || tone === 'success';
+
+  // The live region stays mounted, so screen readers announce each new
+  // sentence once.
   return (
-    <div className={styles.region}>
-      <div className={description ? styles.status : undefined} data-tone={description?.tone}>
-        <span className={styles.text} role="status">
-          {description?.text}
-        </span>
-        {description && (
-          <button
-            type="button"
-            className={styles.dismiss}
-            aria-label="Dismiss compaction status"
-            onClick={() => dismiss(sessionId)}
-          >
-            <span aria-hidden="true">×</span>
-          </button>
-        )}
-      </div>
+    <div className={styles.region} data-tone={tone}>
+      {description && <span className={styles.bar} aria-hidden="true" />}
+      <span className={quiet ? 'sr-only' : styles.text} role="status">
+        {description?.text}
+      </span>
     </div>
   );
 };
