@@ -46,6 +46,7 @@ pub struct RunConversation {
 }
 
 impl RunConversation {
+    #[cfg(test)]
     pub async fn load(pool: &DbPool, session_id: &str) -> Result<Self, String> {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
         let conversation = Self::load_on(&mut tx, session_id).await?;
