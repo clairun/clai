@@ -309,7 +309,13 @@ pub(crate) async fn run_compaction(
         CompactionTrigger::ErrorRecovery => 0,
     };
     let allowance = budget.standalone_allowance;
-    let job = match SummaryJob::new(conversation, verbatim_tail, allowance, &interrupts) {
+    let job = match SummaryJob::new(
+        conversation,
+        verbatim_tail,
+        allowance,
+        budget.message_budget,
+        &interrupts,
+    ) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
         Err(error) => return attempt.fail(session, conversation, error).await,
@@ -932,9 +938,10 @@ mod tests {
     /// tiny budget covers both.
     const ROWS: [usize; 3] = [15_000, 15_000, 30];
 
-    /// Due at once: B = 40 tokens.
+    /// Due at once for `ROWS` (B = 20,000 tokens, trigger 16,000), with room
+    /// for the stored summary and what manual compaction keeps verbatim.
     fn due() -> CompactionBudget {
-        CompactionBudget::new(40, Some(S), "", &[])
+        CompactionBudget::new(20_000, Some(S), "", &[])
     }
 
     /// The unknown route: A = 200,000, S = 183,616.

@@ -1,6 +1,6 @@
 use crate::assistant::types::{AssistantMessage, ContentPart, ToolDefinition};
 
-const MESSAGE_FRAMING_TOKENS: usize = 4;
+pub(crate) const MESSAGE_FRAMING_TOKENS: usize = 4;
 const IMAGE_TOKENS: usize = 1_600;
 
 /// Token count of `text` under the fixed `cl100k_base` encoding, which serves
