@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use crate::assistant::compaction::{
     self, AutoCheck, CompactionError, CompactionMeta, CompactionOutcome, Interrupts,
-    PreparedCompaction, SummaryJob, ATTEMPT_DEADLINE, VERBATIM_TAIL_MAX_TOKENS,
+    PreparedCompaction, SummaryJob, VERBATIM_TAIL_MAX_TOKENS,
 };
 use crate::assistant::compaction_budget::{
     route_capacity, same_connection_version, summary_output_cap, CompactionBudget,
@@ -173,6 +173,10 @@ pub(crate) struct AttemptRoute<'a> {
     /// The connection as configured now, `None` once removed. A summary is
     /// stored only while it is the same version as `connection`.
     pub current_connection: CurrentConnection<'a>,
+    /// When the attempt ends, from [`compaction::attempt_deadline`] taken
+    /// before any work the attempt waits on, such as loading its history.
+    /// It is never renewed.
+    pub deadline: Instant,
 }
 
 pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnection> + Send + Sync);
@@ -188,7 +192,7 @@ pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnecti
 /// transaction that stores it or pauses the route; a stale view ends the
 /// attempt as `superseded`. Every other failure pauses the route unless
 /// Stop came first. Nothing is written unless every summary request
-/// completed within [`ATTEMPT_DEADLINE`]; the commit, with the rotation of
+/// completed before the route's deadline; the commit, with the rotation of
 /// any native CLI session and the clearing of the session's pauses, is one
 /// transaction.
 pub(crate) async fn run_compaction(
@@ -206,11 +210,9 @@ pub(crate) async fn run_compaction(
         trigger: trigger.clone(),
         cancel: retry.cancel,
     };
-    // The deadline starts before any sizing or preparation and is never
-    // renewed.
     let interrupts = Interrupts {
         cancel: retry.cancel.clone(),
-        deadline: Instant::now() + ATTEMPT_DEADLINE,
+        deadline: route.deadline,
     };
     if trigger == CompactionTrigger::Automatic {
         if run.superseded {
@@ -764,6 +766,9 @@ mod tests {
         events: Arc<Mutex<Vec<AssistantUiEvent>>>,
         /// The run the attempts belong to; `None` for a manual attempt.
         run_id: Option<String>,
+        /// The attempts' deadline, as a caller that started the clock
+        /// earlier sets it; `None` starts it with each attempt.
+        deadline: Option<Instant>,
     }
 
     /// One row per entry of `rows`, `row-<i>` followed by that many tokens,
@@ -816,6 +821,7 @@ mod tests {
             connection,
             events: Arc::default(),
             run_id: None,
+            deadline: None,
         }
     }
 
@@ -884,6 +890,7 @@ mod tests {
                 summary_order_key: None,
                 emit: &emit,
                 current_connection: &current_connection,
+                deadline: self.deadline.unwrap_or_else(compaction::attempt_deadline),
             };
             run_compaction(
                 &route,
@@ -1173,6 +1180,56 @@ mod tests {
         assert_eq!(conversation.rendered_cache_len_for_test(), 0);
         assert_eq!(h.updates(), vec![Some((Phase::Skipped, None, true, true))]);
         assert_eq!(provider.calls(), 0);
+    }
+
+    /// The manual command starts the attempt's clock before it loads the
+    /// history, so time spent loading counts: an attempt that begins past
+    /// its deadline sends and stores nothing and pauses the route as timed
+    /// out. With nothing to compact it is still a silent no-op.
+    #[tokio::test]
+    async fn a_manual_deadline_spent_loading_sends_nothing() {
+        let provider = fake(None).await;
+        provider.answer(Answer::Complete);
+        let cancel = CancellationToken::new();
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        h.deadline = Some(Instant::now());
+        let outcome = h
+            .attempt(
+                CompactionTrigger::Manual,
+                fallback(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::TimedOut))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(provider.calls(), 0);
+        assert_eq!(h.compaction_count().await, 0);
+        assert_eq!(h.message_count().await, ROWS.len());
+        let timed_out = Some((Phase::Failed, Some(Kind::TimedOut), true, true));
+        assert_eq!(h.updates(), vec![timed_out]);
+        assert!(h.pause().await.is_some());
+
+        let mut idle = harness(&provider.base_url, &[30]).await;
+        idle.deadline = Some(Instant::now());
+        let outcome = idle
+            .attempt(
+                CompactionTrigger::Manual,
+                fallback(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::NothingToCompact),
+            "{outcome:?}"
+        );
+        assert!(idle.updates().is_empty());
     }
 
     #[tokio::test]
@@ -2428,6 +2485,7 @@ echo '{"type":"turn.completed"}'
             summary_order_key: None,
             emit: &|_, _| {},
             current_connection: &current_connection,
+            deadline: compaction::attempt_deadline(),
         };
         let end_run = async {
             tokio::time::timeout(Duration::from_secs(30), async {

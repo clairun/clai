@@ -348,6 +348,7 @@ pub async fn run_session_turn(
         summary_order_key: Some(summary_order_key),
         emit: &emit,
         current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
     };
     match compaction_service::run_compaction(
         &preflight_route,
@@ -539,6 +540,7 @@ pub async fn run_session_turn(
                     summary_order_key: None,
                     emit: &emit,
                     current_connection: &current_connection,
+                    deadline: compaction::attempt_deadline(),
                 };
                 let outcome = compaction_service::run_compaction(
                     &recovery_route,

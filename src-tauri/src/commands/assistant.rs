@@ -471,6 +471,8 @@ pub async fn assistant_compact_session(
     }
 
     let summary_working_dir = state.workspace_root(&workspace_id);
+    // The attempt's deadline also covers loading and counting its history.
+    let deadline = crate::assistant::compaction::attempt_deadline();
     // No run owns this session's conversation while it is idle, so the manual
     // command loads it once and compacts through the same core the runs use.
     let mut conversation =
@@ -502,6 +504,7 @@ pub async fn assistant_compact_session(
         summary_order_key: None,
         emit: &emit,
         current_connection: &current_connection,
+        deadline,
     };
     // Manual compaction ignores pauses and keeps the newest 20,000 tokens;
     // only the summary route's allowance matters here.

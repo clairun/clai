@@ -632,6 +632,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
         summary_order_key: None,
         emit: &emit,
         current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
     };
     let retry = deps.retry_hooks(session, run_id, &state.tool_context.cancel_token);
     let outcome = compaction_service::run_compaction(
@@ -735,6 +736,7 @@ async fn try_context_limit_recovery(
         summary_order_key: None,
         emit: &emit,
         current_connection: &current_connection,
+        deadline: compaction::attempt_deadline(),
     };
     match compaction_service::run_compaction(
         &route,

@@ -25,6 +25,11 @@ use crate::assistant::types::{
 /// not renewed by progress.
 pub(crate) const ATTEMPT_DEADLINE: Duration = Duration::from_secs(600);
 
+/// The deadline of an attempt whose clock starts now.
+pub(crate) fn attempt_deadline() -> Instant {
+    Instant::now() + ATTEMPT_DEADLINE
+}
+
 /// Stop and the attempt's deadline. Synchronous sizing and preparation
 /// check them between rows, because no await interrupts either.
 pub(crate) struct Interrupts {
