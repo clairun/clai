@@ -507,17 +507,7 @@ async fn start_api_turn(
         run_network,
     };
 
-    // The run's conversation, read from the database once. Every row this run
-    // persists below is appended to it; history is not re-read per iteration.
-    let mut state = ApiTurnState {
-        conversation: RunConversation::load(&deps.pool, &session.id).await?,
-        iteration: 0,
-        retried_after_context_compaction: false,
-        compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-        compaction_attempts: RunAttempts::default(),
-        compaction_session: session.clone(),
-        tool_context,
-    };
+    let mut state = ApiTurnState::load(&deps.pool, session, tool_context).await?;
 
     // Persist the trigger message as a run boundary marker so the LLM can see
     // where one run ends and the next begins. Without this, the LLM sees old
@@ -580,6 +570,28 @@ struct ApiTurnState {
     /// so the run's own commit does not read as a replaced CLI session.
     compaction_session: AssistantSession,
     tool_context: ToolExecutionContext,
+}
+
+impl ApiTurnState {
+    /// The run's conversation, read from the database once. Every row this
+    /// run persists is appended to it; history is not re-read per iteration.
+    /// Queued rows are marked pending in the same snapshot, so one the user
+    /// deletes before the first request is dropped from it.
+    async fn load(
+        pool: &crate::db::DbPool,
+        session: &AssistantSession,
+        tool_context: ToolExecutionContext,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            conversation: compaction_service::load_with_pending(pool, &session.id).await?,
+            iteration: 0,
+            retried_after_context_compaction: false,
+            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
+            compaction_attempts: RunAttempts::default(),
+            compaction_session: session.clone(),
+            tool_context,
+        })
+    }
 }
 
 async fn prepare_api_request<H: ApiTurnHost>(
@@ -1307,25 +1319,20 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Mutex;
 
-        ApiTurnState {
-            conversation: RunConversation::load(pool, &session.id).await.unwrap(),
-            iteration: 0,
-            retried_after_context_compaction: false,
-            compaction_attempt: compaction::CompactionAttempt::NotAttempted,
-            compaction_attempts: RunAttempts::default(),
-            compaction_session: session.clone(),
-            tool_context: ToolExecutionContext {
-                session_id: session.id.clone(),
-                run_id: run_id.to_string(),
-                tool_call_id: None,
-                cancel_token: tokio_util::sync::CancellationToken::new(),
-                run_context: Arc::new(RunContext::default()),
-                had_warnings: Arc::new(AtomicBool::new(false)),
-                session_grants: Arc::new(Mutex::new(Vec::new())),
-                run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
-                run_network: Arc::new(RunNetwork::default()),
-            },
-        }
+        let tool_context = ToolExecutionContext {
+            session_id: session.id.clone(),
+            run_id: run_id.to_string(),
+            tool_call_id: None,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            run_context: Arc::new(RunContext::default()),
+            had_warnings: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::new(Mutex::new(Vec::new())),
+            run_removed_ask_first: Arc::new(Mutex::new(Vec::new())),
+            run_network: Arc::new(RunNetwork::default()),
+        };
+        ApiTurnState::load(pool, session, tool_context)
+            .await
+            .unwrap()
     }
 
     /// A session with `context` whose history, about 165,000 estimated
@@ -1335,11 +1342,21 @@ mod tests {
         pool: &crate::db::DbPool,
         context: SessionContext,
     ) -> (AssistantSession, crate::assistant::types::AssistantRun) {
+        session_with_run(pool, context, &[55_000, 55_000, 55_000, 10]).await
+    }
+
+    /// A session with one delivered row of about each of `rows` tokens,
+    /// alternating user and assistant, owned by a running run.
+    async fn session_with_run(
+        pool: &crate::db::DbPool,
+        context: SessionContext,
+        rows: &[usize],
+    ) -> (AssistantSession, crate::assistant::types::AssistantRun) {
         use crate::assistant::repository::{create_message, create_run, CreateRunParams};
         use crate::assistant::types::RunStatus;
 
         let session = repository::create_session(pool, context).await.unwrap();
-        for (i, tokens) in [55_000, 55_000, 55_000, 10].into_iter().enumerate() {
+        for (i, &tokens) in rows.iter().enumerate() {
             let role = if i % 2 == 0 {
                 MessageRole::User
             } else {
@@ -1451,6 +1468,70 @@ mod tests {
             .collect();
         assert_eq!(failures, vec![CompactionFailureKind::Superseded]);
         assert_eq!(compaction_count(&pool, &session.id).await, 0);
+    }
+
+    /// Queued input the user deletes before the run's first request is
+    /// not sent, on a turn that compacts first and on one that does not.
+    /// The queued row that remains is sent once and never summarized, and
+    /// delivered history is kept.
+    #[tokio::test]
+    async fn queued_input_deleted_before_the_first_request_is_not_sent() {
+        use crate::assistant::repository::create_user_message_with_content;
+
+        for (rows, due) in [
+            (&[10][..], false),
+            (&[55_000, 55_000, 55_000, 10][..], true),
+        ] {
+            let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+            let (session, run) = session_with_run(&pool, SessionContext::default(), rows).await;
+            let host = TestHost::new(pool.clone());
+            let (base_url, _, server) = summary_endpoint(host.current.clone(), false).await;
+            let connection = summary_connection(base_url);
+            *host.current.lock().unwrap() = Some(connection.clone());
+            let mut queued = Vec::new();
+            for label in ["KEEP-QUEUED", "DROP-QUEUED"] {
+                let content = vec![text(label)];
+                let message = create_user_message_with_content(
+                    &pool,
+                    session.id.clone(),
+                    content,
+                    Some("conn"),
+                )
+                .await
+                .unwrap();
+                queued.push(message);
+            }
+            let mut state = api_state(&pool, &session, &run.id).await;
+            let deleted = signals::delete_pending_user_message(&pool, &session.id, &queued[1].id);
+            assert!(deleted.await.unwrap());
+
+            let (request, delivered, _) = prepare_api_request(
+                &host,
+                &session,
+                &connection,
+                &run.id,
+                &system_input(),
+                &[],
+                &mut state,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            let sent: String = request
+                .messages
+                .iter()
+                .map(|m| content_text(&m.content))
+                .collect();
+            assert_eq!(sent.matches("KEEP-QUEUED").count(), 1, "due={due}");
+            assert!(!sent.contains("DROP-QUEUED"), "due={due}");
+            assert!(
+                sent.contains(&format!("row-{}", rows.len() - 1)),
+                "due={due}"
+            );
+            assert_eq!(delivered, vec![queued[0].id.clone()]);
+            assert_eq!(compaction_count(&pool, &session.id).await, i64::from(due));
+        }
     }
 
     /// A session switched from Claude Code to an API connection and
