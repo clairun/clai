@@ -1047,6 +1047,7 @@ mod tests {
             }
         }
 
+        #[cfg(unix)]
         fn set_connection(&mut self, connection: ProviderConnection) {
             *self.current.lock().unwrap() = Some(connection.clone());
             self.connection = connection;
