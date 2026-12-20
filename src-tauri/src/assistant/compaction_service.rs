@@ -44,10 +44,10 @@ type KnownBase = Option<Option<String>>;
 /// base is read first in the same snapshot, so a failure reports whether it
 /// was known.
 async fn load_manual(pool: &DbPool, session_id: &str) -> Result<RunConversation, KnownBase> {
-    let mut tx = pool.begin().await.map_err(|_| None)?;
+    let mut tx = pool.begin().await.map_err(|_| None::<Option<String>>)?;
     let base = repository::latest_completed_compaction_on(&mut *tx, session_id)
         .await
-        .map_err(|_| None)?
+        .map_err(|_| None::<Option<String>>)?
         .map(|compaction| compaction.id);
     let conversation = load_uncounted_with_pending_on(&mut tx, session_id)
         .await
