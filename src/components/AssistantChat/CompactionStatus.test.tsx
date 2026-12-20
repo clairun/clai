@@ -183,8 +183,11 @@ describe('CompactionStatus', () => {
     expect(status()).toHaveTextContent(
       `Compaction timed out. History unchanged. Automatic compaction paused until ${formatPauseTime(PAUSE)}.`
     );
-    // A few words on screen; the full sentence for screen readers.
-    expect(screen.getByText('Compaction timed out')).toHaveAttribute('aria-hidden', 'true');
+    // A few words on screen, the pause included; the full sentence for screen readers.
+    expect(screen.getByText(`Compaction timed out · paused until ${formatPauseTime(PAUSE)}`)).toHaveAttribute(
+      'aria-hidden',
+      'true'
+    );
     expect(status()).toHaveClass('sr-only');
     expect(tone()).toBe('warning');
     expect(screen.queryByRole('button')).toBeNull();
@@ -215,9 +218,11 @@ describe('CompactionStatus', () => {
 
     act(() => vi.advanceTimersByTime(4_999));
     expect(status()).toHaveTextContent(/paused until/);
+    expect(screen.getByText(/^Compaction summary incomplete · paused until/)).toBeInTheDocument();
     act(() => vi.advanceTimersByTime(1));
     expect(status()).toHaveTextContent('Compaction failed: the summary was cut off before it finished. History unchanged.');
     expect(status()).not.toHaveTextContent(/paused/);
+    expect(screen.getByText('Compaction summary incomplete')).toBeInTheDocument();
   });
 
   it('shows a pause read on load once, then keeps it quiet on later reads', async () => {
@@ -226,6 +231,7 @@ describe('CompactionStatus', () => {
     render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" />);
     await act(async () => {});
     expect(status()).toHaveTextContent(`Automatic compaction paused until ${formatPauseTime(PAUSE)}.`);
+    expect(screen.getByText(`Automatic compaction paused until ${formatPauseTime(PAUSE)}`)).toBeInTheDocument();
     expect(tone()).toBe('neutral');
 
     act(() => vi.advanceTimersByTime(8_000));

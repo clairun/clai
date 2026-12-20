@@ -124,7 +124,7 @@ const CompactionStatus = ({
   // hear the full sentence either way.
   const shown =
     description && !(timerShown && (tone === 'progress' || tone === 'success')) ? tone : undefined;
-  const label = notice && description ? compactionLabel(notice) : null;
+  const label = notice && description ? compactionLabel(notice, now) : null;
 
   // The live region stays mounted, so screen readers announce each new
   // sentence once.
