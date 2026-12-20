@@ -14,7 +14,7 @@ vi.mock('../../assistant/client', () => ({
   compactionPause: (...args: unknown[]) => compactionPause(...args),
 }));
 
-const { default: CompactionStatus } = await import('./CompactionStatus');
+const { default: CompactionStatus, CompactionTimerBar } = await import('./CompactionStatus');
 
 const S = 'sess-1';
 const NOW = new Date('2026-12-19T14:00:00Z').getTime();
@@ -103,18 +103,57 @@ describe('CompactionStatus', () => {
     expect(tone()).toBe('progress');
   });
 
-  it('beside the timer, shows the same bar and failure text and announces them', async () => {
-    render(<CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" underTimer />);
+  it('keeps one live region and expiry as the run timer comes and goes', async () => {
+    fakeTimers();
+    const pinned = (timerShown: boolean) => (
+      <CompactionStatus workspaceId="ws" sessionId={S} routeKey="c1" timerShown={timerShown} />
+    );
+    const { rerender } = render(pinned(true));
     await act(async () => {});
+    const region = status();
+
+    // The timer carries the running bar: the pinned region only speaks.
     apply({ phase: 'started' });
+    expect(status()).toHaveTextContent(/^Compacting older history/);
+    expect(tone()).toBeNull();
+    expect(bar()).toBeNull();
+
+    // A failure needs reading: amber, wrapped text under the conversation.
+    apply({ phase: 'failed', failure: 'timed_out' });
+    expect(tone()).toBe('warning');
+    expect(bar()).not.toBeNull();
+    expect(status()).not.toHaveClass('sr-only');
+
+    // The run ends: same region, same countdown.
+    act(() => vi.advanceTimersByTime(5_000));
+    rerender(pinned(false));
+    expect(status()).toBe(region);
+    expect(status()).toHaveTextContent('Compaction timed out. History unchanged.');
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(status()).toBeEmptyDOMElement();
+
+    // A manual attempt with no run shows its own bar here.
+    act(() => useCompactionStatusStore.getState().apply(S, null, update({ attemptId: 'm1', trigger: 'manual' })));
     expect(tone()).toBe('progress');
     expect(bar()).not.toBeNull();
-    expect(status()).toHaveClass('sr-only');
+    expect(status()).toBe(region);
+  });
 
-    apply({ phase: 'failed', failure: 'provider_error' });
-    expect(tone()).toBe('warning');
-    expect(status()).toHaveTextContent('Compaction failed: the provider returned an error. History unchanged.');
-    expect(status()).not.toHaveClass('sr-only');
+  it('draws the timer bar for a running or just-finished attempt of its own session only', () => {
+    const { container } = render(<CompactionTimerBar sessionId={S} />);
+    const timerBar = () => container.querySelector('[aria-hidden="true"]');
+    expect(timerBar()).toBeNull();
+
+    apply({ phase: 'started' }, 'sess-2');
+    expect(timerBar()).toBeNull();
+    apply({ phase: 'started' });
+    expect(timerBar()).toHaveAttribute('data-tone', 'progress');
+    apply({ phase: 'completed' });
+    expect(timerBar()).toHaveAttribute('data-tone', 'success');
+
+    apply({ attemptId: 'a2', phase: 'started' });
+    apply({ attemptId: 'a2', phase: 'failed', failure: 'timed_out' });
+    expect(timerBar()).toBeNull();
   });
 
   it('reports failure, unchanged history and the pause in sight, then clears it by itself', async () => {

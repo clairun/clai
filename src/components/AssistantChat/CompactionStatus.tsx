@@ -26,26 +26,27 @@ interface CompactionStatusProps {
   /** Changes when the workspace's provider selection does, to re-read its pause. */
   routeKey: string;
   /**
-   * Rendered beside the running timer: the bar hangs under the timer and the
-   * text stays on one line, so the footer keeps its height. Otherwise the
-   * status stands alone under the conversation (a manual `/compact` runs
-   * with no timer).
+   * The running timer is on screen and carries the bar for a running or
+   * successful attempt (`CompactionTimerBar`); this region then shows only
+   * outcomes that need reading.
    */
-  underTimer?: boolean;
+  timerShown?: boolean;
 }
 
 /**
- * The session's compaction status, under the running timer or the
- * conversation: a thin animated bar while an attempt runs, which fades
- * on success or turns amber with a short explanation on failure, then
- * clears by itself. A polite status, never an alert: the conversation
- * carries on regardless, and nothing asks for a click.
+ * The session's compaction status, pinned under the conversation and
+ * mounted for the session's whole life, so its live region, expiry and pause
+ * reads carry on as runs start and end. A thin animated bar while an attempt
+ * runs (under the timer instead while one shows), which fades on success or
+ * turns amber beside a short explanation on failure, then clears by itself.
+ * A polite status, never an alert: the conversation carries on regardless,
+ * and nothing asks for a click.
  */
 const CompactionStatus = ({
   workspaceId,
   sessionId,
   routeKey,
-  underTimer = false,
+  timerShown = false,
 }: CompactionStatusProps) => {
   const notice = useCompactionStatusStore((state) => state.notices[sessionId]);
   const expire = useCompactionStatusStore((state) => state.expire);
@@ -111,18 +112,32 @@ const CompactionStatus = ({
 
   const description = notice ? describeCompaction(notice, now) : null;
   const tone = description?.tone;
-  // Progress and success are told by the bar alone; screen readers still hear them.
+  // Progress and success are told by a bar alone; screen readers still hear them.
   const quiet = tone === 'progress' || tone === 'success';
+  const shown = description && !(quiet && timerShown) ? tone : undefined;
 
   // The live region stays mounted, so screen readers announce each new
   // sentence once.
   return (
-    <div className={underTimer ? styles.underTimer : styles.region} data-tone={tone}>
-      {description && <span className={styles.bar} aria-hidden="true" />}
+    <div className={styles.region} data-tone={shown}>
+      {shown && <span className={styles.bar} data-tone={shown} aria-hidden="true" />}
       <span className={quiet ? 'sr-only' : styles.text} role="status">
         {description?.text}
       </span>
     </div>
+  );
+};
+
+/**
+ * The bar under the running timer while an attempt runs or has just
+ * succeeded. Decoration only: `CompactionStatus` speaks and clears it.
+ */
+export const CompactionTimerBar = ({ sessionId }: { sessionId: string }) => {
+  const phase = useCompactionStatusStore((state) => state.notices[sessionId]?.phase);
+  const tone = phase === 'started' ? 'progress' : phase === 'completed' ? 'success' : null;
+  if (!tone) return null;
+  return (
+    <span className={`${styles.bar} ${styles.underTimer}`} data-tone={tone} aria-hidden="true" />
   );
 };
 

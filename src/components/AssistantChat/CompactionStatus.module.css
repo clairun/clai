@@ -1,41 +1,29 @@
-/* Session-level compaction status. While a run streams it sits beside the
-   running timer (.underTimer); otherwise it is pinned under the conversation
-   (.region). Either way the live region stays mounted so it announces each
-   change, and nothing takes room while there is nothing to show. */
-.region,
-.underTimer {
+/* Session-level compaction status, pinned under the conversation (outside
+   the scrolled transcript). The region stays mounted so the live region
+   announces each change, and takes no room while it shows nothing. */
+.region {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  padding: 0 16px;
   color: var(--color-text-tertiary);
   font-size: 12px;
   line-height: 1.45;
-}
-
-.region {
-  flex-shrink: 0;
-  padding: 0 16px;
 }
 
 .region[data-tone] {
   margin-bottom: 8px;
 }
 
-/* The bar hangs just under the timer, positioned against the footer's
-   .runningClock (whose left edge is the timer's), and the text keeps to one
-   line: the footer's height never changes, so the list need not re-measure. */
-.underTimer .bar {
-  position: absolute;
-  left: 0;
-  top: 100%;
-  margin-top: 2px;
+.text {
+  min-width: 0;
 }
 
-.underTimer .text {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+/* A failure is a warning, not an error: the conversation carries on and
+   history stays as it was unless the text says otherwise. */
+.region[data-tone='warning'] .text {
+  color: var(--color-text-secondary);
 }
 
 /* 2px track about as wide as the timer, with a segment stepping through it
@@ -50,10 +38,20 @@
   background: rgba(var(--color-accent-rgb), 0.2);
 }
 
+/* Hangs just under the timer, against the footer's .runningClock, whose
+   left edge is the timer's; out of flow, so the footer keeps its height. */
+.bar.underTimer {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  margin-top: 2px;
+  font-size: 12px;
+}
+
 /* steps(): WebKitGTK repaints the whole window on the CPU, so a smooth slide
    cost ~20% of a core; eight positions over 2 s repaint about 4 times a
    second instead, still visibly moving. */
-.bar::after {
+.bar[data-tone='progress']::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -63,28 +61,18 @@
   animation: compaction-slide 2s steps(8) infinite;
 }
 
-/* Success fills the bar and fades it out; the store clears it after. */
-[data-tone='success'] > .bar {
+/* Success fills the bar and fades it out; the status clears it after. */
+.bar[data-tone='success'] {
   background: var(--color-accent);
   animation: compaction-fade 0.8s ease-out forwards;
 }
 
-[data-tone='warning'] > .bar {
+.bar[data-tone='warning'] {
   background: var(--color-warning);
 }
 
-[data-tone='neutral'] > .bar {
+.bar[data-tone='neutral'] {
   background: var(--color-border-medium);
-}
-
-:not([data-tone='progress']) > .bar::after {
-  display: none;
-}
-
-/* A failure is a warning, not an error: the conversation carries on and
-   history stays as it was unless the text says otherwise. */
-[data-tone='warning'] > .text {
-  color: var(--color-text-secondary);
 }
 
 @keyframes compaction-slide {
@@ -105,7 +93,7 @@
 /* No stepping: a still, full bar says the same. The global rule already
    shortens the fade. */
 @media (prefers-reduced-motion: reduce) {
-  .bar::after {
+  .bar[data-tone='progress']::after {
     width: 100%;
     animation: none;
   }

@@ -20,7 +20,7 @@ import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
-import CompactionStatus from '../components/AssistantChat/CompactionStatus';
+import CompactionStatus, { CompactionTimerBar } from '../components/AssistantChat/CompactionStatus';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
@@ -1433,19 +1433,10 @@ const ChatFirstLayout = ({
   // wears the Main's face. Keyed on the roster, which keeps one reference
   // across polls (`useStableRoster`): the footer is memoized on this prop.
   const mainFace = useMemo(() => mainIdentity(taskRoster.find((agent) => agent.isDefault)), [taskRoster]);
-  // Compaction status under the running timer while a run streams; pinned
-  // under the conversation otherwise. Memoized: the footer memoizes on it.
-  const timerCompaction = useMemo(
-    () =>
-      sessionId ? (
-        <CompactionStatus
-          workspaceId={workspaceId}
-          sessionId={sessionId}
-          routeKey={compactionRouteKey}
-          underTimer
-        />
-      ) : null,
-    [workspaceId, sessionId, compactionRouteKey]
+  // The running timer's compaction bar. Memoized: the footer memoizes on it.
+  const compactionTimerBar = useMemo(
+    () => (sessionId ? <CompactionTimerBar sessionId={sessionId} /> : null),
+    [sessionId]
   );
   // Streaming deltas are the highest-frequency store updates (many per
   // second). Subscribing here — instead of in the Workspace page shell —
@@ -1516,7 +1507,7 @@ const ChatFirstLayout = ({
             runFailure={failure}
             runStartedAt={runStartedAt}
             runRetry={runRetry}
-            runningStatus={timerCompaction}
+            runningStatus={compactionTimerBar}
             runningIdentity={mainFace}
             queuedMessageIds={queuedMessageIds}
             onDeleteQueuedMessage={onDeleteQueuedMessage}
@@ -1528,8 +1519,13 @@ const ChatFirstLayout = ({
             onOpenTask={onOpenTask}
             owner={owner}
           />
-          {sessionId && !isStreaming && (
-            <CompactionStatus workspaceId={workspaceId} sessionId={sessionId} routeKey={compactionRouteKey} />
+          {sessionId && (
+            <CompactionStatus
+              workspaceId={workspaceId}
+              sessionId={sessionId}
+              routeKey={compactionRouteKey}
+              timerShown={isStreaming}
+            />
           )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
           <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
