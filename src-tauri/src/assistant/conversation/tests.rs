@@ -51,9 +51,10 @@ fn equivalent(actual: &RunConversation, expected: &RunConversation) -> bool {
 
 async fn check(pool: &DbPool, path: &str, ids: &[&str]) {
     let mut tx = pool.begin().await.unwrap();
-    let (actual, taken, _) = RunConversation::load_history_on(&mut tx, "s")
+    let (mut actual, taken, _) = RunConversation::load_history_on(&mut tx, "s")
         .await
         .unwrap();
+    actual.count_tokens();
     assert_eq!(taken, path);
     assert!(equivalent(&actual, &full_on(&mut tx, "s").await.unwrap().0));
     assert_eq!(
@@ -209,7 +210,8 @@ async fn compare_bounded_load_read_only() {
         };
         full_rows += rows;
         match RunConversation::load_history_on(&mut tx, id).await {
-            Ok((actual, path, rows)) => {
+            Ok((mut actual, path, rows)) => {
+                actual.count_tokens();
                 *paths.entry(path).or_insert(0) += 1;
                 load_rows += rows;
                 mismatches += usize::from(!equivalent(&actual, &full));

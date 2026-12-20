@@ -16,7 +16,7 @@ use crate::assistant::tools::ask_user::{self, AskUserAnswer};
 use crate::assistant::tools::workspace_tasks;
 use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantMessageCursor, AssistantMessagePage,
-    AssistantRun, AssistantSession, CompactionTrigger, ContentPart, RunStatus,
+    AssistantRun, AssistantSession, ContentPart, RunStatus,
 };
 use crate::assistant::workspace_tasks_repo;
 use crate::db::DbPool;
@@ -471,16 +471,8 @@ pub async fn assistant_compact_session(
     }
 
     let summary_working_dir = state.workspace_root(&workspace_id);
-    // The attempt's deadline also covers loading its history, whose rows are
-    // counted only as the attempt plans, between its Stop and deadline checks.
+    // The attempt's deadline also covers loading its history.
     let deadline = crate::assistant::compaction::attempt_deadline();
-    // No run owns this session's conversation while it is idle, so the manual
-    // command loads it once and compacts through the same core the runs use.
-    let mut conversation = crate::assistant::compaction_service::load_uncounted_with_pending(
-        &target_pool,
-        &session.id,
-    )
-    .await?;
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
         let _ = emit_event(&app, &workspace_id, session, None, event);
     };
@@ -513,12 +505,10 @@ pub async fn assistant_compact_session(
     // Manual compaction ignores pauses and keeps the newest 20,000 tokens;
     // only the summary route's allowance matters here.
     let budget = CompactionBudget::for_connection(&connection, "", &[]);
-    let outcome = crate::assistant::compaction_service::run_compaction(
+    let outcome = crate::assistant::compaction_service::run_manual_compaction(
         &route,
         &mut session,
-        CompactionTrigger::Manual,
         budget,
-        &mut conversation,
         &RetryHooks::silent(&CancellationToken::new()),
         &mut RunAttempts::default(),
     )

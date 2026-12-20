@@ -29,20 +29,30 @@ use tokio_util::sync::CancellationToken;
 
 /// Load a conversation with queued rows marked pending before any compaction cut.
 pub async fn load_with_pending(pool: &DbPool, session_id: &str) -> Result<RunConversation, String> {
-    let mut conversation = load_uncounted_with_pending(pool, session_id).await?;
-    conversation.count_tokens();
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let conversation = load_with_pending_on(&mut tx, session_id).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(conversation)
 }
 
+/// The latest completed compaction a view was read from: `Some(None)` when
+/// there was none, `None` when a read failed before it was known.
+type KnownBase = Option<Option<String>>;
+
 /// [`load_with_pending`] with no row's token cost counted, for a manual
-/// attempt: it counts only the rows it plans with, under its deadline.
-pub(crate) async fn load_uncounted_with_pending(
-    pool: &DbPool,
-    session_id: &str,
-) -> Result<RunConversation, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let conversation = load_uncounted_with_pending_on(&mut tx, session_id).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+/// attempt: it counts only the rows it plans with, under its deadline. The
+/// base is read first in the same snapshot, so a failure reports whether it
+/// was known.
+async fn load_manual(pool: &DbPool, session_id: &str) -> Result<RunConversation, KnownBase> {
+    let mut tx = pool.begin().await.map_err(|_| None)?;
+    let base = repository::latest_completed_compaction_on(&mut *tx, session_id)
+        .await
+        .map_err(|_| None)?
+        .map(|compaction| compaction.id);
+    let conversation = load_uncounted_with_pending_on(&mut tx, session_id)
+        .await
+        .map_err(|_| Some(base.clone()))?;
+    tx.commit().await.map_err(|_| Some(base.clone()))?;
     Ok(conversation)
 }
 
@@ -201,6 +211,56 @@ pub(crate) struct AttemptRoute<'a> {
 
 pub(crate) type CurrentConnection<'a> = &'a (dyn Fn() -> Option<ProviderConnection> + Send + Sync);
 
+/// The manual command's attempt. No run owns an idle session's
+/// conversation, so it is loaded here, under the route's deadline, then
+/// compacted through [`run_compaction`]. A failed read is the attempt's
+/// sanitized `internal` failure: once the base was read, the pause is
+/// guarded by that base as after any other failure; before, there is none.
+pub(crate) async fn run_manual_compaction(
+    route: &AttemptRoute<'_>,
+    session: &mut AssistantSession,
+    budget: CompactionBudget,
+    retry: &RetryHooks<'_>,
+    run: &mut RunAttempts,
+) -> AttemptOutcome {
+    match load_manual(route.pool, &session.id).await {
+        Ok(mut conversation) => {
+            let trigger = CompactionTrigger::Manual;
+            run_compaction(
+                route,
+                session,
+                trigger,
+                budget,
+                &mut conversation,
+                retry,
+                run,
+            )
+            .await
+        }
+        Err(base) => {
+            manual_load_failed(route, session, retry, base.as_ref().map(Option::as_deref)).await
+        }
+    }
+}
+
+/// Report a manual attempt whose history could not be read, after a read
+/// of `base` (see [`KnownBase`]).
+async fn manual_load_failed(
+    route: &AttemptRoute<'_>,
+    session: &AssistantSession,
+    retry: &RetryHooks<'_>,
+    base: Option<Option<&str>>,
+) -> AttemptOutcome {
+    let attempt = Attempt {
+        id: uuid::Uuid::new_v4().to_string(),
+        route,
+        trigger: CompactionTrigger::Manual,
+        cancel: retry.cancel,
+    };
+    let error = CompactionFailureKind::Internal.into();
+    attempt.fail_on(session, base, error).await
+}
+
 /// Run one compaction attempt of `trigger` against `conversation`.
 ///
 /// Automatic attempts run only when the route is not paused, no earlier
@@ -303,7 +363,7 @@ async fn check_current(
     conversation: &RunConversation,
 ) -> Result<(), CompactionError> {
     let mut tx = route.pool.begin().await.map_err(internal)?;
-    let current = current_session_on(&mut tx, route, session, conversation)
+    let current = current_session_on(&mut tx, route, session, conversation.base_compaction_id())
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
@@ -417,10 +477,10 @@ async fn active_pause(route: &AttemptRoute<'_>, session: &AssistantSession) -> O
     .flatten()
 }
 
-/// The session as stored, if the attempt's view of it is still current: no
-/// other compaction committed since `conversation` was loaded, the
-/// attempt's run is still active and the only active one (no run at all
-/// for a manual attempt), the CLI session is the one `session` holds, and
+/// The session as stored, if the attempt's view of it is still current: the
+/// latest completed compaction is still `base`, the one its view was read
+/// from, the attempt's run is still active and the only active one (no run
+/// at all for a manual attempt), the CLI session is the one `session` holds, and
 /// the route is the same version and still selected. `None` means
 /// superseded. The route lives in the app config, not the database, so an
 /// edit landing after this check is not seen.
@@ -428,11 +488,10 @@ async fn current_session_on(
     conn: &mut SqliteConnection,
     route: &AttemptRoute<'_>,
     session: &AssistantSession,
-    conversation: &RunConversation,
+    base: Option<&str>,
 ) -> Result<Option<AssistantSession>, String> {
     let latest = repository::latest_completed_compaction_on(&mut *conn, &session.id).await?;
-    if latest.as_ref().map(|compaction| compaction.id.as_str()) != conversation.base_compaction_id()
-    {
+    if latest.as_ref().map(|compaction| compaction.id.as_str()) != base {
         return Ok(None);
     }
     if !repository::owns_session_on(&mut *conn, &session.id, route.run_id).await? {
@@ -472,7 +531,8 @@ async fn commit(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
-    let Some(stored) = current_session_on(&mut tx, route, session, conversation)
+    let base = conversation.base_compaction_id();
+    let Some(stored) = current_session_on(&mut tx, route, session, base)
         .await
         .map_err(internal)?
     else {
@@ -564,19 +624,33 @@ impl Attempt<'_> {
         );
     }
 
-    /// Report a failed or cancelled attempt. A failure other than
-    /// `superseded` pauses the route through [`Self::pause_route`], which
-    /// may find it superseded or stopped instead. History is unchanged: the
-    /// commit is one transaction.
+    /// Report a failed or cancelled attempt on `conversation`. History is
+    /// unchanged: the commit is one transaction.
     async fn fail(
         &self,
         session: &AssistantSession,
         conversation: &RunConversation,
         error: CompactionError,
     ) -> AttemptOutcome {
-        let (error, paused_until) = match error {
-            CompactionError::Failed(kind) if kind != CompactionFailureKind::Superseded => {
-                match self.pause_route(session, conversation).await {
+        let base = Some(conversation.base_compaction_id());
+        self.fail_on(session, base, error).await
+    }
+
+    /// Report a failed or cancelled attempt whose view was read from `base`
+    /// (see [`KnownBase`]). A failure other than `superseded` pauses the
+    /// route through [`Self::pause_route`], which may find it superseded or
+    /// stopped instead; with the base unknown nothing is paused.
+    async fn fail_on(
+        &self,
+        session: &AssistantSession,
+        base: Option<Option<&str>>,
+        error: CompactionError,
+    ) -> AttemptOutcome {
+        let (error, paused_until) = match (error, base) {
+            (CompactionError::Failed(kind), Some(base))
+                if kind != CompactionFailureKind::Superseded =>
+            {
+                match self.pause_route(session, base).await {
                     Ok(Ok(paused_until)) => (error, Some(paused_until)),
                     Ok(Err(stop)) => (stop, None),
                     Err(_) => {
@@ -585,7 +659,7 @@ impl Attempt<'_> {
                     }
                 }
             }
-            error => (error, None),
+            (error, _) => (error, None),
         };
         match error {
             CompactionError::Cancelled => {
@@ -621,7 +695,7 @@ impl Attempt<'_> {
     async fn pause_route(
         &self,
         session: &AssistantSession,
-        conversation: &RunConversation,
+        base: Option<&str>,
     ) -> Result<Result<i64, CompactionError>, String> {
         let mut tx = self
             .route
@@ -629,7 +703,7 @@ impl Attempt<'_> {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
-        if current_session_on(&mut tx, self.route, session, conversation)
+        if current_session_on(&mut tx, self.route, session, base)
             .await?
             .is_none()
         {
@@ -776,6 +850,14 @@ mod tests {
         }
     }
 
+    /// What [`Harness::drive`] runs on its route.
+    enum Step<'c> {
+        Run(&'c mut RunConversation),
+        /// Load as the manual command does, then run.
+        Manual,
+        LoadFailed(Option<Option<&'c str>>),
+    }
+
     struct Harness {
         dir: tempfile::TempDir,
         pool: DbPool,
@@ -870,23 +952,19 @@ mod tests {
             cancel: &CancellationToken,
             run_attempts: &mut RunAttempts,
         ) -> AttemptOutcome {
-            let mut conversation = if trigger == CompactionTrigger::Manual {
-                load_uncounted_with_pending(&self.pool, &self.session.id).await
-            } else {
-                load_with_pending(&self.pool, &self.session.id).await
-            }
-            .unwrap();
             let mut session = self.session.clone();
-            let outcome = self
-                .run(
-                    &mut session,
-                    &mut conversation,
-                    trigger,
-                    budget,
-                    cancel,
-                    run_attempts,
-                )
-                .await;
+            let outcome = if trigger == CompactionTrigger::Manual {
+                let step = Step::Manual;
+                self.drive(&mut session, step, trigger, budget, cancel, run_attempts)
+                    .await
+            } else {
+                let mut conversation = load_with_pending(&self.pool, &self.session.id)
+                    .await
+                    .unwrap();
+                let step = Step::Run(&mut conversation);
+                self.drive(&mut session, step, trigger, budget, cancel, run_attempts)
+                    .await
+            };
             self.session = session;
             outcome
         }
@@ -895,6 +973,38 @@ mod tests {
             &self,
             session: &mut AssistantSession,
             conversation: &mut RunConversation,
+            trigger: CompactionTrigger,
+            budget: CompactionBudget,
+            cancel: &CancellationToken,
+            run_attempts: &mut RunAttempts,
+        ) -> AttemptOutcome {
+            let step = Step::Run(conversation);
+            self.drive(session, step, trigger, budget, cancel, run_attempts)
+                .await
+        }
+
+        /// Report a manual load failure after a read of `base`.
+        async fn load_failed(&self, base: Option<Option<&str>>) -> AttemptOutcome {
+            let budget = fallback();
+            let (cancel, mut run_attempts) = (CancellationToken::new(), RunAttempts::default());
+            let mut session = self.session.clone();
+            let step = Step::LoadFailed(base);
+            let trigger = CompactionTrigger::Manual;
+            self.drive(
+                &mut session,
+                step,
+                trigger,
+                budget,
+                &cancel,
+                &mut run_attempts,
+            )
+            .await
+        }
+
+        async fn drive(
+            &self,
+            session: &mut AssistantSession,
+            step: Step<'_>,
             trigger: CompactionTrigger,
             budget: CompactionBudget,
             cancel: &CancellationToken,
@@ -916,16 +1026,25 @@ mod tests {
                 current_connection: &current_connection,
                 deadline: self.deadline.unwrap_or_else(compaction::attempt_deadline),
             };
-            run_compaction(
-                &route,
-                session,
-                trigger,
-                budget,
-                conversation,
-                &RetryHooks::silent(cancel),
-                run_attempts,
-            )
-            .await
+            let retry = RetryHooks::silent(cancel);
+            match step {
+                Step::Run(conversation) => {
+                    run_compaction(
+                        &route,
+                        session,
+                        trigger,
+                        budget,
+                        conversation,
+                        &retry,
+                        run_attempts,
+                    )
+                    .await
+                }
+                Step::Manual => {
+                    run_manual_compaction(&route, session, budget, &retry, run_attempts).await
+                }
+                Step::LoadFailed(base) => manual_load_failed(&route, session, &retry, base).await,
+            }
         }
 
         fn set_connection(&mut self, connection: ProviderConnection) {
@@ -1274,6 +1393,97 @@ mod tests {
         );
         assert_eq!(counted(), before);
         assert!(idle.updates().is_empty());
+    }
+
+    /// A manual attempt whose history cannot be read fails as `internal`
+    /// with a typed update and sends nothing. Once the base was read (here
+    /// none), the route is paused guarded by that base; before, it is not.
+    /// A success committed since that read supersedes the pause.
+    #[tokio::test]
+    async fn a_manual_read_failure_is_reported_and_pauses_only_against_its_base() {
+        let provider = fake(None).await;
+        let internal = |paused| Some((Phase::Failed, Some(Kind::Internal), true, paused));
+        async fn manual(h: &mut Harness) -> AttemptOutcome {
+            let cancel = CancellationToken::new();
+            h.attempt(
+                CompactionTrigger::Manual,
+                due(),
+                &cancel,
+                &mut RunAttempts::default(),
+            )
+            .await
+        }
+
+        // An undecodable row fails the history read after the base read.
+        let mut after_base = harness(&provider.base_url, &ROWS).await;
+        sqlx::query(
+            "INSERT INTO assistant_messages (session_id, id, role, created_at, order_key, content_json) \
+             VALUES (?, 'undecodable', 'assistant', 0, 999, '[{\"type\":\"unknown\"}]')",
+        )
+        .bind(&after_base.session.id)
+        .execute(&after_base.pool)
+        .await
+        .unwrap();
+        let outcome = manual(&mut after_base).await;
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Internal))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(after_base.updates(), vec![internal(true)]);
+        assert!(after_base.pause().await.is_some());
+
+        // A missing table fails the base read itself.
+        let mut before_base = harness(&provider.base_url, &ROWS).await;
+        sqlx::query("ALTER TABLE assistant_compactions RENAME TO hidden_compactions")
+            .execute(&before_base.pool)
+            .await
+            .unwrap();
+        let outcome = manual(&mut before_base).await;
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Internal))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(before_base.updates(), vec![internal(false)]);
+        assert_eq!(before_base.pause().await, None);
+        assert_eq!(provider.calls(), 0);
+
+        // A failure after reading the empty base, reported once a success
+        // has committed, must not pause; against the new base it does.
+        let mut h = harness(&provider.base_url, &ROWS).await;
+        provider.answer(Answer::Complete);
+        let outcome = manual(&mut h).await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Committed(_)),
+            "{outcome:?}"
+        );
+        h.events.lock().unwrap().clear();
+        let outcome = h.load_failed(Some(None)).await;
+        assert!(
+            matches!(
+                outcome,
+                AttemptOutcome::Failed(CompactionError::Failed(Kind::Superseded))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            h.updates(),
+            vec![Some((Phase::Failed, Some(Kind::Superseded), true, false))]
+        );
+        assert_eq!(h.pause().await, None);
+        let latest: String =
+            sqlx::query_scalar("SELECT id FROM assistant_compactions WHERE session_id = ?")
+                .bind(&h.session.id)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        h.load_failed(Some(Some(&latest))).await;
+        assert!(h.pause().await.is_some());
     }
 
     #[tokio::test]

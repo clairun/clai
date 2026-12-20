@@ -200,9 +200,7 @@ fn plan_compaction(
     verbatim_tail_tokens: usize,
     interrupts: &Interrupts,
 ) -> Result<Option<CompactionPlan>, CompactionError> {
-    let Some((summary_len, groups)) =
-        eligible_groups(conversation, verbatim_tail_tokens, interrupts)?
-    else {
+    let Some(groups) = eligible_groups(conversation, verbatim_tail_tokens, interrupts)? else {
         return Ok(None);
     };
     let Some(last) = groups.last() else {
@@ -214,21 +212,21 @@ fn plan_compaction(
     Ok(Some(CompactionPlan {
         source_from_message_id: messages[0].id.clone(),
         source_to_message_id: messages[consumed - 1].id.clone(),
-        has_summary: summary_len == 1,
+        has_summary: conversation.summary().is_some(),
         groups,
         messages,
     }))
 }
 
-/// Whether a standing summary leads the view, and the eligible raw groups as
-/// ranges of the view; `None` when no raw group is eligible. Only the groups
+/// The eligible raw groups as ranges of the view, after any standing
+/// summary; `None` when no raw group is eligible. Only the groups
 /// the tail walk reaches are counted, each row through
 /// [`RunConversation::message_tokens_checked`].
 fn eligible_groups(
     conversation: &RunConversation,
     verbatim_tail_tokens: usize,
     interrupts: &Interrupts,
-) -> Result<Option<(usize, Vec<Range<usize>>)>, CompactionError> {
+) -> Result<Option<Vec<Range<usize>>>, CompactionError> {
     let summary_len = usize::from(conversation.summary().is_some());
     let tail = &conversation.messages()[summary_len..];
     let groups = tool_groups(tail);
@@ -273,7 +271,7 @@ fn eligible_groups(
         .iter()
         .map(|group| group.start + summary_len..group.end + summary_len)
         .collect();
-    Ok(Some((summary_len, eligible)))
+    Ok(Some(eligible))
 }
 struct CompactionPlan {
     /// `[standing summary] + eligible raw prefix`: the summarizer input.
@@ -323,7 +321,7 @@ pub(crate) fn auto_compaction_check(
         return Ok(AutoCheck::NotDue);
     };
     let Some(consumed) = eligible_groups(conversation, budget.verbatim_tail(), interrupts)?
-        .and_then(|(_, groups)| groups.last().map(|group| group.end))
+        .and_then(|groups| groups.last().map(|group| group.end))
     else {
         return Ok(AutoCheck::NotDue);
     };
