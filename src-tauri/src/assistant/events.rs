@@ -179,8 +179,8 @@ pub enum CompactionPhase {
 pub enum CompactionFailureKind {
     /// The shared attempt deadline expired.
     TimedOut,
-    /// A summary exceeded the stored-summary byte limit, or a carried summary
-    /// left the next request no room.
+    /// A carried summary left the next request no room, even after the
+    /// attempt's one shortening. Complete summaries are kept at any size.
     SummaryTooLarge,
     SummaryEmpty,
     /// Cut at the output-token budget, or the stream ended early.
@@ -203,7 +203,9 @@ impl CompactionFailureKind {
     pub fn message(self) -> &'static str {
         match self {
             Self::TimedOut => "Compaction timed out.",
-            Self::SummaryTooLarge => "Compaction produced a summary that was too long to keep.",
+            Self::SummaryTooLarge => {
+                "Compaction produced a summary too long to continue with the rest of the history."
+            }
             Self::SummaryEmpty => "Compaction produced an empty summary.",
             Self::SummaryIncomplete => "Compaction produced an incomplete summary.",
             Self::HistoryTooLarge => {

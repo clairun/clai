@@ -9,7 +9,7 @@ import type { CompactionNotice } from './compactionStatusStore';
 
 const FAILURE_SENTENCES: Record<CompactionFailureKind, string> = {
   timed_out: 'Compaction timed out.',
-  summary_too_large: 'Compaction failed: the summary was too long to keep.',
+  summary_too_large: 'Compaction failed: the summary grew too long to continue.',
   summary_empty: 'Compaction failed: the model returned an empty summary.',
   summary_incomplete: 'Compaction failed: the summary was cut off before it finished.',
   history_too_large: 'Compaction failed: the history is too large to summarize with this model.',

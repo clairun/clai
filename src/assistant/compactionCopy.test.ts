@@ -100,7 +100,7 @@ describe('manualCompactionError', () => {
   it('describes the failure by its category when the update arrived first', () => {
     const failed = notice({ trigger: 'manual', runId: null, failure: 'summary_too_large', pausedUntil: PAUSE });
     expect(manualCompactionError(SECRET, failed)).toBe(
-      'Compaction failed: the summary was too long to keep. History unchanged.'
+      'Compaction failed: the summary grew too long to continue. History unchanged.'
     );
   });
 

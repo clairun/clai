@@ -309,7 +309,13 @@ pub(crate) async fn run_compaction(
         CompactionTrigger::ErrorRecovery => 0,
     };
     let allowance = budget.standalone_allowance;
-    let job = match SummaryJob::new(conversation, verbatim_tail, allowance, &interrupts) {
+    let job = match SummaryJob::new(
+        conversation,
+        verbatim_tail,
+        allowance,
+        budget.message_budget,
+        &interrupts,
+    ) {
         Ok(Some(job)) => job,
         Ok(None) => return AttemptOutcome::NothingToCompact,
         Err(error) => return attempt.fail(session, conversation, error).await,
@@ -928,13 +934,16 @@ mod tests {
     }
 
     /// Two old rows of 15,000 tokens and a short newest one: manual
-    /// compaction (20,000-token tail) covers the first, automatic with a
-    /// tiny budget covers both.
+    /// compaction (20,000-token tail) covers the first, automatic with
+    /// `due()` (4,250-token tail) covers both.
     const ROWS: [usize; 3] = [15_000, 15_000, 30];
 
-    /// Due at once: B = 40 tokens.
+    /// B = 17,000 tokens, trigger 13,600: due for `ROWS` (about 30,050
+    /// tokens) and again for what a manual compaction of them leaves, the
+    /// summary and the two newest rows (about 15,150). That view fits B, so
+    /// a committed summary needs no shortening request.
     fn due() -> CompactionBudget {
-        CompactionBudget::new(40, Some(S), "", &[])
+        CompactionBudget::new(17_000, Some(S), "", &[])
     }
 
     /// The unknown route: A = 200,000, S = 183,616.
