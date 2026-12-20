@@ -592,26 +592,14 @@ pub async fn run_session_turn(
         }
         Err(LocalAgentRunError::Cancelled) => cancel_run(deps, &session, &run_id).await,
         Err(LocalAgentRunError::Failed { message, stderr }) => {
-            let (message, error_kind) = cli_failure_notice(
-                provider_runtime.display_name(),
+            let (message, error_kind) = cli_run_failure(
+                provider_runtime,
+                &session.id,
+                &run_id,
                 message,
                 stderr.as_deref(),
                 &compaction_attempt,
             );
-            if error_kind == Some(FailureKind::UsageLimit) {
-                // A usage limit is a non-retryable failure (the user must
-                // wait until the stated reset time), distinct from a transient
-                // crash. Log it as such so it's diagnosable; the provider's
-                // message is already user-facing so we pass it through unchanged.
-                tracing::warn!(
-                    target: "clai::usage_limit",
-                    provider = provider_runtime.metadata_source(),
-                    run_id = %run_id,
-                    "{} reported a usage limit: {}",
-                    provider_runtime.display_name(),
-                    message
-                );
-            }
             fail_run(deps, &session, &run_id, &message, error_kind).await?;
             discard_if_unanswered(deps, &session, &run_id, &assistant_slot).await;
             Err(AssistantEngineError::Provider(
@@ -868,6 +856,33 @@ fn cli_compaction_budget(
 
 fn should_recover_cli_context_limit(message: &str) -> bool {
     is_context_limit_error(message)
+}
+
+/// [`cli_failure_notice`], logging a usage limit by category and IDs. A
+/// usage limit is a non-retryable failure (the user must wait until the
+/// stated reset time), distinct from a transient crash. The provider's
+/// message and stderr can echo request content, so they reach the user
+/// through the notice only.
+fn cli_run_failure(
+    provider: CliProviderRuntime,
+    session_id: &str,
+    run_id: &str,
+    message: String,
+    stderr: Option<&str>,
+    compaction_attempt: &compaction::CompactionAttempt,
+) -> (String, Option<FailureKind>) {
+    let (notice, kind) =
+        cli_failure_notice(provider.display_name(), message, stderr, compaction_attempt);
+    if kind == Some(FailureKind::UsageLimit) {
+        tracing::warn!(
+            target: "clai::usage_limit",
+            provider = provider.metadata_source(),
+            session_id,
+            run_id,
+            "CLI provider reported a usage limit"
+        );
+    }
+    (notice, kind)
 }
 
 /// The user-facing message and kind of a failed CLI run, classified from the
@@ -5450,6 +5465,46 @@ mod tests {
         assert!(!logged.contains(SENTINEL), "{logged}");
         let kept: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
         assert_eq!(kept, [format!("warning {SENTINEL}"), "second line".into()]);
+    }
+
+    /// A usage limit, reported by the CLI or found only in the stderr of a
+    /// failed exit, is logged without the provider's text or stderr; the
+    /// user still sees both.
+    #[test]
+    fn cli_usage_limits_are_logged_without_provider_text() {
+        const SENTINEL: &str = "SECRET-SENTINEL-886";
+        let logs = crate::assistant::providers::failure::tests::CapturedLogs::default();
+        let _guard = logs.capture();
+        let reported = format!("Usage limit exceeded. {SENTINEL}");
+        let stderr = format!("Usage limit exceeded {SENTINEL}");
+        let failures = [
+            turn_failure(Some(&reported), None, &[stderr.as_str()]),
+            turn_failure(None, Some("exit status: 7"), &[stderr.as_str()]),
+        ];
+        for failure in failures {
+            let LocalAgentRunError::Failed { message, stderr } = failure else {
+                panic!("expected a failure");
+            };
+            let (shown, kind) = cli_run_failure(
+                CliProviderRuntime::ClaudeCode,
+                "session-1",
+                "run-1",
+                message,
+                stderr.as_deref(),
+                &compaction::CompactionAttempt::NothingToCompact,
+            );
+            assert_eq!(kind, Some(FailureKind::UsageLimit));
+            assert!(shown.contains(SENTINEL), "{shown}");
+        }
+        let logged = logs.text();
+        assert_eq!(
+            logged
+                .matches("CLI provider reported a usage limit")
+                .count(),
+            2
+        );
+        assert!(logged.contains("session_id=\"session-1\""), "{logged}");
+        assert!(!logged.contains(SENTINEL), "{logged}");
     }
 
     /// `exec` and `exec resume` run isolated, like an app-server thread.
