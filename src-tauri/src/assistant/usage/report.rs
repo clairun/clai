@@ -22,6 +22,7 @@ pub(crate) enum Failure {
     Cancelled,
     TooManyGroups,
     Unavailable,
+    Timeout,
     Overflow,
 }
 use Failure::{InvalidQuery, Overflow, Unavailable};
@@ -159,6 +160,16 @@ pub(crate) fn cancel(window: &str, id: String) {
     }
 }
 
+fn check_read(token: &CancellationToken, deadline: Instant) -> Result<(), Failure> {
+    if token.is_cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::Timeout);
+    }
+    Ok(())
+}
+
 pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result<Value, Failure> {
     let q = Query::parse(value)?;
     let key = (window.to_owned(), q.request_id.clone());
@@ -202,9 +213,7 @@ pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result
         let mut db = SqliteConnection::connect_with(&options).await?;
         db.lock_handle()
             .await?
-            .set_progress_handler(10000, move || {
-                !stop.is_cancelled() && Instant::now() < deadline
-            });
+            .set_progress_handler(10000, move || check_read(&stop, deadline).is_ok());
         let mut tx = db.begin().await?;
         let mut result = snapshot(&mut tx, &q, &location.title, &providers).await?;
         tx.commit().await?;
@@ -214,13 +223,11 @@ pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result
     let result = tokio::select! {
         biased;
         () = token.cancelled() => return Err(Failure::Cancelled),
-        result = tokio::time::timeout(budget, work) => result.map_err(|_| Unavailable)?,
+        result = tokio::time::timeout(budget, work) => result.unwrap_or(Err(Failure::Timeout)),
     };
-    if token.is_cancelled() {
-        return Err(Failure::Cancelled);
-    }
-    if Instant::now() >= deadline || state.workspace_root(id).as_ref() != Some(&location.root_path)
-    {
+    // SQLite can interrupt the query before the outer timer is polled.
+    check_read(&token, deadline)?;
+    if state.workspace_root(id).as_ref() != Some(&location.root_path) {
         return Err(Unavailable);
     }
     result
@@ -568,6 +575,16 @@ mod tests {
             .await
             .unwrap()
     }
+    #[test]
+    fn usage_progress_reports_timeout_unless_cancelled() {
+        let token = CancellationToken::new();
+        let deadline = Instant::now();
+        assert_eq!(check_read(&token, deadline), Err(Failure::Timeout));
+        assert_eq!(json!(Failure::Timeout), json!({"code":"timeout"}));
+        token.cancel();
+        assert_eq!(check_read(&token, deadline), Err(Failure::Cancelled));
+    }
+
     #[test]
     fn usage_query_rejects_mixed_views_or_invalid_scope() {
         for (mut query, field, value) in [

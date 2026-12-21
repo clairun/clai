@@ -892,6 +892,19 @@ async fn consume_api_stream(
     .await
 }
 
+#[cfg(test)]
+pub(super) async fn consume_chat_for_test(stream: ProviderStream) -> Vec<ContentPart> {
+    let (exit, parts, _) = consume_api_stream_with_sink(
+        stream,
+        &tokio_util::sync::CancellationToken::new(),
+        "assistant",
+        |_| {},
+    )
+    .await;
+    assert!(matches!(exit, StreamExit::Completed));
+    parts
+}
+
 async fn consume_api_stream_with_sink(
     mut stream: ProviderStream,
     cancel: &tokio_util::sync::CancellationToken,

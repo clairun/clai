@@ -1061,6 +1061,19 @@ mod tests {
             .any(|event| matches!(event, Ok(ProviderEvent::MessageComplete))));
     }
 
+    #[tokio::test]
+    async fn usage_observer_sees_incomplete_error_at_eof_without_finish() {
+        let stream = sse_to_provider_events_with(
+            futures::stream::iter([Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            ))]),
+            "openai".into(),
+            MalformedFrames::Fail,
+        );
+        let events = stream.collect::<Vec<_>>().await;
+        assert!(matches!(events.last(), Some(Err(error)) if error.is_incomplete_stream()));
+    }
+
     fn conn_with_brand(brand: &str) -> ProviderConnection {
         ProviderConnection {
             id: "t".into(),

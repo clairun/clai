@@ -85,7 +85,35 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
         };
         let measured = row.gap.is_none();
         let partial = row.gap == Some("partial");
-        sqlx::query(
+        let bind = |sql: &'static str| {
+            sqlx::query(sql)
+                .bind(&row.attempt)
+                .bind(&ctx.session)
+                .bind(&ctx.task)
+                .bind(&ctx.run)
+                .bind(row.received)
+                .bind(ctx.purpose)
+                .bind(row.transport)
+                .bind(&ctx.connection)
+                .bind(&ctx.protocol)
+                .bind(model)
+                .bind(&row.reported)
+                .bind(origin)
+                .bind(if row.transport == "api" {
+                    "request"
+                } else {
+                    "aggregate"
+                })
+                .bind(row.outcome)
+                .bind(row.gap)
+                .bind(counts.input.filter(|_| partial))
+                .bind(counts.output.filter(|_| partial))
+                .bind(counts.input.filter(|_| measured))
+                .bind(counts.output.filter(|_| measured))
+                .bind(counts.read.filter(|_| measured))
+                .bind(counts.write.filter(|_| measured))
+        };
+        let inserted = bind(
             "INSERT INTO assistant_usage (
                 attempt_id, unit_id, session_id, task_id, run_id, received_ms, purpose,
                 transport, connection_id, protocol_id, requested_model, reported_model,
@@ -94,33 +122,26 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
              ) VALUES (?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(attempt_id, unit_id) DO NOTHING",
         )
-        .bind(&row.attempt)
-        .bind(&ctx.session)
-        .bind(&ctx.task)
-        .bind(&ctx.run)
-        .bind(row.received)
-        .bind(ctx.purpose)
-        .bind(row.transport)
-        .bind(&ctx.connection)
-        .bind(&ctx.protocol)
-        .bind(model)
-        .bind(&row.reported)
-        .bind(origin)
-        .bind(if row.transport == "api" {
-            "request"
-        } else {
-            "aggregate"
-        })
-        .bind(row.outcome)
-        .bind(row.gap)
-        .bind(counts.input.filter(|_| partial))
-        .bind(counts.output.filter(|_| partial))
-        .bind(counts.input.filter(|_| measured))
-        .bind(counts.output.filter(|_| measured))
-        .bind(counts.read.filter(|_| measured))
-        .bind(counts.write.filter(|_| measured))
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        // Compare only on redelivery, under the same write lock. SQLite's
+        // row-value IS treats two absent optional fields as equal.
+        if inserted == 0
+            && bind(
+                "SELECT 1 FROM assistant_usage WHERE attempt_id=? AND unit_id='all'
+             AND (session_id, task_id, run_id, received_ms, purpose, transport,
+                  connection_id, protocol_id, requested_model, reported_model,
+                  origin, scope, outcome, gap, partial_input, partial_output,
+                  input, output, cache_read, cache_write, reasoning)
+             IS (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+        {
+            lost(pool, "integrity", 1);
+        }
     }
     tx.commit().await
 }
@@ -149,7 +170,7 @@ mod tests {
             protocol: "anthropic".into(),
             model: "m".into(),
         });
-        let rows = [100, 60, 60]
+        let mut rows = [100, 60, 60]
             .into_iter()
             .enumerate()
             .map(|(index, input)| Observation {
@@ -170,6 +191,11 @@ mod tests {
             .collect::<Vec<_>>();
         save(&pool, &rows).await.unwrap();
         save(&pool, &rows[2..]).await.unwrap();
+        let options = pool.connect_options();
+        assert!(!loss(options.get_filename()));
+        rows[2].counts.output = Some(9);
+        save(&pool, &rows[2..]).await.unwrap();
+        assert!(loss(options.get_filename()));
         let totals = sqlx::query_as::<_, (i64, i64)>(
             "SELECT count(*),sum(input+output) FROM assistant_usage",
         )

@@ -245,11 +245,13 @@ impl Drop for Attempt {
 impl Counts {
     fn update(&mut self, event: &str, json: &Value) -> Result<(), ()> {
         let start = event == "message_start";
-        let usage = if start {
-            &json["message"]["usage"]
-        } else {
-            &json["usage"]
+        let source = if start { &json["message"] } else { json };
+        let Some(usage) = source.get("usage") else {
+            return Ok(());
         };
+        // Missing counters retain prior values. A malformed snapshot cannot
+        // confirm that any earlier cumulative counter was final.
+        let usage = usage.as_object().ok_or(())?;
         let count = |field: &str| {
             usage
                 .get(field)

@@ -1105,6 +1105,39 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn usage_malformed_snapshot_invalidates_prior_delta_without_losing_text() {
+        let (_tmp, pool) = usage_pool().await;
+        let body = usage_body(json!("invalid")).replace(
+            "event: message_delta",
+            concat!(
+                "event: message_delta\ndata: ",
+                r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+                "\n\nevent: message_delta"
+            ),
+        );
+        let chat = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
+            .await
+            .unwrap();
+        let parts = crate::assistant::api_turn::consume_chat_for_test(chat).await;
+        assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "Hello there!"));
+        let (text, _) = crate::assistant::compaction::collect_summary(
+            usage_stream(&pool, body, true, true).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "Hello there!");
+        crate::assistant::usage::drain(&pool).await;
+        let purposes = sqlx::query_scalar::<_, String>(
+            "SELECT purpose FROM assistant_usage WHERE gap='invalid'
+             AND input IS NULL AND output IS NULL ORDER BY purpose",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(purposes, ["chat", "manual"]);
+    }
+
+    #[tokio::test]
     async fn usage_pending_summary_distinguishes_deadline_from_stop() {
         use crate::assistant::{
             providers::retry::{retry_transient, RetryHooks, RetryStop},
