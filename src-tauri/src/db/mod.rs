@@ -212,6 +212,7 @@ pub(crate) async fn init_workspace_db(
 /// queue, after `close` last swept it, and nothing closes it afterwards.
 /// Each further `close` sweeps the queue again.
 pub(crate) async fn close_pool(pool: &DbPool) {
+    let _writer = crate::assistant::usage::close_writer(pool).await;
     pool.close().await;
     while pool.size() > 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;

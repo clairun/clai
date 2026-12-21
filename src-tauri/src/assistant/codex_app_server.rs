@@ -62,7 +62,7 @@ pub(crate) fn app_server_enabled() -> bool {
 /// on the pipe.
 pub(crate) struct AppServerTransport {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stderr: Option<ChildStderr>,
     rx: UnboundedReceiver<Value>,
 }
@@ -113,7 +113,7 @@ impl AppServerTransport {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stderr,
             rx,
         })
@@ -125,18 +125,29 @@ impl AppServerTransport {
         self.stderr.take()
     }
 
-    /// Write one JSON-RPC message as a single newline-delimited line.
+    pub(crate) fn can_send(&self) -> bool {
+        self.stdin.is_some()
+    }
+
+    /// A failed or cancelled write may leave a partial JSON line. Restore
+    /// stdin only after a successful flush, keeping stdout open either way.
     pub(crate) async fn send(&mut self, message: &Value) -> Result<(), String> {
         let mut line = serde_json::to_string(message).map_err(|e| e.to_string())?;
         line.push('\n');
-        self.stdin
+        let mut stdin = self
+            .stdin
+            .take()
+            .ok_or("codex app-server stdin is closed")?;
+        stdin
             .write_all(line.as_bytes())
             .await
             .map_err(|e| format!("codex app-server stdin write failed: {e}"))?;
-        self.stdin
+        stdin
             .flush()
             .await
-            .map_err(|e| format!("codex app-server stdin flush failed: {e}"))
+            .map_err(|e| format!("codex app-server stdin flush failed: {e}"))?;
+        self.stdin = Some(stdin);
+        Ok(())
     }
 
     /// Next server message, or `None` once the process closes stdout.
@@ -146,7 +157,7 @@ impl AppServerTransport {
 
     /// Force-kill the child (used on cancel / teardown).
     pub(crate) async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        super::sandbox::runner::kill_and_reap(&mut self.child).await;
     }
 }
 

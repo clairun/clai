@@ -167,7 +167,7 @@ impl ProviderAdapter for OpenAiAdapter {
     }
 }
 
-async fn stream_chat_completion(
+pub(super) async fn stream_chat_completion(
     connection: &ProviderConnection,
     api_key: Option<String>,
     request: CompletionRequest,
@@ -188,19 +188,31 @@ async fn stream_chat_completion(
     for (name, value) in catalog_extra_headers(connection) {
         builder = builder.header(name, value);
     }
-    let resp = builder
-        .send()
+    let outbound = builder
+        .build()
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, false);
+    let resp = client
+        .execute(outbound)
         .await
+        .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
 
     if !resp.status().is_success() {
+        crate::assistant::usage::finish(&mut attempt, "error");
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
     let byte_stream = resp.bytes_stream();
     let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
 
-    Ok(Box::pin(event_stream))
+    Ok(Box::pin(event_stream.inspect(move |event| match event {
+        Ok(ProviderEvent::MessageComplete) => crate::assistant::usage::finish(&mut attempt, "ok"),
+        Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
+            crate::assistant::usage::finish(&mut attempt, "error");
+        }
+        _ => {}
+    })))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
@@ -1050,6 +1062,19 @@ mod tests {
         assert!(!summary
             .iter()
             .any(|event| matches!(event, Ok(ProviderEvent::MessageComplete))));
+    }
+
+    #[tokio::test]
+    async fn usage_observer_sees_incomplete_error_at_eof_without_finish() {
+        let stream = sse_to_provider_events_with(
+            futures::stream::iter([Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            ))]),
+            "openai".into(),
+            MalformedFrames::Fail,
+        );
+        let events = stream.collect::<Vec<_>>().await;
+        assert!(matches!(events.last(), Some(Err(error)) if error.is_incomplete_stream()));
     }
 
     fn conn_with_brand(brand: &str) -> ProviderConnection {

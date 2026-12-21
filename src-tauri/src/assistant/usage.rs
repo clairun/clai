@@ -1,0 +1,328 @@
+//! Per-send accounting. Scope only the future dispatching provider work. Streams
+//! take ownership at submission and may be polled outside that scope.
+#[cfg(not(test))]
+use super::repository::now_ms;
+use super::{providers::cli::CLAUDE_CODE_PROVIDER_ID, types::ProviderConnection};
+use crate::db::DbPool;
+use serde_json::Value;
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
+pub(crate) mod report;
+mod writer;
+#[cfg(test)]
+pub(crate) use writer::drain;
+#[cfg(windows)]
+pub(crate) use writer::{before_installer_exit, installer_failed};
+pub(crate) use writer::{close_writer, shutdown};
+
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_TIME: i64; }
+#[cfg(test)]
+fn now_ms() -> i64 {
+    TEST_TIME
+        .try_with(|ms| *ms)
+        .unwrap_or_else(|_| super::repository::now_ms())
+}
+
+struct Context {
+    pool: DbPool,
+    session: String,
+    task: Option<String>,
+    run: Option<String>,
+    purpose: &'static str,
+    connection: String,
+    protocol: String,
+    model: String,
+}
+type Exit = Arc<OnceLock<(&'static str, i64)>>;
+tokio::task_local! {
+ pub(super) static DISPATCH_TASK: Option<String>;
+ static CURRENT: Option<Arc<Context>>;
+ static EXIT: Exit;
+}
+
+fn valid(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.contains('\0')
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Scope(Option<Arc<Context>>);
+impl Scope {
+    pub(super) fn cli(&self) -> Option<Attempt> {
+        CURRENT.sync_scope(self.0.clone(), || Attempt::arm("cli", None, false))
+    }
+    pub(super) async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        CURRENT.scope(self.0.clone(), work).await
+    }
+}
+pub(super) async fn context(
+    pool: &DbPool,
+    session: &str,
+    run: Option<&str>,
+    purpose: &'static str,
+    connection: &ProviderConnection,
+) -> Scope {
+    let task = if let Ok(task) = DISPATCH_TASK.try_with(Clone::clone) {
+        task
+    } else {
+        // Manual compaction runs outside dispatch and has no captured owner.
+        let lookup = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM workspace_tasks WHERE session_id=? LIMIT 2",
+        )
+        .bind(session)
+        .fetch_all(pool);
+        match tokio::time::timeout(std::time::Duration::from_millis(100), lookup).await {
+            Ok(Ok(tasks)) if tasks.len() <= 1 => tasks.into_iter().next(),
+            _ => {
+                writer::lost(pool, "context", 1);
+                return Scope::default();
+            }
+        }
+    };
+    if !task.as_deref().is_none_or(valid)
+        || !run.is_none_or(valid)
+        || ![session, &connection.id, &connection.protocol_id]
+            .into_iter()
+            .all(valid)
+    {
+        writer::lost(pool, "context", 1);
+        return Scope::default();
+    }
+    Scope(Some(Arc::new(Context {
+        pool: pool.clone(),
+        session: session.into(),
+        task,
+        run: run.map(str::to_owned),
+        purpose,
+        connection: connection.id.clone(),
+        protocol: connection.protocol_id.clone(),
+        model: connection.model_id.clone(),
+    })))
+}
+
+pub(super) async fn summary_call<T>(
+    deadline: tokio::time::Instant,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    // The timer must record its win before dropping a pending provider guard.
+    let exit = Exit::default();
+    let call = EXIT.scope(exit.clone(), work);
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => {
+            let _ = exit.set(("error", now_ms()));
+            None
+        },
+        reply = &mut call => Some(reply),
+    }
+}
+pub(super) fn stopped() {
+    let _ = EXIT.try_with(|exit| exit.set(("cancelled", now_ms())));
+}
+
+#[derive(Default)]
+struct Counts {
+    base: Option<i64>,
+    input: Option<i64>,
+    output: Option<i64>,
+    read: Option<i64>,
+    write: Option<i64>,
+}
+struct Observation {
+    context: Arc<Context>,
+    attempt: String,
+    transport: &'static str,
+    model: String,
+    reported: Option<String>,
+    outcome: &'static str,
+    received: i64,
+    gap: Option<&'static str>,
+    counts: Counts,
+}
+pub(super) struct Attempt {
+    row: Option<Observation>,
+    exit: Option<Exit>,
+    started: bool,
+}
+impl Attempt {
+    pub(super) fn unsupported(&mut self) {
+        if let Some(row) = &mut self.row {
+            row.gap = Some("unsupported");
+        }
+    }
+    pub(super) fn arm(
+        transport: &'static str,
+        model: Option<&str>,
+        supported: bool,
+    ) -> Option<Self> {
+        let context = CURRENT.try_with(Clone::clone).ok()??;
+        let model = model.unwrap_or(&context.model);
+        // Claude chat sends --model default. Other CLI turns and all CLI
+        // summaries omit the argument for this sentinel.
+        let sends_default =
+            context.protocol == CLAUDE_CODE_PROVIDER_ID && context.purpose == "chat";
+        let model = match (transport, model.trim()) {
+            ("cli", "default") if !sends_default => "",
+            ("cli", trimmed) => trimmed,
+            _ => model,
+        };
+        if !model.is_empty() && !valid(model) {
+            writer::lost(&context.pool, "model", 1);
+            return None;
+        }
+        Some(Self {
+            row: Some(Observation {
+                attempt: uuid::Uuid::new_v4().to_string(),
+                transport,
+                model: model.into(),
+                reported: None,
+                context,
+                outcome: "cancelled",
+                received: 0,
+                gap: Some(if supported {
+                    "interrupted"
+                } else {
+                    "unsupported"
+                }),
+                counts: Counts::default(),
+            }),
+            exit: EXIT.try_with(Clone::clone).ok(),
+            started: false,
+        })
+    }
+    pub(super) fn finish(&mut self, outcome: &'static str) {
+        if let Some(mut row) = self.row.take() {
+            let (outcome, time) = self
+                .exit
+                .as_ref()
+                .and_then(|exit| exit.get().copied())
+                .unwrap_or_else(|| (outcome, now_ms()));
+            row.outcome = outcome;
+            if row.received == 0 {
+                row.received = time;
+                row.counts = Counts::default();
+            }
+            writer::enqueue(row);
+        }
+    }
+    pub(super) fn frame(&mut self, event: &str, json: &Value) {
+        let Some(row) = self.row.as_mut() else { return };
+        if row.gap != Some("interrupted") {
+            return;
+        }
+        if !matches!(event, "message_start" | "message_delta" | "message_stop") {
+            // The SDK skips unnamed events. A conflicting or unnamed usage
+            // snapshot makes the previous cumulative output unsafe to publish.
+            if json.get("usage").is_some()
+                || matches!(
+                    json["type"].as_str(),
+                    Some("message_start" | "message_delta" | "message_stop")
+                )
+            {
+                row.gap = Some("ambiguous");
+            }
+            return;
+        }
+        if json["type"] != event {
+            row.gap = Some("invalid");
+            return;
+        }
+        if event == "message_start" {
+            if self.started {
+                row.gap = Some("ambiguous");
+                return;
+            }
+            self.started = true;
+            row.reported = json["message"]["model"]
+                .as_str()
+                .filter(|id| valid(id))
+                .map(str::to_owned);
+        }
+        if !self.started {
+            row.gap = Some("ambiguous");
+            return;
+        }
+        if event == "message_stop" {
+            row.received = now_ms();
+            row.gap = match (row.counts.input, row.counts.output) {
+                (Some(i), Some(o)) if i.checked_add(o).is_some() => None,
+                (Some(_), Some(_)) => {
+                    row.counts = Counts::default();
+                    Some("invalid")
+                }
+                (None, None) => Some("absent"),
+                _ => Some("partial"),
+            };
+        } else if row.counts.update(event, json).is_err() {
+            row.gap = Some("invalid");
+        }
+    }
+}
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.finish(
+            if self
+                .row
+                .as_ref()
+                .is_some_and(|r| r.transport == "cli" && r.context.purpose == "chat")
+            {
+                "error"
+            } else {
+                "cancelled"
+            },
+        );
+    }
+}
+
+// platform.claude.com/docs/en/build-with-claude/{streaming,prompt-caching}
+// Start output is provisional. Delta counters are cumulative, never additive.
+impl Counts {
+    fn update(&mut self, event: &str, json: &Value) -> Result<(), ()> {
+        let start = event == "message_start";
+        let source = if start { &json["message"] } else { json };
+        // MessageDeltaUsage requires fresh cumulative output on every delta.
+        let usage = source.get("usage").and_then(Value::as_object).ok_or(())?;
+        let count = |field: &str| {
+            usage
+                .get(field)
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
+                .transpose()
+        };
+        let output = count("output_tokens")?;
+        let base = count("input_tokens")?;
+        if start {
+            // Start output is provisional and may be absent in reduced streams.
+            if base.is_none() || (usage.contains_key("output_tokens") && output.is_none()) {
+                return Err(());
+            }
+        } else {
+            self.output = Some(output.ok_or(())?);
+        }
+        self.base = base.or(self.base);
+        self.read = count("cache_read_input_tokens")?.or(self.read);
+        self.write = count("cache_creation_input_tokens")?.or(self.write);
+        self.input = match (self.base, self.read, self.write) {
+            (Some(base), Some(read), Some(write)) => Some(
+                base.checked_add(read)
+                    .and_then(|v| v.checked_add(write))
+                    .ok_or(())?,
+            ),
+            _ => None,
+        };
+        Ok(())
+    }
+}
+
+pub(super) fn finish(attempt: &mut Option<Attempt>, outcome: &'static str) {
+    if let Some(mut attempt) = attempt.take() {
+        attempt.finish(outcome);
+    }
+}
+
+pub(super) fn cli_finished(attempt: &mut Option<Attempt>, success: bool) {
+    finish(attempt, if success { "ok" } else { "error" });
+}

@@ -20,6 +20,13 @@ use super::SandboxProfile;
 /// reader joins so a grandchild holding a pipe fd open can't hang us either.
 pub(crate) const POST_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) async fn kill_and_reap(child: &mut Child) {
+    let _ = child.start_kill();
+    if timeout(POST_KILL_REAP_TIMEOUT, child.wait()).await.is_err() {
+        tracing::warn!("Timed out reaping CLI child after kill");
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxCommand {
     pub argv: Vec<OsString>,

@@ -78,6 +78,13 @@ const AppearanceIcon = () => (
   </svg>
 );
 
+const UsageSettings = React.lazy(() => import('../Usage/usage-settings'));
+const UsageIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+    <path d="M4 3v17h17M9 16v-6m5 6V4m5 12V8" />
+  </svg>
+);
+
 const AboutIcon = () => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <circle cx="12" cy="12" r="9" />
@@ -97,6 +104,7 @@ const TABS = {
   APPLICATIONS: 'applications',
   APPEARANCE: 'appearance',
   ABOUT: 'about',
+  USAGE: 'usage',
 } as const;
 
 type TabValue = (typeof TABS)[keyof typeof TABS];
@@ -110,6 +118,7 @@ const NAV: { tab: TabValue; label: string; Icon: () => React.JSX.Element }[] = [
   { tab: TABS.APPLICATIONS, label: 'Applications', Icon: AppsIcon },
   { tab: TABS.APPEARANCE, label: 'Appearance', Icon: AppearanceIcon },
   { tab: TABS.ABOUT, label: 'About', Icon: AboutIcon },
+  { tab: TABS.USAGE, label: 'Usage', Icon: UsageIcon },
 ];
 
 interface SettingsModalProps {
@@ -136,7 +145,11 @@ const SettingsWindow = ({
   initialProviderAction = null,
   initialAgentDefinitionId = null,
 }: Omit<SettingsModalProps, 'isOpen'>) => {
+  const heading = React.useRef<HTMLHeadingElement>(null);
   const [activeTab, setActiveTab] = useState<TabValue>(initialTab);
+  React.useLayoutEffect(() => {
+    if (activeTab === TABS.USAGE) heading.current?.focus();
+  }, [activeTab]);
   // Tabs are a `switch`, so coming back to Agents mounts a fresh library;
   // the deep link is cleared on any tab change so that remount shows the
   // gallery, not the editor the user navigated away from.
@@ -174,6 +187,12 @@ const SettingsWindow = ({
         return <ApplicationsSettings />;
       case TABS.APPEARANCE:
         return <AppearanceSettings />;
+      case TABS.USAGE:
+        return (
+          <React.Suspense fallback={<span role="status">Loading usage…</span>}>
+            <UsageSettings />
+          </React.Suspense>
+        );
       case TABS.ABOUT:
         return <AboutSettings />;
       default:
@@ -219,7 +238,7 @@ const SettingsWindow = ({
         <div className={shell.main}>
           <header className={shell.header}>
             <div className={shell.headerText}>
-              <h2 className={shell.title}>{NAV.find((item) => item.tab === activeTab)?.label}</h2>
+              <h2 ref={heading} tabIndex={-1} className={shell.title}>{NAV.find((item) => item.tab === activeTab)?.label}</h2>
             </div>
             <button type="button" className={shell.closeButton} onClick={onClose} aria-label="Close settings">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

@@ -78,7 +78,7 @@ pub mod runtime {
 /// via `State<'_, AppState>`.
 pub struct AppState {
     /// Configuration manager for providers, automations, and MCP servers.
-    pub config_manager: Mutex<ConfigManager>,
+    pub config_manager: Arc<Mutex<ConfigManager>>,
     /// External MCP client registry.
     pub mcp_client_manager: AsyncMutex<mcp::client::McpClientManager>,
     mcp_discovery:
@@ -115,7 +115,7 @@ impl AppState {
         mcp_client_manager.sync_from_config(&initial_config);
 
         Ok(Self {
-            config_manager: Mutex::new(config_manager),
+            config_manager: Arc::new(Mutex::new(config_manager)),
             mcp_discovery: mcp_client_manager.discovery_status(),
             mcp_client_manager: AsyncMutex::new(mcp_client_manager),
             pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
@@ -349,7 +349,7 @@ pub fn run() {
     let mut mcp_client_manager = mcp::client::McpClientManager::new();
     mcp_client_manager.sync_from_config(&initial_config);
     let state = AppState {
-        config_manager: Mutex::new(config_manager),
+        config_manager: Arc::new(Mutex::new(config_manager)),
         mcp_discovery: mcp_client_manager.discovery_status(),
         mcp_client_manager: AsyncMutex::new(mcp_client_manager),
         pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
@@ -536,6 +536,9 @@ pub fn run() {
             commands::assistant::assistant_load_session_messages_page,
             commands::assistant::assistant_get_message,
             commands::assistant::assistant_list_runs,
+            commands::assistant::assistant_usage_workspaces,
+            commands::assistant::assistant_usage_report,
+            commands::assistant::assistant_cancel_usage_report,
             commands::assistant::assistant_get_tool_call_result,
             commands::assistant::assistant_get_tool_call_input,
             commands::assistant::assistant_send_message,
@@ -662,6 +665,7 @@ pub fn run() {
             // reparented to init and leak. The frontend's per-component
             // `terminal_close` only covers a graceful React unmount.
             if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(assistant::usage::shutdown());
                 app_handle.state::<AppState>().terminals.close_all();
             }
         });

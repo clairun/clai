@@ -273,7 +273,13 @@ pub(crate) async fn run_to_end(
     let session_id = input.session_id.clone();
     let run_id = input.run_id.clone().unwrap_or_default();
     let cancel_token = input.cancel_token.clone();
-    let turn_error = start_and_run_turn(deps, input, task_id).await;
+    // open_cycle already resolved ownership in the dispatch transaction.
+    let turn_error = super::usage::DISPATCH_TASK
+        .scope(
+            task_id.map(str::to_owned),
+            start_and_run_turn(deps, input, task_id),
+        )
+        .await;
     // The turn's work is done; what is left may wait on the database for
     // as long as another writer holds it, so it holds no resume permit.
     drop(budget);

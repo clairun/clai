@@ -410,6 +410,8 @@ pub async fn run_session_turn(
     let mut recoveries_used = RecoveriesUsed::default();
     let mut claude_tool_calls = ClaudeToolCalls::default();
 
+    let usage =
+        super::usage::context(&deps.pool, &session.id, Some(&run_id), "chat", &connection).await;
     let run_result = loop {
         // Recovery restarts the CLI; after a Stop it must not.
         if input.cancel_token.is_cancelled() {
@@ -421,6 +423,7 @@ pub async fn run_session_turn(
                     ensure_cli_session_id(deps, &mut session, &connection).await?;
                 run_claude_turn(
                     deps,
+                    &usage,
                     &run_context.workspace_root,
                     &session,
                     &connection,
@@ -444,6 +447,7 @@ pub async fn run_session_turn(
                 if codex_app_server::app_server_enabled() {
                     run_codex_turn_app_server(
                         deps,
+                        &usage,
                         &run_context.workspace_root,
                         &mut session,
                         &connection,
@@ -462,6 +466,7 @@ pub async fn run_session_turn(
                 } else {
                     run_codex_turn(
                         deps,
+                        &usage,
                         &run_context.workspace_root,
                         &mut session,
                         &connection,
@@ -482,6 +487,7 @@ pub async fn run_session_turn(
             CliProviderRuntime::OpenCode => {
                 run_opencode_turn(
                     deps,
+                    &usage,
                     &run_context.workspace_root,
                     &mut session,
                     &connection,
@@ -1155,11 +1161,14 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 /// drains previously written lines before exiting.
 #[derive(Default)]
 struct ClaudeLiveInput {
+    usage: super::usage::Scope,
+    observation: Option<super::usage::Attempt>,
     phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
     /// A replay while the current turn runs would start a new reply row.
     unechoed: bool,
+    queued_write_failed: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -1179,7 +1188,128 @@ struct StreamStep {
     may_close: bool,
 }
 
+// Poll the send only after the last preparation step and Stop check.
+async fn submit_cli_turn(
+    usage: &super::usage::Scope,
+    cancel: &CancellationToken,
+    send: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<Option<super::usage::Attempt>, LocalAgentRunError> {
+    if cancel.is_cancelled() {
+        return Err(LocalAgentRunError::Cancelled);
+    }
+    let mut observation = usage.cli();
+    let Some(result) = cancel.run_until_cancelled(send).await else {
+        super::usage::finish(&mut observation, "cancelled");
+        return Err(LocalAgentRunError::Cancelled);
+    };
+    result.map_err(LocalAgentRunError::failed)?;
+    Ok(observation)
+}
+
+async fn write_cli_prompt(
+    child: &mut tokio::process::Child,
+    usage: &super::usage::Scope,
+    cancel: &CancellationToken,
+    prompt: &str,
+) -> Result<Option<super::usage::Attempt>, LocalAgentRunError> {
+    use tokio::io::AsyncWriteExt;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Ok(None);
+    };
+    let result = submit_cli_turn(usage, cancel, async {
+        stdin
+            .write_all(prompt.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to write prompt: {e}"))
+    })
+    .await;
+    if result.is_err() {
+        super::sandbox::runner::kill_and_reap(child).await;
+    }
+    result
+}
+
+// EOF does not imply process exit. None means Stop won, but the caller
+// still needs to persist the partial assistant message.
+async fn wait_cli_exit(
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    observation: &mut Option<super::usage::Attempt>,
+    reported_error: bool,
+) -> Result<Option<std::process::ExitStatus>, LocalAgentRunError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            super::usage::finish(observation, "cancelled");
+            super::sandbox::runner::kill_and_reap(child).await;
+            Ok(None)
+        }
+        status = child.wait() => {
+            let status = status.map_err(|e| LocalAgentRunError::failed(e.to_string()))?;
+            super::usage::cli_finished(observation, status.success() && !reported_error);
+            Ok(Some(status))
+        }
+    }
+}
+
 impl ClaudeLiveInput {
+    fn new(usage: &super::usage::Scope) -> Self {
+        Self {
+            usage: usage.clone(),
+            ..Self::default()
+        }
+    }
+
+    // Stop during image preparation leaves the turn unsubmitted. The run
+    // loop owns child cleanup and finalization in either case.
+    async fn write_initial(
+        &mut self,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+        prepare: impl std::future::Future<Output = String>,
+        cancel: &CancellationToken,
+    ) -> Result<bool, LocalAgentRunError> {
+        let payload = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(false),
+            payload = prepare => payload,
+        };
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        self.ensure_observation();
+        self.write_payload(stdin, &payload, cancel)
+            .await
+            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {e}")))
+    }
+
+    async fn write_payload(
+        &mut self,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+        payload: &str,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<bool> {
+        use tokio::io::AsyncWriteExt;
+        let write = async {
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.flush().await
+        };
+        match cancel.run_until_cancelled(write).await {
+            Some(result) => result.map(|()| true),
+            None => {
+                super::usage::finish(&mut self.observation, "cancelled");
+                Ok(false)
+            }
+        }
+    }
+
+    // Steering stays in the active turn. A later init can also confirm a
+    // separate turn for input written before the previous result arrived.
+    fn ensure_observation(&mut self) {
+        if self.observation.is_none() {
+            self.observation = self.usage.cli();
+        }
+    }
+
     fn wake(&mut self) {
         self.wake_pending = true;
     }
@@ -1195,6 +1325,58 @@ impl ClaudeLiveInput {
             && std::mem::take(&mut self.wake_pending)
     }
 
+    // A broken stdin says nothing about unread stdout. Keep draining the
+    // active reply and any earlier accepted input until Claude reports result.
+    fn finished_after_write_failure(&self) -> bool {
+        self.queued_write_failed && self.phase == ClaudeInputPhase::BetweenTurns && !self.unechoed
+    }
+
+    async fn finish_after_write_failure(
+        child: &mut tokio::process::Child,
+        reported: Option<String>,
+        stderr: &Arc<Mutex<VecDeque<String>>>,
+    ) -> Result<(), LocalAgentRunError> {
+        // The failed follow-up has its own observation. Our cleanup signal
+        // must not replace the completed turn's result with a failed exit.
+        super::sandbox::runner::kill_and_reap(child).await;
+        cli_turn_outcome(reported, None, stderr)
+    }
+
+    async fn write_queued(
+        &mut self,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+        payload: &str,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if payload.is_empty() {
+            return Ok(true);
+        }
+        let followup = self.phase == ClaudeInputPhase::BetweenTurns;
+        if followup {
+            self.ensure_observation();
+        }
+        match self.write_payload(stdin, payload, cancel).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                self.queued_write_failed = true;
+                if followup {
+                    // A complete first line may still produce init/result. Keep
+                    // the spent attempt until then so init cannot count it twice.
+                    if let Some(attempt) = &mut self.observation {
+                        attempt.finish("error");
+                    }
+                }
+                return Err(error);
+            }
+        }
+        self.delivered(true);
+        Ok(true)
+    }
+
     fn delivered(&mut self, owes_turn: bool) {
         self.unechoed |= owes_turn;
     }
@@ -1202,12 +1384,17 @@ impl ClaudeLiveInput {
     fn on_event(&mut self, value: &Value) -> StreamStep {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
+            Some("error") => super::usage::cli_finished(&mut self.observation, false),
             Some("result") => {
+                super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
                 self.phase = ClaudeInputPhase::BetweenTurns;
                 step.may_close = true;
             }
             Some("system") if value["subtype"] == "init" => {
                 step.rotate = self.phase == ClaudeInputPhase::BetweenTurns;
+                if step.rotate {
+                    self.ensure_observation();
+                }
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
             }
@@ -1271,7 +1458,7 @@ enum ClaudeDelivery {
 ///
 /// `TurnWritten` means the CLI owes a reply. `DeferredByAsk`
 /// retains the wake for delivery after the question resolves. `NoTurn`
-/// covers no matching messages, read/write failure, or an empty batch.
+/// covers no matching messages, read or write failure, or an empty batch.
 ///
 /// Ordering: stdin write happens BEFORE marking delivered. If the mark
 /// fails (rare DB error) the followup path may re-deliver the same text —
@@ -1283,22 +1470,26 @@ enum ClaudeDelivery {
 )]
 #[allow(clippy::too_many_arguments)]
 async fn try_deliver_queued_to_claude(
-    deps: &AssistantDeps,
+    deps: &impl RunReporter,
     workspace_root: &Path,
     session: &AssistantSession,
     run_id: &str,
     connection_id: &str,
     stdin: &mut tokio::process::ChildStdin,
     conversation: &mut RunConversation,
+    live: &mut ClaudeLiveInput,
+    cancel: &CancellationToken,
 ) -> ClaudeDelivery {
     // Leave messages queued while the user is being asked a question.
     if crate::assistant::tools::ask_user::session_has_pending_ask(&session.id) {
         return ClaudeDelivery::DeferredByAsk;
     }
 
-    let pending = match signals::list_open_content(&deps.pool, &session.id).await {
-        Ok(pending) => pending,
-        Err(error) => {
+    let read = signals::list_open_content(deps.pool(), &session.id);
+    let pending = match cancel.run_until_cancelled(read).await {
+        None => return ClaudeDelivery::NoTurn,
+        Some(Ok(pending)) => pending,
+        Some(Err(error)) => {
             tracing::warn!(run_id, %error, "Mid-run delivery: queue read failed");
             return ClaudeDelivery::NoTurn;
         }
@@ -1326,22 +1517,25 @@ async fn try_deliver_queued_to_claude(
     let mut payload = String::new();
     let mut message_ids = Vec::with_capacity(matching.len());
     for queued in &matching {
-        let images = resolve_cli_image_parts(workspace_root, &queued.message.content).await;
+        let resolve = resolve_cli_image_parts(workspace_root, &queued.message.content);
+        let Some(images) = cancel.run_until_cancelled(resolve).await else {
+            return ClaudeDelivery::NoTurn;
+        };
         payload.push_str(&midrun_user_line(&queued.message, &images));
         message_ids.push(queued.message.id.clone());
     }
     let owes_turn = !payload.is_empty();
 
-    use tokio::io::AsyncWriteExt;
-    if owes_turn {
-        if let Err(error) = stdin.write_all(payload.as_bytes()).await {
+    match live.write_queued(stdin, &payload, cancel).await {
+        Ok(true) => {}
+        Ok(false) => return ClaudeDelivery::NoTurn,
+        Err(error) => {
             tracing::warn!(run_id, %error, "Mid-run delivery: stdin write failed; leaving messages queued");
             return ClaudeDelivery::NoTurn;
         }
-        let _ = stdin.flush().await;
     }
 
-    if let Err(error) = signals::consume(&deps.pool, &session.id, run_id, &message_ids).await {
+    if let Err(error) = signals::consume(deps.pool(), &session.id, run_id, &message_ids).await {
         tracing::warn!(
             run_id, %error,
             "Mid-run delivery: messages reached the live process but marking delivered failed; the followup run may re-deliver them"
@@ -1490,6 +1684,7 @@ async fn start_claude_process<'run, P>(
 )]
 async fn run_claude_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &AssistantSession,
     connection: &ProviderConnection,
@@ -1546,6 +1741,9 @@ async fn run_claude_turn(
             }
             .build()
             .map_err(LocalAgentRunError::failed)?;
+            if cancel_token.is_cancelled() {
+                return Err(LocalAgentRunError::Cancelled);
+            }
             command.spawn().map_err(|e| {
                 LocalAgentRunError::failed(format!(
                     "Failed to launch `{}`: {}. Is Claude Code installed and on PATH?",
@@ -1558,30 +1756,37 @@ async fn run_claude_turn(
     // it is the channel queued user messages are delivered through. In
     // legacy mode it is closed right after the prompt, as before.
     let mut live_stdin: Option<tokio::process::ChildStdin> = None;
+    let mut live = ClaudeLiveInput::new(usage);
     if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let initial = if midrun_input {
-            // stream-json carries image content blocks on the user turn; the
-            // legacy `-p` text path can't, so images only ride the modern
-            // (default-on) mid-run input mode.
-            let images = resolve_cli_user_images(workspace_root, run_input).await;
-            let fresh_context = is_new_session.then(|| {
-                (
-                    &*conversation,
-                    reply_order_key.expect("CLI reply order was reserved"),
-                )
-            });
-            let synthetic = claude_prompt_is_synthetic(trigger_message, run_input, fresh_context);
-            claude_stream_json_user_message(&prompt, &images, synthetic)
-        } else {
-            prompt
+        let initial = async {
+            if midrun_input {
+                // stream-json carries image content blocks on the user turn; the
+                // legacy `-p` text path can't, so images only ride the modern
+                // (default-on) mid-run input mode.
+                let images = resolve_cli_user_images(workspace_root, run_input).await;
+                let fresh_context = is_new_session.then(|| {
+                    (
+                        &*conversation,
+                        reply_order_key.expect("CLI reply order was reserved"),
+                    )
+                });
+                let synthetic =
+                    claude_prompt_is_synthetic(trigger_message, run_input, fresh_context);
+                claude_stream_json_user_message(&prompt, &images, synthetic)
+            } else {
+                prompt
+            }
         };
-        stdin
-            .write_all(initial.as_bytes())
-            .await
-            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {}", e)))?;
-        if midrun_input {
-            let _ = stdin.flush().await;
+        let written = match live.write_initial(&mut stdin, initial, cancel_token).await {
+            Ok(written) => written,
+            Err(error) => {
+                drop(stdin);
+                super::usage::finish(&mut live.observation, "error");
+                super::sandbox::runner::kill_and_reap(&mut child).await;
+                return Err(error);
+            }
+        };
+        if written && midrun_input {
             live_stdin = Some(stdin);
         } else {
             drop(stdin);
@@ -1603,7 +1808,6 @@ async fn run_claude_turn(
         .ok_or_else(|| LocalAgentRunError::failed("Claude stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
     let mut result_error: Option<String> = None;
-    let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.
     let midrun = crate::assistant::runtime::midrun(
         &crate::assistant::runtime::LiveRunKey::new(&deps.workspace_id, &session.id),
@@ -1611,7 +1815,10 @@ async fn run_claude_turn(
     )
     .unwrap_or_default();
 
-    loop {
+    while !live.finished_after_write_failure() {
+        if cancel_token.is_cancelled() {
+            break;
+        }
         if live.take_wake(crate::assistant::tools::ask_user::session_has_pending_ask(
             &session.id,
         )) {
@@ -1624,9 +1831,16 @@ async fn run_claude_turn(
                     &connection.id,
                     stdin,
                     conversation,
+                    &mut live,
+                    cancel_token,
                 )
                 .await;
-                live.delivered(delivery == ClaudeDelivery::TurnWritten);
+                if live.queued_write_failed {
+                    live_stdin = None;
+                }
+                if cancel_token.is_cancelled() {
+                    continue;
+                }
                 if delivery == ClaudeDelivery::DeferredByAsk {
                     // The ask registered after take_wake checked it.
                     live.wake();
@@ -1635,20 +1849,7 @@ async fn run_claude_turn(
         }
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &mut state,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => continue,
             _ = midrun.notified(), if live_stdin.is_some() => {
                 live.wake();
                 continue;
@@ -1716,9 +1917,10 @@ async fn run_claude_turn(
                     &connection.id,
                     stdin,
                     conversation,
+                    &mut live,
+                    cancel_token,
                 )
                 .await;
-                live.delivered(delivery == ClaudeDelivery::TurnWritten);
                 if delivery != ClaudeDelivery::TurnWritten {
                     // Dropping stdin tells Claude no more input is coming; it
                     // still answers anything already written, then exits,
@@ -1729,11 +1931,29 @@ async fn run_claude_turn(
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
-    let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+    drop(live_stdin);
+    let outcome = if live.finished_after_write_failure() {
+        ClaudeLiveInput::finish_after_write_failure(&mut child, result_error, &stderr_tail).await
+    } else {
+        let status = wait_cli_exit(
+            &mut child,
+            cancel_token,
+            &mut live.observation,
+            result_error.is_some(),
+        )
+        .await;
+        let status =
+            emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+        match status {
+            Some(status) => cli_exit_outcome(
+                CliProviderRuntime::ClaudeCode.display_name(),
+                result_error,
+                status,
+                &stderr_tail,
+            ),
+            None => Err(LocalAgentRunError::Cancelled),
+        }
+    };
     let finalized = finalize_assistant_message(
         deps,
         session,
@@ -1745,12 +1965,7 @@ async fn run_claude_turn(
     .await;
     emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
 
-    cli_exit_outcome(
-        CliProviderRuntime::ClaudeCode.display_name(),
-        result_error,
-        status,
-        &stderr_tail,
-    )
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1760,6 +1975,7 @@ async fn run_claude_turn(
 )]
 async fn run_codex_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -1862,20 +2078,16 @@ async fn run_codex_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    if cancel_token.is_cancelled() {
+        return Err(LocalAgentRunError::Cancelled);
+    }
     let mut child = command.spawn().map_err(|e| {
         LocalAgentRunError::failed(format!(
             "Failed to launch `{}`: {}. Is Codex CLI installed and on PATH?",
             binary, e
         ))
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {}", e)))?;
-        drop(stdin);
-    }
+    let mut observation = write_cli_prompt(&mut child, usage, cancel_token, &prompt).await?;
 
     let stderr_tail: Arc<Mutex<VecDeque<String>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
@@ -1898,20 +2110,7 @@ async fn run_codex_turn(
     loop {
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message_from_parts(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &state.parts,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => break,
             _ = sleep_until_due(update_due) => {
                 let due = state.update_throttle.take_due(std::time::Instant::now());
                 emit_assistant_update(deps, session, run_id, due);
@@ -1932,6 +2131,7 @@ async fn run_codex_turn(
         let value = serde_json::from_str::<Value>(&line)
             .map_err(|e| LocalAgentRunError::failed(format!("Invalid Codex JSONL event: {}", e)));
         let value = emit_pending_on_err(value, deps, session, run_id, &mut state.update_throttle)?;
+        observe_exec_terminal(CODEX_PROVIDER_ID, &value, &mut observation);
         let handled = handle_codex_event(
             deps,
             session,
@@ -1947,10 +2147,13 @@ async fn run_codex_turn(
         emit_pending_on_err(handled, deps, session, run_id, &mut state.update_throttle)?;
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
+    let status = wait_cli_exit(
+        &mut child,
+        cancel_token,
+        &mut observation,
+        result_error.is_some(),
+    )
+    .await;
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
     let finalized = finalize_assistant_message_from_parts(
         deps,
@@ -1966,7 +2169,7 @@ async fn run_codex_turn(
     cli_exit_outcome(
         CliProviderRuntime::Codex.display_name(),
         result_error,
-        status,
+        status.ok_or(LocalAgentRunError::Cancelled)?,
         &stderr_tail,
     )
 }
@@ -1992,6 +2195,7 @@ async fn run_codex_turn(
 )]
 async fn run_codex_turn_app_server(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -2044,6 +2248,9 @@ async fn run_codex_turn_app_server(
 
     let (command, _) = cli_command(connection, &codex_host_env(mcp_token), Some(workspace_root))
         .map_err(LocalAgentRunError::failed)?;
+    if cancel_token.is_cancelled() {
+        return Err(LocalAgentRunError::Cancelled);
+    }
     let mut transport =
         aps::AppServerTransport::spawn(command).map_err(LocalAgentRunError::failed)?;
 
@@ -2116,18 +2323,22 @@ async fn run_codex_turn_app_server(
     for image_path in resolve_codex_image_paths(workspace_root, run_input) {
         input.push(aps::local_image_user_input(&image_path.to_string_lossy()));
     }
-    transport
-        .send(&aps::turn_start_request(
-            TURN_START_REQUEST_ID,
-            &thread_id,
-            input,
-        ))
-        .await
-        .map_err(LocalAgentRunError::failed)?;
+    let request = aps::turn_start_request(TURN_START_REQUEST_ID, &thread_id, input);
+    let mut observation = match submit_cli_turn(usage, cancel_token, transport.send(&request)).await
+    {
+        Ok(observation) => observation,
+        Err(error) => {
+            transport.kill().await;
+            return Err(error);
+        }
+    };
 
     let mut state = CodexStreamState::app_server();
     let mut result_error: Option<String> = None;
     let mut connection_closed = false;
+    // The response can precede turn/started. Filter stale events immediately,
+    // but wait for the notification before steering.
+    let mut accepted_turn_id = None;
     // Set on turn/started, cleared on turn/completed. Steering is only valid
     // while a turn is active, and `turn/steer` must carry this exact id.
     let mut active_turn_id: Option<String> = None;
@@ -2145,15 +2356,17 @@ async fn run_codex_turn_app_server(
     let mut inflight_steer: HashSet<String> = HashSet::new();
     let mut steer_poll =
         tokio::time::interval(std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS));
-    steer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
         let update_due = state.update_throttle.due();
         let message = tokio::select! {
+            biased;
             _ = cancel_token.cancelled() => {
-                let _ = transport
-                    .send(&aps::turn_interrupt_request(next_request_id, &thread_id))
-                    .await;
+                super::usage::finish(&mut observation, "cancelled");
+                // A partial JSON line cannot carry another request.
+                if transport.can_send() {
+                    let interrupt = aps::turn_interrupt_request(next_request_id, &thread_id);
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), transport.send(&interrupt)).await;
+                }
                 transport.kill().await;
                 let finalized = finalize_assistant_message_from_parts(
                     deps,
@@ -2167,28 +2380,16 @@ async fn run_codex_turn_app_server(
                 emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
                 return Err(LocalAgentRunError::Cancelled);
             }
-            _ = steer_poll.tick() => {
-                // Steer queued messages into the *live* turn (the win over the
-                // exec stop-and-restart model). Only while a turn is active.
-                if let Some(turn_id) = active_turn_id.clone() {
-                    if let Some((request, messages)) = build_codex_steer(
-                        deps,
-                        session,
-                        connection.id.as_str(),
-                        &thread_id,
-                        &turn_id,
-                        next_request_id,
-                        &mut inflight_steer,
-                    )
-                    .await
-                    {
-                        if transport.send(&request).await.is_ok() {
-                            pending_steer.insert(next_request_id, messages);
-                        } else {
-                            for message in messages {
-                                inflight_steer.remove(&message.id);
-                            }
-                        }
+            _ = steer_poll.tick(), if transport.can_send() && active_turn_id.is_some() => {
+                if let Some(turn_id) = active_turn_id.as_deref() {
+                    let lookup = build_codex_steer(
+                        &deps.pool, session, &connection.id, &thread_id, turn_id,
+                        next_request_id, &mut inflight_steer,
+                    );
+                    if let Some(messages) = poll_codex_steer(
+                        &mut steer_poll, cancel_token, &mut transport, lookup,
+                    ).await {
+                        pending_steer.insert(next_request_id, messages);
                         next_request_id += 1;
                     }
                 }
@@ -2214,17 +2415,26 @@ async fn run_codex_turn_app_server(
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let _ = transport
-                    .send(&aps::server_request_response(id, method))
-                    .await;
+                let response = aps::server_request_response(id, method);
+                if transport.can_send() {
+                    if let Some(Err(error)) = cancel_token
+                        .run_until_cancelled(transport.send(&response))
+                        .await
+                    {
+                        tracing::warn!(%error, "Codex response write failed; draining stdout");
+                    }
+                }
             }
             continue;
         }
         if aps::is_response(&message) {
             if aps::response_id(&message) == Some(TURN_START_REQUEST_ID) {
-                if let Some(error) = app_server_turn_start_error(&message) {
-                    result_error = Some(error);
-                    break;
+                match app_server_turn_start(&message) {
+                    Ok(id) => accepted_turn_id = id.map(str::to_owned),
+                    Err(error) => {
+                        result_error = Some(error);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2286,6 +2496,16 @@ async fn run_codex_turn_app_server(
             }
             continue;
         }
+        if matches!(method, "turn/started" | "turn/completed" | "error")
+            && stale_app_server_event(
+                &message,
+                &thread_id,
+                accepted_turn_id.as_deref().or(active_turn_id.as_deref()),
+            )
+        {
+            continue;
+        }
+        observe_app_server_terminal(method, &message, &mut observation);
         let turn_done = handle_app_server_notification(
             deps,
             session,
@@ -2307,6 +2527,8 @@ async fn run_codex_turn_app_server(
         }
     }
 
+    // A rejected start or closed connection has no terminal notification.
+    super::usage::finish(&mut observation, "error");
     transport.kill().await;
     let finalized = finalize_assistant_message_from_parts(
         deps,
@@ -2324,14 +2546,15 @@ async fn run_codex_turn_app_server(
     cli_turn_outcome(result_error, failed_exit, &stderr_tail)
 }
 
-fn app_server_turn_start_error(response: &Value) -> Option<String> {
-    response.get("error").map(|error| {
-        error
+fn app_server_turn_start(response: &Value) -> Result<Option<&str>, String> {
+    if let Some(error) = response.get("error") {
+        return Err(error
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("codex app-server rejected turn/start")
-            .to_string()
-    })
+            .to_string());
+    }
+    Ok(response["result"]["turn"]["id"].as_str())
 }
 
 /// Send a JSON-RPC request and read messages until its matching response,
@@ -2342,26 +2565,39 @@ async fn aps_request_await(
     cancel_token: &CancellationToken,
     request: Value,
 ) -> Result<Value, LocalAgentRunError> {
+    if cancel_token.is_cancelled() {
+        transport.kill().await;
+        return Err(LocalAgentRunError::Cancelled);
+    }
+    let handshake = tokio::time::timeout(
+        codex_app_server::HANDSHAKE_TIMEOUT,
+        aps_handshake(transport, request),
+    );
+    let result = match cancel_token.run_until_cancelled(handshake).await {
+        None => Err(LocalAgentRunError::Cancelled),
+        Some(Err(_)) => Err(LocalAgentRunError::failed(format!(
+            "codex app-server did not answer the handshake within {}s",
+            codex_app_server::HANDSHAKE_TIMEOUT.as_secs()
+        ))),
+        Some(Ok(result)) => result,
+    };
+    if result.is_err() {
+        transport.kill().await;
+    }
+    result
+}
+
+async fn aps_handshake(
+    transport: &mut codex_app_server::AppServerTransport,
+    request: Value,
+) -> Result<Value, LocalAgentRunError> {
     let want_id = request.get("id").and_then(Value::as_i64);
-    // Bound the handshake so a stalled `codex app-server` (broken install,
-    // auth stall) fails fast with a clear error instead of hanging the run
-    // until the user cancels. Mirrors the MCP_STARTUP_TIMEOUT_MS posture.
-    let deadline = tokio::time::Instant::now() + codex_app_server::HANDSHAKE_TIMEOUT;
     transport
         .send(&request)
         .await
         .map_err(LocalAgentRunError::failed)?;
     loop {
-        let message = tokio::select! {
-            _ = cancel_token.cancelled() => return Err(LocalAgentRunError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => {
-                return Err(LocalAgentRunError::failed(format!(
-                    "codex app-server did not answer the handshake within {}s",
-                    codex_app_server::HANDSHAKE_TIMEOUT.as_secs()
-                )));
-            }
-            msg = transport.recv() => msg,
-        };
+        let message = transport.recv().await;
         let Some(message) = message else {
             return Err(LocalAgentRunError::failed(
                 "codex app-server closed the connection during handshake",
@@ -2373,9 +2609,10 @@ async fn aps_request_await(
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let _ = transport
+                transport
                     .send(&codex_app_server::server_request_response(id, method))
-                    .await;
+                    .await
+                    .map_err(LocalAgentRunError::failed)?;
             }
             continue;
         }
@@ -2502,6 +2739,30 @@ async fn handle_app_server_notification(
     Ok(false)
 }
 
+async fn poll_codex_steer(
+    interval: &mut tokio::time::Interval,
+    cancel: &CancellationToken,
+    transport: &mut codex_app_server::AppServerTransport,
+    lookup: impl std::future::Future<Output = Option<(Value, Vec<AssistantMessage>)>>,
+) -> Option<Vec<AssistantMessage>> {
+    let poll = async {
+        let (request, messages) = lookup.await?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Err(error) = transport.send(&request).await {
+            tracing::warn!(%error, "Codex steering write failed; leaving messages queued and draining stdout");
+            return None;
+        }
+        Some(messages)
+    };
+    let sent = cancel.run_until_cancelled(poll).await.flatten();
+    // Start the next interval after the lookup and write. An overdue tick
+    // must not repeatedly win the biased select ahead of buffered replies.
+    interval.reset();
+    sent
+}
+
 /// Read pending queued user messages for this connection and build a
 /// `turn/steer` request carrying their text. Image-bearing messages are left
 /// queued for the followup run (which resolves image paths); steering carries
@@ -2509,7 +2770,7 @@ async fn handle_app_server_notification(
 /// them before the accept/reject response lands. Returns `None` when there is
 /// nothing steerable right now.
 async fn build_codex_steer(
-    deps: &AssistantDeps,
+    pool: &crate::db::DbPool,
     session: &AssistantSession,
     connection_id: &str,
     thread_id: &str,
@@ -2522,9 +2783,7 @@ async fn build_codex_steer(
     if crate::assistant::tools::ask_user::session_has_pending_ask(&session.id) {
         return None;
     }
-    let pending = signals::list_open_content(&deps.pool, &session.id)
-        .await
-        .ok()?;
+    let pending = signals::list_open_content(pool, &session.id).await.ok()?;
     let mut input = Vec::new();
     let mut messages = Vec::new();
     let mut total_chars = 0usize;
@@ -2790,6 +3049,7 @@ fn codex_input_too_large_message(actual_chars: usize) -> String {
 )]
 async fn run_opencode_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -2859,20 +3119,16 @@ async fn run_opencode_turn(
     }
     command.arg("--dir").arg(workspace_root);
 
+    if cancel_token.is_cancelled() {
+        return Err(LocalAgentRunError::Cancelled);
+    }
     let mut child = command.spawn().map_err(|e| {
         LocalAgentRunError::failed(format!(
             "Failed to launch `{}`: {}. Is OpenCode installed and on PATH?",
             binary, e
         ))
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {}", e)))?;
-        drop(stdin);
-    }
+    let mut observation = write_cli_prompt(&mut child, usage, cancel_token, &prompt).await?;
 
     let stderr_tail: Arc<Mutex<VecDeque<String>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
@@ -2895,20 +3151,7 @@ async fn run_opencode_turn(
     loop {
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message_from_parts(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &state.parts,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => break,
             _ = sleep_until_due(update_due) => {
                 let due = state.update_throttle.take_due(std::time::Instant::now());
                 emit_assistant_update(deps, session, run_id, due);
@@ -2930,6 +3173,7 @@ async fn run_opencode_turn(
             LocalAgentRunError::failed(format!("Invalid OpenCode JSONL event: {}", e))
         });
         let value = emit_pending_on_err(value, deps, session, run_id, &mut state.update_throttle)?;
+        observe_exec_terminal(OPENCODE_PROVIDER_ID, &value, &mut observation);
         let handled = handle_opencode_event(
             deps,
             session,
@@ -2945,10 +3189,13 @@ async fn run_opencode_turn(
         emit_pending_on_err(handled, deps, session, run_id, &mut state.update_throttle)?;
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
+    let status = wait_cli_exit(
+        &mut child,
+        cancel_token,
+        &mut observation,
+        result_error.is_some(),
+    )
+    .await;
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
     let finalized = finalize_assistant_message_from_parts(
         deps,
@@ -2964,7 +3211,7 @@ async fn run_opencode_turn(
     cli_exit_outcome(
         CliProviderRuntime::OpenCode.display_name(),
         result_error,
-        status,
+        status.ok_or(LocalAgentRunError::Cancelled)?,
         &stderr_tail,
     )
 }
@@ -4195,6 +4442,52 @@ async fn flush_opencode_assistant_message_content(
         .offer(std::time::Instant::now(), updated);
     emit_assistant_update(deps, session, run_id, ready);
     Ok(())
+}
+
+// Older notifications may omit IDs. Reject only an explicit mismatch.
+fn stale_app_server_event(message: &Value, thread: &str, active: Option<&str>) -> bool {
+    let params = &message["params"];
+    params["threadId"].as_str().is_some_and(|id| id != thread)
+        || active.is_some_and(|turn| {
+            [params["turnId"].as_str(), params["turn"]["id"].as_str()]
+                .into_iter()
+                .flatten()
+                .any(|id| id != turn)
+        })
+}
+
+// A retryable error can remain in the chat error state after the turn succeeds.
+fn observe_app_server_terminal(
+    method: &str,
+    message: &Value,
+    observation: &mut Option<super::usage::Attempt>,
+) {
+    let params = &message["params"];
+    let outcome = match method {
+        "error" if params["willRetry"] != true => "error",
+        "turn/completed" => match params["turn"]["status"].as_str() {
+            Some("completed") => "ok",
+            Some("interrupted") => "cancelled",
+            _ => "error",
+        },
+        _ => return,
+    };
+    super::usage::finish(observation, outcome);
+}
+
+// Process cleanup can outlive the turn or race cancellation.
+fn observe_exec_terminal(
+    provider: &str,
+    value: &Value,
+    observation: &mut Option<super::usage::Attempt>,
+) {
+    match value["type"].as_str() {
+        Some("error") => super::usage::cli_finished(observation, false),
+        Some("turn.completed" | "turn.failed") if provider == CODEX_PROVIDER_ID => {
+            super::usage::cli_finished(observation, value["type"] == "turn.completed");
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5712,6 +6005,11 @@ mod tests {
                 cli_command(&connection, &env, Some(&workspace)).unwrap().0
             };
 
+            if protocol_id == CLAUDE_CODE_PROVIDER_ID {
+                let mut args = command.as_std().get_args();
+                assert!(args.any(|arg| arg == "--model"));
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new("default")));
+            }
             let env = command_env(&command);
             assert_eq!(
                 env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
@@ -6307,7 +6605,7 @@ mod tests {
     }
 
     #[test]
-    fn app_server_turn_start_rejection_surfaces_error_message() {
+    fn app_server_turn_start_reports_rejection_or_identifies_early_completions() {
         let rejected = serde_json::json!({
             "id": 3,
             "error": { "code": -32602, "message": "turn input is invalid" }
@@ -6315,10 +6613,21 @@ mod tests {
         let accepted = serde_json::json!({ "id": 3, "result": { "turn": { "id": "t1" } } });
 
         assert_eq!(
-            app_server_turn_start_error(&rejected).as_deref(),
-            Some("turn input is invalid")
+            app_server_turn_start(&rejected).unwrap_err(),
+            "turn input is invalid"
         );
-        assert!(app_server_turn_start_error(&accepted).is_none());
+        let id = app_server_turn_start(&accepted).unwrap();
+        assert_eq!(id, Some("t1"));
+        let completion = |turn| serde_json::json!({"params":{"threadId":"thread","turn":{"id":turn,"status":"completed"}}});
+        let mut foreign = completion("old");
+        foreign["params"]["turn"]["status"] = serde_json::json!("failed");
+        assert!(stale_app_server_event(&foreign, "thread", id));
+        assert!(!stale_app_server_event(&completion("t1"), "thread", id));
+        assert!(!stale_app_server_event(&completion("t1"), "thread", None));
+        assert_eq!(
+            app_server_turn_start(&serde_json::json!({"result":{}})).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -6926,6 +7235,451 @@ mod tests {
         ]);
         assert_eq!(rows, ["A:", "U:early", "A:answer"]);
         assert!(queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_app_server_retries_wait_for_terminal_status_or_stop() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        for status in ["completed", "interrupted", "failed", "stop", "error"] {
+            let mut observation = scope.cli();
+            let retry = serde_json::json!({"params":{"willRetry":true}});
+            observe_app_server_terminal("error", &retry, &mut observation);
+            assert!(observation.is_some());
+            usage::TEST_TIME.sync_scope(1_796_169_599_900, || match status {
+                "stop" => usage::finish(&mut observation, "cancelled"),
+                "error" => observe_app_server_terminal(
+                    "error",
+                    &serde_json::json!({"params":{"willRetry":false}}),
+                    &mut observation,
+                ),
+                _ => observe_app_server_terminal(
+                    "turn/completed",
+                    &serde_json::json!({"params":{"turn":{"status":status}}}),
+                    &mut observation,
+                ),
+            });
+            usage::TEST_TIME.sync_scope(1_796_169_602_000, || {
+                observe_app_server_terminal(
+                    "turn/completed",
+                    &serde_json::json!({"params":{"turn":{"status":"completed"}}}),
+                    &mut observation,
+                );
+                usage::finish(&mut observation, "cancelled");
+            });
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            ["ok", "cancelled", "error", "cancelled", "error"]
+                .map(|outcome| (outcome.to_owned(), 1_796_169_599_900_i64))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_stop_after_stdout_eof_reaps_child_and_preserves_terminal_time() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        for completed in [false, true] {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", "exec 1>&-; exec sleep 60"])
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut observation = scope.cli();
+            if completed {
+                usage::TEST_TIME.sync_scope(BEFORE, || usage::cli_finished(&mut observation, true));
+            }
+            let mut stdout = child.stdout.take().unwrap();
+            let limit = std::time::Duration::from_secs(10);
+            assert_eq!(
+                tokio::time::timeout(limit, stdout.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            let cancel = CancellationToken::new();
+            let mut wait = Box::pin(wait_cli_exit(&mut child, &cancel, &mut observation, false));
+            assert!(wait.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            let result = usage::TEST_TIME
+                .scope(AFTER, tokio::time::timeout(limit, wait))
+                .await
+                .unwrap();
+            assert!(matches!(result, Ok(None)));
+            assert!(child.id().is_none());
+            assert!(observation.is_none());
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [("cancelled".to_owned(), AFTER), ("ok".to_owned(), BEFORE)]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_exec_first_terminal_or_stop_wins_across_midnight() {
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let mut expected = Vec::new();
+        for (provider, first, later, outcome) in [
+            (CODEX_PROVIDER_ID, "turn.completed", "turn.failed", "ok"),
+            (CODEX_PROVIDER_ID, "turn.failed", "turn.completed", "error"),
+            (CODEX_PROVIDER_ID, "error", "turn.completed", "error"),
+            (OPENCODE_PROVIDER_ID, "error", "step_finish", "error"),
+        ] {
+            let connection = cli_connection(provider, vec![]);
+            let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+            for stop_first in [false, true] {
+                let mut observation = scope.cli();
+                let event = |name| serde_json::json!({"type":name});
+                observe_exec_terminal(provider, &event("step_finish"), &mut observation);
+                assert!(observation.is_some());
+                usage::TEST_TIME.sync_scope(BEFORE, || {
+                    if stop_first {
+                        usage::finish(&mut observation, "cancelled");
+                    } else {
+                        observe_exec_terminal(provider, &event(first), &mut observation);
+                    }
+                });
+                expected.push(if stop_first { "cancelled" } else { outcome });
+                usage::TEST_TIME.sync_scope(AFTER, || {
+                    observe_exec_terminal(
+                        provider,
+                        &event(if stop_first { first } else { later }),
+                        &mut observation,
+                    );
+                    usage::finish(&mut observation, "cancelled");
+                    usage::cli_finished(&mut observation, false);
+                });
+            }
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for ((outcome, received), wanted) in rows.into_iter().zip(expected) {
+            assert_eq!(outcome, wanted);
+            assert_eq!(received, BEFORE);
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_cli_records_only_models_passed_to_the_provider() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        for (provider, purpose, model) in [
+            (CLAUDE_CODE_PROVIDER_ID, "chat", "default"),
+            (CLAUDE_CODE_PROVIDER_ID, "chat", "  "),
+            (CLAUDE_CODE_PROVIDER_ID, "manual", "default"),
+            (CODEX_PROVIDER_ID, "chat", "default"),
+            (OPENCODE_PROVIDER_ID, "chat", "default"),
+            (OPENCODE_PROVIDER_ID, "auto", "  model  "),
+        ] {
+            let mut connection = cli_connection(provider, vec![]);
+            connection.model_id = model.into();
+            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            usage::cli_finished(&mut scope.cli(), true);
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT origin, requested_model FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("requested".into(), Some("default".into())),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("requested".into(), Some("model".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn app_server_terminal_rejects_only_explicitly_stale_ids() {
+        use serde_json::json;
+        for (params, stale) in [
+            (json!({"threadId":"other"}), true),
+            (json!({"turnId":"old"}), true),
+            (json!({"turn":{"id":"old"}}), true),
+            (json!({"threadId":"thread", "turn":{"id":"current"}}), false),
+            (json!({"turnId":"current"}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(
+                stale_app_server_event(&json!({"params":params}), "thread", Some("current")),
+                stale
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_stop_during_partial_cli_writes_finishes_before_pipe_cleanup() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        for run in ["initial", "queued", "submit"] {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::new(&scope);
+            let cancel = CancellationToken::new();
+            let (mut stdin, mut reader) = tokio::io::duplex(4);
+            let payload = "one\ntwo\n";
+            let mut write = Box::pin(async {
+                match run {
+                    "initial" => assert!(matches!(
+                        live.write_initial(
+                            &mut stdin,
+                            std::future::ready(payload.to_owned()),
+                            &cancel
+                        )
+                        .await,
+                        Ok(false)
+                    )),
+                    "queued" => {
+                        live.on_event(&serde_json::json!({"type":"result", "is_error":false}));
+                        assert!(!live
+                            .write_queued(&mut stdin, payload, &cancel)
+                            .await
+                            .unwrap());
+                    }
+                    _ => {
+                        let send = async {
+                            stdin
+                                .write_all(payload.as_bytes())
+                                .await
+                                .map_err(|e| e.to_string())
+                        };
+                        assert!(matches!(
+                            submit_cli_turn(&scope, &cancel, send).await,
+                            Err(LocalAgentRunError::Cancelled)
+                        ));
+                    }
+                }
+            });
+            assert!(write.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            write
+                .now_or_never()
+                .expect("Stop must unblock a full pipe immediately");
+            assert!(!live.unechoed);
+            let mut first = [0; 4];
+            reader
+                .read_exact(&mut first)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&first, b"one\n");
+            usage::drain(&pool).await;
+            let outcomes: Vec<String> =
+                sqlx::query_scalar("SELECT outcome FROM assistant_usage WHERE run_id = ?")
+                    .bind(run)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(outcomes, ["cancelled"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_stop_after_preparation_skips_submission_and_partial_followup_counts_once() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", Some("queued"), "chat", &connection).await;
+        let mut live = ClaudeLiveInput::new(&scope);
+        let result = serde_json::json!({"type":"result", "is_error":false});
+        live.on_event(&result);
+        let cancel = CancellationToken::new();
+        let mut sent = false;
+        let send = async {
+            sent = true;
+            Ok(())
+        };
+        cancel.cancel();
+        assert!(matches!(
+            submit_cli_turn(&scope, &cancel, send).await,
+            Err(LocalAgentRunError::Cancelled)
+        ));
+        assert!(!sent);
+        let mut bytes = Vec::new();
+        assert!(!live
+            .write_queued(&mut bytes, "queued\n", &cancel)
+            .await
+            .unwrap());
+        assert!(bytes.is_empty());
+        assert!(live.observation.is_none());
+        usage::drain(&pool).await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM assistant_usage")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Only the first complete line fits before the reader disappears.
+        let cancel = CancellationToken::new();
+        let (mut stdin, mut reader) = tokio::io::duplex(4);
+        let mut write = Box::pin(live.write_queued(&mut stdin, "one\ntwo\n", &cancel));
+        assert!(write.as_mut().now_or_never().is_none());
+        let mut first = [0; 4];
+        reader
+            .read_exact(&mut first)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first, b"one\n");
+        drop(reader);
+        assert!(write.await.is_err());
+        assert!(!live.unechoed);
+        usage::drain(&pool).await;
+        let outcome: String = sqlx::query_scalar("SELECT outcome FROM assistant_usage")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outcome, "error");
+        live.on_event(&serde_json::json!({"type":"system", "subtype":"init"}));
+        live.on_event(&result);
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, String)>("SELECT outcome,gap FROM assistant_usage")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [("error".to_owned(), "unsupported".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn usage_claude_counts_followups_but_not_steering_in_one_process() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        let result = serde_json::json!({"type":"result", "is_error":false});
+        let init = serde_json::json!({"type":"system", "subtype":"init"});
+        let scope = usage::context(&pool, "s", Some("preparing"), "chat", &connection).await;
+        let cancel = CancellationToken::new();
+        let mut live = ClaudeLiveInput::new(&scope);
+        let mut sink = tokio::io::sink();
+        assert!(live
+            .write_initial(&mut sink, std::future::pending(), &cancel)
+            .now_or_never()
+            .is_none());
+        {
+            let mut preparing =
+                Box::pin(live.write_initial(&mut sink, std::future::pending(), &cancel));
+            assert!(preparing.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            assert!(matches!(preparing.await, Ok(false)));
+        }
+        drop(live);
+        let scope = usage::context(&pool, "s", Some("failed"), "chat", &connection).await;
+        let (mut stdin, reader) = tokio::io::duplex(1);
+        drop(reader);
+        let mut live = ClaudeLiveInput::new(&scope);
+        let cancel = CancellationToken::new();
+        assert!(live
+            .write_initial(&mut stdin, std::future::ready("prompt".into()), &cancel)
+            .await
+            .is_err());
+        drop(live);
+        for run in ["completed", "cancelled", "deferred"] {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::new(&scope);
+            assert!(matches!(
+                live.write_initial(&mut sink, std::future::ready("prompt".into()), &cancel)
+                    .await,
+                Ok(true)
+            ));
+            live.on_event(&serde_json::json!({"type":"assistant"}));
+            assert!(live
+                .write_queued(&mut sink, "queued\n", &cancel)
+                .await
+                .unwrap());
+            live.on_event(&result);
+            if run != "deferred" {
+                assert!(live
+                    .write_queued(&mut sink, "queued\n", &cancel)
+                    .await
+                    .unwrap());
+            }
+            if run == "cancelled" {
+                usage::finish(&mut live.observation, "cancelled");
+            } else {
+                live.on_event(&init);
+                live.on_event(&result);
+            }
+            usage::cli_finished(&mut live.observation, true);
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT run_id, outcome FROM assistant_usage WHERE gap='unsupported' ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("failed".into(), "error".into()),
+                ("completed".into(), "ok".into()),
+                ("completed".into(), "ok".into()),
+                ("cancelled".into(), "ok".into()),
+                ("cancelled".into(), "cancelled".into()),
+                ("deferred".into(), "ok".into()),
+                ("deferred".into(), "ok".into()),
+            ]
+        );
     }
 
     #[test]

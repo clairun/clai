@@ -3497,6 +3497,10 @@ async fn delete_workspace_and_check_removed(
 async fn delete_workspace(state: &AppState, workspace_id: String) -> Result<(), String> {
     let workspace_id = resolve_workspace_id(state, Some(workspace_id))?;
 
+    let root = state
+        .workspace_root(&workspace_id)
+        .ok_or("Workspace not found")?;
+    let _reports = crate::assistant::usage::report::before_delete(&root).await?;
     let workspace_pool = state.workspace_db(&workspace_id).await?;
     if repository::workspace_has_active_run(&workspace_pool).await? {
         return Err(format!(
@@ -3508,12 +3512,18 @@ async fn delete_workspace(state: &AppState, workspace_id: String) -> Result<(), 
     // Remove from the workspace index first; the returned locator carries
     // the on-disk root we still need below for both config-loading and
     // recursive removal.
-    let locator = state
-        .workspace_index
-        .write()
-        .map_err(|e| format!("Workspace index lock error: {}", e))?
-        .remove_workspace(&workspace_id)
-        .ok_or_else(|| format!("Workspace {} not found.", workspace_id))?;
+    let locator = {
+        let mut index = state
+            .workspace_index
+            .write()
+            .map_err(|e| format!("Workspace index lock error: {e}"))?;
+        if index.root(&workspace_id).as_ref() != Some(&root) {
+            return Err("Workspace changed during deletion".into());
+        }
+        index
+            .remove_workspace(&workspace_id)
+            .ok_or_else(|| format!("Workspace {workspace_id} not found."))?
+    };
     // Dropping the index's pool handle does not close its connections, and
     // Windows refuses to delete an open `data.sqlite`.
     crate::db::close_pool(&workspace_pool).await;
@@ -5841,6 +5851,39 @@ mod tests {
             .await
             .expect("details")
         }
+    }
+
+    #[tokio::test]
+    async fn deletion_waits_for_cancelled_usage_connection_before_wiping_files() {
+        use crate::assistant::usage::report::{load, Failure, HOLD_READ};
+        use tokio_util::sync::CancellationToken;
+        let workspace = DetailsWorkspace::new().await;
+        let state = &workspace.state;
+        let root = state.workspace_root(DETAILS_WORKSPACE_ID).unwrap();
+        let query = serde_json::json!({"requestId":"held","workspaceIds":[DETAILS_WORKSPACE_ID],"fromMs":10,"toMs":14,"groupBy":"task"});
+        let opened = CancellationToken::new();
+        let release = CancellationToken::new();
+        let read = HOLD_READ.scope(
+            (opened.clone(), release.clone()),
+            load(state, "held", query.clone()),
+        );
+        let delete = async {
+            opened.cancelled().await;
+            delete_workspace(state, DETAILS_WORKSPACE_ID.into()).await
+        };
+        let check = async {
+            assert_eq!(read.await, Err(Failure::Cancelled));
+            assert_eq!(
+                state.workspace_root(DETAILS_WORKSPACE_ID).as_ref(),
+                Some(&root)
+            );
+            assert!(workspace_config::data_path(&root).exists());
+            assert_eq!(load(state, "late", query).await, Err(Failure::Unavailable));
+            release.cancel();
+        };
+        let (result, ()) = tokio::join!(delete, check);
+        result.unwrap();
+        assert!(!root.exists());
     }
 
     #[tokio::test]

@@ -469,6 +469,7 @@ async fn run_cli_json_command_with_timeout(
         ))
     })?;
 
+    let mut observation = None;
     let stdout = child
         .stdout
         .take()
@@ -479,10 +480,11 @@ async fn run_cli_json_command_with_timeout(
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
     let stdin = child.stdin.take();
     // Dropping `stdin` when the write ends is the child's EOF.
-    let write = async move {
+    let write = async {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
+        observation = crate::assistant::usage::Attempt::arm("cli", None, false);
         stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
     };
@@ -503,6 +505,8 @@ async fn run_cli_json_command_with_timeout(
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
+    let success = matches!(&exchange,Ok((Ok(()),Ok(status),Ok(_),Ok(_))) if status.success());
+    crate::assistant::usage::cli_finished(&mut observation, success);
     let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();

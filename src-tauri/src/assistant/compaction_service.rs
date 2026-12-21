@@ -394,7 +394,20 @@ async fn summarize(
 ) -> Result<PreparedCompaction, CompactionError> {
     let output_cap = summary_output_cap(route_capacity(route.connection));
     let still_current = || check_current(route, session, conversation);
-    job.prepare(
+    let purpose = if matches!(trigger, CompactionTrigger::Manual) {
+        "manual"
+    } else {
+        "auto"
+    };
+    let usage = super::usage::context(
+        route.pool,
+        &session.id,
+        route.run_id,
+        purpose,
+        route.connection,
+    )
+    .await;
+    let work = job.prepare(
         CompactionMeta {
             session_id: &session.id,
             protocol_id: &route.connection.protocol_id,
@@ -421,8 +434,8 @@ async fn summarize(
                 &still_current,
             )
         },
-    )
-    .await
+    );
+    usage.run(work).await
 }
 
 /// Whether an automatic attempt stops before preparing: `Some` with the

@@ -1,0 +1,107 @@
+.task, .page {
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.task {
+  flex: none;
+  max-height: 35%;
+  overflow: auto;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--color-border-light);
+  font-size: 12px;
+}
+
+.page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.row, .row [role='radiogroup'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  color: var(--color-text-primary);
+}
+
+.row > *, .row label {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.row label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.row select, .row input[type='date'], .row button {
+  max-width: min(100%, 16rem);
+  min-width: 0;
+  padding: 4px 8px;
+  font: inherit;
+  color: inherit;
+  background: var(--color-bg-secondary);
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-sm);
+}
+
+.row button:hover {
+  background: var(--color-bg-hover);
+}
+
+.row :focus-visible, .scroll:focus-visible {
+  outline: 2px solid var(--color-primary);
+}
+
+.scroll {
+  margin-top: 16px;
+  overflow-x: auto;
+}
+
+.scroll table {
+  width: 100%;
+  border-spacing: 0;
+  color: var(--color-text-primary);
+  text-align: right;
+}
+
+.scroll caption, .scroll td, .scroll th {
+  padding: 8px;
+  border-bottom: 1px solid var(--color-border-light);
+  overflow-wrap: normal;
+}
+
+.scroll tr > :first-child {
+  position: sticky;
+  left: 0;
+  background: var(--color-bg-primary);
+  text-align: left;
+  min-width: 6rem;
+  max-width: 12rem;
+  overflow-wrap: anywhere;
+}
+
+.scroll small {
+  display: block;
+  white-space: nowrap;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.skeleton {
+  height: 12rem;
+  background: repeating-linear-gradient(var(--color-bg-secondary) 0 2rem, transparent 2rem 3rem);
+}
