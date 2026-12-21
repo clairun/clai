@@ -80,10 +80,10 @@ fn enqueue_into(registry: &Mutex<Writers>, row: Observation) {
         });
         Writer::new(sender, task)
     });
-    if !writer
+    if writer
         .sender
         .as_ref()
-        .is_some_and(|sender| sender.try_send(row).is_ok())
+        .is_none_or(|sender| sender.try_send(row).is_err())
     {
         lost(&pool, "queue", 1);
     }
