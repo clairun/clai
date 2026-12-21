@@ -2334,11 +2334,7 @@ async fn run_codex_turn_app_server(
             }
             continue;
         }
-        if (method == "error" && message["params"]["willRetry"] != true)
-            || (method == "turn/completed" && message["params"]["turn"]["status"] == "failed")
-        {
-            super::usage::cli_finished(&mut observation, false);
-        }
+        observe_app_server_terminal(method, &message, &mut observation);
         let turn_done = handle_app_server_notification(
             deps,
             session,
@@ -2360,10 +2356,8 @@ async fn run_codex_turn_app_server(
         }
     }
 
-    super::usage::cli_finished(
-        &mut observation,
-        !connection_closed && result_error.is_none(),
-    );
+    // A rejected start or closed connection has no terminal notification.
+    super::usage::finish(&mut observation, "error");
     transport.kill().await;
     let finalized = finalize_assistant_message_from_parts(
         deps,
@@ -4257,6 +4251,25 @@ async fn flush_opencode_assistant_message_content(
         .offer(std::time::Instant::now(), updated);
     emit_assistant_update(deps, session, run_id, ready);
     Ok(())
+}
+
+// A retryable error can remain in the chat error state after the turn succeeds.
+fn observe_app_server_terminal(
+    method: &str,
+    message: &Value,
+    observation: &mut Option<super::usage::Attempt>,
+) {
+    let params = &message["params"];
+    let outcome = match method {
+        "error" if params["willRetry"] != true => "error",
+        "turn/completed" => match params["turn"]["status"].as_str() {
+            Some("completed") => "ok",
+            Some("interrupted") => "cancelled",
+            _ => "error",
+        },
+        _ => return,
+    };
+    super::usage::finish(observation, outcome);
 }
 
 // Process cleanup can outlive the turn or race cancellation.
@@ -7003,6 +7016,55 @@ mod tests {
         ]);
         assert_eq!(rows, ["A:", "U:early", "A:answer"]);
         assert!(queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_app_server_retries_wait_for_terminal_status_or_stop() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        for status in ["completed", "interrupted", "failed", "stop", "error"] {
+            let mut observation = scope.cli();
+            let retry = serde_json::json!({"params":{"willRetry":true}});
+            observe_app_server_terminal("error", &retry, &mut observation);
+            assert!(observation.is_some());
+            usage::TEST_TIME.sync_scope(1_796_169_599_900, || match status {
+                "stop" => usage::finish(&mut observation, "cancelled"),
+                "error" => observe_app_server_terminal(
+                    "error",
+                    &serde_json::json!({"params":{"willRetry":false}}),
+                    &mut observation,
+                ),
+                _ => observe_app_server_terminal(
+                    "turn/completed",
+                    &serde_json::json!({"params":{"turn":{"status":status}}}),
+                    &mut observation,
+                ),
+            });
+            usage::TEST_TIME.sync_scope(1_796_169_602_000, || {
+                observe_app_server_terminal(
+                    "turn/completed",
+                    &serde_json::json!({"params":{"turn":{"status":"completed"}}}),
+                    &mut observation,
+                );
+                usage::finish(&mut observation, "cancelled");
+            });
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            ["ok", "cancelled", "error", "cancelled", "error"]
+                .map(|outcome| (outcome.to_owned(), 1_796_169_599_900_i64))
+        );
     }
 
     #[tokio::test]

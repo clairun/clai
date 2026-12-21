@@ -34,6 +34,7 @@ struct Context {
 }
 type Exit = Arc<OnceLock<(&'static str, i64)>>;
 tokio::task_local! {
+ pub(super) static DISPATCH_TASK: Option<String>;
  static CURRENT: Option<Arc<Context>>;
  static EXIT: Exit;
 }
@@ -59,37 +60,42 @@ pub(super) async fn context(
     purpose: &'static str,
     connection: &ProviderConnection,
 ) -> Scope {
-    let lookup = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM workspace_tasks WHERE session_id=? LIMIT 2",
-    )
-    .bind(session)
-    .fetch_all(pool);
-    let context = match tokio::time::timeout(std::time::Duration::from_millis(100), lookup).await {
-        Ok(Ok(tasks))
-            if tasks.len() <= 1
-                && tasks.iter().all(|id| valid(id))
-                && run.is_none_or(valid)
-                && [session, &connection.id, &connection.protocol_id]
-                    .into_iter()
-                    .all(valid) =>
-        {
-            Some(Arc::new(Context {
-                pool: pool.clone(),
-                session: session.into(),
-                task: tasks.into_iter().next(),
-                run: run.map(str::to_owned),
-                purpose,
-                connection: connection.id.clone(),
-                protocol: connection.protocol_id.clone(),
-                model: connection.model_id.clone(),
-            }))
-        }
-        _ => {
-            writer::lost(pool, "context", 1);
-            None
+    let task = if let Ok(task) = DISPATCH_TASK.try_with(Clone::clone) {
+        task
+    } else {
+        // Manual compaction runs outside dispatch and has no captured owner.
+        let lookup = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM workspace_tasks WHERE session_id=? LIMIT 2",
+        )
+        .bind(session)
+        .fetch_all(pool);
+        match tokio::time::timeout(std::time::Duration::from_millis(100), lookup).await {
+            Ok(Ok(tasks)) if tasks.len() <= 1 => tasks.into_iter().next(),
+            _ => {
+                writer::lost(pool, "context", 1);
+                return Scope::default();
+            }
         }
     };
-    Scope(context)
+    if !task.as_deref().is_none_or(valid)
+        || !run.is_none_or(valid)
+        || ![session, &connection.id, &connection.protocol_id]
+            .into_iter()
+            .all(valid)
+    {
+        writer::lost(pool, "context", 1);
+        return Scope::default();
+    }
+    Scope(Some(Arc::new(Context {
+        pool: pool.clone(),
+        session: session.into(),
+        task,
+        run: run.map(str::to_owned),
+        purpose,
+        connection: connection.id.clone(),
+        protocol: connection.protocol_id.clone(),
+        model: connection.model_id.clone(),
+    })))
 }
 
 pub(super) async fn summary_call<T>(
@@ -196,9 +202,20 @@ impl Attempt {
     }
     pub(super) fn frame(&mut self, event: &str, json: &Value) {
         let Some(row) = self.row.as_mut() else { return };
-        if row.gap != Some("interrupted")
-            || !matches!(event, "message_start" | "message_delta" | "message_stop")
-        {
+        if row.gap != Some("interrupted") {
+            return;
+        }
+        if !matches!(event, "message_start" | "message_delta" | "message_stop") {
+            // The SDK skips unnamed events. A conflicting or unnamed usage
+            // snapshot makes the previous cumulative output unsafe to publish.
+            if json.get("usage").is_some()
+                || matches!(
+                    json["type"].as_str(),
+                    Some("message_start" | "message_delta" | "message_stop")
+                )
+            {
+                row.gap = Some("ambiguous");
+            }
             return;
         }
         if json["type"] != event {

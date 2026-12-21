@@ -1029,7 +1029,14 @@ mod tests {
         } else {
             (MalformedFrames::Skip, Some("r"), "chat")
         };
-        let scope = usage::context(pool, "s", run, purpose, &connection).await;
+        let context = usage::context(pool, "s", run, purpose, &connection);
+        let scope = if summary {
+            context.await
+        } else {
+            usage::DISPATCH_TASK
+                .scope(Some("task".into()), context)
+                .await
+        };
         let attempt = scope
             .run(async {
                 usage::Attempt::arm(
@@ -1113,6 +1120,50 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn usage_chat_keeps_dispatched_task_while_pool_is_saturated() {
+        use futures::FutureExt;
+        let (_tmp, pool) = usage_pool().await;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let chat = usage_stream(&pool, usage_body(json!({"output_tokens":8})), false, true)
+            .now_or_never()
+            .expect("chat accounting must not wait for a connection");
+        let events = chat.collect::<Vec<_>>().await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(ProviderEvent::MessageComplete))
+        ));
+        drop(held);
+        crate::assistant::usage::drain(&pool).await;
+        let rows =
+            sqlx::query_as::<_, (String, i64)>("SELECT task_id, output FROM assistant_usage")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [("task".to_owned(), 8)]);
+    }
+
+    #[tokio::test]
+    async fn usage_unnamed_delta_cannot_confirm_earlier_output() {
+        let (_tmp, pool) = usage_pool().await;
+        let body = usage_body(json!({"output_tokens":8})).replace(
+            "event: message_delta",
+            concat!(
+                "event: message_delta\ndata: ",
+                r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+                "\n"
+            ),
+        );
+        consume_both(&pool, body).await;
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT purpose FROM assistant_usage WHERE gap='ambiguous' AND output IS NULL AND partial_output IS NULL ORDER BY purpose",
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, ["chat", "manual"]);
+    }
+
     #[tokio::test]
     async fn usage_mixed_spacing_replaces_output_in_chat_and_summary() {
         let (_tmp, pool) = usage_pool().await;
