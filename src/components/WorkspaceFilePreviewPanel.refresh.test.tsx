@@ -92,7 +92,7 @@ describe('WorkspaceFilePreviewPanel refresh on activation', () => {
     expect(screen.queryByText('version one', { exact: false })).toBeNull();
     expect(screen.getByRole('region', { name: 'Artifact: notes.txt' })).toBe(region);
     expect(readWorkspaceFile).toHaveBeenCalledTimes(2);
-    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'notes.txt');
+    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'notes.txt', { completeHtml: true });
   });
 
   it('keeps the linked line on a refresh, showing its new text', async () => {
@@ -138,7 +138,10 @@ describe('WorkspaceFilePreviewPanel refresh on activation', () => {
 
     expect(screen.getByText('beta notes', { exact: false })).toBeInTheDocument();
     expect(screen.queryByText('alpha notes', { exact: false })).toBeNull();
-    expect(readWorkspaceFile.mock.calls).toEqual([['ws-a', 'notes.txt'], ['ws-b', 'notes.txt']]);
+    expect(readWorkspaceFile.mock.calls).toEqual([
+      ['ws-a', 'notes.txt', { completeHtml: true }],
+      ['ws-b', 'notes.txt', { completeHtml: true }],
+    ]);
   });
 
   it('shows why a file deleted since it opened can no longer be read', async () => {
@@ -198,6 +201,6 @@ describe('WorkspaceFilePreviewPanel refresh on activation', () => {
     await act(async () => {});
     await act(async () => {});
     expect(readWorkspaceFileBase64.mock.calls.slice(before)).toEqual([]);
-    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-b', file.path);
+    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-b', file.path, { completeHtml: true });
   });
 });

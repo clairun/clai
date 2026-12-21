@@ -134,7 +134,7 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
       rerender(<Page path="other.txt" />);
     });
 
-    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'other.txt');
+    expect(readWorkspaceFile).toHaveBeenLastCalledWith('ws-1', 'other.txt', { completeHtml: true });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
