@@ -22,6 +22,7 @@ pub(crate) enum Failure {
     Cancelled,
     TooManyGroups,
     Unavailable,
+    UpgradeRequired,
     Timeout,
     Overflow,
 }
@@ -537,6 +538,14 @@ async fn snapshot(
     providers: &Names,
 ) -> Result<Value, Failure> {
     let read_ms = now_ms();
+    let has_usage: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assistant_usage')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !has_usage {
+        return Err(Failure::UpgradeRequired);
+    }
     let rows = aggregate(db, q).await?;
     let mut all = Counts::default();
     let mut chat = Counts::default();
@@ -603,6 +612,21 @@ mod tests {
         assert_eq!(json!(Failure::Timeout), json!({"code":"timeout"}));
         token.cancel();
         assert_eq!(check_read(&token, deadline), Err(Failure::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn usage_missing_table_requires_upgrade_on_read_only_connection() {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        for query in [settings(), lifetime(true)] {
+            let error = snapshot(&mut db, &Query::parse(query).unwrap(), "A", &Names::new())
+                .await
+                .unwrap_err();
+            assert_eq!(json!(error), json!({"code":"upgradeRequired"}));
+        }
     }
 
     #[test]

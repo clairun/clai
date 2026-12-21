@@ -531,10 +531,10 @@ fn sse_to_provider_events_with(
             for event in &events {
                 match event {
                     Ok(ProviderEvent::MessageComplete) => {
-                        crate::assistant::usage::finish(&mut state.attempt, "ok")
+                        crate::assistant::usage::finish(&mut state.attempt, "ok");
                     }
                     Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
-                        crate::assistant::usage::finish(&mut state.attempt, "error")
+                        crate::assistant::usage::finish(&mut state.attempt, "error");
                     }
                     _ => {}
                 }
@@ -564,10 +564,15 @@ fn parse_observed_frame(
     tool_calls: &mut ToolBatch,
 ) -> Vec<Result<ProviderEvent, ProviderError>> {
     let mut events = Vec::new();
-    let mut event_type = String::new();
+    let mut event_type = "";
+    let mut observed_type = "";
     for line in event.lines() {
-        if let Some(ev) = line.strip_prefix("event: ") {
-            event_type = ev.trim().to_string();
+        if let Some(ev) = line.strip_prefix("event:") {
+            // SSE allows no space. Keep the existing content dispatch unchanged.
+            observed_type = ev.trim();
+            if ev.starts_with(' ') {
+                event_type = observed_type;
+            }
         }
     }
     // Each field's value is trimmed, as this parser did before the framer
@@ -589,7 +594,7 @@ fn parse_observed_frame(
         Ok(v) => v,
         Err(_) => {
             if let Some(a) = attempt {
-                a.frame(&event_type, &serde_json::Value::Null);
+                a.frame(observed_type, &serde_json::Value::Null);
             }
             if !data.is_empty() {
                 events.push(Err(ProviderError::malformed_frame()));
@@ -599,9 +604,9 @@ fn parse_observed_frame(
     };
 
     if let Some(a) = attempt {
-        a.frame(&event_type, &json);
+        a.frame(observed_type, &json);
     }
-    match event_type.as_str() {
+    match event_type {
         "message_start" => {
             if !*emitted_start {
                 *emitted_start = true;
@@ -1105,6 +1110,27 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn usage_mixed_spacing_replaces_output_in_chat_and_summary() {
+        let (_tmp, pool) = usage_pool().await;
+        let body = usage_body(json!({"output_tokens":8})).replace(
+            "event: message_delta",
+            concat!(
+                "event: message_delta\ndata: ",
+                r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+                "\n\nevent:message_delta"
+            ),
+        );
+        consume_both(&pool, body).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT purpose, output FROM assistant_usage ORDER BY purpose",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, [("chat".into(), 8), ("manual".into(), 8)]);
+    }
+
+    #[tokio::test]
     async fn usage_malformed_snapshot_invalidates_prior_delta_without_losing_text() {
         let (_tmp, pool) = usage_pool().await;
         let body = usage_body(json!("invalid")).replace(
@@ -1115,18 +1141,7 @@ mod tests {
                 "\n\nevent: message_delta"
             ),
         );
-        let chat = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
-            .await
-            .unwrap();
-        let parts = crate::assistant::api_turn::consume_chat_for_test(chat).await;
-        assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "Hello there!"));
-        let (text, _) = crate::assistant::compaction::collect_summary(
-            usage_stream(&pool, body, true, true).await,
-        )
-        .await
-        .unwrap();
-        assert_eq!(text, "Hello there!");
-        crate::assistant::usage::drain(&pool).await;
+        consume_both(&pool, body).await;
         let purposes = sqlx::query_scalar::<_, String>(
             "SELECT purpose FROM assistant_usage WHERE gap='invalid'
              AND input IS NULL AND output IS NULL ORDER BY purpose",
@@ -1135,6 +1150,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(purposes, ["chat", "manual"]);
+    }
+
+    async fn consume_both(pool: &crate::db::DbPool, body: String) {
+        let chat = until_first_output(usage_stream(pool, body.clone(), false, true).await)
+            .await
+            .unwrap();
+        let parts = crate::assistant::api_turn::consume_chat_for_test(chat).await;
+        assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "Hello there!"));
+        let (text, _) = crate::assistant::compaction::collect_summary(
+            usage_stream(pool, body, true, true).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "Hello there!");
+        crate::assistant::usage::drain(pool).await;
     }
 
     #[tokio::test]
@@ -1236,6 +1266,14 @@ mod tests {
         let truncated = body.split("event: message_stop").next().unwrap().to_owned();
         for (input, native) in [
             (truncated, true),
+            (
+                body.replace("\"output_tokens\":1", "\"output_tokens\":-1"),
+                true,
+            ),
+            (
+                body.replace("\"output_tokens\":1", "\"output_tokens\":1.5"),
+                true,
+            ),
             (usage_body(json!({"output_tokens":-3})), true),
             (body.clone(), false),
             (body.replace("\"cache_read_input_tokens\":5,", ""), true),
@@ -1253,6 +1291,8 @@ mod tests {
                 ("interrupted".into(), None),
                 ("interrupted".into(), None),
                 ("interrupted".into(), None),
+                ("invalid".into(), None),
+                ("invalid".into(), None),
                 ("invalid".into(), None),
                 ("partial".into(), Some(8)),
                 ("unsupported".into(), None)

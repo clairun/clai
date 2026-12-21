@@ -206,7 +206,7 @@ async fn stream_chat_completion(
     Ok(Box::pin(event_stream.inspect(move |event| match event {
         Ok(ProviderEvent::MessageComplete) => crate::assistant::usage::finish(&mut attempt, "ok"),
         Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
-            crate::assistant::usage::finish(&mut attempt, "error")
+            crate::assistant::usage::finish(&mut attempt, "error");
         }
         _ => {}
     })))

@@ -259,8 +259,9 @@ impl Counts {
                 .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
                 .transpose()
         };
+        let output = count("output_tokens")?;
         if !start {
-            self.output = count("output_tokens")?.or(self.output);
+            self.output = output.or(self.output);
         }
         self.base = count("input_tokens")?.or(self.base);
         self.read = count("cache_read_input_tokens")?.or(self.read);
