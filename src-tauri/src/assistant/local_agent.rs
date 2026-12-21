@@ -1229,6 +1229,7 @@ impl ClaudeLiveInput {
     fn on_event(&mut self, value: &Value) -> StreamStep {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
+            Some("error") => super::usage::cli_finished(&mut self.observation, false),
             Some("result") => {
                 super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
                 self.phase = ClaudeInputPhase::BetweenTurns;
@@ -1974,7 +1975,7 @@ async fn run_codex_turn(
         let value = serde_json::from_str::<Value>(&line)
             .map_err(|e| LocalAgentRunError::failed(format!("Invalid Codex JSONL event: {}", e)));
         let value = emit_pending_on_err(value, deps, session, run_id, &mut state.update_throttle)?;
-        observe_codex_terminal(&value, &mut observation);
+        observe_exec_terminal(CODEX_PROVIDER_ID, &value, &mut observation);
         let handled = handle_codex_event(
             deps,
             session,
@@ -2332,6 +2333,11 @@ async fn run_codex_turn_app_server(
                 );
             }
             continue;
+        }
+        if (method == "error" && message["params"]["willRetry"] != true)
+            || (method == "turn/completed" && message["params"]["turn"]["status"] == "failed")
+        {
+            super::usage::cli_finished(&mut observation, false);
         }
         let turn_done = handle_app_server_notification(
             deps,
@@ -2984,6 +2990,7 @@ async fn run_opencode_turn(
             LocalAgentRunError::failed(format!("Invalid OpenCode JSONL event: {}", e))
         });
         let value = emit_pending_on_err(value, deps, session, run_id, &mut state.update_throttle)?;
+        observe_exec_terminal(OPENCODE_PROVIDER_ID, &value, &mut observation);
         let handled = handle_opencode_event(
             deps,
             session,
@@ -4253,10 +4260,16 @@ async fn flush_opencode_assistant_message_content(
 }
 
 // Process cleanup can outlive the turn or race cancellation.
-fn observe_codex_terminal(value: &Value, observation: &mut Option<super::usage::Attempt>) {
+fn observe_exec_terminal(
+    provider: &str,
+    value: &Value,
+    observation: &mut Option<super::usage::Attempt>,
+) {
     match value["type"].as_str() {
-        Some("turn.completed") => super::usage::cli_finished(observation, true),
-        Some("turn.failed") => super::usage::cli_finished(observation, false),
+        Some("error") => super::usage::cli_finished(observation, false),
+        Some("turn.completed" | "turn.failed") if provider == CODEX_PROVIDER_ID => {
+            super::usage::cli_finished(observation, value["type"] == "turn.completed");
+        }
         _ => {}
     }
 }
@@ -6993,34 +7006,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_codex_first_terminal_or_stop_wins_before_cleanup() {
+    async fn usage_exec_first_terminal_or_stop_wins_across_midnight() {
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
         use crate::assistant::usage;
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
-        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
         let mut expected = Vec::new();
-        for (first, later, outcome) in [
-            ("turn.completed", "turn.failed", "ok"),
-            ("turn.failed", "turn.completed", "error"),
+        for (provider, first, later, outcome) in [
+            (CODEX_PROVIDER_ID, "turn.completed", "turn.failed", "ok"),
+            (CODEX_PROVIDER_ID, "turn.failed", "turn.completed", "error"),
+            (CODEX_PROVIDER_ID, "error", "turn.completed", "error"),
+            (OPENCODE_PROVIDER_ID, "error", "step_finish", "error"),
         ] {
+            let connection = cli_connection(provider, vec![]);
+            let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
             for stop_first in [false, true] {
                 let mut observation = scope.cli();
-                let before = repository::now_ms();
-                if stop_first {
+                let event = |name| serde_json::json!({"type":name});
+                observe_exec_terminal(provider, &event("step_finish"), &mut observation);
+                assert!(observation.is_some());
+                usage::TEST_TIME.sync_scope(BEFORE, || {
+                    if stop_first {
+                        usage::finish(&mut observation, "cancelled");
+                    } else {
+                        observe_exec_terminal(provider, &event(first), &mut observation);
+                    }
+                });
+                expected.push(if stop_first { "cancelled" } else { outcome });
+                usage::TEST_TIME.sync_scope(AFTER, || {
+                    observe_exec_terminal(
+                        provider,
+                        &event(if stop_first { first } else { later }),
+                        &mut observation,
+                    );
                     usage::finish(&mut observation, "cancelled");
-                }
-                observe_codex_terminal(&serde_json::json!({"type":first}), &mut observation);
-                assert!(observation.is_none());
-                let after = repository::now_ms();
-                expected.push((
-                    if stop_first { "cancelled" } else { outcome },
-                    before..=after,
-                ));
-                observe_codex_terminal(&serde_json::json!({"type":later}), &mut observation);
-                usage::finish(&mut observation, "cancelled");
-                usage::cli_finished(&mut observation, false);
+                    usage::cli_finished(&mut observation, false);
+                });
             }
         }
         usage::drain(&pool).await;
@@ -7031,9 +7054,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows.len(), expected.len());
-        for ((outcome, received), (wanted, interval)) in rows.into_iter().zip(expected) {
+        for ((outcome, received), wanted) in rows.into_iter().zip(expected) {
             assert_eq!(outcome, wanted);
-            assert!(interval.contains(&received));
+            assert_eq!(received, BEFORE);
         }
     }
 

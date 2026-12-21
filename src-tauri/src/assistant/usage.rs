@@ -1,6 +1,8 @@
 //! Per-send accounting. Scope only the future dispatching provider work. Streams
 //! take ownership at submission and may be polled outside that scope.
-use super::{repository::now_ms, types::ProviderConnection};
+#[cfg(not(test))]
+use super::repository::now_ms;
+use super::types::ProviderConnection;
 use crate::db::DbPool;
 use serde_json::Value;
 use std::{
@@ -10,6 +12,15 @@ use std::{
 pub(crate) mod report;
 mod writer;
 pub(crate) use writer::drain;
+
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_TIME: i64; }
+#[cfg(test)]
+fn now_ms() -> i64 {
+    TEST_TIME
+        .try_with(|ms| *ms)
+        .unwrap_or_else(|_| super::repository::now_ms())
+}
 
 struct Context {
     pool: DbPool,
@@ -247,23 +258,26 @@ impl Counts {
     fn update(&mut self, event: &str, json: &Value) -> Result<(), ()> {
         let start = event == "message_start";
         let source = if start { &json["message"] } else { json };
-        let Some(usage) = source.get("usage") else {
-            return Ok(());
-        };
-        // Missing counters retain prior values. A malformed snapshot cannot
-        // confirm that any earlier cumulative counter was final.
-        let usage = usage.as_object().ok_or(())?;
+        // MessageDeltaUsage requires fresh cumulative output on every delta.
+        let usage = source.get("usage").and_then(Value::as_object).ok_or(())?;
         let count = |field: &str| {
             usage
                 .get(field)
+                .filter(|v| !v.is_null())
                 .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
                 .transpose()
         };
         let output = count("output_tokens")?;
-        if !start {
-            self.output = output.or(self.output);
+        let base = count("input_tokens")?;
+        if start {
+            // Start output is provisional and may be absent in reduced streams.
+            if base.is_none() || (usage.contains_key("output_tokens") && output.is_none()) {
+                return Err(());
+            }
+        } else {
+            self.output = Some(output.ok_or(())?);
         }
-        self.base = count("input_tokens")?.or(self.base);
+        self.base = base.or(self.base);
         self.read = count("cache_read_input_tokens")?.or(self.read);
         self.write = count("cache_creation_input_tokens")?.or(self.write);
         self.input = match (self.base, self.read, self.write) {

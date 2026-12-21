@@ -1062,6 +1062,10 @@ mod tests {
             ),
             (json!({"output_tokens":8}), (40, 10, 5)),
             (
+                json!({"output_tokens":8,"input_tokens":null,"cache_read_input_tokens":null}),
+                (40, 10, 5),
+            ),
+            (
                 json!({"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":8}),
                 (60, 20, 30),
             ),
@@ -1133,23 +1137,34 @@ mod tests {
     #[tokio::test]
     async fn usage_malformed_snapshot_invalidates_prior_delta_without_losing_text() {
         let (_tmp, pool) = usage_pool().await;
-        let body = usage_body(json!("invalid")).replace(
-            "event: message_delta",
-            concat!(
-                "event: message_delta\ndata: ",
-                r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
-                "\n\nevent: message_delta"
-            ),
-        );
-        consume_both(&pool, body).await;
-        let purposes = sqlx::query_scalar::<_, String>(
-            "SELECT purpose FROM assistant_usage WHERE gap='invalid'
+        for fields in [
+            json!("invalid"),
+            json!({}),
+            json!({"input_tokens":42}),
+            json!({"output_tokens":null}),
+        ] {
+            let body = usage_body(fields).replace(
+                "event: message_delta",
+                concat!(
+                    "event: message_delta\ndata: ",
+                    r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+                    "\n\nevent: message_delta"
+                ),
+            );
+            consume_both(&pool, body).await;
+            let purposes = sqlx::query_scalar::<_, String>(
+                "SELECT purpose FROM assistant_usage WHERE gap='invalid'
              AND input IS NULL AND output IS NULL ORDER BY purpose",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(purposes, ["chat", "manual"]);
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(purposes, ["chat", "manual"]);
+            sqlx::query("DELETE FROM assistant_usage")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     async fn consume_both(pool: &crate::db::DbPool, body: String) {
@@ -1266,6 +1281,8 @@ mod tests {
         let truncated = body.split("event: message_stop").next().unwrap().to_owned();
         for (input, native) in [
             (truncated, true),
+            (body.replace("\"input_tokens\":25,", ""), true),
+            (body.replace(",\"usage\":{\"output_tokens\":8}", ""), true),
             (
                 body.replace("\"output_tokens\":1", "\"output_tokens\":-1"),
                 true,
@@ -1291,6 +1308,8 @@ mod tests {
                 ("interrupted".into(), None),
                 ("interrupted".into(), None),
                 ("interrupted".into(), None),
+                ("invalid".into(), None),
+                ("invalid".into(), None),
                 ("invalid".into(), None),
                 ("invalid".into(), None),
                 ("invalid".into(), None),
