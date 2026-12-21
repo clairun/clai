@@ -29,6 +29,8 @@ import {
   pickImage,
 } from '../../workspace/client';
 import type { ContentPart } from '../../generated/bindings';
+import { useCompactionStatusStore, type CompactionNotice } from '../../assistant/compactionStatusStore';
+import { manualCompactionError } from '../../assistant/compactionCopy';
 import { openGlobalSettings } from '../../utils/globalSettings';
 import TerminalEmulator from './TerminalEmulator';
 import { useTerminalTarget } from './useTerminalTarget';
@@ -159,6 +161,48 @@ async function createFleetWorkspace(): Promise<string | null> {
   const workspaceId = await createWorkspace();
   await applyNewWorkspaceDraft(workspaceId, connections);
   return workspaceId;
+}
+
+/**
+ * `/compact` on the workspace's manager session. The reply never repeats the
+ * backend's error text: a failure is described by its category (from the
+ * attempt's `failed` update, when it arrived first) or generically.
+ */
+export async function compactWorkspace(workspaceId: string): Promise<{ error?: string; message?: string }> {
+  let sessionId: string | null = null;
+  let noticeBefore: CompactionNotice | undefined;
+  try {
+    const binding = await getOrCreateWorkspaceSession(workspaceId);
+    const connectionId = binding.providerConnectionId;
+    if (!connectionId) {
+      return {
+        error: 'Add an enabled assistant provider connection before compacting this workspace session.',
+      };
+    }
+    sessionId = binding.session.id;
+    const store = useAssistantStore.getState();
+    store.initSession(binding.session);
+    store.setActiveSessionForTab(`workspace:${workspaceId}`, sessionId);
+    noticeBefore = useCompactionStatusStore.getState().notices[sessionId];
+    const result = await assistantClient.compactSession(workspaceId, sessionId, connectionId);
+    if (result.summaryMessage) {
+      store.addMessage(sessionId, result.summaryMessage);
+    }
+    return {
+      message: result.compaction
+        ? result.compaction.strategy === 'session_rotation_summary'
+          ? 'Conversation compacted. The CLI session will rotate on the next prompt.'
+          : 'Conversation compacted.'
+        : 'There is not enough history to compact yet.',
+    };
+  } catch (err) {
+    // No error text in the log either: it may carry provider output.
+    console.error('[TerminalEmulatorWrapper] Workspace compaction failed.');
+    const notice = sessionId ? useCompactionStatusStore.getState().notices[sessionId] : undefined;
+    return { error: manualCompactionError(err, notice === noticeBefore ? undefined : notice) };
+  } finally {
+    if (sessionId) useCompactionStatusStore.getState().endRun(sessionId, null);
+  }
 }
 
 /** Create a workspace and send to it; select it once the send worked, unless the user picked a card meanwhile. */
@@ -317,34 +361,7 @@ const TerminalEmulatorWrapper = () => {
         return { error: `Unknown assistant command: /${name || command}` };
       }
 
-      try {
-        const binding = await getOrCreateWorkspaceSession(targetWorkspaceId);
-        const connectionId = binding.providerConnectionId;
-        if (!connectionId) {
-          return {
-            error: 'Add an enabled assistant provider connection before compacting this workspace session.',
-          };
-        }
-        const store = useAssistantStore.getState();
-        store.initSession(binding.session);
-        store.setActiveSessionForTab(`workspace:${targetWorkspaceId}`, binding.session.id);
-        const result = await assistantClient.compactSession(targetWorkspaceId, binding.session.id, connectionId);
-        if (result.summaryMessage) {
-          store.addMessage(binding.session.id, result.summaryMessage);
-        }
-        return {
-          message: result.compaction
-            ? result.compaction.strategy === 'session_rotation_summary'
-              ? 'Conversation compacted. The CLI session will rotate on the next prompt.'
-              : 'Conversation compacted.'
-            : 'There is not enough history to compact yet.',
-        };
-      } catch (err) {
-        console.error('[TerminalEmulatorWrapper] Workspace compaction error:', err);
-        return {
-          error: errorMessage(err, 'Compaction failed.'),
-        };
-      }
+      return compactWorkspace(targetWorkspaceId);
     },
     [targetWorkspaceId]
   );

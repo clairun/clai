@@ -11,7 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::assistant::auth::env_vars::{resolve_env_value, EnvSecrets};
 use crate::assistant::auth::Vault;
 use crate::assistant::codex_app_server;
-use crate::assistant::providers::types::{ProviderAdapter, ProviderError};
+use crate::assistant::providers::types::{
+    read_off_worker, ProviderAdapter, ProviderError, ProviderStream, SessionlessSend,
+};
 use crate::assistant::types::{
     AuthMode, CompletionRequest, ContentPart, MessageRole, ModelInfo, ProtocolFamily,
     ProviderConnection, ProviderDescriptor, ProviderEvent, ProviderInputMessage,
@@ -31,7 +33,22 @@ pub(crate) const CLAUDE_SETTING_SOURCES_ARGS: [&str; 2] = ["--setting-sources", 
 pub(crate) const OPENCODE_NO_PROJECT_CONFIG_ENV: (&str, &str) =
     ("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
 
-const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bound of one summarizer exchange. Compaction also bounds the whole
+/// attempt (`compaction::ATTEMPT_DEADLINE`, the same 600 s, started earlier)
+/// and abandons the exchange when that expires; see [`GroupKillOnDrop`].
+const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Kills the summarizer's process group if the exchange future is dropped
+/// before it finished, as an expired attempt deadline or a Stop does:
+/// `kill_on_drop` reaches only the direct child, not the helpers that hold
+/// its pipes.
+struct GroupKillOnDrop(Option<u32>);
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        crate::assistant::sandbox::runner::kill_process_tree(self.0.take());
+    }
+}
 
 pub fn provider_descriptors() -> Vec<ProviderDescriptor> {
     vec![
@@ -152,49 +169,79 @@ impl ProviderAdapter for CliAdapter {
         Err(ProviderError::NotImplemented)
     }
 
-    async fn stream_sessionless_completion(
+    async fn prepare_sessionless_completion(
         &self,
         connection: &ProviderConnection,
         request: CompletionRequest,
         working_dir: Option<&Path>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>,
-        ProviderError,
-    > {
-        if !request.tools.is_empty() {
-            return Err(ProviderError::NotImplemented);
-        }
-        if !request.images.is_empty() {
-            return Err(ProviderError::NotImplemented);
-        }
-
-        let (system_prompt, prompt) = sessionless_prompt_parts(&request);
-        let text = match self.runtime {
-            CliRuntime::ClaudeCode => {
-                run_claude_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-            CliRuntime::Codex => {
-                run_codex_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-            CliRuntime::OpenCode => {
-                run_opencode_summary(connection, working_dir, &system_prompt, &prompt).await?
-            }
-        };
-
-        let events = vec![
-            Ok(ProviderEvent::TextDelta { text }),
-            Ok(ProviderEvent::MessageComplete),
-        ];
-        Ok(Box::pin(stream::iter(events)))
+    ) -> Result<SessionlessSend, ProviderError> {
+        prepare_cli_summary(self.runtime, connection, request, working_dir).await
     }
 }
 
-async fn run_claude_summary(
+/// Builds the summarizer's command, reading the vault off the async worker,
+/// and returns its launch unsent: no process starts on the blocking pool.
+async fn prepare_cli_summary(
+    runtime: CliRuntime,
+    connection: &ProviderConnection,
+    request: CompletionRequest,
+    working_dir: Option<&Path>,
+) -> Result<SessionlessSend, ProviderError> {
+    if !request.tools.is_empty() {
+        return Err(ProviderError::NotImplemented);
+    }
+    if !request.images.is_empty() {
+        return Err(ProviderError::NotImplemented);
+    }
+
+    let (system_prompt, prompt) = sessionless_prompt_parts(&request);
+    let connection = connection.clone();
+    let working_dir = working_dir.map(Path::to_path_buf);
+    let (command, prompt) = match runtime {
+        CliRuntime::ClaudeCode => {
+            let command = read_off_worker(move || {
+                claude_summary_command(&connection, working_dir.as_deref(), &system_prompt)
+            })
+            .await?;
+            (command, prompt)
+        }
+        CliRuntime::Codex => (
+            codex_summary_command(&connection, working_dir.as_deref(), &system_prompt).await?,
+            prompt,
+        ),
+        CliRuntime::OpenCode => {
+            read_off_worker(move || {
+                opencode_summary_command(
+                    &connection,
+                    working_dir.as_deref(),
+                    &system_prompt,
+                    &prompt,
+                )
+            })
+            .await?
+        }
+    };
+    Ok(Box::pin(async move {
+        let output = run_cli_json_command(runtime, command, &prompt).await?;
+        let summary = match runtime {
+            CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
+            CliRuntime::Codex => parse_codex_summary(&output)?,
+            CliRuntime::OpenCode => parse_opencode_summary(&output)?,
+        };
+        let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
+        if let Some(reason) = summary.stop_reason {
+            events.push(Ok(ProviderEvent::StopReason { reason }));
+        }
+        events.push(Ok(ProviderEvent::MessageComplete));
+        Ok::<ProviderStream, ProviderError>(Box::pin(stream::iter(events)))
+    }))
+}
+
+fn claude_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
-    prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<tokio::process::Command, ProviderError> {
     let (mut command, _) = cli_command(connection, &[("ENABLE_TOOL_SEARCH", "false")], working_dir)
         .map_err(ProviderError::RequestFailed)?;
     command
@@ -218,28 +265,33 @@ async fn run_claude_summary(
     if !model.is_empty() && model != "default" {
         command.arg("--model").arg(model);
     }
-
-    let output = run_cli_json_command(CliRuntime::ClaudeCode, command, prompt).await?;
-    parse_claude_summary(&output)
+    Ok(command)
 }
 
-async fn run_codex_summary(
+/// Both commands read the vault, so they are built off the worker; the
+/// version probe between them decides the isolation flags of the second.
+async fn codex_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
-    prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<tokio::process::Command, ProviderError> {
     // Codex reads project config from the cwd unless it is untrusted.
     let cwd = working_dir.ok_or_else(|| {
         ProviderError::RequestFailed("Codex summaries need the workspace folder".to_string())
     })?;
-    let (version_command, _) =
-        cli_command(connection, &[], Some(cwd)).map_err(ProviderError::RequestFailed)?;
+    let (reading, blocking_cwd) = (connection.clone(), cwd.to_path_buf());
+    let (version_command, mut command) = read_off_worker(move || {
+        let build = || {
+            cli_command(&reading, &[], Some(&blocking_cwd))
+                .map(|(command, _)| command)
+                .map_err(ProviderError::RequestFailed)
+        };
+        Ok((build()?, build()?))
+    })
+    .await?;
     let codex = codex_app_server::check_codex_cli(version_command)
         .await
         .map_err(ProviderError::RequestFailed)?;
-    let (mut command, _) =
-        cli_command(connection, &[], Some(cwd)).map_err(ProviderError::RequestFailed)?;
     command
         .arg("exec")
         .arg("--json")
@@ -259,17 +311,17 @@ async fn run_codex_summary(
         command.arg("--model").arg(model);
     }
     command.arg("-");
-
-    let output = run_cli_json_command(CliRuntime::Codex, command, prompt).await?;
-    parse_codex_summary(&output)
+    Ok(command)
 }
 
-async fn run_opencode_summary(
+/// The command and the prompt to feed it: OpenCode takes the system
+/// instructions inside the prompt.
+fn opencode_summary_command(
     connection: &ProviderConnection,
     working_dir: Option<&Path>,
     system_prompt: &str,
     prompt: &str,
-) -> Result<String, ProviderError> {
+) -> Result<(tokio::process::Command, String), ProviderError> {
     let config = opencode_summary_config_content();
     let (mut command, _) = cli_command(
         connection,
@@ -301,8 +353,7 @@ async fn run_opencode_summary(
     } else {
         format!("System instructions:\n{system_prompt}\n\nUser request:\n{prompt}")
     };
-    let output = run_cli_json_command(CliRuntime::OpenCode, command, &prompt).await?;
-    parse_opencode_summary(&output)
+    Ok((command, prompt))
 }
 
 /// Where a provider connection's env var secrets live in the vault.
@@ -379,14 +430,14 @@ async fn run_cli_json_command(
 
 /// Feed `prompt` to a CLI summarizer on stdin and collect its stdout.
 ///
-/// The prompt reaches `SUMMARY_TRANSCRIPT_MAX_TOKENS` (~92k tokens, hundreds
-/// of KB), far more than a pipe buffer holds, so the order here is
-/// load-bearing: both output pipes are drained concurrently with the write,
-/// and the whole exchange — write, wait, and both reads — sits under one
-/// timeout. Writing first and reading afterwards deadlocks against any child
-/// that stalls before consuming the prompt, and a timeout around `wait()`
-/// alone cannot break it because the hang happens before `wait()` is ever
-/// reached. The reads are inside the budget for the same reason:
+/// The prompt reaches the standalone allowance (183,616 tokens on an unknown
+/// route, hundreds of KB), far more than a pipe buffer holds, so the order
+/// here is load-bearing: both output pipes are drained concurrently with
+/// the write, and the whole exchange — write, wait, and both reads — sits
+/// under one timeout. Writing first and reading afterwards deadlocks against
+/// any child that stalls before consuming the prompt, and a timeout around
+/// `wait()` alone cannot break it because the hang happens before `wait()`
+/// is ever reached. The reads are inside the budget for the same reason:
 /// `read_to_end` only sees EOF when the *last* holder of the write end closes
 /// it, so a grandchild that inherited the pipe would otherwise hang us after
 /// the child has already exited.
@@ -426,42 +477,33 @@ async fn run_cli_json_command_with_timeout(
         .stderr
         .take()
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
-    let stdout_task = tokio::spawn(read_pipe(stdout));
-    let stderr_task = tokio::spawn(read_pipe(stderr));
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-
     let stdin = child.stdin.take();
-    let owned_prompt = prompt.to_string();
-    let write_task = tokio::spawn(async move {
+    // Dropping `stdin` when the write ends is the child's EOF.
+    let write = async move {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
-        stdin.write_all(owned_prompt.as_bytes()).await?;
+        stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
-    });
-    let write_abort = write_task.abort_handle();
+    };
 
     // Capture the pid up front: `child.id()` is `None` once the child has been
     // reaped, and the timeout arm needs it to signal the group.
     let child_pid = child.id();
+    let mut abandoned = GroupKillOnDrop(child_pid);
 
-    let exchange = async {
-        // A write error is usually the child having exited early, in which case
-        // its status and stderr say why; keep it and only report it if the child
-        // then claims success on input it never received.
-        let write_error = match write_task.await {
-            Ok(result) => result.err(),
-            Err(join_error) => Some(std::io::Error::other(join_error)),
-        };
-        let status = child.wait().await;
-        let stdout = stdout_task.await;
-        let stderr = stderr_task.await;
-        (write_error, status, stdout, stderr)
-    };
-
-    let exchange = tokio::time::timeout(timeout, exchange).await;
-    let Ok((write_error, status, stdout, stderr)) = exchange else {
+    // The write, the wait and both reads are polled in place, never spawned:
+    // dropping this call, as an expired attempt deadline or a Stop does,
+    // drops the pipe ends with it, so nothing keeps reading for a helper
+    // that inherited them and escaped the process group.
+    let exchange = tokio::time::timeout(timeout, async {
+        tokio::join!(write, child.wait(), read_pipe(stdout), read_pipe(stderr))
+    })
+    .await;
+    // Finished or timed out: no longer abandoned. The timeout path below
+    // kills the group itself.
+    abandoned.0 = None;
+    let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(
@@ -469,15 +511,16 @@ async fn run_cli_json_command_with_timeout(
             child.wait(),
         )
         .await;
-        write_abort.abort();
-        stdout_abort.abort();
-        stderr_abort.abort();
         return Err(ProviderError::RequestFailed(format!(
             "{} summarizer timed out after {}s",
             runtime.display_name(),
             timeout.as_secs()
         )));
     };
+    // A write error is usually the child having exited early, in which case
+    // its status and stderr say why; keep it and only report it if the child
+    // then claims success on input it never received.
+    let write_error = write_result.err();
 
     let status = status.map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
     let stdout = join_pipe(stdout)?;
@@ -496,17 +539,13 @@ async fn run_cli_json_command_with_timeout(
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-fn join_pipe(
-    result: Result<std::io::Result<Vec<u8>>, tokio::task::JoinError>,
-) -> Result<Vec<u8>, ProviderError> {
-    result
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))
+fn join_pipe(result: std::io::Result<Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
+    result.map_err(|e| ProviderError::RequestFailed(e.to_string()))
 }
 
 async fn read_pipe<R>(mut pipe: R) -> Result<Vec<u8>, std::io::Error>
 where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
 {
     let mut buffer = Vec::new();
     pipe.read_to_end(&mut buffer).await?;
@@ -593,29 +632,60 @@ fn role_label(role: &MessageRole) -> &'static str {
     }
 }
 
-fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
+/// A CLI summarizer's answer once the CLI reported a successful finish,
+/// with the stop reason it gave; the caller rejects an unfinished one.
+#[derive(Debug, PartialEq, Eq)]
+struct CliSummary {
+    text: String,
+    stop_reason: Option<String>,
+}
+
+/// Claude Code finishes with a `result` event: `subtype` `success` and not
+/// `is_error`; an error subtype or `is_error` is a failure, and any other
+/// `result` is no finish, so the summary stays incomplete. Its
+/// `stop_reason`, or a streamed `message_delta` one, tells whether the
+/// text was finished.
+fn parse_claude_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
     let mut final_result = None;
+    let mut stop_reason = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
             Some("stream_event") => {
                 let event = value.get("event").unwrap_or(&Value::Null);
-                if event.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                    let delta = event.get("delta").unwrap_or(&Value::Null);
-                    if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+                let delta = event.get("delta").unwrap_or(&Value::Null);
+                match event.get("type").and_then(Value::as_str) {
+                    Some("content_block_delta")
+                        if delta.get("type").and_then(Value::as_str) == Some("text_delta") =>
+                    {
                         if let Some(delta_text) = delta.get("text").and_then(Value::as_str) {
                             text.push_str(delta_text);
                         }
                     }
+                    Some("message_delta") => {
+                        if let Some(reason) = delta.get("stop_reason").and_then(Value::as_str) {
+                            stop_reason = Some(reason.to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some("result") => {
-                if value
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                let subtype = value.get("subtype").and_then(Value::as_str);
+                let is_error = value.get("is_error").and_then(Value::as_bool);
+                if subtype == Some("success") && is_error == Some(false) {
+                    final_result = Some(
+                        value
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                    if let Some(reason) = value.get("stop_reason").and_then(Value::as_str) {
+                        stop_reason = Some(reason.to_string());
+                    }
+                } else if is_error == Some(true) || subtype.is_some_and(|s| s != "success") {
                     error = Some(
                         value
                             .get("errors")
@@ -627,8 +697,6 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
                             .unwrap_or("Claude Code summarizer failed")
                             .to_string(),
                     );
-                } else if let Some(result) = value.get("result").and_then(Value::as_str) {
-                    final_result = Some(result.to_string());
                 }
             }
             Some("error") => {
@@ -643,11 +711,20 @@ fn parse_claude_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Claude Code", text, final_result, error)
+    let final_result = finished(error, final_result)?;
+    let text = if text.trim().is_empty() {
+        final_result
+    } else {
+        text
+    };
+    Ok(CliSummary { text, stop_reason })
 }
 
-fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
+/// `codex exec --json` finishes with `turn.completed`; it reports a cut
+/// response (`Incomplete response returned`) as `turn.failed`.
+fn parse_codex_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
+    let mut completed = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
@@ -663,6 +740,7 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
                     }
                 }
             }
+            Some("turn.completed") => completed = Some(()),
             Some("turn.failed") => {
                 error = Some(
                     value
@@ -685,11 +763,27 @@ fn parse_codex_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("Codex", text, None, error)
+    finished(error, completed)?;
+    Ok(CliSummary {
+        text,
+        stop_reason: None,
+    })
 }
 
-fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
+/// The AI SDK finish reasons OpenCode reports that name an outcome: `stop`
+/// is a finished answer, and the summary's caller rejects the others by
+/// name. `other` and `unknown` name none.
+const OPENCODE_FINISH_REASONS: [&str; 5] =
+    ["stop", "length", "content-filter", "tool-calls", "error"];
+
+/// `opencode run --format json` ends each model step with `step_finish`,
+/// whose `part.reason` is the step's finish reason (`length` when cut). The
+/// summarizer has no tools, so the last step is the answer. A missing,
+/// non-text or unrecognized reason (not in [`OPENCODE_FINISH_REASONS`])
+/// leaves the output incomplete, so partial text is never a summary.
+fn parse_opencode_summary(stdout: &str) -> Result<CliSummary, ProviderError> {
     let mut text = String::new();
+    let mut finish_reason = None;
     let mut error = None;
     for value in json_lines(stdout)? {
         match value.get("type").and_then(Value::as_str) {
@@ -701,6 +795,15 @@ fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
                 {
                     text.push_str(part_text);
                 }
+            }
+            Some("step_finish") => {
+                finish_reason = Some(
+                    value
+                        .get("part")
+                        .and_then(|part| part.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                );
             }
             Some("error") => {
                 error = Some(
@@ -714,7 +817,22 @@ fn parse_opencode_summary(stdout: &str) -> Result<String, ProviderError> {
             _ => {}
         }
     }
-    parsed_text_or_error("OpenCode", text, None, error)
+    let stop_reason = finished(error, finish_reason)?
+        .filter(|reason| OPENCODE_FINISH_REASONS.contains(&reason.as_str()))
+        .ok_or_else(ProviderError::incomplete_stream)?;
+    Ok(CliSummary {
+        text,
+        stop_reason: Some(stop_reason),
+    })
+}
+
+/// A reported error wins; without one, the CLI's own finish marker must be
+/// present, or the output is incomplete however much text it carries.
+fn finished<T>(error: Option<String>, finish: Option<T>) -> Result<T, ProviderError> {
+    if let Some(error) = error {
+        return Err(ProviderError::RequestFailed(error));
+    }
+    finish.ok_or_else(ProviderError::incomplete_stream)
 }
 
 fn json_lines(stdout: &str) -> Result<Vec<Value>, ProviderError> {
@@ -731,29 +849,6 @@ fn json_lines(stdout: &str) -> Result<Vec<Value>, ProviderError> {
         );
     }
     Ok(values)
-}
-
-fn parsed_text_or_error(
-    provider: &str,
-    text: String,
-    final_result: Option<String>,
-    error: Option<String>,
-) -> Result<String, ProviderError> {
-    if let Some(error) = error {
-        return Err(ProviderError::RequestFailed(error));
-    }
-
-    let summary = if text.trim().is_empty() {
-        final_result.unwrap_or_default()
-    } else {
-        text
-    };
-    if !summary.trim().is_empty() {
-        return Ok(summary.trim().to_string());
-    }
-    Err(ProviderError::RequestFailed(error.unwrap_or_else(|| {
-        format!("{provider} summarizer produced no text")
-    })))
 }
 
 fn opencode_summary_config_content() -> String {
@@ -1048,7 +1143,7 @@ mod tests {
         });
 
         let result = adapter
-            .stream_sessionless_completion(&connection, request, None)
+            .prepare_sessionless_completion(&connection, request, None)
             .await;
 
         assert!(matches!(result, Err(ProviderError::NotImplemented)));
@@ -1068,7 +1163,7 @@ mod tests {
         );
 
         let result = adapter
-            .stream_sessionless_completion(&connection, request, None)
+            .prepare_sessionless_completion(&connection, request, None)
             .await;
 
         assert!(matches!(result, Err(ProviderError::NotImplemented)));
@@ -1079,10 +1174,16 @@ mod tests {
         let stdout = r#"
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello "}}}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}}
-{"type":"result","is_error":false,"result":"duplicate final"}
+{"type":"result","subtype":"success","is_error":false,"result":"duplicate final","stop_reason":"end_turn"}
 "#;
 
-        assert_eq!(parse_claude_summary(stdout).unwrap(), "hello world");
+        assert_eq!(
+            parse_claude_summary(stdout).unwrap(),
+            CliSummary {
+                text: "hello world".into(),
+                stop_reason: Some("end_turn".into())
+            }
+        );
     }
 
     #[test]
@@ -1090,9 +1191,16 @@ mod tests {
         let stdout = r#"
 {"type":"item.started","item":{"type":"agent_message","text":"partial"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"final summary"}}
+{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}
 "#;
 
-        assert_eq!(parse_codex_summary(stdout).unwrap(), "final summary");
+        assert_eq!(
+            parse_codex_summary(stdout).unwrap(),
+            CliSummary {
+                text: "final summary".into(),
+                stop_reason: None
+            }
+        );
     }
 
     #[test]
@@ -1100,9 +1208,107 @@ mod tests {
         let stdout = r#"
 {"type":"text","part":{"text":"final "}}
 {"type":"text","part":{"text":"summary"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"stop"}}
 "#;
 
-        assert_eq!(parse_opencode_summary(stdout).unwrap(), "final summary");
+        assert_eq!(
+            parse_opencode_summary(stdout).unwrap(),
+            CliSummary {
+                text: "final summary".into(),
+                stop_reason: Some("stop".into())
+            }
+        );
+    }
+
+    /// OpenCode's last `step_finish` must name an outcome: a reason that is
+    /// missing, not text, or names none leaves the partial text unfinished.
+    #[test]
+    fn opencode_summaries_need_a_recognized_finish_reason() {
+        let text = r#"{"type":"text","part":{"text":"PARTIAL-ONLY"}}"#;
+        for part in [
+            r#"{"type":"step-finish"}"#,
+            r#"{"type":"step-finish","reason":42}"#,
+            r#"{"type":"step-finish","reason":"unknown-fixture"}"#,
+            r#"{"type":"step-finish","reason":"other"}"#,
+        ] {
+            let stdout = format!("{text}\n{{\"type\":\"step_finish\",\"part\":{part}}}");
+            let error = parse_opencode_summary(&stdout).unwrap_err();
+            assert!(error.is_incomplete_stream(), "{part}: {error}");
+        }
+    }
+
+    /// Exit status 0 and text are not enough: without the CLI's own finish
+    /// marker the summary may be cut, so it is incomplete.
+    #[test]
+    fn cli_summaries_without_a_successful_finish_are_incomplete() {
+        let claude_text = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}"#;
+        type Parse = fn(&str) -> Result<CliSummary, ProviderError>;
+        let cases: [(&str, Parse, String); 4] = [
+            (
+                "claude, no result",
+                parse_claude_summary,
+                claude_text.to_string(),
+            ),
+            (
+                "claude, result without success subtype",
+                parse_claude_summary,
+                format!(
+                    "{claude_text}\n{}",
+                    r#"{"type":"result","is_error":false,"result":"partial"}"#
+                ),
+            ),
+            (
+                "codex, no turn.completed",
+                parse_codex_summary,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}"#
+                    .to_string(),
+            ),
+            (
+                "opencode, no step_finish",
+                parse_opencode_summary,
+                r#"{"type":"text","part":{"text":"partial"}}"#.to_string(),
+            ),
+        ];
+        for (case, parse, stdout) in cases {
+            let error = parse(&stdout).unwrap_err();
+            assert!(error.is_incomplete_stream(), "{case}: {error}");
+        }
+    }
+
+    /// A budget stop the CLI reports is passed on for the summary check to
+    /// reject, wherever the CLI reports it, as is any other unfinished one.
+    #[test]
+    fn cli_summaries_report_the_budget_stop() {
+        let claude_result = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut","stop_reason":"max_tokens"}"#;
+        let claude_delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut"}"#;
+        let claude_window = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"cut"}}}
+{"type":"result","subtype":"success","is_error":false,"result":"cut","stop_reason":"model_context_window_exceeded"}"#;
+        let opencode = r#"{"type":"text","part":{"text":"cut"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"length"}}"#;
+        let opencode_error = r#"{"type":"text","part":{"text":"cut"}}
+{"type":"step_finish","part":{"type":"step-finish","reason":"error"}}"#;
+        for (parse, stdout, reason) in [
+            (
+                parse_claude_summary as fn(&str) -> _,
+                claude_result,
+                "max_tokens",
+            ),
+            (parse_claude_summary, claude_delta, "max_tokens"),
+            (
+                parse_claude_summary,
+                claude_window,
+                "model_context_window_exceeded",
+            ),
+            (parse_opencode_summary, opencode, "length"),
+            (parse_opencode_summary, opencode_error, "error"),
+        ] {
+            let summary = parse(stdout).unwrap();
+            assert_eq!(summary.stop_reason.as_deref(), Some(reason), "{stdout}");
+            assert!(crate::assistant::compaction::unusable_stop_reason(reason).is_some());
+        }
     }
 
     #[test]
@@ -1142,8 +1348,8 @@ mod tests {
     }
 
     /// A prompt bigger than any pipe buffer, which is the whole point of
-    /// these tests; production prompts reach `SUMMARY_TRANSCRIPT_MAX_TOKENS`
-    /// (~92k tokens), several times this.
+    /// these tests; production prompts reach the standalone allowance
+    /// (183,616 tokens on an unknown route), several times this.
     #[cfg(unix)]
     fn oversized_prompt() -> String {
         "x".repeat(96_300)
@@ -1241,6 +1447,96 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild survived the timeout - its process group was not reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_cli_summary_kills_its_process_group() {
+        // The compaction deadline or a Stop drops the exchange from outside,
+        // before its own timeout: helpers must not outlive it.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-ran");
+        let script = format!(
+            "( sleep 2; touch '{}' ) & sleep 60",
+            marker.to_str().unwrap()
+        );
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(250),
+            run_cli_json_command_with_timeout(
+                CliRuntime::Codex,
+                command,
+                "small prompt",
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the outer bound must fire first");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the abandoned exchange"
+        );
+    }
+
+    /// A helper that left the summarizer's process group survives the group
+    /// kill and keeps writing to the stdout it inherited. Abandoning the
+    /// exchange must close our read end anyway: a reader left running
+    /// elsewhere would keep the pipe, and its buffers, alive for as long as
+    /// the helper runs. The helper's writes then fail, which it records.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_abandoned_cli_summary_closes_pipes_a_helper_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("pipe-closed");
+        let helper = dir.path().join("helper.sh");
+        // The inner loop ends on its own after about 20 s with status 0; a
+        // write to a pipe nobody reads kills it (SIGPIPE) or fails, either
+        // way a non-zero status.
+        std::fs::write(
+            &helper,
+            "sh -c 'i=0; while [ $i -lt 400 ]; do echo x || exit 1; sleep 0.05; i=$((i+1)); done' || touch \"$1\"\n",
+        )
+        .unwrap();
+        let script = format!(
+            "setsid sh '{}' '{}' & sleep 60",
+            helper.to_str().unwrap(),
+            marker.to_str().unwrap()
+        );
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(500),
+            run_cli_json_command_with_timeout(
+                CliRuntime::Codex,
+                command,
+                "small prompt",
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the outer bound must fire first");
+
+        let closed_by = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < closed_by {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            marker.exists(),
+            "the helper could still write: the abandoned exchange left its pipe open"
+        );
+    }
+
+    #[test]
+    fn the_cli_summary_bound_matches_the_attempt_deadline() {
+        assert_eq!(
+            CLI_SUMMARY_TIMEOUT,
+            crate::assistant::compaction::ATTEMPT_DEADLINE
         );
     }
 

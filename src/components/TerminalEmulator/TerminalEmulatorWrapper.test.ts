@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantMessage, AssistantRun, AssistantSession } from '../../generated/bindings';
 import useAssistantStore from '../../assistant/sessionStore';
 
@@ -10,6 +10,7 @@ const openGlobalSettings = vi.fn();
 const setWorkspaceProvider = vi.fn();
 const updateWorkspaceSessionMcp = vi.fn();
 const storeWorkspaceImage = vi.fn();
+const compactSession = vi.fn();
 
 vi.mock('../../workspace/client', () => ({
   createWorkspace: () => createWorkspace(),
@@ -23,11 +24,13 @@ vi.mock('../../workspace/client', () => ({
 vi.mock('../../assistant/client', () => ({
   listProviderConnections: () => listProviderConnections(),
   sendMessage: (...args: unknown[]) => sendMessage(...args),
+  compactSession: (...args: unknown[]) => compactSession(...args),
 }));
 vi.mock('../../utils/globalSettings', () => ({ openGlobalSettings: (d: unknown) => openGlobalSettings(d) }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ readImage: vi.fn() }));
 
-const { sendToNewWorkspace, sendToWorkspace } = await import('./TerminalEmulatorWrapper');
+const { compactWorkspace, sendToNewWorkspace, sendToWorkspace } = await import('./TerminalEmulatorWrapper');
+const { useCompactionStatusStore } = await import('../../assistant/compactionStatusStore');
 const { useFleetStore } = await import('../../fleet/fleetStore');
 const { draftImagePart, newWorkspaceDraft } = await import('../../fleet/newWorkspaceDraft');
 const { EMPTY_FLEET } = await import('../../fleet/fleetModel');
@@ -144,5 +147,90 @@ describe('sending from a workspace', () => {
     const card = useFleetStore.getState().fleet.cards.ws!;
     expect(card.mainSessionId).toBe('s');
     expect(runFailure(card.lastMainRun)).toEqual({ text: 'Credit balance is too low' });
+  });
+});
+
+describe('/compact', () => {
+  const SECRET = 'provider said: sk-live-SENTINEL-4242 at /home/someone/.config/token';
+  const update = (over: Record<string, unknown>) =>
+    ({
+      attemptId: 'm1',
+      trigger: 'manual',
+      phase: 'started',
+      failure: null,
+      historyUnchanged: true,
+      pausedUntil: null,
+      connectionId: 'c',
+      modelId: 'model',
+      ...over,
+    }) as never;
+  const notice = () => useCompactionStatusStore.getState().notices.s;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    useAssistantStore.setState({ sessions: {}, activeSessionByTab: {} });
+    useCompactionStatusStore.setState(useCompactionStatusStore.getInitialState());
+    getOrCreateWorkspaceSession.mockResolvedValue({ session: { id: 's' } as AssistantSession, providerConnectionId: 'c' });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('never shows or logs the backend error text', async () => {
+    compactSession.mockRejectedValue(SECRET);
+    expect(await compactWorkspace('ws')).toEqual({ error: 'Compaction failed.' });
+    expect(console.error).toHaveBeenCalled();
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain('SENTINEL');
+  });
+
+  it('describes the failure by the category its update carried', async () => {
+    compactSession.mockImplementation(async () => {
+      const store = useCompactionStatusStore.getState();
+      store.apply('s', null, update({}));
+      store.apply('s', null, update({ phase: 'failed', failure: 'timed_out', pausedUntil: 1_800_000_000_000 }));
+      throw new Error(SECRET);
+    });
+    expect(await compactWorkspace('ws')).toEqual({ error: 'Compaction timed out. History unchanged.' });
+    // The session status keeps the failure and its pause.
+    expect(notice()).toMatchObject({ phase: 'failed', pausedUntil: 1_800_000_000_000 });
+  });
+
+  it('does not reuse an earlier attempt’s failure', async () => {
+    useCompactionStatusStore.getState().apply('s', null, update({ phase: 'failed', failure: 'summary_empty' }));
+    compactSession.mockRejectedValue(SECRET);
+    expect(await compactWorkspace('ws')).toEqual({ error: 'Compaction failed.' });
+  });
+
+  it('repeats the busy-run refusal', async () => {
+    compactSession.mockRejectedValue('Wait for the current assistant run to finish before compacting.');
+    expect(await compactWorkspace('ws')).toEqual({
+      error: 'Wait for the current assistant run to finish before compacting.',
+    });
+  });
+
+  it('clears its in-progress status when the command returns, even without a terminal update', async () => {
+    compactSession.mockImplementation(async () => {
+      useCompactionStatusStore.getState().apply('s', null, update({}));
+      return { compaction: null, summaryMessage: null };
+    });
+    expect(await compactWorkspace('ws')).toEqual({ message: 'There is not enough history to compact yet.' });
+    expect(notice()).toBeUndefined();
+  });
+
+  it('adds the summary and reports the CLI rotation on success', async () => {
+    const summary = { id: 'sum', content: [], role: 'system' } as unknown as AssistantMessage;
+    compactSession.mockImplementation(async () => {
+      const store = useCompactionStatusStore.getState();
+      store.apply('s', null, update({}));
+      store.apply('s', null, update({ phase: 'completed' }));
+      return { compaction: { strategy: 'session_rotation_summary' }, summaryMessage: summary };
+    });
+    expect(await compactWorkspace('ws')).toEqual({
+      message: 'Conversation compacted. The CLI session will rotate on the next prompt.',
+    });
+    expect(compactSession).toHaveBeenCalledWith('ws', 's', 'c');
+    expect(useAssistantStore.getState().sessions.s?.messages.map((m) => m.id)).toEqual(['sum']);
+    expect(notice()?.phase).toBe('completed');
   });
 });

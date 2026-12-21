@@ -11,15 +11,21 @@
  * (fragile on WebKitGTK/Flatpak), this module turns a multi-file report into
  * a single self-contained HTML string: it walks the parsed document, pulls
  * every local sibling through `readWorkspaceFileBase64`, and inlines it
- * (CSS/JS as text, binaries as `data:` URIs). The result drops straight into
+ * (CSS as text; scripts, images, fonts and media as `data:` URIs). Local
+ * `preload="none"` media waits until the viewer asks for it, a size budget
+ * bounds the whole document, and element and reference budgets bound the
+ * work; a page past either gets no preview. The result drops straight into
  * the existing `srcDoc` with the security model unchanged.
  *
  * Absolute and remote references (`http(s):`, protocol-relative `//`,
  * `data:`, `blob:`, root-absolute `/…`, in-page `#…`) are left untouched.
- * Anything that fails to load is left as-is so a single missing asset never
- * breaks the rest of the preview.
+ * A local reference that fails to load or passes a limit is taken out of
+ * the page: left as written it would resolve against the app's own address.
+ * One missing asset never breaks the rest of the preview, and the result
+ * lists what was left out so the viewer can say so.
  */
 
+import type { WorkspaceFileBytes } from '../generated/bindings';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 
 // ── Path helpers ───────────────────────────────────────────────────────────
@@ -49,6 +55,15 @@ const joinPath = (baseDir: string, rel: string): string => {
   return out.join('/');
 };
 
+/** `text` as the URL parser reads it: outer controls and spaces dropped, tabs and newlines removed. */
+const urlText = (text: string): string => {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text.charCodeAt(start) <= 0x20) start += 1;
+  while (end > start && text.charCodeAt(end - 1) <= 0x20) end -= 1;
+  return text.slice(start, end).replace(/[\t\n\r]/g, '');
+};
+
 /** Strip a `?query` / `#fragment` suffix used for cache-busting fonts etc. */
 const stripQuery = (url: string): string => {
   const cut = url.search(/[?#]/);
@@ -57,17 +72,75 @@ const stripQuery = (url: string): string => {
 
 /**
  * Whether a URL points at a local sibling we can inline. Rejects empty
- * values, in-page anchors, root-absolute paths, and anything carrying a URL
- * scheme (`http:`, `https:`, `data:`, `blob:`, `mailto:`, protocol-relative
+ * values, in-page anchors, root-absolute paths (`/…`, or `\…`, which the
+ * URL parser reads the same way), and anything carrying a URL scheme
+ * (`http:`, `https:`, `data:`, `blob:`, `mailto:`, protocol-relative
  * `//…`, …).
  */
 const isInlinableUrl = (url: string | null | undefined): url is string => {
   if (!url) return false;
-  const u = url.trim();
-  if (u === '' || u.startsWith('#') || u.startsWith('/')) return false;
+  const u = urlText(url);
+  if (u === '' || u.startsWith('#') || u.startsWith('/') || u.startsWith('\\')) return false;
   // Any leading `scheme:` (or protocol-relative `//`, caught above) is remote.
   if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return false;
   return true;
+};
+
+// Local references resolve as URLs, as they would were the workspace
+// served from the root of this stand-in origin, so every spelling of one
+// URL names one file.
+const WORKSPACE_ORIGIN = 'https://workspace.invalid';
+
+/** The URL of workspace directory `dir`, each name escaped to read back as written; null if one can't be. */
+const directoryUrl = (dir: string): string | null => {
+  try {
+    return `${WORKSPACE_ORIGIN}/${dir.split('/').filter(Boolean).map((name) => `${encodeURIComponent(name)}/`).join('')}`;
+  } catch {
+    return null;
+  }
+};
+
+/** A local reference: the URL the browser would give it, and the workspace file that URL names. */
+interface LocalTarget {
+  url: URL;
+  path: string;
+}
+
+/**
+ * Resolve local reference `ref`, which appears in workspace directory
+ * `dir`, as a URL against that directory, then decode each path name once
+ * as UTF-8: `my%20clip.mp4` and ` my clip.mp4 ` both name `my clip.mp4`,
+ * and `my%2520clip.mp4` names `my%20clip.mp4`. The query and fragment
+ * name no file, and `..` stops at the workspace root. A decoded name is
+ * never read as a URL again. Null for a reference no file can answer: a
+ * malformed escape, invalid UTF-8, an escaped NUL, `/` or `\`, or a URL
+ * that leaves the workspace.
+ */
+const resolveLocal = (dir: string, ref: string): LocalTarget | null => {
+  const base = directoryUrl(dir);
+  if (base === null) return null;
+  let url: URL;
+  try {
+    url = new URL(ref, base);
+  } catch {
+    return null;
+  }
+  if (url.origin !== WORKSPACE_ORIGIN || url.username !== '' || url.password !== '') return null;
+  const names: string[] = [];
+  // Empty names are skipped: the backend's path lookup collapses repeated
+  // separators.
+  for (const segment of url.pathname.split('/')) {
+    if (segment === '') continue;
+    let name: string;
+    try {
+      name = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (name === '.' || name === '..' || /[\0/\\]/.test(name)) return null;
+    names.push(name);
+  }
+  return names.length === 0 ? null : { url, path: names.join('/') };
 };
 
 /**
@@ -108,12 +181,105 @@ export function joinWorkspacePath(baseFilePath: string, path: string): string {
   return joinPath(baseDir, path);
 }
 
-// ── Resource reader (deduplicated per bundle) ────────────────────────────────
+// ── Limits ───────────────────────────────────────────────────────────────────
 
-interface ResourceReader {
-  readText: (path: string) => Promise<string>;
-  readDataUri: (path: string) => Promise<string>;
+/**
+ * Most characters of local content embedded into one preview, counted at
+ * each place it lands (a file referenced three times counts three times).
+ * Room for two of the largest assets the backend serves (10 MB, ~13.3 MB as
+ * base64) plus the rest of a page. The same number bounds the file content
+ * a build holds in memory (base64 plus decoded text, once per file); reads
+ * already in flight when it runs out may add up to MAX_CONCURRENT_READS
+ * more files until they're dropped.
+ */
+export const MAX_EMBEDDED_CHARS = 32 * 1024 * 1024;
+/** Most distinct local files one preview reads. */
+export const MAX_LOCAL_FILES = 256;
+/** Reads in flight at once, so a page with many assets can't pile them up. */
+export const MAX_CONCURRENT_READS = 4;
+/**
+ * Most references one preview examines, local or not: each visit an
+ * element pass below will make, counted in the page as written before
+ * anything changes or is read, then every url(), @import and srcset
+ * candidate as it's met (a stylesheet imported twice is examined twice).
+ * A page past this isn't previewed; its source is shown instead.
+ */
+export const MAX_REFERENCES = 50_000;
+/**
+ * Most elements one preview handles, checked twice: in the text as written,
+ * counting each `<` followed by an ASCII letter, before it's parsed, then
+ * in the parsed page, counting elements the parser added (`<html>`,
+ * `<tbody>`, …). Parsing and rendering a page this dense can already take
+ * hundreds of MB in the webview. A page past either count isn't
+ * previewed; its source is shown instead.
+ */
+export const MAX_ELEMENTS = 100_000;
+/**
+ * Most characters of attribute names and values in the parsed page,
+ * template contents included, counted before anything changes. The parser
+ * copies a formatting element with its attributes into each later
+ * paragraph it reopens in, so a short page can hold, and serialize to,
+ * many times its own length. A page past this isn't previewed; its source
+ * is shown instead. Parsing itself happens before this check.
+ */
+export const MAX_ATTRIBUTE_CHARS = 32 * 1024 * 1024;
+/**
+ * Reference operations pending at once across the whole build: one per
+ * embedded reference, plus a stylesheet being read. Nested stylesheets
+ * share these; the next operation starts when one settles.
+ */
+const MAX_PENDING_REFERENCES = 64;
+
+// ── Bundle context ───────────────────────────────────────────────────────────
+
+/** A reference left out because embedding it would pass a limit. */
+class OverLimit extends Error {}
+
+/** The page has more references than MAX_REFERENCES; ends the build. */
+class TooManyReferences extends Error {}
+
+/** The page has more elements than MAX_ELEMENTS; ends the build. */
+class TooManyElements extends Error {}
+
+/** The page has more attribute characters than MAX_ATTRIBUTE_CHARS; ends the build. */
+class TooMuchAttributeText extends Error {}
+
+/** The page has a declarative shadow root template; ends the build. */
+class DeclarativeShadowRoot extends Error {}
+
+/** A local reference that names no workspace file; recorded as failed. */
+class UnusableReference extends Error {}
+
+const abortError = (): Error => new DOMException('The preview build was cancelled.', 'AbortError');
+
+const throwIfAborted = (signal: AbortSignal | undefined): void => {
+  if (signal?.aborted) throw abortError();
+};
+
+interface Slots {
+  acquire: () => Promise<void>;
+  release: () => void;
 }
+
+/** `limit` slots, handed to waiters in the order they asked. */
+const createSlots = (limit: number): Slots => {
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  return {
+    acquire: () => {
+      if (free > 0) {
+        free -= 1;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => waiting.push(resolve));
+    },
+    release: () => {
+      const next = waiting.shift();
+      if (next) next();
+      else free += 1;
+    },
+  };
+};
 
 /** Decode a base64 payload from `readWorkspaceFileBase64` as UTF-8 text. */
 export const base64ToText = (base64: string): string => {
@@ -123,266 +289,827 @@ export const base64ToText = (base64: string): string => {
   return new TextDecoder('utf-8').decode(bytes);
 };
 
-const makeReader = (workspaceId: string): ResourceReader => {
-  // One read per distinct path, even when several elements reference it.
-  const cache = new Map<string, ReturnType<typeof readWorkspaceFileBase64>>();
-  const read = (path: string) => {
-    let pending = cache.get(path);
-    if (!pending) {
-      pending = readWorkspaceFileBase64(workspaceId, path);
-      cache.set(path, pending);
+interface BundleContext {
+  /**
+   * Bytes of a local file: one read per path, at most MAX_CONCURRENT_READS
+   * at once, none started once a limit is reached. A file that failed or
+   * didn't fit stays rejected, so later references neither re-read nor
+   * re-decode it.
+   */
+  read: (path: string) => Promise<WorkspaceFileBytes>;
+  /** Text of a local file, decoded once and charged at each use. */
+  readText: (path: string) => Promise<string>;
+  /** A `data:` URI for a local file, charged at each use. */
+  readDataUri: (path: string) => Promise<string>;
+  /** `prefix + base64`, charged before it's built, or throw OverLimit. */
+  embed: (prefix: string, base64: string) => string;
+  /** `text` already built, charged again for one more use, or throw OverLimit. */
+  charge: (text: string) => string;
+  /**
+   * The file local reference `ref` in directory `dir` names, or record the
+   * reference as failed, as written, and throw UnusableReference.
+   */
+  local: (dir: string, ref: string) => LocalTarget;
+  /** Count `count` examined references, or throw TooManyReferences. */
+  examine: (count?: number) => void;
+  /** The MAX_PENDING_REFERENCES slots every reference operation holds. */
+  pending: Slots;
+  /**
+   * Called by every site that leaves a reference out after a failure.
+   * Rethrows when the build was cancelled or has too many references, and
+   * counts limit hits; read failures were recorded where they happened.
+   */
+  skip: (error: unknown) => void;
+  failedPaths: () => string[];
+  omittedCount: () => number;
+}
+
+const createContext = (workspaceId: string, signal: AbortSignal | undefined): BundleContext => {
+  const files = new Map<string, Promise<WorkspaceFileBytes>>();
+  const texts = new Map<string, Promise<string>>();
+  const failed = new Set<string>();
+  let omitted = 0;
+  let embedded = 0;
+  let retained = 0;
+  let examined = 0;
+  // Set when any budget runs out: reads that haven't started never do.
+  let exhausted = false;
+  const reading = createSlots(MAX_CONCURRENT_READS);
+
+  /** Count `chars` against a budget, or mark the build exhausted and throw. */
+  const spend = (used: number, chars: number): number => {
+    if (used + chars > MAX_EMBEDDED_CHARS) {
+      exhausted = true;
+      throw new OverLimit();
     }
+    return used + chars;
+  };
+
+  // A path refused before any read is remembered nowhere, so neither cache
+  // outgrows MAX_LOCAL_FILES.
+  const refuses = (path: string): boolean => !files.has(path) && (exhausted || files.size >= MAX_LOCAL_FILES);
+
+  const read = (path: string): Promise<WorkspaceFileBytes> => {
+    const cached = files.get(path);
+    if (cached) return cached;
+    if (refuses(path)) return Promise.reject(new OverLimit());
+    const pending = (async () => {
+      await reading.acquire();
+      try {
+        // Checked after the wait so queued reads never start once cancelled
+        // or out of budget.
+        throwIfAborted(signal);
+        if (exhausted) throw new OverLimit();
+        let file: WorkspaceFileBytes;
+        try {
+          file = await readWorkspaceFileBase64(workspaceId, path);
+        } catch (error) {
+          if (!signal?.aborted) failed.add(path);
+          throw error;
+        }
+        throwIfAborted(signal);
+        // Only a payload that fits is kept; anything else, including reads
+        // that were in flight when a limit was reached, is dropped here.
+        if (exhausted) throw new OverLimit();
+        retained = spend(retained, file.base64.length);
+        return file;
+      } finally {
+        reading.release();
+      }
+    })();
+    files.set(path, pending);
     return pending;
   };
+
+  const textOf = (path: string): Promise<string> => {
+    let text = texts.get(path);
+    if (!text) {
+      if (refuses(path)) return Promise.reject(new OverLimit());
+      text = read(path).then(({ base64 }) => {
+        const decoded = base64ToText(base64);
+        retained = spend(retained, decoded.length);
+        return decoded;
+      });
+      texts.set(path, text);
+    }
+    return text;
+  };
+
+  const embed = (prefix: string, base64: string): string => {
+    embedded = spend(embedded, prefix.length + base64.length);
+    return prefix + base64;
+  };
+
   return {
-    readText: async (path) => base64ToText((await read(path)).base64),
+    read,
+    readText: async (path) => {
+      const text = await textOf(path);
+      embedded = spend(embedded, text.length);
+      return text;
+    },
     readDataUri: async (path) => {
       const { mime, base64 } = await read(path);
-      return `data:${mime};base64,${base64}`;
+      return embed(`data:${mime};base64,`, base64);
+    },
+    embed,
+    charge: (text) => {
+      embedded = spend(embedded, text.length);
+      return text;
+    },
+    local: (dir, ref) => {
+      const target = resolveLocal(dir, ref);
+      if (target) return target;
+      failed.add(joinPath(dir, stripQuery(urlText(ref))));
+      throw new UnusableReference();
+    },
+    examine: (count = 1) => {
+      examined += count;
+      if (examined > MAX_REFERENCES) {
+        exhausted = true;
+        throw new TooManyReferences();
+      }
+    },
+    pending: createSlots(MAX_PENDING_REFERENCES),
+    skip: (error) => {
+      throwIfAborted(signal);
+      if (error instanceof TooManyReferences) throw error;
+      if (error instanceof OverLimit) omitted += 1;
+    },
+    failedPaths: () => [...failed],
+    omittedCount: () => omitted,
+  };
+};
+
+// ── Reference operations ─────────────────────────────────────────────────────
+
+/** `items` one at a time, each examined against the reference budget first. */
+function* examineEach<T>(ctx: BundleContext, items: Iterable<T>): Generator<T> {
+  for (const item of items) {
+    ctx.examine();
+    yield item;
+  }
+}
+
+interface Operations {
+  /**
+   * Wait for a free slot, then start `operation`, which holds the slot
+   * until it settles. An operation never waits for a slot itself, so
+   * stylesheets (which hold slots only while being read) are walked by
+   * their caller, one at a time.
+   */
+  start: (operation: () => Promise<void>) => Promise<void>;
+  /** Wait for every operation started here; rethrows the first failure. */
+  settle: () => Promise<void>;
+}
+
+/**
+ * A group of reference operations under the build's shared
+ * MAX_PENDING_REFERENCES slots. Operations handle their own expected
+ * failures; one that throws (a cancel, too many references) ends the
+ * group: nothing more starts and `settle` rethrows it.
+ */
+const operations = (ctx: BundleContext): Operations => {
+  const running = new Set<Promise<void>>();
+  // Only the first is rethrown; later ones come from the same ending.
+  const failures: unknown[] = [];
+  return {
+    start: async (operation) => {
+      if (failures.length > 0) throw failures[0];
+      await ctx.pending.acquire();
+      if (failures.length > 0) {
+        ctx.pending.release();
+        throw failures[0];
+      }
+      // Rejections are kept, not left unobserved, if the build ends first.
+      const settled: Promise<void> = Promise.resolve()
+        .then(operation)
+        .catch((error: unknown) => {
+          failures.push(error);
+        })
+        .finally(() => {
+          ctx.pending.release();
+          running.delete(settled);
+        });
+      running.add(settled);
+    },
+    settle: async () => {
+      await Promise.all(running);
+      if (failures.length > 0) throw failures[0];
     },
   };
 };
 
-// ── Async string replacement ─────────────────────────────────────────────────
-
-const replaceAsync = async (
-  input: string,
-  regex: RegExp,
-  replacer: (match: RegExpMatchArray) => Promise<string>,
-): Promise<string> => {
-  const matches = [...input.matchAll(regex)];
-  if (matches.length === 0) return input;
-  const replacements = await Promise.all(matches.map((m) => replacer(m)));
-  let result = '';
-  let last = 0;
-  matches.forEach((match, i) => {
-    const index = match.index ?? 0;
-    result += input.slice(last, index) + replacements[i];
-    last = index + match[0].length;
-  });
-  return result + input.slice(last);
-};
-
 // ── CSS inlining (handles @import and url(), recursively) ────────────────────
 
-// `@import "x";` or `@import url("x") screen;` — capture the URL from either form.
-const CSS_IMPORT_RE = /@import\s+(?:url\(\s*(['"]?)([^'")]+)\1\s*\)|(['"])([^'"]+)\3)\s*[^;]*;/gi;
-// `url(x)`, `url('x')`, `url("x")` — base64 data URIs contain no parens, so the
-// negated class is safe even after earlier substitutions.
-const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+// CSS whitespace is these five characters only: a no-break space, say, is
+// part of a bare URL, as it is of a file name.
+const CSS_SPACE = String.raw`[ \t\n\r\f]`;
+// `url(x)`, `url('x')` or `url("x")`. A bare URL holds no space, quote or
+// parenthesis, so no two repetitions here can match the same characters.
+const CSS_URL = String.raw`url\(${CSS_SPACE}*(?:"([^"]*)"|'([^']*)'|([^ \t\n\r\f"'()]+))${CSS_SPACE}*\)`;
+// `@import "x";`, `@import url(x) screen;` or a `url(x)` anywhere else, in
+// one forward scan: inlined text is never scanned again by the file that
+// imports it. An attempt that fails stops at the next quote, parenthesis,
+// space, `;`, `{` or `@`, so malformed CSS is scanned in linear time.
+const CSS_REFERENCE_RE = new RegExp(String.raw`@import${CSS_SPACE}+(?:${CSS_URL}|"([^"]*)"|'([^']*)')[^;{@]*;|${CSS_URL}`, 'gi');
 
 const MAX_CSS_DEPTH = 8;
 
+// A local reference left in the page would resolve against the app's own
+// address (a `srcDoc` frame's base URL is its parent's), never the
+// workspace, so whatever isn't embedded is taken out instead: CSS gets an
+// empty `data:` URL, elements lose the attribute.
+const EMPTY_CSS_URL = 'url("data:,")';
+
+/** A stylesheet file with its @imports and url()s inlined. */
+const stylesheetCss = async (ctx: BundleContext, path: string, depth: number): Promise<string> => {
+  let text = '';
+  await ctx.pending.acquire();
+  try {
+    text = await ctx.readText(path);
+  } finally {
+    ctx.pending.release();
+  }
+  // The file's url()s resolve against its own directory.
+  return inlineCss(ctx, text, dirname(path), depth);
+};
+
+/**
+ * CSS with its @imports inlined in place and its url()s as data URIs.
+ * Each @import is inlined before the scan goes on, so a nested fan-out
+ * never has more than MAX_PENDING_REFERENCES url()s pending.
+ */
 const inlineCss = async (
-  reader: ResourceReader,
+  ctx: BundleContext,
   cssText: string,
   cssDir: string,
   depth: number,
 ): Promise<string> => {
-  if (depth > MAX_CSS_DEPTH) return cssText;
-
-  // Resolve @import first so the pulled-in CSS also gets its url()s inlined,
-  // relative to the imported file's own directory.
-  let out = await replaceAsync(cssText, CSS_IMPORT_RE, async (match) => {
-    const url = match[2] ?? match[4];
-    if (!isInlinableUrl(url)) return match[0];
-    const path = joinPath(cssDir, stripQuery(url));
-    try {
-      const imported = await reader.readText(path);
-      return inlineCss(reader, imported, dirname(path), depth + 1);
-    } catch {
-      return match[0];
+  const edits: { index: number; length: number; text: string }[] = [];
+  const urls = operations(ctx);
+  for (const match of examineEach(ctx, cssText.matchAll(CSS_REFERENCE_RE))) {
+    // Only the groups of the form that matched are set.
+    const url = match.slice(1).find(Boolean);
+    if (!isInlinableUrl(url)) continue;
+    // Edits are made in match order, so they stay sorted.
+    const edit = { index: match.index, length: match[0].length, text: '' };
+    edits.push(edit);
+    if (match[0].startsWith('@')) {
+      try {
+        if (depth >= MAX_CSS_DEPTH) throw new OverLimit();
+        edit.text = await stylesheetCss(ctx, ctx.local(cssDir, url).path, depth + 1);
+      } catch (error) {
+        ctx.skip(error);
+      }
+      continue;
     }
-  });
-
-  out = await replaceAsync(out, CSS_URL_RE, async (match) => {
-    const url = match[2];
-    if (!isInlinableUrl(url)) return match[0];
-    const path = joinPath(cssDir, stripQuery(url));
-    try {
-      return `url("${await reader.readDataUri(path)}")`;
-    } catch {
-      return match[0];
-    }
-  });
-
-  return out;
+    await urls.start(async () => {
+      try {
+        edit.text = `url("${await ctx.readDataUri(ctx.local(cssDir, url).path)}")`;
+      } catch (error) {
+        ctx.skip(error);
+        edit.text = EMPTY_CSS_URL;
+      }
+    });
+  }
+  await urls.settle();
+  if (edits.length === 0) return cssText;
+  let result = '';
+  let last = 0;
+  for (const edit of edits) {
+    result += cssText.slice(last, edit.index) + edit.text;
+    last = edit.index + edit.length;
+  }
+  return result + cssText.slice(last);
 };
 
 // ── srcset rewriting ─────────────────────────────────────────────────────────
 
+const isSrcsetSpace = (char: string): boolean => char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\f';
+
+/**
+ * The candidates of a `srcset`, one at a time, as the HTML spec splits
+ * them: a URL is a run of non-space characters, so the comma inside a
+ * `data:` URL stays in it, and its descriptors run to the next comma.
+ */
+function* srcsetCandidates(srcset: string): Generator<{ url: string; descriptors: string }> {
+  let i = 0;
+  while (i < srcset.length) {
+    while (i < srcset.length && (isSrcsetSpace(srcset.charAt(i)) || srcset.charAt(i) === ',')) i += 1;
+    if (i >= srcset.length) return;
+    const start = i;
+    while (i < srcset.length && !isSrcsetSpace(srcset.charAt(i))) i += 1;
+    if (srcset.charAt(i - 1) === ',') {
+      // Trailing commas end the candidate; one backward walk drops them.
+      let end = i;
+      while (srcset.charAt(end - 1) === ',') end -= 1;
+      yield { url: srcset.slice(start, end), descriptors: '' };
+      continue;
+    }
+    const url = srcset.slice(start, i);
+    const comma = srcset.indexOf(',', i);
+    const end = comma === -1 ? srcset.length : comma;
+    yield { url, descriptors: srcset.slice(i, end).trim() };
+    i = end + 1;
+  }
+}
+
+/** A `srcset` with its local candidates embedded, one after another. */
 const rewriteSrcset = async (
-  reader: ResourceReader,
+  ctx: BundleContext,
   srcset: string,
   baseDir: string,
 ): Promise<string> => {
-  const rewritten = await Promise.all(
-    srcset
-      .split(',')
-      .map((c) => c.trim())
-      .filter(Boolean)
-      .map(async (candidate) => {
-        const [url, ...descriptor] = candidate.split(/\s+/);
-        if (!isInlinableUrl(url)) return candidate;
-        try {
-          const dataUri = await reader.readDataUri(joinPath(baseDir, stripQuery(url)));
-          return descriptor.length ? `${dataUri} ${descriptor.join(' ')}` : dataUri;
-        } catch {
-          return candidate;
-        }
-      }),
-  );
+  const candidate = (url: string, descriptors: string) => (descriptors ? `${url} ${descriptors}` : url);
+  const rewritten: string[] = [];
+  for (const { url, descriptors } of examineEach(ctx, srcsetCandidates(srcset))) {
+    if (!isInlinableUrl(url)) {
+      rewritten.push(candidate(url, descriptors));
+      continue;
+    }
+    try {
+      rewritten.push(candidate(await ctx.readDataUri(ctx.local(baseDir, url).path), descriptors));
+    } catch (error) {
+      ctx.skip(error);
+    }
+  }
   return rewritten.join(', ');
+};
+
+// ── Scripts and media ────────────────────────────────────────────────────────
+
+const isModuleScript = (script: Element): boolean =>
+  (script.getAttribute('type') ?? '').trim().toLowerCase() === 'module';
+
+/**
+ * Keys for the module URLs of a page in workspace directory `dir`, equal
+ * when the browser would treat them as one module were the workspace
+ * served from its root: the URL resolveLocal gives a reference,
+ * serialized as the browser does (`?q=é` is `?q=%C3%A9`, `lib//a.js`
+ * isn't `lib/a.js`, `#x` makes another module). Equal keys name one file,
+ * whose bytes every reference then shares. Like the lookup, an authored
+ * `<base>` plays no part. A key holds how much of the page's directory
+ * the URL shares and the rest, so it's about as long as the reference,
+ * not the path.
+ */
+const moduleKeys = (dir: string): ((url: URL) => string) => {
+  const pageDir = directoryUrl(dir) ?? '';
+  return ({ href }) => {
+    let shared = 0;
+    const end = Math.min(href.length, pageDir.length);
+    for (let at = 0; at < end && href[at] === pageDir[at]; at += 1) {
+      if (href[at] === '/') shared = at + 1;
+    }
+    return `${shared} ${href.slice(shared)}`;
+  };
+};
+
+// A module script resolves `import … from './x.js'` and `import('./x.js')`
+// against its own URL, which in the preview is a `data:` URL or
+// `about:srcdoc`, so local imports can't load. This only decides whether to
+// tell the user so; it never rewrites code, and a match inside a string or
+// comment just shows the hint needlessly.
+// The parenthesis owns the whitespace after it, so no two `\s*` compete for
+// one run: a long run that leads nowhere fails in linear time.
+const LOCAL_IMPORT_HINT_RE = /\b(?:import|from)\s*(?:\(\s*)?['"`](?:\.{1,2})?\//;
+
+// What each element pass below visits. Every rel is matched as a token,
+// so `rel="preload prefetch"` is embedded like `rel="preload"`.
+const STYLESHEET_SELECTOR = 'link[rel~="stylesheet"][href]';
+const STYLE_SELECTOR = 'style';
+const SCRIPT_SELECTOR = 'script[src]';
+const MEDIA_SELECTOR = 'img[src], source[src], video[src], audio[src], video[poster], input[type="image"][src]';
+const SRCSET_SELECTOR = '[srcset]';
+const ASSET_SELECTOR = 'link[rel~="icon"][href], link[rel~="apple-touch-icon"][href], link[rel~="mask-icon"][href], link[rel~="preload"][href]';
+// `URL(` is as much a url() as `url(`.
+const INLINE_STYLE_SELECTOR = '[style*="url(" i]';
+const ELEMENT_PASSES = [
+  STYLESHEET_SELECTOR,
+  STYLE_SELECTOR,
+  SCRIPT_SELECTOR,
+  MEDIA_SELECTOR,
+  SRCSET_SELECTOR,
+  ASSET_SELECTOR,
+  INLINE_STYLE_SELECTOR,
+];
+// Most elements match no pass; one check rules them out.
+const ANY_ELEMENT_PASS = ELEMENT_PASSES.join(', ');
+
+// A page's form control named after a form property, such as
+// `parentElement` or `attributes`, replaces that property on its form, and
+// test DOMs do the same for an <img name> on the document. So every walk
+// here goes through a TreeWalker, which follows the tree itself, and
+// anything read from an element that may be a form comes from the
+// prototype. Tag names are safe to compare: a replaced one matches no tag.
+
+/**
+ * The elements in `root` in document order, found one at a time, so
+ * nothing is collected up front. The children of the element last
+ * returned may change before the next is asked for. A template's content
+ * is a separate fragment, not among its children.
+ */
+function* elementsIn(root: Document | DocumentFragment): Generator<Element> {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) yield node as Element;
+}
+
+/** The child elements of `parent`, listed before any is removed. */
+const childElements = (parent: Element): Element[] => {
+  const walker = document.createTreeWalker(parent, NodeFilter.SHOW_ELEMENT);
+  const children: Element[] = [];
+  for (let node = walker.firstChild(); node; node = walker.nextSibling()) children.push(node as Element);
+  return children;
+};
+
+// DOMParser leaves a <template shadowrootmode> as an inert template, which
+// no pass visits; the frame's parser attaches its content as a live shadow
+// root. Any template with the attribute, or the older `shadowroot`, in any
+// namespace or template, whatever its value, ends the build: checking
+// what the frame would accept could disagree with it.
+const SHADOW_ROOT_ATTRIBUTES = new Set(['shadowrootmode', 'shadowroot']);
+
+const matches = (el: Element, selector: string): boolean => Element.prototype.matches.call(el, selector);
+const attributesOf = (el: Element): NamedNodeMap => Reflect.get(Element.prototype, 'attributes', el) as NamedNodeMap;
+
+const isAsciiLetter = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+
+/** Throw TooManyElements if `html` has more than MAX_ELEMENTS apparent opening tags. */
+const checkApparentTags = (html: string): void => {
+  let tags = 0;
+  for (let at = html.indexOf('<'); at !== -1; at = html.indexOf('<', at + 1)) {
+    if (isAsciiLetter(html.charCodeAt(at + 1)) && ++tags > MAX_ELEMENTS) throw new TooManyElements();
+  }
+};
+
+/**
+ * Examine, in the page as written and before anything changes or is read,
+ * one reference for each element pass that will visit each element, and
+ * one for each inline module script, whose text is checked here for local
+ * imports. Media deferral then takes elements away from later passes
+ * without changing the count, and each pass's element list holds no more
+ * than the budget. Every element counts against MAX_ELEMENTS, and its attributes against
+ * MAX_ATTRIBUTE_CHARS, including those in template contents, nested ones
+ * too, which are only counted: they're inert, and no pass visits them.
+ * A declarative shadow root template, which wouldn't be inert, throws
+ * DeclarativeShadowRoot. Returns whether an inline module script appears
+ * to import local files.
+ */
+const examineElements = (ctx: BundleContext, doc: Document): boolean => {
+  let importsLocal = false;
+  let elements = 0;
+  let attributeChars = 0;
+  // Template contents still to count; each entry is a counted element's.
+  const templates: DocumentFragment[] = [];
+  const count = (el: Element) => {
+    if (++elements > MAX_ELEMENTS) throw new TooManyElements();
+    const isTemplate = el.localName === 'template';
+    for (const attr of attributesOf(el)) {
+      attributeChars += attr.name.length + attr.value.length;
+      if (attributeChars > MAX_ATTRIBUTE_CHARS) throw new TooMuchAttributeText();
+      if (isTemplate && SHADOW_ROOT_ATTRIBUTES.has(attr.localName)) throw new DeclarativeShadowRoot();
+    }
+    if (el instanceof HTMLTemplateElement) templates.push(el.content);
+  };
+  for (const el of elementsIn(doc)) {
+    count(el);
+    if (matches(el, ANY_ELEMENT_PASS)) ctx.examine(ELEMENT_PASSES.filter((selector) => matches(el, selector)).length);
+    if (el.localName === 'script' && !el.hasAttribute('src') && isModuleScript(el)) {
+      ctx.examine();
+      importsLocal ||= LOCAL_IMPORT_HINT_RE.test(el.textContent ?? '');
+    }
+  }
+  for (let content = templates.pop(); content; content = templates.pop()) {
+    for (const el of elementsIn(content)) count(el);
+  }
+  return importsLocal;
+};
+
+/**
+ * Remove every HTML `<noscript>`, in template contents too, so the frame
+ * parses the tree this build examines. DOMParser runs without scripting
+ * and reads their content as markup; the frame runs scripts, so it reads
+ * that content as text up to the first `</noscript>` and whatever follows
+ * as markup, which can show it a hint, media or local reference this
+ * build never saw. With scripts running, the
+ * frame never shows noscript content. Run after examineElements, which
+ * bounds the walk.
+ */
+const removeNoscript = (doc: Document): void => {
+  const found: Element[] = [];
+  const roots: (Document | DocumentFragment)[] = [doc];
+  for (let root = roots.pop(); root; root = roots.pop()) {
+    for (const el of elementsIn(root)) {
+      if (el instanceof HTMLTemplateElement) roots.push(el.content);
+      else if (el.localName === 'noscript' && el.namespaceURI === 'http://www.w3.org/1999/xhtml') found.push(el);
+    }
+  }
+  for (const el of found) el.remove();
+};
+
+// Link roles that fetch ahead of use: the href, or a responsive preload's
+// `imagesrcset` candidate.
+const FETCH_HINTS = new Set(['preload', 'modulepreload', 'prefetch']);
+
+/**
+ * `<video>`/`<audio>` with `preload="none"` (and no `autoplay`) with any
+ * local source: the author asked not to fetch them up front, so instead of
+ * embedding megabytes of base64, drop the element's whole source list, its
+ * `src` and every `<source>` child, remote ones too. Otherwise playing it
+ * would fall through to a remote source before the local one is embedded.
+ * The poster still renders; the viewer offers to embed them on request,
+ * which keeps the page as written. While any media waits, every link
+ * loses its preload, modulepreload and prefetch roles, whatever it names:
+ * which hints the frame would resolve to a deferred source depends on
+ * bases, policies and responsive choices this build doesn't model. Other
+ * roles, such as stylesheet or icon, stay. Returns how many elements
+ * were deferred.
+ */
+const deferOnDemandMedia = (doc: Document): number => {
+  let deferred = 0;
+  for (const media of elementsIn(doc)) {
+    if (media.localName !== 'video' && media.localName !== 'audio') continue;
+    const preload = (media.getAttribute('preload') ?? '').trim().toLowerCase();
+    if (preload !== 'none' || media.hasAttribute('autoplay')) continue;
+    const sources = [media.getAttribute('src')];
+    const children = childElements(media);
+    for (const child of children) {
+      if (child.localName === 'source') sources.push(child.getAttribute('src'));
+    }
+    if (!sources.some(isInlinableUrl)) continue;
+    media.removeAttribute('src');
+    for (const child of children) {
+      if (child.localName === 'source') child.remove();
+    }
+    deferred += 1;
+  }
+  if (deferred === 0) return deferred;
+  for (const link of doc.getElementsByTagName('link')) {
+    // Split on ASCII whitespace only, as the browser does: a token such as
+    // "\u00a0preload" is not a preload and must not become one.
+    const tokens = (link.getAttribute('rel') ?? '').split(/[\t\n\f\r ]+/).filter(Boolean);
+    const kept = tokens.filter((token) => !FETCH_HINTS.has(token.toLowerCase()));
+    if (kept.length === tokens.length) continue;
+    link.setAttribute('rel', kept.join(' '));
+    // Only a preload reads these.
+    link.removeAttribute('imagesrcset');
+    link.removeAttribute('imagesizes');
+  }
+  return deferred;
 };
 
 // ── Main entry point ─────────────────────────────────────────────────────────
 
+export interface HtmlBundleOptions {
+  /** Embed `preload="none"` local media too (default false: defer it). */
+  includeOnDemandMedia?: boolean;
+  /** Abort to stop starting reads; the promise then rejects with AbortError. */
+  signal?: AbortSignal;
+  /**
+   * JavaScript appended as the last element of `<body>`. Added through the
+   * DOM, so text inside the page can't change where it lands. Must not
+   * contain `</script`.
+   */
+  bodyScript?: string;
+}
+
+export type HtmlBundle =
+  | {
+    status: 'ready';
+    /** The self-contained document for `srcDoc`. */
+    html: string;
+    /** Workspace paths that are referenced but couldn't be read. */
+    failedPaths: string[];
+    /** References left out because a size or file-count limit was hit. */
+    omittedCount: number;
+    /** `preload="none"` media elements whose local sources weren't embedded. */
+    onDemandMediaCount: number;
+    /** A module script appears to import other files, which can't load here. */
+    mayImportLocalModules: boolean;
+  }
+  | {
+    /**
+     * No preview: the page is too complex to prepare, or preparing it
+     * failed. Never the page as written, whose local references would
+     * resolve against the app's own address.
+     */
+    status: 'unavailable';
+    /** A sentence for the viewer saying why. */
+    error: string;
+  };
+
 /**
  * Inline every local resource an HTML artifact references and return a
  * single self-contained HTML string suitable for an isolated `srcDoc`
- * iframe. `htmlPath` is the artifact's workspace-relative path (e.g.
- * `reports/2026-05-31.html`); sibling resources resolve against its
- * directory. Never throws — on any failure the original markup is returned.
+ * iframe, plus what couldn't be embedded. `htmlPath` is the artifact's
+ * workspace-relative path (e.g. `reports/2026-05-31.html`); sibling
+ * resources resolve against its directory. Rejects only when `signal`
+ * aborts; any other failure returns `status: 'unavailable'`.
  */
 export async function bundleHtmlForPreview(
   workspaceId: string,
   htmlPath: string,
   rawHtml: string,
-): Promise<string> {
-  if (typeof rawHtml !== 'string' || rawHtml.length === 0) return rawHtml;
+  options: HtmlBundleOptions = {},
+): Promise<HtmlBundle> {
+  const { includeOnDemandMedia = false, signal, bodyScript } = options;
+  throwIfAborted(signal);
+  if (typeof rawHtml !== 'string' || rawHtml.length === 0) {
+    return { status: 'ready', html: '', failedPaths: [], omittedCount: 0, onDemandMediaCount: 0, mayImportLocalModules: false };
+  }
 
   try {
-    const reader = makeReader(workspaceId);
+    const ctx = createContext(workspaceId, signal);
     const baseDir = dirname(htmlPath);
+    checkApparentTags(rawHtml);
     const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    // Every element list below is examined here first, whatever the mode.
+    let mayImportLocalModules = examineElements(ctx, doc);
+    removeNoscript(doc);
+    const onDemandMediaCount = includeOnDemandMedia ? 0 : deferOnDemandMedia(doc);
+    // Taken before stylesheets become <style> elements, whose CSS is
+    // already resolved against its own file.
+    const styleBlocks = doc.querySelectorAll<HTMLStyleElement>(STYLE_SELECTOR);
 
+    // Stylesheets, style blocks and style attributes are walked one at a
+    // time; the reference operations inside each share the build's slots.
     // Stylesheets: <link rel="stylesheet" href> → inlined <style>.
-    const stylesheetLinks = [
-      ...doc.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"][href]'),
-    ];
-    await Promise.all(
-      stylesheetLinks.map(async (link) => {
-        const href = link.getAttribute('href');
-        if (!isInlinableUrl(href)) return;
-        const path = joinPath(baseDir, stripQuery(href!));
-        try {
-          const css = await inlineCss(reader, await reader.readText(path), dirname(path), 0);
-          const style = doc.createElement('style');
-          // Preserve a media constraint if the original <link> carried one.
-          const media = link.getAttribute('media');
-          if (media) style.setAttribute('media', media);
-          style.textContent = css;
-          link.replaceWith(style);
-        } catch {
-          /* leave the <link> untouched */
-        }
-      }),
-    );
+    for (const link of doc.querySelectorAll<HTMLLinkElement>(STYLESHEET_SELECTOR)) {
+      const href = link.getAttribute('href');
+      if (!isInlinableUrl(href)) continue;
+      try {
+        const css = await stylesheetCss(ctx, ctx.local(baseDir, href).path, 0);
+        const style = doc.createElement('style');
+        // Preserve a media constraint if the original <link> carried one.
+        const media = link.getAttribute('media');
+        if (media) style.setAttribute('media', media);
+        style.textContent = css;
+        link.replaceWith(style);
+      } catch (error) {
+        ctx.skip(error);
+        link.removeAttribute('href');
+      }
+    }
 
     // Inline <style> blocks: resolve their url()/@import against the HTML dir.
-    const styleBlocks = [...doc.querySelectorAll<HTMLStyleElement>('style')];
-    await Promise.all(
-      styleBlocks.map(async (style) => {
-        if (!style.textContent) return;
-        try {
-          style.textContent = await inlineCss(reader, style.textContent, baseDir, 0);
-        } catch {
-          /* keep original */
-        }
-      }),
-    );
+    for (const style of styleBlocks) {
+      const css = style.textContent;
+      if (css) style.textContent = await inlineCss(ctx, css, baseDir, 0);
+    }
 
-    // Scripts: <script src> → inlined <script> (type/defer preserved).
-    const scripts = [...doc.querySelectorAll<HTMLScriptElement>('script[src]')];
-    await Promise.all(
-      scripts.map(async (script) => {
-        const src = script.getAttribute('src');
-        if (!isInlinableUrl(src)) return;
-        const path = joinPath(baseDir, stripQuery(src!));
+    // Scripts: point `src` at a data: URL and keep the element with every
+    // attribute (defer, async, type, nomodule, integrity, …), so the browser
+    // schedules it exactly as authored. The code never enters the markup, so
+    // a `</script>` inside it can't end the element early.
+    const importsLocalModules = new Map<string, boolean>();
+    // A module runs once per URL, so two files with the same bytes would
+    // share one data: URL and the second would never run. Each module URL
+    // gets its own fragment, `#m1`, `#m2`, …, numbered in page order and
+    // saying nothing about the path, and one data: URL that every
+    // reference to it shares, read once, charged at each use and failing
+    // together, so it still runs once.
+    const moduleIds = new Map<string, string>();
+    const moduleUrls = new Map<string, Promise<string>>();
+    const moduleKey = moduleKeys(baseDir);
+    const scripts = operations(ctx);
+    for (const script of doc.querySelectorAll<HTMLScriptElement>(SCRIPT_SELECTOR)) {
+      const src = script.getAttribute('src');
+      if (!isInlinableUrl(src)) continue;
+      const target = resolveLocal(baseDir, src);
+      const isModule = isModuleScript(script);
+      const key = isModule && target ? moduleKey(target.url) : null;
+      const fragment = key === null ? '' : moduleIds.get(key) ?? `#m${moduleIds.size + 1}`;
+      if (key !== null) moduleIds.set(key, fragment);
+      await scripts.start(async () => {
         try {
-          const js = await reader.readText(path);
-          const inline = doc.createElement('script');
-          const type = script.getAttribute('type');
-          if (type) inline.setAttribute('type', type);
-          inline.textContent = js;
-          script.replaceWith(inline);
-        } catch {
-          /* leave the <script src> untouched */
+          const { path } = target ?? ctx.local(baseDir, src);
+          let url = key === null ? undefined : moduleUrls.get(key);
+          if (url) {
+            script.setAttribute('src', ctx.charge(await url));
+          } else {
+            // The fragment is charged with the code it labels.
+            url = ctx.read(path).then(({ base64 }) => ctx.embed('data:text/javascript;charset=utf-8;base64,', base64 + fragment));
+            if (key !== null) moduleUrls.set(key, url);
+            script.setAttribute('src', await url);
+          }
+          if (isModule) {
+            const { base64 } = await ctx.read(path);
+            let imports = importsLocalModules.get(path);
+            if (imports === undefined) {
+              imports = LOCAL_IMPORT_HINT_RE.test(base64ToText(base64));
+              importsLocalModules.set(path, imports);
+            }
+            if (imports) mayImportLocalModules = true;
+          }
+        } catch (error) {
+          ctx.skip(error);
+          // An empty inline script runs nothing; text beside a `src` never
+          // ran either.
+          script.removeAttribute('src');
+          script.textContent = '';
         }
-      }),
-    );
+      });
+    }
+    await scripts.settle();
 
-    // Media `src`/`poster` attributes → data URIs.
-    const mediaEls = [
-      ...doc.querySelectorAll<HTMLElement>(
-        'img[src], source[src], video[src], audio[src], video[poster], input[type="image"][src]',
-      ),
-    ];
-    await Promise.all(
-      mediaEls.map(async (el) => {
-        for (const attr of ['src', 'poster']) {
-          const value = el.getAttribute(attr);
-          if (!isInlinableUrl(value)) continue;
+    // Media `src`/`poster` attributes → data URIs, one after the other.
+    const mediaSources = operations(ctx);
+    for (const el of doc.querySelectorAll<HTMLElement>(MEDIA_SELECTOR)) {
+      const attrs = ['src', 'poster'].filter((attr) => isInlinableUrl(el.getAttribute(attr)));
+      if (attrs.length === 0) continue;
+      await mediaSources.start(async () => {
+        for (const attr of attrs) {
           try {
-            el.setAttribute(attr, await reader.readDataUri(joinPath(baseDir, stripQuery(value!))));
-          } catch {
-            /* keep original */
+            el.setAttribute(attr, await ctx.readDataUri(ctx.local(baseDir, el.getAttribute(attr) ?? '').path));
+          } catch (error) {
+            ctx.skip(error);
+            // A `<source>` without `src` fires an error event; drop it whole.
+            if (el.localName === 'source' && attr === 'src') el.remove();
+            else el.removeAttribute(attr);
           }
         }
-      }),
-    );
+      });
+    }
+    await mediaSources.settle();
 
     // `srcset` (responsive images and <picture><source>).
-    const srcsetEls = [...doc.querySelectorAll<HTMLElement>('[srcset]')];
-    await Promise.all(
-      srcsetEls.map(async (el) => {
-        const srcset = el.getAttribute('srcset');
-        if (!srcset) return;
-        try {
-          el.setAttribute('srcset', await rewriteSrcset(reader, srcset, baseDir));
-        } catch {
-          /* keep original */
-        }
-      }),
-    );
+    const srcsets = operations(ctx);
+    for (const el of doc.querySelectorAll<HTMLElement>(SRCSET_SELECTOR)) {
+      const srcset = el.getAttribute('srcset');
+      if (!srcset) continue;
+      await srcsets.start(async () => {
+        el.setAttribute('srcset', await rewriteSrcset(ctx, srcset, baseDir));
+      });
+    }
+    await srcsets.settle();
 
     // Favicons, apple-touch-icons, and preload hints → data URIs.
-    const assetLinks = [
-      ...doc.querySelectorAll<HTMLLinkElement>(
-        'link[rel~="icon"][href], link[rel="apple-touch-icon"][href], link[rel="mask-icon"][href], link[rel="preload"][href]',
-      ),
-    ];
-    await Promise.all(
-      assetLinks.map(async (link) => {
-        const href = link.getAttribute('href');
-        if (!isInlinableUrl(href)) return;
+    const assets = operations(ctx);
+    for (const link of doc.querySelectorAll<HTMLLinkElement>(ASSET_SELECTOR)) {
+      const href = link.getAttribute('href');
+      if (!isInlinableUrl(href)) continue;
+      await assets.start(async () => {
         try {
-          link.setAttribute('href', await reader.readDataUri(joinPath(baseDir, stripQuery(href!))));
-        } catch {
-          /* keep original */
+          link.setAttribute('href', await ctx.readDataUri(ctx.local(baseDir, href).path));
+        } catch (error) {
+          ctx.skip(error);
+          link.removeAttribute('href');
         }
-      }),
-    );
+      });
+    }
+    await assets.settle();
 
     // Inline `style="…url(…)…"` attributes (e.g. hero background images).
-    const styledEls = [...doc.querySelectorAll<HTMLElement>('[style*="url("]')];
-    await Promise.all(
-      styledEls.map(async (el) => {
-        const inlineStyle = el.getAttribute('style');
-        if (!inlineStyle) return;
-        try {
-          el.setAttribute('style', await inlineCss(reader, inlineStyle, baseDir, 0));
-        } catch {
-          /* keep original */
-        }
-      }),
-    );
+    for (const el of doc.querySelectorAll<HTMLElement>(INLINE_STYLE_SELECTOR)) {
+      const inlineStyle = el.getAttribute('style');
+      if (inlineStyle) el.setAttribute('style', await inlineCss(ctx, inlineStyle, baseDir, 0));
+    }
+
+    // Reads already in flight finish after a cancel; skip serializing.
+    throwIfAborted(signal);
+    if (bodyScript) {
+      const script = doc.createElement('script');
+      script.textContent = bodyScript;
+      (doc.body ?? doc.documentElement).append(script);
+    }
 
     const doctype = doc.doctype ? `<!DOCTYPE ${doc.doctype.name}>\n` : '<!DOCTYPE html>\n';
-    return doctype + doc.documentElement.outerHTML;
-  } catch {
-    // DOMParser/serialization should never fail on real input, but if it
-    // does, a styled-incorrectly preview beats no preview at all.
-    return rawHtml;
+    return {
+      status: 'ready',
+      html: doctype + doc.documentElement.outerHTML,
+      failedPaths: ctx.failedPaths(),
+      omittedCount: ctx.omittedCount(),
+      onDemandMediaCount,
+      mayImportLocalModules,
+    };
+  } catch (error) {
+    if (signal?.aborted) throw abortError();
+    if (error instanceof TooManyElements) {
+      return {
+        status: 'unavailable',
+        error: `This page has more than ${MAX_ELEMENTS.toLocaleString('en-US')} elements, too many to preview.`,
+      };
+    }
+    if (error instanceof TooMuchAttributeText) {
+      return {
+        status: 'unavailable',
+        error: `This page’s attributes hold more than ${MAX_ATTRIBUTE_CHARS.toLocaleString('en-US')} characters, too many to preview.`,
+      };
+    }
+    if (error instanceof DeclarativeShadowRoot) {
+      return {
+        status: 'unavailable',
+        error: 'This page uses declarative shadow DOM (<template shadowrootmode>), whose contents the preview can’t prepare.',
+      };
+    }
+    if (error instanceof TooManyReferences) {
+      return {
+        status: 'unavailable',
+        error: `This page has more than ${MAX_REFERENCES.toLocaleString('en-US')} references to files, too many to preview.`,
+      };
+    }
+    return {
+      status: 'unavailable',
+      error: `The preview couldn’t be prepared (${error instanceof Error ? error.message : String(error)}).`,
+    };
   }
 }

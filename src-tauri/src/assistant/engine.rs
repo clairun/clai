@@ -10,7 +10,7 @@ use crate::assistant::repository;
 use crate::assistant::run_context::resolve_run_context;
 use crate::assistant::run_lifecycle;
 use crate::assistant::turn_common::discard_unanswered_run_input_with_sink;
-use crate::assistant::types::{AssistantSession, RunId, RunTrigger, SessionId};
+use crate::assistant::types::{AssistantSession, ProviderConnection, RunId, RunTrigger, SessionId};
 use crate::assistant::{api_turn, local_agent};
 use crate::db::DbPool;
 use crate::AppState;
@@ -32,6 +32,17 @@ impl AssistantDeps {
         event: AssistantUiEvent,
     ) -> Result<(), String> {
         emit_event(&self.app, &self.workspace_id, session, run_id, event)
+    }
+
+    /// The connection `id` as configured now, `None` when it is gone or the
+    /// app state is unavailable.
+    pub fn provider_connection(&self, id: &str) -> Option<ProviderConnection> {
+        self.app
+            .try_state::<AppState>()?
+            .config_manager
+            .lock()
+            .ok()?
+            .get_provider_connection(id)
     }
 }
 
@@ -77,14 +88,7 @@ pub(super) async fn run_session_turn(
         .await?
         .ok_or_else(|| AssistantEngineError::SessionNotFound(input.session_id.clone()))?;
     let app_state = deps.app.try_state::<AppState>();
-    let connection = app_state.as_ref().and_then(|state| {
-        state
-            .config_manager
-            .lock()
-            .ok()?
-            .get_provider_connection(&input.connection_id)
-    });
-    let Some(connection) = connection else {
+    let Some(connection) = deps.provider_connection(&input.connection_id) else {
         let error = AssistantEngineError::ProviderNotConfigured(input.connection_id.clone());
         return fail_before_start(deps, &session, &input, error).await;
     };
@@ -104,6 +108,11 @@ pub(super) async fn run_session_turn(
         }
     };
 
+    crate::assistant::compaction_budget::note_turn_route(
+        &deps.workspace_id,
+        &session.id,
+        &connection.protocol_id,
+    );
     if providers::is_cli_provider(&connection.protocol_id) {
         local_agent::run_session_turn(deps, input, session, run_context, connection).await
     } else {

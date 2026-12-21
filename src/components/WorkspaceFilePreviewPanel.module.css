@@ -326,6 +326,50 @@
   background: var(--color-bg-elevated);
 }
 
+.previewNotice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.previewNotice p,
+.previewNotice ul {
+  margin: 0;
+}
+
+.previewNotice ul {
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.previewNotice summary {
+  cursor: pointer;
+}
+
+.previewNoticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.previewNoticeActions .openExternalButton {
+  margin-top: 0;
+}
+
+.sourceNotice {
+  margin: 0 0 8px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
 .openExternalButton {
   margin-top: 12px;
   padding: 6px 12px;

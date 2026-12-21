@@ -94,6 +94,23 @@ export async function compactSession(
 }
 
 /**
+ * Epoch ms until automatic compaction stays paused for the session on the
+ * connection's current model, or null when it is not paused.
+ */
+export async function compactionPause(
+  workspaceId: string,
+  sessionId: string,
+  connectionId: string,
+): Promise<number | null> {
+  const pausedUntil = await invoke<number | bigint | null>('assistant_compaction_pause', {
+    workspaceId,
+    sessionId,
+    connectionId,
+  });
+  return pausedUntil == null ? null : Number(pausedUntil);
+}
+
+/**
  * Delete a user message that is still waiting in the queue (not yet picked
  * up by a run). Errors if a run grabbed it in the meantime. The backend
  * emits MessageDeleted, which removes it from the store.

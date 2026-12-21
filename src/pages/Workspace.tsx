@@ -20,6 +20,7 @@ import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
 import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
+import CompactionStatus, { CompactionTimerBar } from '../components/AssistantChat/CompactionStatus';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
 import {
   WorkspaceFileContext,
@@ -1413,6 +1414,8 @@ interface ChatFirstLayoutProps {
   onActivateFile: ActivateFile;
   /** The latest polled tasks, read when a request card draws its asker. */
   loadedTasks: () => readonly WorkspaceTaskResponse[];
+  /** The workspace's provider selection as a string, so the compaction pause is re-read when it changes. */
+  compactionRouteKey: string;
 }
 
 const ChatFirstLayout = ({
@@ -1435,11 +1438,17 @@ const ChatFirstLayout = ({
   onOpenTask,
   onActivateFile,
   loadedTasks,
+  compactionRouteKey,
 }: ChatFirstLayoutProps) => {
   // The workspace chat is always the Main's session, so its in-flight footer
   // wears the Main's face. Keyed on the roster, which keeps one reference
   // across polls (`useStableRoster`): the footer is memoized on this prop.
   const mainFace = useMemo(() => mainIdentity(taskRoster.find((agent) => agent.isDefault)), [taskRoster]);
+  // The running timer's compaction bar. Memoized: the footer memoizes on it.
+  const compactionTimerBar = useMemo(
+    () => (sessionId ? <CompactionTimerBar sessionId={sessionId} /> : null),
+    [sessionId]
+  );
   // Streaming deltas are the highest-frequency store updates (many per
   // second). Subscribing here — instead of in the Workspace page shell —
   // scopes each delta's re-render to the chat area only.
@@ -1509,6 +1518,7 @@ const ChatFirstLayout = ({
             runFailure={failure}
             runStartedAt={runStartedAt}
             runRetry={runRetry}
+            runningStatus={compactionTimerBar}
             runningIdentity={mainFace}
             queuedMessageIds={queuedMessageIds}
             onDeleteQueuedMessage={onDeleteQueuedMessage}
@@ -1521,6 +1531,14 @@ const ChatFirstLayout = ({
             onActivateFile={onActivateFile}
             owner={owner}
           />
+          {sessionId && (
+            <CompactionStatus
+              workspaceId={workspaceId}
+              sessionId={sessionId}
+              routeKey={compactionRouteKey}
+              timerShown={isStreaming}
+            />
+          )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
           <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
           <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
@@ -2574,6 +2592,7 @@ const Workspace = () => {
             onOpenTask={openTask}
             onActivateFile={activateChatFile}
             loadedTasks={loadedTasks}
+            compactionRouteKey={details?.providerConnectionIds.join(',') ?? ''}
           />
         </div>
 

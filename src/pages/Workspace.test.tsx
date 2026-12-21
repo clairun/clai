@@ -95,6 +95,7 @@ vi.mock('../assistant/client', () => ({
   deleteQueuedMessage: vi.fn(async () => {}),
   editQueuedMessage: vi.fn(async () => {}),
   listPendingAsks: vi.fn(async () => []),
+  compactionPause: vi.fn(async () => null),
 }));
 
 const workspaceClient = await import('../workspace/client');

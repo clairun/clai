@@ -64,12 +64,19 @@ export async function searchWorkspaceArtifacts(
   });
 }
 
+/**
+ * Read a workspace file as UTF-8 text, cut at its first 200,000 bytes. With
+ * `completeHtml`, when the requested name or the file it resolves to is
+ * `.html`/`.htm`, the backend returns the whole document up to 10,000,000
+ * bytes and errors beyond that; other files read as without it.
+ */
 export async function readWorkspaceFile(
   workspaceId: string,
-  path: string
+  path: string,
+  options: { completeHtml?: boolean } = {},
 ): Promise<WorkspaceFileContent> {
   return invoke('workspace_read_file', {
-    request: { workspaceId, path },
+    request: options.completeHtml ? { workspaceId, path, completeHtml: true } : { workspaceId, path },
   });
 }
 

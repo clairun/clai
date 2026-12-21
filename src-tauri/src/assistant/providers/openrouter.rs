@@ -12,7 +12,7 @@ use crate::assistant::types::{
 
 use super::failure::read_failure;
 use super::openai::{endpoint_url, get_api_key, OpenAiAdapter};
-use super::types::{ProviderAdapter, ProviderError};
+use super::types::{ProviderAdapter, ProviderError, SessionlessSend};
 
 pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
 
@@ -61,6 +61,17 @@ impl ProviderAdapter for OpenRouterAdapter {
         ProviderError,
     > {
         OpenAiAdapter.stream_completion(connection, request).await
+    }
+
+    async fn prepare_sessionless_completion(
+        &self,
+        connection: &ProviderConnection,
+        request: CompletionRequest,
+        working_dir: Option<&std::path::Path>,
+    ) -> Result<SessionlessSend, ProviderError> {
+        OpenAiAdapter
+            .prepare_sessionless_completion(connection, request, working_dir)
+            .await
     }
 }
 

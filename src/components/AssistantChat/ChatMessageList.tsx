@@ -450,6 +450,8 @@ interface RunningIndicatorProps {
   identity: AgentIdentity;
   runStartedAt?: number | null;
   runRetry?: RunRetry | null;
+  /** Shown beside the timer; it may hang a bar under the timer (`.runningClock`). */
+  status?: React.ReactNode;
 }
 
 /**
@@ -469,7 +471,7 @@ interface RunningIndicatorProps {
  * something to say, the transcript row directly above was already saying it,
  * so the footer read as a duplicated stray line detached from the block.
  */
-const RunningIndicator = memo(({ identity, runStartedAt, runRetry }: RunningIndicatorProps) => {
+const RunningIndicator = memo(({ identity, runStartedAt, runRetry, status }: RunningIndicatorProps) => {
   // Tick once a second to advance the elapsed readout. The footer only mounts
   // while streaming, so the interval is short-lived.
   const [now, setNow] = useState(() => Date.now());
@@ -482,11 +484,14 @@ const RunningIndicator = memo(({ identity, runStartedAt, runRetry }: RunningIndi
   return (
     <div className={styles.runningIndicator}>
       <AgentAvatar identity={identity} size={22} activity="running" ring={false} label="Working" />
-      {elapsed && <span className={styles.runningMeta}>{elapsed}</span>}
-      {/* Mounted for the whole run so screen readers announce the text when it changes. */}
-      <span className={styles.runningMeta} role="status">
-        {runRetry && formatRetry(runRetry, now)}
-      </span>
+      <div className={styles.runningClock}>
+        {elapsed && <span className={styles.runningMeta}>{elapsed}</span>}
+        {/* Mounted for the whole run so screen readers announce the text when it changes. */}
+        <span className={styles.runningMeta} role="status">
+          {runRetry && formatRetry(runRetry, now)}
+        </span>
+        {status}
+      </div>
     </div>
   );
 });
@@ -512,6 +517,10 @@ interface ChatMessageListProps {
   runStartedAt?: number | null;
   // The in-flight run's pending provider retry, named in the running footer.
   runRetry?: RunRetry | null;
+  // Extra status beside the running footer's timer (the workspace chat's
+  // compaction bar). Pass a reference that outlives the render: the footer
+  // memoizes on it.
+  runningStatus?: React.ReactNode;
   // Whose face the in-flight footer wears. Omit to render no footer at all
   // while streaming: a task transcript is opened from a card that already
   // shows the assignee's running face, and its own header repeats it, so a
@@ -555,6 +564,7 @@ const ChatMessageList = ({
   runFailure = null,
   runStartedAt = null,
   runRetry = null,
+  runningStatus = null,
   runningIdentity = null,
   queuedMessageIds,
   onDeleteQueuedMessage,
@@ -745,7 +755,12 @@ const ChatMessageList = ({
   // mutually exclusive — a failed run is no longer streaming.
   const footer = isStreaming ? (
     runningIdentity ? (
-      <RunningIndicator identity={runningIdentity} runStartedAt={runStartedAt} runRetry={runRetry} />
+      <RunningIndicator
+        identity={runningIdentity}
+        runStartedAt={runStartedAt}
+        runRetry={runRetry}
+        status={runningStatus}
+      />
     ) : null
   ) : runFailure ? (
     <RunFailureBanner failure={runFailure} className={styles.runFailure} />
