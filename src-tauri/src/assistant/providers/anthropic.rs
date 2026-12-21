@@ -588,7 +588,7 @@ fn parse_observed_frame(
     let data = data.join("\n");
     let data = data.trim();
 
-    if data.is_empty() && event_type.is_empty() {
+    if data.is_empty() && observed_type.is_empty() {
         return events;
     }
 
@@ -1219,19 +1219,21 @@ mod tests {
     #[tokio::test]
     async fn usage_malformed_snapshot_invalidates_prior_delta_without_losing_text() {
         let (_tmp, pool) = usage_pool().await;
-        for fields in [
+        let malformed = [
             json!("invalid"),
             json!({}),
             json!({"input_tokens":42}),
             json!({"output_tokens":null}),
-        ] {
-            let body = usage_body(fields).replace(
-                "event: message_delta",
-                concat!(
-                    "event: message_delta\ndata: ",
-                    r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
-                    "\n\nevent: message_delta"
-                ),
+        ]
+        .map(|usage| {
+            let data = json!({"type":"message_delta","usage":usage});
+            format!("event: message_delta\ndata: {data}")
+        });
+        let empty = ["event:message_delta", "event: message_delta"];
+        for frame in malformed.iter().map(String::as_str).chain(empty) {
+            let body = usage_body(json!({"output_tokens":2})).replace(
+                "event: message_stop",
+                &format!("{frame}\n\nevent: message_stop"),
             );
             consume_both(&pool, body).await;
             let purposes = sqlx::query_scalar::<_, String>(
