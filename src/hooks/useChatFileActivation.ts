@@ -56,7 +56,7 @@ const errorText = (err: unknown, path: string): string => {
  *   the known folder it takes the preview route, whose header names the
  *   workspace file it resolved to: it may mean a host path (`/tmp/out.png`)
  *   whose workspace namesake the OS would otherwise open.
- * - Activating a file whose open is still pending sends nothing new, but its
+ * - Activating a file still pending in this visit sends nothing new, but its
  *   answer serves the newer activation.
  * - Answers count only in the workspace visit they were asked from. There,
  *   the latest request in the workspace opens its preview; an older one may
@@ -74,7 +74,7 @@ export function useChatFileActivation<View>({
   onError,
   onOpenFailed,
 }: ChatFileActivationOptions<View>) {
-  // In-flight opens by workspace and path: the latest request for each, with
+  // In-flight opens by visit and path: the latest request for each, with
   // its line, workspace visit and view.
   const pending = useRef(new Map<string, { request: number; line?: number; visit: number; view: View }>());
   const requests = useRef(0);
@@ -114,7 +114,7 @@ export function useChatFileActivation<View>({
         openPreview(path, line);
         return;
       }
-      const key = `${workspaceId}\u0000${path}`;
+      const key = `${visit.current}\u0000${path}`;
       const inFlight = pending.current.has(key);
       pending.current.set(key, { request, line, visit: visit.current, view: captureView() });
       if (inFlight) return;

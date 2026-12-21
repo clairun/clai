@@ -2501,6 +2501,29 @@ describe('Workspace task transcript', () => {
     expect(panel).not.toHaveTextContent('Running');
   });
 
+  it('opens a file clicked while the routed task was loading', async () => {
+    const task = deferred<WorkspaceTaskResponse>();
+    const file = deferred<'preview'>();
+    vi.mocked(workspaceClient.getWorkspaceTask).mockReturnValueOnce(task.promise);
+    openWorkspaceArtifact.mockReturnValueOnce(file.promise);
+    readWorkspaceFile.mockResolvedValue({ path: 'notes.md', viewer: 'text', content: 'Notes' });
+    loadSessionMessagesPage.mockResolvedValue(messagePage([
+      { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: '[notes](notes.md)' }] },
+    ]));
+    render(
+      <MemoryRouter initialEntries={[{ pathname: '/workspace/a', state: { openTaskId: FAILED_TASK.id } }]}>
+        <Routes>
+          <Route path="/workspace/:workspaceId" element={<Workspace />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+    await act(async () => task.resolve(FAILED_TASK));
+    await screen.findByRole('region', { name: `Transcript for ${FAILED_TASK.title}` });
+    await act(async () => file.resolve('preview'));
+    await screen.findByRole('region', { name: 'Artifact: notes.md' });
+  });
+
   it('opens the task a route arrives with', async () => {
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
       detailsFor(options, { tasks: [FAILED_TASK] })

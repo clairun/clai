@@ -2150,10 +2150,8 @@ const Workspace = () => {
   useLayoutEffect(() => {
     workspaceUiRef.current = uiByWorkspace[workspaceId];
   });
-  // A view the app reached itself, by closing a stale preview or refreshing
-  // one in place, maps to the view the user had: that is not the user moving
-  // on, so a newer chat link still pending opens when it answers. Written by
-  // the state updaters below; a discarded update leaves an unused entry.
+  // App updates preserve the user's last navigation so they don't cancel
+  // pending chat links. Discarded state updates leave only weak entries.
   const appViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
   const userView = useCallback(
     (view: WorkspaceUiState) => appViews.current.get(view) ?? view,
@@ -2345,10 +2343,14 @@ const Workspace = () => {
         const current = prev[workspaceId] ?? EMPTY_WORKSPACE_UI;
         const patch = update(current);
         if (!patch) return prev;
-        return { ...prev, [workspaceId]: { ...current, ...patch } };
+        // showTasksPanel already recorded the click. Filling in its transcript
+        // must not supersede a file link clicked while the task was loading.
+        const next = { ...current, ...patch };
+        appViews.current.set(next, userView(current));
+        return { ...prev, [workspaceId]: next };
       });
     },
-    [workspaceId]
+    [userView, workspaceId]
   );
   const handleTaskNotFound = useCallback(() => setError('Task not found.'), [setError]);
   const openTaskById = useOpenTask({

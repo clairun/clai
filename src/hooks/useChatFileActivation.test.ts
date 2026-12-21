@@ -327,6 +327,22 @@ describe('useChatFileActivation', () => {
       }
     });
 
+    it('opens the same path independently after returning to a workspace', async () => {
+      const old = heldOpen();
+      const fresh = heldOpen();
+      const { result, rerender, openPreview, refreshPreview, captureView } = setup('a');
+      result.current(link('notes.md', 1));
+      rerender({ workspaceId: 'b' });
+      rerender({ workspaceId: 'a' });
+      result.current(link('notes.md', 2));
+
+      await old.resolve('preview');
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(refreshPreview).not.toHaveBeenCalled();
+      await fresh.resolve('preview');
+      expect(openPreview).toHaveBeenCalledWith('notes.md', 2, captureView());
+    });
+
     it('serves the file activated again while its open was pending, at the newer line and view', async () => {
       const answerFirst = deferredOpen();
       openWorkspaceArtifact.mockResolvedValueOnce('opened');
