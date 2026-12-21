@@ -497,6 +497,10 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
     fn write(root: &Path, rel: &str, body: &[u8]) -> PathBuf {
+        // Match resolve_artifact's verbatim Windows path so fixture creation
+        // preserves trailing dots and spaces.
+        #[cfg(windows)]
+        let root = root.canonicalize().unwrap();
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, body).unwrap();
