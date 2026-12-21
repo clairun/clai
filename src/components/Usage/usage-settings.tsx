@@ -21,16 +21,23 @@ function preset(days: number) {
 const placeholder = 'Select workspace';
 
 function labelWorkspaces(items: UsageWorkspace[]) {
+  // Reserve every original title before generating labels, including names like "X · A".
+  const visible = (text: string) => text.trim().replace(/\s+/g, ' ');
   const seen = new Set([placeholder]);
   const duplicates = new Set<string>();
   for (const { title } of items) {
-    if (seen.has(title)) duplicates.add(title);
-    seen.add(title);
+    const name = visible(title);
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
   }
-  return items.map(({ id, title }) => ({
-    id,
-    title: duplicates.has(title) ? `${title} · ${id}` : title,
-  }));
+  return items.map(({ id, title }) => {
+    if (!duplicates.has(visible(title))) return { id, title };
+    const base = `${visible(title)} · ${id}`;
+    let label = base;
+    for (let n = 2; seen.has(label); n++) label = `${base} (${n})`;
+    seen.add(label);
+    return { id, title: label };
+  });
 }
 
 export default function UsageSettings() {

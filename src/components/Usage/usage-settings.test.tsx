@@ -48,6 +48,8 @@ describe('Usage', () => {
       { id: 'A', title: 'New Workspace' },
       { id: 'B', title: 'New Workspace' },
       { id: 'C', title: 'Select workspace' },
+      { id: 'D', title: 'New Workspace · A' },
+      { id: 'E', title: 'New Workspace · A (2)' },
     ]);
     render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
     await screen.findByText('Select a workspace.');
@@ -56,15 +58,18 @@ describe('Usage', () => {
     expect(picker).toHaveDisplayValue('Select workspace');
     expect(within(picker).getByRole('option', { name: 'Select workspace · C' })).toHaveValue('C');
     expect(within(picker).getByRole('option', { name: 'New Workspace · B' })).toHaveValue('B');
-    await user.selectOptions(picker, 'New Workspace · A');
-    expect(await screen.findByRole('table')).toHaveAccessibleName(/New Workspace · A/);
-    expect(screen.getByRole('status')).toHaveTextContent('New Workspace · A');
+    expect(within(picker).getByRole('option', { name: 'New Workspace · A' })).toHaveValue('D');
+    expect(within(picker).getByRole('option', { name: 'New Workspace · A (2)' })).toHaveValue('E');
+    const label = 'New Workspace · A (3)';
+    await user.selectOptions(picker, label);
+    expect(await screen.findByRole('table')).toHaveAccessibleName(/New Workspace · A \(3\)/);
+    expect(screen.getByRole('status')).toHaveTextContent(label);
     reports.mockImplementationOnce(async (query) => {
       const report = fixture(query);
       return { ...report, groups: [{ key: ['A'], label: 'New Workspace', counts: report.counts }] };
     });
     await user.selectOptions(select('Group by'), 'workspace');
-    expect(await screen.findByRole('rowheader', { name: 'New Workspace · A' })).toBeVisible();
+    expect(await screen.findByRole('rowheader', { name: label })).toBeVisible();
     expect(reports.mock.calls.map(([query]) => query.workspaceIds)).toEqual([['A'], ['A']]);
     expect(invoke.mock.calls.map(([command]) => command)).toEqual([
       'assistant_usage_workspaces', 'assistant_usage_report', 'assistant_usage_report',
