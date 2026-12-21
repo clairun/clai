@@ -1223,9 +1223,32 @@ async fn write_cli_prompt(
     })
     .await;
     if result.is_err() {
-        let _ = child.kill().await;
+        super::sandbox::runner::kill_and_reap(child).await;
     }
     result
+}
+
+// EOF does not imply process exit. None means Stop won, but the caller
+// still needs to persist the partial assistant message.
+async fn wait_cli_exit(
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    observation: &mut Option<super::usage::Attempt>,
+    reported_error: bool,
+) -> Result<Option<std::process::ExitStatus>, LocalAgentRunError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            super::usage::finish(observation, "cancelled");
+            super::sandbox::runner::kill_and_reap(child).await;
+            Ok(None)
+        }
+        status = child.wait() => {
+            let status = status.map_err(|e| LocalAgentRunError::failed(e.to_string()))?;
+            super::usage::cli_finished(observation, status.success() && !reported_error);
+            Ok(Some(status))
+        }
+    }
 }
 
 impl ClaudeLiveInput {
@@ -1741,7 +1764,7 @@ async fn run_claude_turn(
             Err(error) => {
                 super::usage::finish(&mut live.observation, "error");
                 drop(stdin);
-                let _ = child.kill().await;
+                super::sandbox::runner::kill_and_reap(&mut child).await;
                 return Err(error);
             }
         };
@@ -1776,19 +1799,7 @@ async fn run_claude_turn(
 
     loop {
         if cancel_token.is_cancelled() {
-            super::usage::finish(&mut live.observation, "cancelled");
-            let _ = child.kill().await;
-            let finalized = finalize_assistant_message(
-                deps,
-                session,
-                run_id,
-                &assistant_message,
-                &mut state,
-                conversation,
-            )
-            .await;
-            emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-            return Err(LocalAgentRunError::Cancelled);
+            break;
         }
         if live.take_wake(crate::assistant::tools::ask_user::session_has_pending_ask(
             &session.id,
@@ -1901,15 +1912,15 @@ async fn run_claude_turn(
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
-    let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
-    super::usage::cli_finished(
+    drop(live_stdin);
+    let status = wait_cli_exit(
+        &mut child,
+        cancel_token,
         &mut live.observation,
-        status.success() && result_error.is_none(),
-    );
+        result_error.is_some(),
+    )
+    .await;
+    let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
     let finalized = finalize_assistant_message(
         deps,
         session,
@@ -1924,7 +1935,7 @@ async fn run_claude_turn(
     cli_exit_outcome(
         CliProviderRuntime::ClaudeCode.display_name(),
         result_error,
-        status,
+        status.ok_or(LocalAgentRunError::Cancelled)?,
         &stderr_tail,
     )
 }
@@ -2071,21 +2082,7 @@ async fn run_codex_turn(
     loop {
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                super::usage::finish(&mut observation, "cancelled");
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message_from_parts(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &state.parts,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => break,
             _ = sleep_until_due(update_due) => {
                 let due = state.update_throttle.take_due(std::time::Instant::now());
                 emit_assistant_update(deps, session, run_id, due);
@@ -2122,12 +2119,14 @@ async fn run_codex_turn(
         emit_pending_on_err(handled, deps, session, run_id, &mut state.update_throttle)?;
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
+    let status = wait_cli_exit(
+        &mut child,
+        cancel_token,
+        &mut observation,
+        result_error.is_some(),
+    )
+    .await;
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
-    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
     let finalized = finalize_assistant_message_from_parts(
         deps,
         session,
@@ -2142,7 +2141,7 @@ async fn run_codex_turn(
     cli_exit_outcome(
         CliProviderRuntime::Codex.display_name(),
         result_error,
-        status,
+        status.ok_or(LocalAgentRunError::Cancelled)?,
         &stderr_tail,
     )
 }
@@ -2309,6 +2308,9 @@ async fn run_codex_turn_app_server(
     let mut state = CodexStreamState::app_server();
     let mut result_error: Option<String> = None;
     let mut connection_closed = false;
+    // The response can precede turn/started. Filter stale events immediately,
+    // but wait for the notification before steering.
+    let mut accepted_turn_id = None;
     // Set on turn/started, cleared on turn/completed. Steering is only valid
     // while a turn is active, and `turn/steer` must carry this exact id.
     let mut active_turn_id: Option<String> = None;
@@ -2418,9 +2420,12 @@ async fn run_codex_turn_app_server(
         }
         if aps::is_response(&message) {
             if aps::response_id(&message) == Some(TURN_START_REQUEST_ID) {
-                if let Some(error) = app_server_turn_start_error(&message) {
-                    result_error = Some(error);
-                    break;
+                match app_server_turn_start(&message) {
+                    Ok(id) => accepted_turn_id = id.map(str::to_owned),
+                    Err(error) => {
+                        result_error = Some(error);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2483,7 +2488,11 @@ async fn run_codex_turn_app_server(
             continue;
         }
         if matches!(method, "turn/started" | "turn/completed" | "error")
-            && stale_app_server_event(&message, &thread_id, active_turn_id.as_deref())
+            && stale_app_server_event(
+                &message,
+                &thread_id,
+                accepted_turn_id.as_deref().or(active_turn_id.as_deref()),
+            )
         {
             continue;
         }
@@ -2528,14 +2537,15 @@ async fn run_codex_turn_app_server(
     cli_turn_outcome(result_error, failed_exit, &stderr_tail)
 }
 
-fn app_server_turn_start_error(response: &Value) -> Option<String> {
-    response.get("error").map(|error| {
-        error
+fn app_server_turn_start(response: &Value) -> Result<Option<&str>, String> {
+    if let Some(error) = response.get("error") {
+        return Err(error
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("codex app-server rejected turn/start")
-            .to_string()
-    })
+            .to_string());
+    }
+    Ok(response["result"]["turn"]["id"].as_str())
 }
 
 /// Send a JSON-RPC request and read messages until its matching response,
@@ -3110,21 +3120,7 @@ async fn run_opencode_turn(
     loop {
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                super::usage::finish(&mut observation, "cancelled");
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message_from_parts(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &state.parts,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => break,
             _ = sleep_until_due(update_due) => {
                 let due = state.update_throttle.take_due(std::time::Instant::now());
                 emit_assistant_update(deps, session, run_id, due);
@@ -3162,12 +3158,14 @@ async fn run_opencode_turn(
         emit_pending_on_err(handled, deps, session, run_id, &mut state.update_throttle)?;
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| LocalAgentRunError::failed(e.to_string()));
+    let status = wait_cli_exit(
+        &mut child,
+        cancel_token,
+        &mut observation,
+        result_error.is_some(),
+    )
+    .await;
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
-    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
     let finalized = finalize_assistant_message_from_parts(
         deps,
         session,
@@ -3182,7 +3180,7 @@ async fn run_opencode_turn(
     cli_exit_outcome(
         CliProviderRuntime::OpenCode.display_name(),
         result_error,
-        status,
+        status.ok_or(LocalAgentRunError::Cancelled)?,
         &stderr_tail,
     )
 }
@@ -6576,7 +6574,7 @@ mod tests {
     }
 
     #[test]
-    fn app_server_turn_start_rejection_surfaces_error_message() {
+    fn app_server_turn_start_reports_rejection_or_identifies_early_completions() {
         let rejected = serde_json::json!({
             "id": 3,
             "error": { "code": -32602, "message": "turn input is invalid" }
@@ -6584,10 +6582,19 @@ mod tests {
         let accepted = serde_json::json!({ "id": 3, "result": { "turn": { "id": "t1" } } });
 
         assert_eq!(
-            app_server_turn_start_error(&rejected).as_deref(),
-            Some("turn input is invalid")
+            app_server_turn_start(&rejected).unwrap_err(),
+            "turn input is invalid"
         );
-        assert!(app_server_turn_start_error(&accepted).is_none());
+        let id = app_server_turn_start(&accepted).unwrap();
+        assert_eq!(id, Some("t1"));
+        let completion = |turn| serde_json::json!({"params":{"threadId":"thread","turn":{"id":turn,"status":"completed"}}});
+        assert!(stale_app_server_event(&completion("old"), "thread", id));
+        assert!(!stale_app_server_event(&completion("t1"), "thread", id));
+        assert!(!stale_app_server_event(&completion("t1"), "thread", None));
+        assert_eq!(
+            app_server_turn_start(&serde_json::json!({"result":{}})).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -7243,6 +7250,64 @@ mod tests {
             rows,
             ["ok", "cancelled", "error", "cancelled", "error"]
                 .map(|outcome| (outcome.to_owned(), 1_796_169_599_900_i64))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_stop_after_stdout_eof_reaps_child_and_preserves_terminal_time() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        for completed in [false, true] {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", "exec 1>&-; exec sleep 60"])
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut observation = scope.cli();
+            if completed {
+                usage::TEST_TIME.sync_scope(BEFORE, || usage::cli_finished(&mut observation, true));
+            }
+            let mut stdout = child.stdout.take().unwrap();
+            let limit = std::time::Duration::from_secs(10);
+            assert_eq!(
+                tokio::time::timeout(limit, stdout.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            let cancel = CancellationToken::new();
+            let mut wait = Box::pin(wait_cli_exit(&mut child, &cancel, &mut observation, false));
+            assert!(wait.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            let result = usage::TEST_TIME
+                .scope(AFTER, tokio::time::timeout(limit, wait))
+                .await
+                .unwrap();
+            assert!(matches!(result, Ok(None)));
+            assert!(child.id().is_none());
+            assert!(observation.is_none());
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [("cancelled".to_owned(), AFTER), ("ok".to_owned(), BEFORE)]
         );
     }
 

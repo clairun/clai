@@ -146,7 +146,7 @@ impl AppServerTransport {
 
     /// Force-kill the child (used on cancel / teardown).
     pub(crate) async fn kill(&mut self) {
-        let _ = self.child.kill().await;
+        super::sandbox::runner::kill_and_reap(&mut self.child).await;
     }
 }
 
