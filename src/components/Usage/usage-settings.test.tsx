@@ -81,6 +81,24 @@ describe('Usage', () => {
     }));
   });
 
+  it('hides prior range options during loading and after cancellation while retaining the selected key', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    await screen.findByRole('table');
+    await user.selectOptions(select('Model'), 'M');
+    expect(select('Model')).toHaveDisplayValue('M');
+    expect(screen.getByRole('option', { name: 'Parent' })).toBeInTheDocument();
+
+    reports.mockImplementationOnce(() => new Promise<UsageReport>(() => {}));
+    await user.selectOptions(select('Time'), 'Today');
+    expect(screen.queryByRole('option', { name: 'Parent' })).toBeNull();
+    expect(select('Model')).toHaveDisplayValue(/outside available options/);
+    await user.click(button('Cancel'));
+    expect(screen.queryByRole('option', { name: 'Parent' })).toBeNull();
+    expect(select('Model')).toHaveValue(JSON.stringify(['api', 'reported', 'M']));
+    expect(select('Model')).toHaveDisplayValue(/outside available options/);
+  });
+
   it('cancels the outstanding read and ignores its late failure after retry', async () => {
     const user = userEvent.setup();
     let rejectRead: (error: unknown) => void = () => {};

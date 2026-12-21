@@ -58,8 +58,7 @@ export function useUsage(query: UsageQuery | null) {
   const status = query === cancelled ? 'Loading cancelled.' : 'Loading usage…';
   return {
     report, error, loading,
-    options: reply && reply.query.workspaceIds[0] === query?.workspaceIds[0] && 'report' in reply.result
-      ? reply.result.report.options : undefined,
+    options: report?.options,
     status: active && result && 'asOf' in result ? `As of ${result.asOf} UTC` : status,
     action: error ? 'Try again' : (query === cancelled ? 'Load usage' : action),
     cancel: () => { if (query) setCancelled(query); },
