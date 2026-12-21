@@ -9,6 +9,7 @@ use sqlx::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -139,27 +140,86 @@ impl Query {
 }
 
 type Request = (String, String);
-static ACTIVE: LazyLock<Mutex<HashMap<Request, CancellationToken>>> =
-    LazyLock::new(Default::default);
+struct Read {
+    path: PathBuf,
+    cancel: CancellationToken,
+    closed: CancellationToken,
+}
+#[derive(Default)]
+struct Reports {
+    active: HashMap<Request, Read>,
+    deleting: HashSet<PathBuf>,
+    unconfirmed: HashSet<PathBuf>,
+}
+static REPORTS: LazyLock<Mutex<Reports>> = LazyLock::new(Default::default);
+
+// Keep a completed result cancellable until the command checks access again.
 struct Registration(Request);
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut map) = ACTIVE.lock() {
-            if let Some(token) = map.remove(&self.0) {
-                token.cancel();
+        if let Ok(mut reports) = REPORTS.lock() {
+            if let Some(read) = reports.active.remove(&self.0) {
+                if !read.closed.is_cancelled() {
+                    reports.unconfirmed.insert(read.path);
+                }
             }
         }
     }
 }
-pub(crate) fn cancel(window: &str, id: String) {
-    if let Some(token) = ACTIVE
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&(window.into(), id)).cloned())
-    {
-        token.cancel();
+
+pub(crate) struct Deletion(PathBuf);
+impl Drop for Deletion {
+    fn drop(&mut self) {
+        if let Ok(mut reports) = REPORTS.lock() {
+            reports.deleting.remove(&self.0);
+        }
     }
 }
+
+// Keep admission closed through the wipe, including any index restoration.
+pub(crate) async fn before_delete(root: &Path) -> Result<Deletion, String> {
+    let path = data_path(root);
+    let pending = {
+        let mut reports = REPORTS.lock().map_err(|_| "Usage reports unavailable")?;
+        if reports.unconfirmed.contains(&path) {
+            return Err(
+                "Could not confirm usage database shutdown. Restart before deleting.".into(),
+            );
+        }
+        if !reports.deleting.insert(path.clone()) {
+            return Err("Workspace deletion already in progress".into());
+        }
+        reports
+            .active
+            .values()
+            .filter(|read| read.path == path)
+            .map(|read| {
+                read.cancel.cancel();
+                read.closed.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let guard = Deletion(path);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for closed in pending {
+            closed.cancelled().await;
+        }
+    })
+    .await
+    .map_err(|_| "Usage reports still open. No files deleted. Retry or restart the app.")?;
+    Ok(guard)
+}
+
+pub(crate) fn cancel(window: &str, id: String) {
+    if let Ok(reports) = REPORTS.lock() {
+        if let Some(read) = reports.active.get(&(window.into(), id)) {
+            read.cancel.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static HOLD_READ: (CancellationToken, CancellationToken); }
 
 fn check_read(token: &CancellationToken, deadline: Instant) -> Result<(), Failure> {
     if token.is_cancelled() {
@@ -195,24 +255,6 @@ pub(crate) fn workspaces(state: &AppState) -> Result<Vec<Workspace>, Failure> {
 
 pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result<Value, Failure> {
     let q = Query::parse(value)?;
-    let key = (window.to_owned(), q.request_id.clone());
-    let token = CancellationToken::new();
-    {
-        let mut map = ACTIVE.lock().map_err(|_| Unavailable)?;
-        if map.contains_key(&key) {
-            return Err(InvalidQuery);
-        }
-        map.insert(key.clone(), token.clone());
-    }
-    let _registration = Registration(key);
-    let id = &q.workspace_ids[0];
-    let location = state
-        .workspace_index
-        .read()
-        .ok()
-        .and_then(|index| index.locator(id))
-        .ok_or(Unavailable)?;
-    let path = data_path(&location.root_path);
     let providers = if q.group_by.is_none() {
         Names::new()
     } else {
@@ -225,34 +267,95 @@ pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result
             .map(|p| (p.id, p.name))
             .collect()
     };
+    let key = (window.to_owned(), q.request_id.clone());
+    let token = CancellationToken::new();
+    let closed = CancellationToken::new();
+    let id = q.workspace_ids[0].clone();
+    let location = {
+        // Resolve access and register together so a completed deletion cannot
+        // be followed by a late open using a stale locator.
+        let index = state.workspace_index.read().map_err(|_| Unavailable)?;
+        let location = index.locator(&id).ok_or(Unavailable)?;
+        let path = data_path(&location.root_path);
+        let mut reports = REPORTS.lock().map_err(|_| Unavailable)?;
+        if reports.deleting.contains(&path) {
+            return Err(Unavailable);
+        }
+        if reports.active.contains_key(&key) {
+            return Err(InvalidQuery);
+        }
+        reports.active.insert(
+            key.clone(),
+            Read {
+                path,
+                cancel: token.clone(),
+                closed: closed.clone(),
+            },
+        );
+        location
+    };
     let budget = Duration::from_secs(5);
     let deadline = Instant::now() + budget;
     let stop = token.clone();
-    let work = async {
+    let _cancel_on_drop = token.clone().drop_guard();
+    let path = data_path(&location.root_path);
+    let title = location.title;
+    #[cfg(test)]
+    let hold = HOLD_READ.try_with(Clone::clone).ok();
+    // Dropping a SQLx future only disconnects the worker. Keep ownership
+    // through connect and explicit shutdown even if the command disappears.
+    let registration = Registration(key);
+    let work = tokio::spawn(async move {
         let options = SqliteConnectOptions::new()
             .filename(&path)
             .read_only(true)
             .busy_timeout(Duration::from_millis(100));
-        let mut db = SqliteConnection::connect_with(&options).await?;
-        db.lock_handle()
-            .await?
-            .set_progress_handler(10000, move || check_read(&stop, deadline).is_ok());
-        let mut tx = db.begin().await?;
-        let mut result = snapshot(&mut tx, &q, &location.title, &providers).await?;
-        tx.commit().await?;
-        result["writeLossPossible"] = json!(writer::loss(&path));
-        Ok::<_, Failure>(result)
-    };
-    let result = tokio::select! {
+        let result = match SqliteConnection::connect_with(&options).await {
+            // SQLITE_CANTOPEN releases its handle inside establish. Other
+            // failures can come from SQLx setup PRAGMAs after starting the
+            // worker, without giving us a connection to close. Fail closed.
+            Err(error)
+                if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("14") =>
+            {
+                Err(Unavailable)
+            }
+            Err(error) => return Err(error.into()),
+            Ok(mut db) => {
+                #[cfg(test)]
+                if let Some((opened, release)) = hold {
+                    opened.cancel();
+                    release.cancelled().await;
+                }
+                let result = async {
+                    check_read(&stop, deadline)?;
+                    db.lock_handle()
+                        .await?
+                        .set_progress_handler(10000, move || check_read(&stop, deadline).is_ok());
+                    let mut tx = db.begin().await?;
+                    let mut result = snapshot(&mut tx, &q, &title, &providers).await?;
+                    tx.commit().await?;
+                    result["writeLossPossible"] = json!(writer::loss(&path));
+                    Ok::<_, Failure>(result)
+                }
+                .await;
+                // No acknowledgement means deletion must continue to fail closed.
+                db.close().await?;
+                result
+            }
+        };
+        closed.cancel();
+        Ok::<_, Failure>((registration, result))
+    });
+    let reply = tokio::select! {
         biased;
         () = token.cancelled() => return Err(Failure::Cancelled),
-        result = tokio::time::timeout(budget, work) => result.unwrap_or(Err(Failure::Timeout)),
+        result = tokio::time::timeout(budget, work) => result.map_err(|_| Failure::Timeout)?,
     };
-    // SQLite can interrupt the query before the outer timer is polled.
-    check_read(&token, deadline)?;
-    if state.workspace_root(id).as_ref() != Some(&location.root_path) {
+    let (_registration, result) = reply.map_err(|_| Unavailable)??;
+    if state.workspace_root(&id).as_ref() != Some(&location.root_path) {
         return Err(Unavailable);
     }
+    check_read(&token, deadline)?;
     result
 }
 
@@ -465,7 +568,9 @@ impl Labels {
     ) -> Result<Self, Failure> {
         let mut labels = Self::default();
         // A displayed task beyond the 501 selector entries must still be
-        // distinguished from a deleted task. Include these roots in the lookup.
+        // distinguished from a deleted task. Seed all 501 choices + 500 rows
+        // before following parents, with another set of that size for context.
+        // UNION breaks cycles. Incomplete paths fall back to the task ID.
         let roots: Vec<_> = grouped
             .keys()
             .filter(|_| q.group_by == Some(Group::Task))
@@ -479,8 +584,12 @@ impl Labels {
              ), choices AS (
                 SELECT t.id FROM ancestors a JOIN workspace_tasks t ON t.id=a.id
                 ORDER BY t.id LIMIT 501
-             ) SELECT id, title, parent_task_id FROM workspace_tasks
-               WHERE id IN (SELECT id FROM choices UNION SELECT value FROM json_each(?3))"
+             ), paths(id) AS (
+                SELECT id FROM choices UNION SELECT value FROM json_each(?3)
+                UNION SELECT t.parent_task_id FROM workspace_tasks t JOIN paths p ON t.id=p.id
+                WHERE t.parent_task_id IS NOT NULL
+                LIMIT 2002
+             ) SELECT id, title, parent_task_id FROM workspace_tasks WHERE id IN paths"
         );
         let tasks: Vec<(String, String, Option<String>)> = sqlx::query_as(&sql)
             .bind(q.from_ms)
@@ -861,6 +970,19 @@ mod tests {
             report(&mut db, lifetime(true)).await["counts"]["total"],
             "501"
         );
+        insert_task(&pool, "zz", "completed", None, None).await;
+        sqlx::raw_sql(
+            "UPDATE workspace_tasks SET title='Outside' WHERE id='zz';
+            UPDATE workspace_tasks SET parent_task_id='zz' WHERE id='t99';",
+        )
+        .execute(&mut *db)
+        .await
+        .unwrap();
+        let mut selected = settings();
+        selected["task"] = json!({"ids":["t99"],"descendants":false});
+        let outside = report(&mut db, selected).await;
+        assert_eq!(outside["groups"][0]["label"], "Outside › task");
+        assert_eq!(outside["options"]["tasks"].as_array().unwrap().len(), 501);
     }
 
     #[tokio::test]

@@ -11,7 +11,12 @@ struct Writer {
     sender: mpsc::Sender<Observation>,
     task: JoinHandle<()>,
 }
-static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Writer>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Writers {
+    active: HashMap<PathBuf, Writer>,
+    closing: HashSet<PathBuf>,
+}
+static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Default::default);
 static LOSS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 pub(super) fn lost(pool: &DbPool, reason: &'static str, count: usize) {
     if LOSS
@@ -27,41 +32,61 @@ pub(super) fn loss(path: &Path) -> bool {
 
 pub(super) fn enqueue(row: Observation) {
     let pool = row.context.pool.clone();
-    if pool.is_closed() {
-        return lost(&pool, "closed", 1);
-    }
     let Ok(mut writers) = WRITERS.lock() else {
         return lost(&pool, "queue", 1);
     };
-    let writer = writers
-        .entry(pool.connect_options().get_filename().into())
-        .or_insert_with(|| {
-            let (sender, mut receiver) = mpsc::channel(256);
-            let task = tokio::spawn(async move {
-                let mut rows: Vec<Observation> = Vec::with_capacity(32);
-                while receiver.recv_many(&mut rows, 32).await > 0 {
-                    let pool = &rows[0].context.pool;
-                    if !matches!(
-                        timeout(Duration::from_secs(1), save(pool, &rows)).await,
-                        Ok(Ok(()))
-                    ) {
-                        lost(pool, "write", rows.len());
-                    }
-                    rows.clear();
+    let options = pool.connect_options();
+    let path = options.get_filename();
+    if pool.is_closed() || writers.closing.contains(path) {
+        return lost(&pool, "closed", 1);
+    }
+    let writer = writers.active.entry(path.into()).or_insert_with(|| {
+        let (sender, mut receiver) = mpsc::channel(256);
+        let task = tokio::spawn(async move {
+            let mut rows: Vec<Observation> = Vec::with_capacity(32);
+            while receiver.recv_many(&mut rows, 32).await > 0 {
+                let pool = &rows[0].context.pool;
+                if !matches!(
+                    timeout(Duration::from_secs(1), save(pool, &rows)).await,
+                    Ok(Ok(()))
+                ) {
+                    lost(pool, "write", rows.len());
                 }
-            });
-            Writer { sender, task }
+                rows.clear();
+            }
         });
+        Writer { sender, task }
+    });
     if writer.sender.try_send(row).is_err() {
         lost(&pool, "queue", 1);
     }
+}
+
+pub(crate) struct Closing(PathBuf);
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Ok(mut writers) = WRITERS.lock() {
+            writers.closing.remove(&self.0);
+        }
+    }
+}
+
+// The deletion owner holds this until SQLx itself rejects late submissions.
+pub(crate) async fn close_writer(pool: &DbPool) -> Closing {
+    let path = pool.connect_options().get_filename().to_owned();
+    if let Ok(mut writers) = WRITERS.lock() {
+        writers.closing.insert(path.clone());
+    }
+    let guard = Closing(path);
+    drain(pool).await;
+    guard
 }
 
 pub(crate) async fn drain(pool: &DbPool) {
     let writer = WRITERS
         .lock()
         .ok()
-        .and_then(|mut map| map.remove(pool.connect_options().get_filename()));
+        .and_then(|mut map| map.active.remove(pool.connect_options().get_filename()));
     if let Some(Writer { sender, mut task }) = writer {
         drop(sender);
         if !matches!(timeout(Duration::from_secs(1), &mut task).await, Ok(Ok(()))) {
@@ -149,7 +174,7 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assistant::usage::{Context, Counts};
+    use crate::assistant::usage::{Context, Counts, Scope};
     use crate::db::test_support::{pool_migrated_before, run_all_migrations};
     use std::sync::Arc;
 
@@ -203,5 +228,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(totals, (3, 220));
+    }
+
+    #[tokio::test]
+    async fn usage_late_writer_cannot_register_between_drain_and_pool_close() {
+        let (root, pool) = crate::db::test_support::workspace_pool().await;
+        let path = pool.connect_options().get_filename().to_owned();
+        let submit = |pool: DbPool| {
+            let scope = Scope(Some(Arc::new(Context {
+                pool,
+                session: "s".into(),
+                task: None,
+                run: None,
+                purpose: "chat",
+                connection: "c".into(),
+                protocol: "p".into(),
+                model: "m".into(),
+            })));
+            scope.cli().unwrap().finish("ok");
+        };
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+        .execute(&pool).await.unwrap();
+        let guard = close_writer(&pool).await;
+        assert!(!loss(&path));
+        submit(pool.clone());
+        assert!(loss(&path));
+        assert!(!WRITERS.lock().unwrap().active.contains_key(&path));
+        pool.close().await;
+        drop(guard);
+        submit(pool);
+        assert!(!WRITERS.lock().unwrap().active.contains_key(&path));
+        let reopened = crate::db::init_workspace_db(root.path(), &[])
+            .await
+            .unwrap();
+        submit(reopened.clone());
+        assert!(WRITERS.lock().unwrap().active.contains_key(&path));
+        drain(&reopened).await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM assistant_usage")
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        crate::db::close_pool(&reopened).await;
     }
 }

@@ -11,6 +11,8 @@ use std::{
 };
 pub(crate) mod report;
 mod writer;
+pub(crate) use writer::close_writer;
+#[cfg(test)]
 pub(crate) use writer::drain;
 
 #[cfg(test)]
