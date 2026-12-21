@@ -317,24 +317,34 @@ async fn provider_names(
     token: &CancellationToken,
     deadline: Instant,
 ) -> Result<Names, Failure> {
-    let config = state.config_manager.clone();
-    let stop = token.clone();
-    let names = tokio::task::spawn_blocking(move || {
-        let config = config.lock().map_err(|_| Unavailable)?;
-        check_read(&stop, deadline)?;
-        Ok::<Names, Failure>(
-            config
-                .get_provider_connections()
-                .into_iter()
-                .map(|p| (p.id, p.name))
-                .collect(),
-        )
-    });
+    // A cancelled spawn_blocking task can still be waiting on the config
+    // mutex. Keep its permit until the worker itself exits.
+    static LOOKUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let names = async {
+        let permit = LOOKUP.acquire().await.map_err(|_| Unavailable)?;
+        check_read(token, deadline)?;
+        let config = state.config_manager.clone();
+        let stop = token.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let config = config.lock().map_err(|_| Unavailable)?;
+            check_read(&stop, deadline)?;
+            Ok::<Names, Failure>(
+                config
+                    .get_provider_connections()
+                    .into_iter()
+                    .map(|p| (p.id, p.name))
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|_| Unavailable)?
+    };
     tokio::select! {
         biased;
         () = token.cancelled() => Err(Failure::Cancelled),
         result = tokio::time::timeout_at(deadline.into(), names) => {
-            result.map_err(|_| Failure::Timeout)?.map_err(|_| Unavailable)?
+            result.map_err(|_| Failure::Timeout)?
         }
     }
 }
@@ -966,18 +976,23 @@ mod tests {
         load(&state, "other-window", settings()).await.unwrap();
         assert_eq!(early.await, Err(Failure::Cancelled));
 
-        let mut waiting = Box::pin(read());
         {
             // Poll synchronously with the lock held. Cancellation must finish
             // before the blocking config lookup is allowed to return.
             let _lock = state.config_manager.lock().unwrap();
-            assert!(waiting.as_mut().now_or_never().is_none());
-            assert_eq!(read().now_or_never(), Some(Err(InvalidQuery)));
-            cancel(window, "q".into());
-            assert_eq!(
-                waiting.as_mut().now_or_never(),
-                Some(Err(Failure::Cancelled))
-            );
+            let owners = std::sync::Arc::strong_count(&state.config_manager);
+            for _ in 0..64 {
+                let mut waiting = Box::pin(read());
+                assert!(waiting.as_mut().now_or_never().is_none());
+                assert_eq!(read().now_or_never(), Some(Err(InvalidQuery)));
+                cancel(window, "q".into());
+                assert_eq!(
+                    waiting.as_mut().now_or_never(),
+                    Some(Err(Failure::Cancelled))
+                );
+                // Each detached worker retains its own config handle.
+                assert!(std::sync::Arc::strong_count(&state.config_manager) <= owners + 1);
+            }
         }
         drop(before_delete(root.path()).await.unwrap());
         assert!(!opened.is_cancelled());
