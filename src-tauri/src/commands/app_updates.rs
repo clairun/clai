@@ -298,6 +298,17 @@ pub async fn check_for_app_update(
     Ok(result)
 }
 
+fn installer_builder(app: &AppHandle) -> tauri_plugin_updater::UpdaterBuilder {
+    // Windows exits inside install(). Replacing the default hook must retain
+    // its cleanup, including for packages downloaded in the background.
+    let handle = app.clone();
+    app.updater_builder().on_before_exit(move || {
+        #[cfg(windows)]
+        crate::assistant::usage::before_installer_exit();
+        handle.cleanup_before_exit();
+    })
+}
+
 #[tauri::command]
 pub async fn install_app_update(
     app: AppHandle,
@@ -331,8 +342,7 @@ pub async fn install_app_update(
         // or never started (Settings > About can ask for an install the
         // moment a check reports one). Fetch it now, reporting progress.
         None => {
-            let update = app
-                .updater_builder()
+            let update = installer_builder(&app)
                 .timeout(INSTALL_TIMEOUT)
                 .build()
                 .map_err(format_updater_error)?
@@ -367,11 +377,15 @@ pub async fn install_app_update(
 
     let _ = on_event.send(AppUpdateInstallEvent::Installing);
     if let Err(error) = package.installer.install(&package.bytes) {
+        #[cfg(windows)]
+        crate::assistant::usage::installer_failed();
         // Keep the verified package: the retry is then a restart instead of
         // another download, and the badge's "downloaded" state stays true.
         cache_downloaded_package(&app, state.inner(), package);
         return Err(format_updater_error(error));
     }
+    // Tauri can restart directly without delivering RunEvent::Exit.
+    crate::assistant::usage::shutdown().await;
     app.restart();
 }
 
@@ -423,8 +437,7 @@ async fn download_update_in_background(app: &AppHandle) {
     // Serialize with manual installs; whichever runs first downloads.
     let _install_guard = state.app_updates.install_lock.lock().await;
 
-    let update = match app
-        .updater_builder()
+    let update = match installer_builder(app)
         .timeout(CHECK_TIMEOUT)
         .build()
         .map_err(format_updater_error)

@@ -665,6 +665,7 @@ pub fn run() {
             // reparented to init and leak. The frontend's per-component
             // `terminal_close` only covers a graceful React unmount.
             if let tauri::RunEvent::Exit = event {
+                tauri::async_runtime::block_on(assistant::usage::shutdown());
                 app_handle.state::<AppState>().terminals.close_all();
             }
         });

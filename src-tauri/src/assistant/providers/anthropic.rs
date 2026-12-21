@@ -165,8 +165,16 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 }
 
-fn native_messages(url: &str) -> bool {
-    url == "https://api.anthropic.com/v1/messages" && ANTHROPIC_API_VERSION == "2023-06-01"
+fn native_messages(url: &reqwest::Url) -> bool {
+    url.as_str() == "https://api.anthropic.com/v1/messages" && ANTHROPIC_API_VERSION == "2023-06-01"
+}
+
+fn native_request(request: &reqwest::Request) -> bool {
+    // Reqwest moves URL credentials into Authorization when building a request.
+    native_messages(request.url())
+        && !request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION)
 }
 
 pub(super) async fn stream_messages(
@@ -188,7 +196,7 @@ pub(super) async fn stream_messages(
     let outbound = builder
         .build()
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-    let mut attempt = super::api_attempt(&outbound, &request.model_id, native_messages(&url));
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, native_request(&outbound));
     let resp = client
         .execute(outbound)
         .await
@@ -201,7 +209,7 @@ pub(super) async fn stream_messages(
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
-    if resp.url().as_str() != url {
+    if !native_messages(resp.url()) {
         if let Some(a) = &mut attempt {
             a.unsupported();
         }
@@ -584,18 +592,13 @@ fn parse_observed_frame(
         return events;
     }
 
-    // Handle ping events
-    if event_type == "ping" {
-        return events;
-    }
-
     let json: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(_) => {
             if let Some(a) = attempt {
                 a.frame(observed_type, &serde_json::Value::Null);
             }
-            if !data.is_empty() {
+            if event_type != "ping" && !data.is_empty() {
                 events.push(Err(ProviderError::malformed_frame()));
             }
             return events;
@@ -1041,7 +1044,9 @@ mod tests {
                 usage::Attempt::arm(
                     "api",
                     Some("requested"),
-                    native_messages(&endpoint_url(&connection, "messages")),
+                    native_messages(
+                        &reqwest::Url::parse(&endpoint_url(&connection, "messages")).unwrap(),
+                    ),
                 )
             })
             .await;
@@ -1145,22 +1150,49 @@ mod tests {
         assert_eq!(rows, [("task".to_owned(), 8)]);
     }
 
+    #[test]
+    fn usage_native_profile_uses_normalized_request_and_response_urls() {
+        let client = Client::new();
+        for (base, native) in [
+            ("https://api.anthropic.com:443", true),
+            ("https://user:pass@api.anthropic.com", false),
+            ("https://api.anthropic.com:8443", false),
+            ("https://api.anthropic.com/proxy", false),
+            ("https://api.anthropic.com.example.org", false),
+            ("http://api.anthropic.com", false),
+        ] {
+            let url = format!("{base}/v1/messages");
+            let request = client.post(&url).build().unwrap();
+            assert_eq!(native_request(&request), native);
+            assert_eq!(native_messages(&reqwest::Url::parse(&url).unwrap()), native);
+        }
+    }
+
     #[tokio::test]
-    async fn usage_unnamed_delta_cannot_confirm_earlier_output() {
+    async fn usage_unnamed_or_ping_delta_cannot_confirm_earlier_output() {
         let (_tmp, pool) = usage_pool().await;
-        let body = usage_body(json!({"output_tokens":8})).replace(
-            "event: message_delta",
-            concat!(
-                "event: message_delta\ndata: ",
-                r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
-                "\n"
-            ),
+        let prior = concat!(
+            "event: message_delta\ndata: ",
+            r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+            "\n\n"
         );
-        consume_both(&pool, body).await;
-        let rows = sqlx::query_scalar::<_, String>(
-            "SELECT purpose FROM assistant_usage WHERE gap='ambiguous' AND output IS NULL AND partial_output IS NULL ORDER BY purpose",
-        ).fetch_all(&pool).await.unwrap();
-        assert_eq!(rows, ["chat", "manual"]);
+        for event in ["", "event: ping\n"] {
+            let body = usage_body(json!({"output_tokens":8}))
+                .replace("event: message_delta\n", &format!("{prior}{event}"));
+            consume_both(&pool, body).await;
+            let rows = sqlx::query_scalar::<_, String>(
+                "SELECT purpose FROM assistant_usage WHERE gap='ambiguous'
+                 AND output IS NULL AND partial_output IS NULL ORDER BY purpose",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows, ["chat", "manual"]);
+            sqlx::query("DELETE FROM assistant_usage")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

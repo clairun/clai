@@ -569,7 +569,8 @@ impl Labels {
         let mut labels = Self::default();
         // A displayed task beyond the 501 selector entries must still be
         // distinguished from a deleted task. Seed all 501 choices + 500 rows
-        // before following parents, with another set of that size for context.
+        // before following parents. Each path includes at most MAX_TASK_DEPTH
+        // nodes, including its root.
         // UNION breaks cycles. Incomplete paths fall back to the task ID.
         let roots: Vec<_> = grouped
             .keys()
@@ -588,13 +589,14 @@ impl Labels {
                 SELECT id FROM choices UNION SELECT value FROM json_each(?3)
                 UNION SELECT t.parent_task_id FROM workspace_tasks t JOIN paths p ON t.id=p.id
                 WHERE t.parent_task_id IS NOT NULL
-                LIMIT 2002
+                LIMIT ?4
              ) SELECT id, title, parent_task_id FROM workspace_tasks WHERE id IN paths"
         );
         let tasks: Vec<(String, String, Option<String>)> = sqlx::query_as(&sql)
             .bind(q.from_ms)
             .bind(q.to_ms)
             .bind(json!(roots).to_string())
+            .bind((501 + 500) * crate::assistant::workspace_tasks_repo::MAX_TASK_DEPTH)
             .fetch_all(&mut *db)
             .await?;
         for (id, title, parent) in tasks {
@@ -983,6 +985,32 @@ mod tests {
         let outside = report(&mut db, selected).await;
         assert_eq!(outside["groups"][0]["label"], "Outside › task");
         assert_eq!(outside["options"]["tasks"].as_array().unwrap().len(), 501);
+    }
+
+    #[tokio::test]
+    async fn usage_selector_resolves_all_501_disjoint_four_level_paths() {
+        let (_tmp, pool) = workspace_pool().await;
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501),
+            levels(d) AS (VALUES(0),(1),(2),(3))
+            INSERT INTO workspace_tasks(id,assigned_to_workspace_agent_id,assigned_agent_definition_id,
+                title,instructions,status,parent_task_id,depth,created_at,updated_at)
+            SELECT (3-d)||'-'||i,'a','a',d||'-'||i,'work','completed',
+                CASE WHEN d>0 THEN (4-d)||'-'||i END,d,0,0 FROM n CROSS JOIN levels;
+            INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,
+                transport,connection_id,protocol_id,origin,scope,outcome,input,output)
+            SELECT id,'all','S',id,10,'chat','api','c','api1','unknown','request','ok',1,0
+            FROM workspace_tasks WHERE depth=3;").execute(&mut *db).await.unwrap();
+        let mut query = settings();
+        query["groupBy"] = json!("day");
+        let table = report(&mut db, query).await;
+        let tasks = table["options"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 501);
+        for task in tasks {
+            let id = task["key"][1].as_str().unwrap().strip_prefix("0-").unwrap();
+            assert_eq!(task["label"], format!("0-{id} › 1-{id} › 2-{id} › 3-{id}"));
+        }
     }
 
     #[tokio::test]

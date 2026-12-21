@@ -1,28 +1,48 @@
 use super::{DbPool, Observation};
+use futures::{
+    future::{join_all, BoxFuture, Shared},
+    FutureExt,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::mpsc,
+    task::{AbortHandle, JoinHandle},
+    time::{timeout, timeout_at, Instant},
+};
 
 struct Writer {
-    sender: mpsc::Sender<Observation>,
-    task: JoinHandle<()>,
+    sender: Option<mpsc::Sender<Observation>>,
+    task: Shared<BoxFuture<'static, bool>>,
+    abort: AbortHandle,
+}
+impl Writer {
+    fn new(sender: mpsc::Sender<Observation>, task: JoinHandle<()>) -> Self {
+        Self {
+            sender: Some(sender),
+            abort: task.abort_handle(),
+            task: task.map(|result| result.is_ok()).boxed().shared(),
+        }
+    }
 }
 #[derive(Default)]
 struct Writers {
     active: HashMap<PathBuf, Writer>,
     closing: HashSet<PathBuf>,
+    shutdown: Option<Instant>,
+    exiting: bool,
 }
 static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Default::default);
 static LOSS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 pub(super) fn lost(pool: &DbPool, reason: &'static str, count: usize) {
-    if LOSS
-        .lock()
-        .is_ok_and(|mut loss| loss.insert(pool.connect_options().get_filename().into()))
-    {
+    lost_at(pool.connect_options().get_filename(), reason, count);
+}
+fn lost_at(path: &Path, reason: &'static str, count: usize) {
+    if LOSS.lock().is_ok_and(|mut loss| loss.insert(path.into())) {
         tracing::warn!(reason, count, "Usage observations dropped");
     }
 }
@@ -31,13 +51,16 @@ pub(super) fn loss(path: &Path) -> bool {
 }
 
 pub(super) fn enqueue(row: Observation) {
+    enqueue_into(&WRITERS, row);
+}
+fn enqueue_into(registry: &Mutex<Writers>, row: Observation) {
     let pool = row.context.pool.clone();
-    let Ok(mut writers) = WRITERS.lock() else {
+    let Ok(mut writers) = registry.lock() else {
         return lost(&pool, "queue", 1);
     };
     let options = pool.connect_options();
     let path = options.get_filename();
-    if pool.is_closed() || writers.closing.contains(path) {
+    if writers.shutdown.is_some() || pool.is_closed() || writers.closing.contains(path) {
         return lost(&pool, "closed", 1);
     }
     let writer = writers.active.entry(path.into()).or_insert_with(|| {
@@ -55,9 +78,13 @@ pub(super) fn enqueue(row: Observation) {
                 rows.clear();
             }
         });
-        Writer { sender, task }
+        Writer::new(sender, task)
     });
-    if writer.sender.try_send(row).is_err() {
+    if !writer
+        .sender
+        .as_ref()
+        .is_some_and(|sender| sender.try_send(row).is_ok())
+    {
         lost(&pool, "queue", 1);
     }
 }
@@ -82,19 +109,85 @@ pub(crate) async fn close_writer(pool: &DbPool) -> Closing {
     guard
 }
 
-pub(crate) async fn drain(pool: &DbPool) {
-    let writer = WRITERS
-        .lock()
-        .ok()
-        .and_then(|mut map| map.active.remove(pool.connect_options().get_filename()));
-    if let Some(Writer { sender, mut task }) = writer {
-        drop(sender);
-        if !matches!(timeout(Duration::from_secs(1), &mut task).await, Ok(Ok(()))) {
-            task.abort();
-            lost(pool, "close", 1);
+// Deletion and exit may be waiting for the same worker. Close its channel
+// once and let both callers observe the same completion without holding a lock.
+fn stop(
+    path: PathBuf,
+    writer: &mut Writer,
+    deadline: Instant,
+) -> impl std::future::Future<Output = ()> + 'static {
+    drop(writer.sender.take());
+    let task = writer.task.clone();
+    let abort = writer.abort.clone();
+    async move {
+        if !matches!(timeout_at(deadline, task).await, Ok(true)) {
+            abort.abort();
+            lost_at(&path, "close", 1);
         }
     }
 }
+
+pub(crate) async fn drain(pool: &DbPool) {
+    let path = pool.connect_options().get_filename().to_owned();
+    let wait = WRITERS.lock().ok().and_then(|mut writers| {
+        writers.active.get_mut(&path).map(|writer| {
+            stop(
+                path.clone(),
+                writer,
+                Instant::now() + Duration::from_secs(1),
+            )
+        })
+    });
+    if let Some(wait) = wait {
+        wait.await;
+        if let Ok(mut writers) = WRITERS.lock() {
+            writers.active.remove(&path);
+        }
+    }
+}
+
+pub(crate) async fn shutdown() {
+    shutdown_writers(&WRITERS, true).await;
+}
+
+async fn shutdown_writers(registry: &Mutex<Writers>, exiting: bool) {
+    let pending = {
+        let Ok(mut writers) = registry.lock() else {
+            return;
+        };
+        writers.exiting |= exiting;
+        let deadline = *writers
+            .shutdown
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+        writers
+            .active
+            .iter_mut()
+            .map(|(path, writer)| stop(path.clone(), writer, deadline))
+            .collect::<Vec<_>>()
+    };
+    join_all(pending).await;
+    if let Ok(mut writers) = registry.lock() {
+        writers.active.clear();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn before_installer_exit() {
+    // The updater calls this synchronous hook on a Tauri runtime worker.
+    tokio::task::block_in_place(|| {
+        tauri::async_runtime::block_on(shutdown_writers(&WRITERS, false));
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn installer_failed() {
+    if let Ok(mut writers) = WRITERS.lock() {
+        if !writers.exiting {
+            writers.shutdown = None;
+        }
+    }
+}
+
 async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     for row in rows {
@@ -230,23 +323,71 @@ mod tests {
         assert_eq!(totals, (3, 220));
     }
 
+    fn test_attempt(pool: DbPool) -> crate::assistant::usage::Attempt {
+        let scope = Scope(Some(Arc::new(Context {
+            pool,
+            session: "s".into(),
+            task: None,
+            run: None,
+            purpose: "chat",
+            connection: "c".into(),
+            protocol: "p".into(),
+            model: "m".into(),
+        })));
+        scope.cli().unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_exit_persists_queued_observations_and_rejects_late_arrivals() {
+        let (_root, pool) = crate::db::test_support::workspace_pool().await;
+        let registry = Mutex::new(Writers::default());
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let submit = || enqueue_into(&registry, test_attempt(pool.clone()).row.take().unwrap());
+        for _ in 0..33 {
+            submit();
+        }
+        shutdown_writers(&registry, true).await;
+        let path = pool.connect_options().get_filename().to_owned();
+        assert!(!loss(&path));
+        submit();
+        assert!(loss(&path));
+        assert!(registry.lock().unwrap().active.is_empty());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM assistant_usage")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 33);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn usage_exit_shares_one_deadline_across_blocked_writers_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Mutex::new(Writers::default());
+        for id in ["a", "b"] {
+            let (sender, _receiver) = mpsc::channel(1);
+            let task = tokio::spawn(std::future::pending::<()>());
+            registry
+                .lock()
+                .unwrap()
+                .active
+                .insert(root.path().join(id), Writer::new(sender, task));
+        }
+        let start = Instant::now();
+        shutdown_writers(&registry, true).await;
+        shutdown_writers(&registry, true).await;
+        // Tokio rounds timer deadlines up to a millisecond tick.
+        assert!((1000..=1001).contains(&start.elapsed().as_millis()));
+        for id in ["a", "b"] {
+            assert!(loss(&root.path().join(id)));
+        }
+    }
+
     #[tokio::test]
     async fn usage_late_writer_cannot_register_between_drain_and_pool_close() {
         let (root, pool) = crate::db::test_support::workspace_pool().await;
         let path = pool.connect_options().get_filename().to_owned();
-        let submit = |pool: DbPool| {
-            let scope = Scope(Some(Arc::new(Context {
-                pool,
-                session: "s".into(),
-                task: None,
-                run: None,
-                purpose: "chat",
-                connection: "c".into(),
-                protocol: "p".into(),
-                model: "m".into(),
-            })));
-            scope.cli().unwrap().finish("ok");
-        };
+        let submit = |pool| test_attempt(pool).finish("ok");
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
         .execute(&pool).await.unwrap();
         let guard = close_writer(&pool).await;

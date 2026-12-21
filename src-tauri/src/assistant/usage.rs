@@ -11,9 +11,11 @@ use std::{
 };
 pub(crate) mod report;
 mod writer;
-pub(crate) use writer::close_writer;
 #[cfg(test)]
 pub(crate) use writer::drain;
+#[cfg(windows)]
+pub(crate) use writer::{before_installer_exit, installer_failed};
+pub(crate) use writer::{close_writer, shutdown};
 
 #[cfg(test)]
 tokio::task_local! { pub(super) static TEST_TIME: i64; }
