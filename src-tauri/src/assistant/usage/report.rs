@@ -386,6 +386,7 @@ impl Counts {
     }
 }
 
+const STANDALONE: &str = "Workspace chat (no task)";
 type Names = HashMap<String, String>;
 type TasksById = BTreeMap<String, (String, Option<String>)>;
 #[derive(Default)]
@@ -395,6 +396,14 @@ struct Labels {
     providers: Vec<Key>,
     task_collisions: HashSet<String>,
     model_collisions: HashSet<String>,
+    provider_collisions: HashSet<String>,
+}
+fn provider_name(key: &[String], providers: &Names) -> String {
+    format!(
+        "{} ({})",
+        providers.get(&key[0]).unwrap_or(&key[0]),
+        key[1].to_uppercase()
+    )
 }
 fn model_name(key: &[String]) -> String {
     match key[1].as_str() {
@@ -421,6 +430,7 @@ impl Labels {
         db: &mut SqliteConnection,
         q: &Query,
         grouped: &BTreeMap<Key, Counts>,
+        providers: &Names,
     ) -> Result<Self, Failure> {
         let mut labels = Self::default();
         // A displayed task beyond the 501 selector entries must still be
@@ -472,13 +482,22 @@ impl Labels {
                 .keys()
                 .map(|id| (labels.task_path(id), id.as_str())),
         );
-        let displayed = grouped.keys().filter(|_| q.group_by == Some(Group::Model));
+        // Settings always prepends this option, even without standalone rows.
+        labels.task_collisions.insert(STANDALONE.into());
+        let displayed = |group| grouped.keys().filter(move |_| q.group_by == Some(group));
         labels.model_collisions = collisions(
             labels
                 .models
                 .iter()
-                .chain(displayed)
+                .chain(displayed(Group::Model))
                 .map(|key| (model_name(key), key[0].as_str())),
+        );
+        labels.provider_collisions = collisions(
+            labels
+                .providers
+                .iter()
+                .chain(displayed(Group::Provider))
+                .map(|key| (provider_name(key, providers), key[0].as_str())),
         );
         Ok(labels)
     }
@@ -508,14 +527,9 @@ impl Labels {
             Group::Workspace => title.into(),
             Group::Day => key[0].clone(),
             Group::Purpose => if key[0] == "chat" { "Chat" } else { "Summary" }.into(),
-            Group::Provider => format!(
-                "{} ({})",
-                providers.get(&key[0]).unwrap_or(&key[0]),
-                key[1].to_uppercase()
-            ),
             Group::Task => {
                 let Some(id) = key.get(1) else {
-                    return "Workspace chat (no task)".into();
+                    return STANDALONE.into();
                 };
                 let path = self.task_path(id);
                 if self.tasks.contains_key(id) && self.task_collisions.contains(&path) {
@@ -524,9 +538,13 @@ impl Labels {
                     path
                 }
             }
-            Group::Model => {
-                let name = model_name(key);
-                if self.model_collisions.contains(&name) {
+            Group::Provider | Group::Model => {
+                let (name, duplicates) = if group == Group::Provider {
+                    (provider_name(key, providers), &self.provider_collisions)
+                } else {
+                    (model_name(key), &self.model_collisions)
+                };
+                if duplicates.contains(&name) {
                     format!("{name} · {}", key[0])
                 } else {
                     name
@@ -594,7 +612,7 @@ async fn snapshot(
     let mut groups = Vec::new();
     let mut labels = Labels::default();
     if let Some(group) = q.group_by {
-        labels = Labels::for_range(db, q, &grouped).await?;
+        labels = Labels::for_range(db, q, &grouped, providers).await?;
         let mut sorted: Vec<_> = grouped.into_iter().collect();
         sorted.sort_by(|(ka, a), (kb, b)| b.total().cmp(&a.total()).then_with(|| ka.cmp(kb)));
         for (key, counts) in sorted {
@@ -716,7 +734,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_model_collisions_include_filtered_rows_beyond_selector_limit() {
+    async fn usage_disambiguates_connections_and_standalone_chat_in_rows_and_options() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_task(&pool, "t", "completed", Some("T"), None).await;
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0),('T','{}',0,0);
+            UPDATE workspace_tasks SET title='Workspace chat (no task)' WHERE id='t';
+            INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,transport,connection_id,protocol_id,origin,scope,outcome,input,output) VALUES
+            ('1','all','S',NULL,10,'chat','api','c1','anthropic','unknown','request','ok',3,0),
+            ('2','all','T','t',11,'chat','api','c2','anthropic','unknown','request','ok',8,0);")
+            .execute(&mut *db).await.unwrap();
+        let tasks = report(&mut db, settings()).await;
+        assert_eq!(tasks["groups"][0]["label"], "Workspace chat (no task) · t");
+        assert_eq!(tasks["groups"][1]["label"], "Workspace chat (no task)");
+        assert_eq!(tasks["groups"][1]["key"], json!(["A"]));
+        assert_eq!(
+            tasks["options"]["tasks"],
+            json!([{"key":["A","t"],"label":"Workspace chat (no task) · t"}])
+        );
+        let names = Names::from([
+            ("c1".into(), "Anthropic".into()),
+            ("c2".into(), "Anthropic".into()),
+        ]);
+        let mut query = settings();
+        query["groupBy"] = json!("provider");
+        let table = snapshot(&mut db, &Query::parse(query).unwrap(), "A", &names)
+            .await
+            .unwrap();
+        assert_eq!(table["counts"]["total"], "11");
+        for (row, option, id, total) in [(0, 1, "c2", "8"), (1, 0, "c1", "3")] {
+            let key = json!([id, "api"]);
+            let label = format!("Anthropic (API) · {id}");
+            let group = &table["groups"][row];
+            assert_eq!(group["key"], key);
+            assert_eq!(group["label"], label);
+            assert_eq!(group["counts"]["total"], total);
+            assert_eq!(
+                table["options"]["providers"][option],
+                json!({"key":key,"label":label})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_model_and_provider_collisions_include_rows_beyond_selector_limit() {
         let (_tmp, pool) = workspace_pool().await;
         let mut db = pool.acquire().await.unwrap();
         sqlx::raw_sql(
@@ -725,13 +786,13 @@ mod tests {
              INSERT INTO assistant_usage(attempt_id,unit_id,session_id,received_ms,purpose,
                 transport,connection_id,protocol_id,requested_model,origin,scope,outcome,input,output)
              SELECT 'r'||i,'all','S',10,CASE WHEN i>500 THEN 'chat' ELSE 'manual' END,
-                'api','c',CASE WHEN i=502 THEN 'z' ELSE 'a' END,
+                'api',printf('c%03d',i),CASE WHEN i=502 THEN 'z' ELSE 'a' END,
                 CASE WHEN i>500 THEN 'shared' ELSE 'm'||i END,'requested','request','ok',1,0 FROM n;"
         ).execute(&mut *db).await.unwrap();
         let mut query = settings();
         query["groupBy"] = json!("model");
         query["purpose"] = json!("chat");
-        let table = report(&mut db, query).await;
+        let table = report(&mut db, query.clone()).await;
         assert_eq!(table["counts"]["total"], "2");
         let options = table["options"]["models"].as_array().unwrap();
         assert_eq!(options.len(), 501);
@@ -742,6 +803,19 @@ mod tests {
             assert_eq!(row["key"], json!([protocol, "requested", "shared"]));
             assert_eq!(row["label"], format!("shared (requested) · {protocol}"));
         }
+        query["groupBy"] = json!("provider");
+        let names = Names::from([
+            ("c501".into(), "Anthropic".into()),
+            ("c502".into(), "Anthropic".into()),
+        ]);
+        let table = snapshot(&mut db, &Query::parse(query).unwrap(), "A", &names)
+            .await
+            .unwrap();
+        let options = table["options"]["providers"].as_array().unwrap();
+        assert_eq!(options.len(), 501);
+        assert_eq!(options[0]["label"], "c001 (API)");
+        assert_eq!(options[500]["label"], "Anthropic (API) · c501");
+        assert_eq!(table["groups"][1]["label"], "Anthropic (API) · c502");
     }
 
     #[tokio::test]
