@@ -1974,7 +1974,7 @@ async fn run_codex_turn(
         let value = serde_json::from_str::<Value>(&line)
             .map_err(|e| LocalAgentRunError::failed(format!("Invalid Codex JSONL event: {}", e)));
         let value = emit_pending_on_err(value, deps, session, run_id, &mut state.update_throttle)?;
-        observe_codex_failure(&value, &mut observation);
+        observe_codex_terminal(&value, &mut observation);
         let handled = handle_codex_event(
             deps,
             session,
@@ -4253,9 +4253,11 @@ async fn flush_opencode_assistant_message_content(
 }
 
 // Process cleanup can outlive the turn or race cancellation.
-fn observe_codex_failure(value: &Value, observation: &mut Option<super::usage::Attempt>) {
-    if value["type"] == "turn.failed" {
-        super::usage::finish(observation, "error");
+fn observe_codex_terminal(value: &Value, observation: &mut Option<super::usage::Attempt>) {
+    match value["type"].as_str() {
+        Some("turn.completed") => super::usage::cli_finished(observation, true),
+        Some("turn.failed") => super::usage::cli_finished(observation, false),
+        _ => {}
     }
 }
 
@@ -6991,24 +6993,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_codex_failure_precedes_cleanup_and_cancellation() {
+    async fn usage_codex_first_terminal_or_stop_wins_before_cleanup() {
         use crate::assistant::usage;
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
         let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
-        let mut observation = scope.cli();
-        observe_codex_failure(&serde_json::json!({"type":"turn.failed"}), &mut observation);
-        assert!(observation.is_none());
-        usage::finish(&mut observation, "cancelled");
-        usage::cli_finished(&mut observation, false);
+        let mut expected = Vec::new();
+        for (first, later, outcome) in [
+            ("turn.completed", "turn.failed", "ok"),
+            ("turn.failed", "turn.completed", "error"),
+        ] {
+            for stop_first in [false, true] {
+                let mut observation = scope.cli();
+                let before = repository::now_ms();
+                if stop_first {
+                    usage::finish(&mut observation, "cancelled");
+                }
+                observe_codex_terminal(&serde_json::json!({"type":first}), &mut observation);
+                assert!(observation.is_none());
+                let after = repository::now_ms();
+                expected.push((
+                    if stop_first { "cancelled" } else { outcome },
+                    before..=after,
+                ));
+                observe_codex_terminal(&serde_json::json!({"type":later}), &mut observation);
+                usage::finish(&mut observation, "cancelled");
+                usage::cli_finished(&mut observation, false);
+            }
+        }
         usage::drain(&pool).await;
-        let rows = sqlx::query_scalar::<_, String>("SELECT outcome FROM assistant_usage")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(rows, ["error"]);
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT outcome, received_ms FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), expected.len());
+        for ((outcome, received), (wanted, interval)) in rows.into_iter().zip(expected) {
+            assert_eq!(outcome, wanted);
+            assert!(interval.contains(&received));
+        }
     }
 
     #[tokio::test]
