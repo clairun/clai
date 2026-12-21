@@ -8,7 +8,7 @@ use sqlx::{
     Connection, Row, SqliteConnection,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
@@ -139,6 +139,7 @@ impl Query {
     }
 }
 
+const REPORT_BUDGET: Duration = Duration::from_secs(5);
 type Request = (String, String);
 struct Read {
     path: PathBuf,
@@ -148,8 +149,21 @@ struct Read {
 #[derive(Default)]
 struct Reports {
     active: HashMap<Request, Read>,
+    early: VecDeque<(Request, Instant)>,
     deleting: HashSet<PathBuf>,
     unconfirmed: HashSet<PathBuf>,
+}
+impl Reports {
+    // Tauri dispatches the async report on its runtime. The synchronous
+    // cancel command can arrive first. IDs are unique per invocation.
+    fn take_early(&mut self, key: &Request) -> bool {
+        let now = Instant::now();
+        self.early.retain(|(_, expiry)| *expiry > now);
+        let Some(index) = self.early.iter().position(|(request, _)| request == key) else {
+            return false;
+        };
+        self.early.remove(index).is_some()
+    }
 }
 static REPORTS: LazyLock<Mutex<Reports>> = LazyLock::new(Default::default);
 
@@ -211,9 +225,21 @@ pub(crate) async fn before_delete(root: &Path) -> Result<Deletion, String> {
 }
 
 pub(crate) fn cancel(window: &str, id: String) {
-    if let Ok(reports) = REPORTS.lock() {
-        if let Some(read) = reports.active.get(&(window.into(), id)) {
+    if !valid(&id) {
+        return;
+    }
+    let key = (window.into(), id);
+    if let Ok(mut reports) = REPORTS.lock() {
+        if let Some(read) = reports.active.get(&key) {
             read.cancel.cancel();
+        } else {
+            reports.take_early(&key);
+            if reports.early.len() >= 256 {
+                reports.early.pop_front();
+            }
+            reports
+                .early
+                .push_back((key, Instant::now() + REPORT_BUDGET));
         }
     }
 }
@@ -253,63 +279,105 @@ pub(crate) fn workspaces(state: &AppState) -> Result<Vec<Workspace>, Failure> {
         .collect())
 }
 
+fn register(
+    state: &AppState,
+    id: &str,
+    key: &Request,
+    token: &CancellationToken,
+    closed: &CancellationToken,
+) -> Result<crate::workspace_index::WorkspaceLocator, Failure> {
+    // Resolve access and register together so a completed deletion cannot
+    // be followed by a late open using a stale locator.
+    let index = state.workspace_index.read().map_err(|_| Unavailable)?;
+    let location = index.locator(id).ok_or(Unavailable)?;
+    let path = data_path(&location.root_path);
+    let mut reports = REPORTS.lock().map_err(|_| Unavailable)?;
+    if reports.deleting.contains(&path) {
+        return Err(Unavailable);
+    }
+    if reports.active.contains_key(key) {
+        return Err(InvalidQuery);
+    }
+    if reports.take_early(key) {
+        return Err(Failure::Cancelled);
+    }
+    reports.active.insert(
+        key.clone(),
+        Read {
+            path,
+            cancel: token.clone(),
+            closed: closed.clone(),
+        },
+    );
+    Ok(location)
+}
+
+async fn provider_names(
+    state: &AppState,
+    token: &CancellationToken,
+    deadline: Instant,
+) -> Result<Names, Failure> {
+    let config = state.config_manager.clone();
+    let stop = token.clone();
+    let names = tokio::task::spawn_blocking(move || {
+        let config = config.lock().map_err(|_| Unavailable)?;
+        check_read(&stop, deadline)?;
+        Ok::<Names, Failure>(
+            config
+                .get_provider_connections()
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect(),
+        )
+    });
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(Failure::Cancelled),
+        result = tokio::time::timeout_at(deadline.into(), names) => {
+            result.map_err(|_| Failure::Timeout)?.map_err(|_| Unavailable)?
+        }
+    }
+}
+
 pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result<Value, Failure> {
     let q = Query::parse(value)?;
-    let providers = if q.group_by.is_none() {
-        Names::new()
-    } else {
-        state
-            .config_manager
-            .lock()
-            .map_err(|_| Unavailable)?
-            .get_provider_connections()
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect()
-    };
     let key = (window.to_owned(), q.request_id.clone());
     let token = CancellationToken::new();
     let closed = CancellationToken::new();
     let id = q.workspace_ids[0].clone();
-    let location = {
-        // Resolve access and register together so a completed deletion cannot
-        // be followed by a late open using a stale locator.
-        let index = state.workspace_index.read().map_err(|_| Unavailable)?;
-        let location = index.locator(&id).ok_or(Unavailable)?;
-        let path = data_path(&location.root_path);
-        let mut reports = REPORTS.lock().map_err(|_| Unavailable)?;
-        if reports.deleting.contains(&path) {
-            return Err(Unavailable);
-        }
-        if reports.active.contains_key(&key) {
-            return Err(InvalidQuery);
-        }
-        reports.active.insert(
-            key.clone(),
-            Read {
-                path,
-                cancel: token.clone(),
-                closed: closed.clone(),
-            },
-        );
-        location
-    };
-    let budget = Duration::from_secs(5);
-    let deadline = Instant::now() + budget;
-    let stop = token.clone();
+    let location = register(state, &id, &key, &token, &closed)?;
+    let deadline = Instant::now() + REPORT_BUDGET;
+    let registration = Registration(key);
     let _cancel_on_drop = token.clone().drop_guard();
+    // No SQLite worker exists until the open starts. A cancelled config
+    // lookup must release the deletion barrier without requiring shutdown.
+    let unopened = closed.drop_guard();
+    let providers = if q.group_by.is_some() {
+        provider_names(state, &token, deadline).await?
+    } else {
+        Names::new()
+    };
+    check_read(&token, deadline)?;
+    if state.workspace_root(&id).as_ref() != Some(&location.root_path) {
+        return Err(Unavailable);
+    }
+    let stop = token.clone();
     let path = data_path(&location.root_path);
     let title = location.title;
     #[cfg(test)]
     let hold = HOLD_READ.try_with(Clone::clone).ok();
     // Dropping a SQLx future only disconnects the worker. Keep ownership
     // through connect and explicit shutdown even if the command disappears.
-    let registration = Registration(key);
     let work = tokio::spawn(async move {
         let options = SqliteConnectOptions::new()
             .filename(&path)
             .read_only(true)
             .busy_timeout(Duration::from_millis(100));
+        if let Err(failure) = check_read(&stop, deadline) {
+            drop(unopened);
+            return Ok((registration, Err(failure)));
+        }
+        let closed = unopened.disarm();
         let result = match SqliteConnection::connect_with(&options).await {
             // SQLITE_CANTOPEN releases its handle inside establish. Other
             // failures can come from SQLx setup PRAGMAs after starting the
@@ -349,7 +417,7 @@ pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result
     let reply = tokio::select! {
         biased;
         () = token.cancelled() => return Err(Failure::Cancelled),
-        result = tokio::time::timeout(budget, work) => result.map_err(|_| Failure::Timeout)?,
+        result = tokio::time::timeout_at(deadline.into(), work) => result.map_err(|_| Failure::Timeout)?,
     };
     let (_registration, result) = reply.map_err(|_| Unavailable)??;
     if state.workspace_root(&id).as_ref() != Some(&location.root_path) {
@@ -854,8 +922,7 @@ mod tests {
             .await
             .unwrap()
     }
-    #[tokio::test]
-    async fn usage_picker_and_report_leave_unselected_workspace_cold() {
+    async fn report_state() -> (tempfile::TempDir, AppState) {
         let (root, pool) = workspace_pool().await;
         pool.close().await;
         let missing = root.path().join("unavailable");
@@ -876,6 +943,51 @@ mod tests {
             root.path().join("config.json"),
         );
         let state = AppState::new_for_tests(config, index).unwrap();
+        (root, state)
+    }
+
+    #[tokio::test]
+    async fn usage_cancellation_before_dispatch_or_during_config_skips_sqlite() {
+        use futures::FutureExt;
+        let (root, state) = report_state().await;
+        let opened = CancellationToken::new();
+        let release = CancellationToken::new();
+        release.cancel();
+        let window = "usage-cancel";
+        let read = || {
+            HOLD_READ.scope(
+                (opened.clone(), release.clone()),
+                load(&state, window, settings()),
+            )
+        };
+
+        let early = read();
+        cancel(window, "q".into());
+        load(&state, "other-window", settings()).await.unwrap();
+        assert_eq!(early.await, Err(Failure::Cancelled));
+
+        let mut waiting = Box::pin(read());
+        {
+            // Poll synchronously with the lock held. Cancellation must finish
+            // before the blocking config lookup is allowed to return.
+            let _lock = state.config_manager.lock().unwrap();
+            assert!(waiting.as_mut().now_or_never().is_none());
+            assert_eq!(read().now_or_never(), Some(Err(InvalidQuery)));
+            cancel(window, "q".into());
+            assert_eq!(
+                waiting.as_mut().now_or_never(),
+                Some(Err(Failure::Cancelled))
+            );
+        }
+        drop(before_delete(root.path()).await.unwrap());
+        assert!(!opened.is_cancelled());
+        load(&state, window, settings()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_picker_and_report_leave_unselected_workspace_cold() {
+        let (root, state) = report_state().await;
+        let missing = root.path().join("unavailable");
         assert_eq!(
             json!(workspaces(&state).unwrap()),
             json!([
