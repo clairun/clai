@@ -115,6 +115,39 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     useTaskStore.setState({ tasks: {}, seeded: {} });
   });
 
+  it('keeps task usage across cycle changes and ignores a late snapshot after switching tasks', async () => {
+    seedSession(true);
+    let finishParent = () => {};
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command !== 'assistant_usage_report') return;
+      const parent = args.query.task.ids[0] === 'parent';
+      if (parent) await new Promise<void>((resolve) => { finishParent = resolve; });
+      const total = parent ? '140' : '70';
+      return {
+        requestId: args.query.requestId, sources: [{ id: 'ws-1', status: 'ok', readMs: 1 }],
+        counts: { counted: '1', missing: '0', total, input: total, output: '0' },
+        chat: total, summaries: null, chatMissing: '0', summaryMissing: '0',
+        groups: [], options: { tasks: [], models: [], providers: [] }, writeLossPossible: false,
+      };
+    });
+    const panel = (id: string, cycleNo: bigint) => (
+      <WorkspaceTaskTranscriptPanel workspaceId="ws-1" task={task({ id, cycleNo })} onClose={() => {}} />
+    );
+    const { rerender } = render(panel('parent', 1n));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('porting the reducer')).toBeVisible();
+    rerender(panel('parent', 2n));
+    rerender(panel('child', 1n));
+    await screen.findByText('70 tokens');
+    expect(mockInvoke.mock.calls.filter(([name]) => name === 'assistant_usage_report')).toHaveLength(2);
+    expect(mockInvoke).toHaveBeenCalledWith('assistant_cancel_usage_report', {
+      requestId: mockInvoke.mock.calls.find(([name]) => name === 'assistant_usage_report')?.[1].query.requestId,
+    });
+    await act(async () => finishParent());
+    expect(screen.getByText('70 tokens')).toBeVisible();
+    expect(screen.queryByText('140 tokens')).toBeNull();
+  });
+
   it('never shows a running footer in the transcript, streaming or not', () => {
     // The task card that opens this panel and the header right above already
     // say who is running. A third marker inside the log is noise — and it
@@ -328,7 +361,7 @@ describe('WorkspaceTaskTranscriptPanel', () => {
       mockInvoke.mockRejectedValue('Message is too long');
       renderPanel({ status: 'running' });
       await send('Try again');
-      expect(await screen.findByRole('alert')).toHaveTextContent('Message is too long');
+      expect(await screen.findByText('Message is too long')).toHaveAttribute('role', 'alert');
       expect(composer()).toHaveValue('Try again');
     });
   });

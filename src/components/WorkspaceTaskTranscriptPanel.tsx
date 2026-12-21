@@ -11,6 +11,7 @@ import ChatMessageList from './AssistantChat/ChatMessageList';
 import ChatComposer from './AssistantChat/ChatComposer';
 import { resolveAgent, resolveSessionOwner } from './AssistantChat/messageSender';
 import AgentAvatar from './Agents/AgentAvatar';
+import { TaskUsage } from './Usage/task-usage';
 import TaskBreadcrumb from './Agents/TaskBreadcrumb';
 import StopChip from './Agents/StopChip';
 import TaskStopButton from './Agents/TaskStopButton';
@@ -248,6 +249,7 @@ export default function WorkspaceTaskTranscriptPanel({
         </button>
       </div>
 
+      <TaskUsage key={JSON.stringify([workspaceId, taskId])} workspaceId={workspaceId} taskId={taskId} />
       <div className={styles.body}>
         {task.parentTaskId && onOpenTask && (
           <div className={styles.bodyMeta}>

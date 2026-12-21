@@ -1,0 +1,125 @@
+import { StrictMode } from 'react';
+import { MemoryRouter } from 'react-router';
+import { act, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { UsageQuery, UsageReport } from '../../assistant/usage';
+import UsageSettings from './usage-settings';
+import { TaskUsage } from './task-usage';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+
+type Query = UsageQuery & { requestId: string };
+function fixture(query: Query): UsageReport {
+  const counts = { total: '140', input: '115', output: '25', counted: '2', missing: '0',
+    cacheRead: { value: '40', reporters: '1' } };
+  const parent = { key: ['A', 'p'], label: 'Parent' };
+  return {
+    requestId: query.requestId, counts, chat: '120', summaries: '20', chatMissing: '0', summaryMissing: '0',
+    writeLossPossible: false, sources: [{ id: query.workspaceIds[0], status: 'ok', readMs: 1 }],
+    groups: [{ ...parent, counts }], options: { tasks: [parent], models: [{ key: ['api', 'reported', 'M'], label: 'M' }], providers: [] },
+  };
+}
+const reports = vi.fn<(query: Query) => Promise<UsageReport>>();
+beforeEach(() => {
+  reports.mockReset().mockImplementation(async (query) => fixture(query));
+  invoke.mockReset().mockImplementation(async (command, args) => {
+    if (command === 'workspace_list') return [{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }];
+    if (command === 'assistant_usage_report') return reports(args.query);
+  });
+});
+
+const button = (name: string) => screen.getByRole('button', { name });
+const select = (name: string) => screen.getByRole('combobox', { name });
+
+describe('Usage', () => {
+  it('only reads the selected workspace and resets task and model before switching', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
+    expect(await screen.findByText('Select a workspace.')).toBeVisible();
+    expect(reports).not.toHaveBeenCalled();
+    await user.selectOptions(select('Workspace'), 'A');
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('1 of 2')).toBeVisible();
+    await user.selectOptions(select('Task'), 'Parent');
+    await user.click(screen.getByRole('radio', { name: 'Including subtasks' }));
+    await user.selectOptions(select('Model'), 'M');
+    expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({
+      task: { ids: ['p'], descendants: true }, model: ['api', 'reported', 'M'],
+    }));
+    await user.selectOptions(select('Workspace'), 'B');
+    expect(reports).toHaveBeenCalledTimes(5);
+    expect(reports.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({ workspaceIds: ['B'], task: undefined, model: undefined }));
+  });
+
+  it('commits custom UTC dates once and keeps the selected key outside the new options', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    await screen.findByRole('table');
+    await user.selectOptions(select('Model'), 'M');
+    await user.selectOptions(select('Time'), 'Custom');
+    await user.clear(screen.getByLabelText('From (UTC)'));
+    await user.type(screen.getByLabelText('From (UTC)'), '2026-12-02');
+    await user.clear(screen.getByLabelText('To (UTC, inclusive)'));
+    await user.type(screen.getByLabelText('To (UTC, inclusive)'), '2026-12-01');
+    expect(button('Apply')).toBeDisabled();
+    expect(screen.queryByRole('table')).toBeNull();
+    await user.clear(screen.getByLabelText('To (UTC, inclusive)'));
+    await user.type(screen.getByLabelText('To (UTC, inclusive)'), '2026-12-02');
+    expect(reports).toHaveBeenCalledTimes(2);
+    reports.mockImplementationOnce(async (query) => ({
+      ...fixture(query), groups: [], options: { models: [], tasks: [], providers: [] },
+      counts: { input: null, output: null, total: null, missing: '0', counted: '0' },
+    }));
+    await user.click(button('Apply'));
+    expect(await screen.findByText('No usage recorded for these filters.')).toBeVisible();
+    expect(select('Model')).toHaveDisplayValue(/outside available options/);
+    expect(reports).toHaveBeenCalledTimes(3);
+    expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({
+      fromMs: Date.UTC(2026, 11, 2), toMs: Date.UTC(2026, 11, 3), model: ['api', 'reported', 'M'],
+    }));
+  });
+
+  it('cancels the outstanding read and ignores its late failure after retry', async () => {
+    const user = userEvent.setup();
+    let rejectRead: (error: unknown) => void = () => {};
+    reports.mockImplementationOnce(() => new Promise<UsageReport>((_, reject) => { rejectRead = reject; }));
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(invoke).toHaveBeenCalledWith('assistant_cancel_usage_report', { requestId: reports.mock.calls[0]?.[0].requestId });
+    expect(button('Load usage')).toHaveFocus();
+    await user.click(button('Load usage'));
+    await screen.findByRole('table');
+    await act(async () => rejectRead({ code: 'unavailable' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(button('Refresh')).toHaveFocus();
+  });
+
+  it('loads retained task history once, then distinguishes missing usage from measured zero on refresh', async () => {
+    const user = userEvent.setup();
+    const view = () => <StrictMode><TaskUsage workspaceId="A" taskId="p" /></StrictMode>;
+    const { rerender } = render(view());
+    await screen.findByText('140 tokens');
+    rerender(view());
+    expect(reports).toHaveBeenCalledTimes(1);
+    expect(reports).toHaveBeenCalledWith({ requestId: expect.any(String), workspaceIds: ['A'],
+      view: 'taskLifetime', task: { ids: ['p'], descendants: false } });
+    reports.mockImplementationOnce(async (query) => ({
+      ...fixture(query), chat: null, summaries: null, chatMissing: '2',
+      counts: { total: null, input: null, output: null, counted: '0', missing: '2',
+        gaps: { unsupported: '1', partial: '1' }, partialInput: { value: '19', reporters: '1' } },
+    }));
+    await user.click(screen.getByRole('radio', { name: 'Including subtasks' }));
+    expect(screen.getByRole('status')).toHaveTextContent('Not reported tokens');
+    expect(screen.getByRole('status')).toHaveTextContent('1 unsupported · 1 partial (input 19 from 1)');
+    reports.mockImplementationOnce(async (query) => ({
+      ...fixture(query), chat: '0', summaries: null, chatMissing: '1',
+      counts: { total: '0', input: '0', output: '0', counted: '1', missing: '1', gaps: { absent: '1' } },
+    }));
+    await user.click(button('Refresh'));
+    expect(screen.getByRole('status')).toHaveTextContent('0+');
+    expect(reports).toHaveBeenCalledTimes(3);
+    expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({ task: { ids: ['p'], descendants: true } }));
+  });
+});
