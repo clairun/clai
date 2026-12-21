@@ -30,6 +30,15 @@ const WorkspaceImage = memo(({ path, alt = '', title }: WorkspaceImageProps) => 
   const location = useWorkspaceFileLocation();
   const workspaceId = location?.workspaceId;
   const resolvedPath = resolveWorkspaceHref(location, path);
+  return <ResolvedWorkspaceImage workspaceId={workspaceId} resolvedPath={resolvedPath} path={path} alt={alt} title={title} />;
+});
+
+interface ResolvedWorkspaceImageProps extends WorkspaceImageProps {
+  workspaceId: string | undefined;
+  resolvedPath: string;
+}
+
+export function ResolvedWorkspaceImage({ workspaceId, resolvedPath, path, alt, title }: ResolvedWorkspaceImageProps) {
   const [image, setImage] = useState<LoadedImage | null>(null);
   const [zoomed, setZoomed] = useState(false);
 
@@ -92,7 +101,7 @@ const WorkspaceImage = memo(({ path, alt = '', title }: WorkspaceImageProps) => 
       {zoomed && <ImageLightbox src={src} alt={label} onClose={() => setZoomed(false)} />}
     </>
   );
-});
+}
 
 WorkspaceImage.displayName = 'WorkspaceImage';
 

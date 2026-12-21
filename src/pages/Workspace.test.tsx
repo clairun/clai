@@ -1602,6 +1602,29 @@ describe('Workspace file preview', () => {
     expect(readWorkspaceFile.mock.calls.filter((call) => call[1] === 'notes.txt')).toHaveLength(2);
   });
 
+  it.each(['/', ''])('reads an unlisted PNG as an image when chat previews %sartifacts/...', async (prefix) => {
+    const path = 'artifacts/r116-integrated/07009d1/reopen070.png';
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: `[Screenshot](${prefix}${path})` }] },
+      ])
+    );
+    // Relative links normally launch externally. Exercise the panel contract when the backend requests preview.
+    if (!prefix) openWorkspaceArtifact.mockResolvedValueOnce('preview');
+    const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    readWorkspaceFileBase64.mockResolvedValueOnce({ path, mime: 'image/png', base64 });
+    renderWorkspace();
+    await screen.findByRole('button', { name: /1 memories/ });
+    await userEvent.click(await screen.findByRole('link', { name: 'Screenshot' }));
+
+    const panel = await screen.findByRole('region', { name: 'Artifact: reopen070.png' });
+    const image = await within(panel).findByRole('button', { name: 'Zoom reopen070.png' });
+    expect(image).toHaveAttribute('src', `data:image/png;base64,${base64}`);
+    expect(readWorkspaceFileBase64).toHaveBeenCalledWith('a', path);
+    expect(readWorkspaceFile.mock.calls.some((call) => call[1] === path)).toBe(false);
+    expect(openWorkspaceArtifact.mock.calls).toEqual(prefix ? [] : [['a', path, 'chat']]);
+  });
+
   it('previews a chat link to a host path outside the workspace, never asking for the default app', async () => {
     loadSessionMessagesPage.mockResolvedValue(
       messagePage([

@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SyntaxHighlighter } from './Chat/highlighter';
 import { save } from '@tauri-apps/plugin-dialog';
+import { ResolvedWorkspaceImage } from './Chat/WorkspaceImage';
 import MarkdownMessage from './Chat/MarkdownMessage';
 import { codePalette } from './Chat/codePalette';
 import { renderCodeRows } from './Chat/codeRenderer';
@@ -395,6 +396,7 @@ export default function WorkspaceFilePreviewPanel({
   // gating it here keeps that from rendering, or from being bundled and its
   // images read, in the new workspace.
   const readKey = entry?.path ? JSON.stringify([workspaceId, entry.path, navigationId ?? null]) : null;
+  const imagePath = entry?.path && /\.png$/i.test(entry.path) ? entry.path : null;
   const [loadKey, setLoadKey] = useState<string | null>(readKey);
   const current = loadKey === readKey;
   const file = current ? loadedFile : null;
@@ -478,7 +480,9 @@ export default function WorkspaceFilePreviewPanel({
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change or a new activation, with cancellation guard; setLoadKey/setLoading/setError/setFile is outside the lint's set-state model.
     setLoadKey(readKey);
-    if (!entry?.path) {
+    if (!entry?.path || imagePath) {
+      setFile(null);
+      setError('');
       setLoading(false);
       return undefined;
     }
@@ -521,7 +525,7 @@ export default function WorkspaceFilePreviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [readKey, workspaceId, entry?.path, entry?.viewer]);
+  }, [readKey, workspaceId, entry?.path, entry?.viewer, imagePath]);
 
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset copy feedback when navigating to another file or source line.
@@ -853,7 +857,10 @@ export default function WorkspaceFilePreviewPanel({
           </div>
         )}
         {openError && <div className={styles.error} role="alert">{openError}</div>}
-        {loading && <div className={styles.empty}>Loading…</div>}
+        {imagePath && (
+          <ResolvedWorkspaceImage key={readKey} workspaceId={workspaceId} resolvedPath={imagePath} path={imagePath} alt={`Zoom ${entry.name}`} />
+        )}
+        {!imagePath && loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
         {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
       </div>
