@@ -9,7 +9,7 @@ const errors = {
   overflow: 'Counts exceed the supported range.',
   timeout: 'The read timed out.',
   upgradeRequired: 'Recorded by an older version of Clai.',
-} satisfies Record<UsageFailure['code'] | 'timeout' | 'upgradeRequired', string>;
+} satisfies Record<UsageFailure['code'], string>;
 
 function failureMessage(error: unknown) {
   if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'

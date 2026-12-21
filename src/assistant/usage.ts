@@ -29,11 +29,12 @@ export type UsageCounts = {
   partialInput?: Detail;
   partialOutput?: Detail;
 };
+type SourceFailure = 'unavailable' | 'upgradeRequired' | 'timeout';
 export type UsageReport = {
   requestId: string;
   counts: UsageCounts;
   groups: (UsageOption & { counts: UsageCounts })[];
-  sources: { id: string; status: 'ok' | 'unavailable' | 'upgradeRequired' | 'timeout'; readMs: number | null }[];
+  sources: { id: string; status: 'ok' | SourceFailure; readMs: number | null }[];
   writeLossPossible: boolean;
   chat: string | null;
   summaries: string | null;
@@ -41,7 +42,9 @@ export type UsageReport = {
   summaryMissing: string;
   options: { tasks: UsageOption[]; models: UsageOption[]; providers: UsageOption[] };
 };
-export type UsageFailure = { code: 'invalidQuery' | 'cancelled' | 'tooManyGroups' | 'unavailable' | 'overflow' };
+export type UsageFailure = {
+  code: 'invalidQuery' | 'cancelled' | 'tooManyGroups' | 'overflow' | SourceFailure;
+};
 
 export async function readUsage(query: UsageQuery, requestId: string) {
   const report = await invoke<UsageReport>('assistant_usage_report', { query: { ...query, requestId } });

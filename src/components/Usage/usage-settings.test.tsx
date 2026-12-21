@@ -81,6 +81,28 @@ describe('Usage', () => {
     }));
   });
 
+  it.each([
+    ['timeout', 'The read timed out.'],
+    ['upgradeRequired', 'Recorded by an older version of Clai.'],
+  ])('shows a retryable %s failure', async (code, message) => {
+    reports.mockRejectedValueOnce({ code });
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(button('Try again')).toBeEnabled();
+  });
+
+  it('includes the entire last supported UTC day', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    await screen.findByRole('table');
+    await user.selectOptions(select('Time'), 'Custom');
+    const end = screen.getByLabelText('To (UTC, inclusive)');
+    await user.clear(end);
+    await user.type(end, '9999-12-31');
+    await user.click(button('Apply'));
+    expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({ toMs: 253402300800000 }));
+  });
+
   it('hides prior range options during loading and after cancellation while retaining the selected key', async () => {
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
