@@ -33,7 +33,7 @@ beforeEach(() => {
   });
   reports.mockReset().mockImplementation(async (query) => fixture(query));
   invoke.mockReset().mockImplementation(async (command, args) => {
-    if (command === 'workspace_list') return [{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }];
+    if (command === 'assistant_usage_workspaces') return [{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }];
     if (command === 'assistant_usage_report') return reports(args.query);
   });
 });
@@ -42,6 +42,35 @@ const button = (name: string) => screen.getByRole('button', { name });
 const select = (name: string) => screen.getByRole('combobox', { name });
 
 describe('Usage', () => {
+  it('lists registry titles and reads only the selected ID when names collide', async () => {
+    const user = userEvent.setup();
+    invoke.mockResolvedValueOnce([
+      { id: 'A', title: 'New Workspace' },
+      { id: 'B', title: 'New Workspace' },
+      { id: 'C', title: 'Select workspace' },
+    ]);
+    render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
+    await screen.findByText('Select a workspace.');
+    expect(invoke.mock.calls).toEqual([['assistant_usage_workspaces']]);
+    const picker = select('Workspace');
+    expect(picker).toHaveDisplayValue('Select workspace');
+    expect(within(picker).getByRole('option', { name: 'Select workspace · C' })).toHaveValue('C');
+    expect(within(picker).getByRole('option', { name: 'New Workspace · B' })).toHaveValue('B');
+    await user.selectOptions(picker, 'New Workspace · A');
+    expect(await screen.findByRole('table')).toHaveAccessibleName(/New Workspace · A/);
+    expect(screen.getByRole('status')).toHaveTextContent('New Workspace · A');
+    reports.mockImplementationOnce(async (query) => {
+      const report = fixture(query);
+      return { ...report, groups: [{ key: ['A'], label: 'New Workspace', counts: report.counts }] };
+    });
+    await user.selectOptions(select('Group by'), 'workspace');
+    expect(await screen.findByRole('rowheader', { name: 'New Workspace · A' })).toBeVisible();
+    expect(reports.mock.calls.map(([query]) => query.workspaceIds)).toEqual([['A'], ['A']]);
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      'assistant_usage_workspaces', 'assistant_usage_report', 'assistant_usage_report',
+    ]);
+  });
+
   it('drops the deleted Fleet selection and its labels without reloading unrelated workspaces', async () => {
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
@@ -58,7 +87,7 @@ describe('Usage', () => {
     expect(screen.queryByText(/Parent/)).toBeNull();
     expect(screen.queryByText(/140/)).toBeNull();
     expect(reports).toHaveBeenCalledTimes(1);
-    expect(invoke.mock.calls.filter(([name]) => name === 'workspace_list')).toHaveLength(1);
+    expect(invoke.mock.calls.filter(([name]) => name === 'assistant_usage_workspaces')).toHaveLength(1);
   });
 
   it('cancels a deleted workspace read and ignores its late success', async () => {
@@ -87,7 +116,7 @@ describe('Usage', () => {
       finish = () => resolve([{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }]);
     }));
     render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('workspace_list'));
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('assistant_usage_workspaces'));
     removeWorkspace('A');
     await act(async () => finish());
     expect(select('Workspace')).toHaveValue('');

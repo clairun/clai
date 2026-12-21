@@ -1,8 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useMatch } from 'react-router';
-import { listWorkspaces } from '../../workspace/client';
-import type { ReportFilters } from '../../assistant/usage';
+import { listUsageWorkspaces, type ReportFilters, type UsageWorkspace } from '../../assistant/usage';
 import { TaskScope } from './task-scope';
 import { UsageFilter } from './usage-filter';
 import { UsageSummary } from './usage-summary';
@@ -19,10 +18,24 @@ function preset(days: number) {
   return { fromMs: toMs - days * DAY, toMs };
 }
 
-type Workspace = { id: string; title: string };
+const placeholder = 'Select workspace';
+
+function labelWorkspaces(items: UsageWorkspace[]) {
+  const seen = new Set([placeholder]);
+  const duplicates = new Set<string>();
+  for (const { title } of items) {
+    if (seen.has(title)) duplicates.add(title);
+    seen.add(title);
+  }
+  return items.map(({ id, title }) => ({
+    id,
+    title: duplicates.has(title) ? `${title} · ${id}` : title,
+  }));
+}
+
 export default function UsageSettings() {
   const current = useMatch('/workspace/:workspaceId')?.params.workspaceId;
-  const [workspaces, setWorkspaces] = useState<Workspace[]>();
+  const [workspaces, setWorkspaces] = useState<UsageWorkspace[]>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -36,8 +49,8 @@ export default function UsageSettings() {
     });
     void subscription.then(async () => {
       if (disposed) return;
-      const items = await listWorkspaces();
-      if (!disposed) setWorkspaces(items.filter((item) => !deleted.has(item.id)));
+      const items = await listUsageWorkspaces();
+      if (!disposed) setWorkspaces(labelWorkspaces(items.filter((item) => !deleted.has(item.id))));
     }).catch(() => { if (!disposed) setFailed(true); });
     return () => {
       disposed = true;
@@ -52,7 +65,7 @@ export default function UsageSettings() {
   return <Report workspaces={workspaces} initial={workspaces.find((item) => item.id === current)?.id ?? ''} />;
 }
 
-type ReportProps = { workspaces: Workspace[]; initial: string };
+type ReportProps = { workspaces: UsageWorkspace[]; initial: string };
 function Report({ workspaces, initial }: ReportProps) {
   const [days, setDays] = useState(7);
   const [filters, setFilters] = useState<ReportFilters & { workspaceIds: [string] }>(() => ({
@@ -85,7 +98,7 @@ function Report({ workspaces, initial }: ReportProps) {
         <label>Workspace<select value={workspace} onChange={(event) => {
           update({ task: undefined, model: undefined, provider: undefined }, event.target.value);
         }}>
-          <option value="">Select workspace</option>
+          <option value="">{placeholder}</option>
           {workspaces.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
         </select></label>
         <label>Time<select value={days} onChange={(event) => {
@@ -145,7 +158,10 @@ function Report({ workspaces, initial }: ReportProps) {
         {report && <>
           <UsageSummary report={report} view="settings" />
           {report.writeLossPossible && <div role="alert">Some observations could not be saved.</div>}
-          {report.groups.length > 0 && <UsageTable report={report} group={groups[filters.groupBy]} caption={`${title}, ${range}`} />}
+          {report.groups.length > 0 && (
+            <UsageTable report={report} group={groups[filters.groupBy]} caption={`${title}, ${range}`}
+              workspaceLabel={filters.groupBy === 'workspace' ? title : undefined} />
+          )}
         </>}
       </div>
       <div>

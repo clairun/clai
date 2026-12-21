@@ -7,8 +7,8 @@ function detail(value: Detail | undefined, measured: string) {
   return <>{count(value.value)}{value.reporters !== measured && <small>{value.reporters} of {measured}</small>}</>;
 }
 
-type TableProps = { report: UsageReport; group: string; caption: string };
-export function UsageTable({ report, group, caption }: TableProps) {
+type TableProps = { report: UsageReport; group: string; caption: string; workspaceLabel?: string };
+export function UsageTable({ report, group, caption, workspaceLabel }: TableProps) {
   return (
     <div className={styles.scroll} role="region" aria-label="Usage breakdown" tabIndex={0}>
       <table>
@@ -21,7 +21,7 @@ export function UsageTable({ report, group, caption }: TableProps) {
         <tbody>
           {report.groups.map(({ key, label, counts }) => (
             <tr key={JSON.stringify(key)}>
-              <th scope="row">{label}</th>
+              <th scope="row">{workspaceLabel ?? label}</th>
               <td>{count(counts.input)}</td>
               <td>{detail(counts.cacheRead, counts.counted)}</td>
               <td>{detail(counts.cacheWrite, counts.counted)}</td>

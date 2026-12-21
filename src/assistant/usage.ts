@@ -1,5 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 
+export type UsageWorkspace = { id: string; title: string };
+
+// The full workspace list opens each database to populate activity counts.
+export function listUsageWorkspaces() {
+  return invoke<UsageWorkspace[]>('assistant_usage_workspaces');
+}
+
 type TaskFilter = { ids: string[]; descendants: boolean };
 export type ReportFilters = {
   fromMs: number;
