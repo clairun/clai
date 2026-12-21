@@ -2,7 +2,7 @@
 //! take ownership at submission and may be polled outside that scope.
 #[cfg(not(test))]
 use super::repository::now_ms;
-use super::types::ProviderConnection;
+use super::{providers::cli::CLAUDE_CODE_PROVIDER_ID, types::ProviderConnection};
 use crate::db::DbPool;
 use serde_json::Value;
 use std::{
@@ -156,10 +156,14 @@ impl Attempt {
     ) -> Option<Self> {
         let context = CURRENT.try_with(Clone::clone).ok()??;
         let model = model.unwrap_or(&context.model);
-        let model = if transport == "cli" && model.trim() == "default" {
-            ""
-        } else {
-            model
+        // Claude chat sends --model default. Other CLI turns and all CLI
+        // summaries omit the argument for this sentinel.
+        let sends_default =
+            context.protocol == CLAUDE_CODE_PROVIDER_ID && context.purpose == "chat";
+        let model = match (transport, model.trim()) {
+            ("cli", "default") if !sends_default => "",
+            ("cli", trimmed) => trimmed,
+            _ => model,
         };
         if !model.is_empty() && !valid(model) {
             writer::lost(&context.pool, "model", 1);

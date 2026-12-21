@@ -393,7 +393,8 @@ struct Labels {
     tasks: TasksById,
     models: Vec<Key>,
     providers: Vec<Key>,
-    collisions: HashSet<String>,
+    task_collisions: HashSet<String>,
+    model_collisions: HashSet<String>,
 }
 fn model_name(key: &[String]) -> String {
     match key[1].as_str() {
@@ -402,6 +403,18 @@ fn model_name(key: &[String]) -> String {
         "mixed" => "Mixed models".into(),
         _ => "Unknown model".into(),
     }
+}
+// A selector and a row may repeat the same key. Only distinct identities
+// sharing a display name need a suffix.
+fn collisions<'a>(entries: impl Iterator<Item = (String, &'a str)>) -> HashSet<String> {
+    let mut seen = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for (name, id) in entries {
+        if seen.insert(name.clone(), id).is_some_and(|old| old != id) {
+            duplicates.insert(name);
+        }
+    }
+    duplicates
 }
 impl Labels {
     async fn for_range(
@@ -453,19 +466,23 @@ impl Labels {
                 keys.push(serde_json::from_str(&row).map_err(|_| Unavailable)?);
             }
         }
-        let mut protocols = HashMap::new();
-        for key in &labels.models {
-            let name = model_name(key);
-            if protocols
-                .insert(name.clone(), &key[0])
-                .is_some_and(|old| old != &key[0])
-            {
-                labels.collisions.insert(name);
-            }
-        }
+        labels.task_collisions = collisions(
+            labels
+                .tasks
+                .keys()
+                .map(|id| (labels.task_path(id), id.as_str())),
+        );
+        let displayed = grouped.keys().filter(|_| q.group_by == Some(Group::Model));
+        labels.model_collisions = collisions(
+            labels
+                .models
+                .iter()
+                .chain(displayed)
+                .map(|key| (model_name(key), key[0].as_str())),
+        );
         Ok(labels)
     }
-    fn task(&self, id: &str) -> String {
+    fn task_path(&self, id: &str) -> String {
         let mut seen = HashSet::new();
         let mut path = Vec::new();
         let mut next = Some(id);
@@ -496,12 +513,20 @@ impl Labels {
                 providers.get(&key[0]).unwrap_or(&key[0]),
                 key[1].to_uppercase()
             ),
-            Group::Task => key
-                .get(1)
-                .map_or_else(|| "Workspace chat (no task)".into(), |id| self.task(id)),
+            Group::Task => {
+                let Some(id) = key.get(1) else {
+                    return "Workspace chat (no task)".into();
+                };
+                let path = self.task_path(id);
+                if self.tasks.contains_key(id) && self.task_collisions.contains(&path) {
+                    format!("{path} · {id}")
+                } else {
+                    path
+                }
+            }
             Group::Model => {
                 let name = model_name(key);
-                if self.collisions.contains(&name) {
+                if self.model_collisions.contains(&name) {
                     format!("{name} · {}", key[0])
                 } else {
                     name
@@ -677,12 +702,46 @@ mod tests {
         let mut selected = settings();
         selected["task"] = json!({"ids":["t99"],"descendants":false});
         let outside = report(&mut db, selected).await;
-        assert_eq!(outside["groups"][0]["label"], "Title › task");
+        assert_eq!(outside["groups"][0]["label"], "Title › task · t99");
+        assert_eq!(outside["options"]["tasks"][0]["label"], "Title");
+        assert_eq!(
+            outside["options"]["tasks"][1],
+            json!({"key":["A","t1"],"label":"Title › task · t1"})
+        );
         assert_eq!(outside["options"]["tasks"].as_array().unwrap().len(), 501);
         assert_eq!(
             report(&mut db, lifetime(true)).await["counts"]["total"],
             "501"
         );
+    }
+
+    #[tokio::test]
+    async fn usage_model_collisions_include_filtered_rows_beyond_selector_limit() {
+        let (_tmp, pool) = workspace_pool().await;
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<502)
+             INSERT INTO assistant_usage(attempt_id,unit_id,session_id,received_ms,purpose,
+                transport,connection_id,protocol_id,requested_model,origin,scope,outcome,input,output)
+             SELECT 'r'||i,'all','S',10,CASE WHEN i>500 THEN 'chat' ELSE 'manual' END,
+                'api','c',CASE WHEN i=502 THEN 'z' ELSE 'a' END,
+                CASE WHEN i>500 THEN 'shared' ELSE 'm'||i END,'requested','request','ok',1,0 FROM n;"
+        ).execute(&mut *db).await.unwrap();
+        let mut query = settings();
+        query["groupBy"] = json!("model");
+        query["purpose"] = json!("chat");
+        let table = report(&mut db, query).await;
+        assert_eq!(table["counts"]["total"], "2");
+        let options = table["options"]["models"].as_array().unwrap();
+        assert_eq!(options.len(), 501);
+        assert_eq!(options[500]["label"], "shared (requested) · a");
+        let groups = table["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        for (row, protocol) in groups.iter().zip(["a", "z"]) {
+            assert_eq!(row["key"], json!([protocol, "requested", "shared"]));
+            assert_eq!(row["label"], format!("shared (requested) · {protocol}"));
+        }
     }
 
     #[tokio::test]

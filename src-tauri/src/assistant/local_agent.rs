@@ -5802,6 +5802,11 @@ mod tests {
                 cli_command(&connection, &env, Some(&workspace)).unwrap().0
             };
 
+            if protocol_id == CLAUDE_CODE_PROVIDER_ID {
+                let mut args = command.as_std().get_args();
+                assert!(args.any(|arg| arg == "--model"));
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new("default")));
+            }
             let env = command_env(&command);
             assert_eq!(
                 env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
@@ -7120,6 +7125,45 @@ mod tests {
             assert_eq!(outcome, wanted);
             assert_eq!(received, BEFORE);
         }
+    }
+
+    #[tokio::test]
+    async fn usage_cli_records_only_models_passed_to_the_provider() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        for (provider, purpose, model) in [
+            (CLAUDE_CODE_PROVIDER_ID, "chat", "default"),
+            (CLAUDE_CODE_PROVIDER_ID, "chat", "  "),
+            (CLAUDE_CODE_PROVIDER_ID, "manual", "default"),
+            (CODEX_PROVIDER_ID, "chat", "default"),
+            (OPENCODE_PROVIDER_ID, "chat", "default"),
+            (OPENCODE_PROVIDER_ID, "auto", "  model  "),
+        ] {
+            let mut connection = cli_connection(provider, vec![]);
+            connection.model_id = model.into();
+            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            usage::cli_finished(&mut scope.cli(), true);
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT origin, requested_model FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("requested".into(), Some("default".into())),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("unknown".into(), None),
+                ("requested".into(), Some("model".into())),
+            ]
+        );
     }
 
     #[tokio::test]
