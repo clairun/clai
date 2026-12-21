@@ -323,6 +323,126 @@ mod claude {
         run.id
     }
 
+    #[cfg(unix)]
+    fn closed_stdin_child(steering: bool) -> tokio::process::Child {
+        let script = if steering {
+            r#"exec 0<&-; echo '{"type":"stream_event","event":{"type":"message_start"}}'
+                echo '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}'
+                echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"tail"}}}'
+                echo '{"type":"result","is_error":false}'; exec sleep 60"#
+        } else {
+            r#"exec 0<&-; echo '{"type":"result","is_error":false,"result":"answer"}'; exec sleep 60"#
+        };
+        tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_failed_claude_delivery_preserves_answer_and_keeps_queue() {
+        use crate::assistant::usage;
+        use tokio::io::AsyncBufReadExt;
+        let (root, reporter, session) = setup().await;
+        let pool = reporter.pool();
+        let mut run = start_run(pool, &session, "claude-code").await;
+        let enqueue = |text: &str| {
+            repository::create_user_message(pool, session.id.clone(), text.to_owned(), Some("conn"))
+        };
+        let pending = enqueue("pending").await.unwrap();
+        let queued = enqueue("queued").await.unwrap();
+        let scope = usage::context(
+            pool,
+            &session.id,
+            Some(&run.id),
+            "chat",
+            &connection("claude-code"),
+        )
+        .await;
+        for steering in [false, true] {
+            let mut child = closed_stdin_child(steering);
+            let mut stdin = child.stdin.take();
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut live = ClaudeLiveInput::new(&scope);
+            live.ensure_observation();
+            let mut tools = ClaudeToolCalls::default();
+            let mut state = ClaudeStreamState::new(&mut tools);
+            let mut result_error = None;
+            let cancel = CancellationToken::new();
+            let run_loop = async {
+                while !live.finished_after_write_failure() {
+                    let line = lines
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .expect("missing Claude result");
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    let step = live.on_event(&value);
+                    assert!(handle_claude_event(
+                        &reporter,
+                        &session,
+                        &run.id,
+                        &run.assistant_message,
+                        &value,
+                        &mut state,
+                        &mut result_error,
+                        &mut run.conversation
+                    )
+                    .await
+                    .is_ok());
+                    if let Some(mut input) = stdin.take() {
+                        assert_eq!(step.may_close, !steering);
+                        let delivery = try_deliver_queued_to_claude(
+                            &reporter,
+                            root.path(),
+                            &session,
+                            &run.id,
+                            "conn",
+                            &mut input,
+                            &mut run.conversation,
+                            &mut live,
+                            &cancel,
+                        )
+                        .await;
+                        assert!(delivery == ClaudeDelivery::NoTurn);
+                        assert!(live.queued_write_failed);
+                    }
+                }
+                ClaudeLiveInput::finish_after_write_failure(
+                    &mut child,
+                    result_error,
+                    &Arc::new(Mutex::new(VecDeque::new())),
+                )
+                .await
+            };
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), run_loop)
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            let expected = if steering { "tail" } else { "answer" };
+            assert!(
+                matches!(state.parts.as_slice(), [ContentPart::Text {text}] if text == expected)
+            );
+            assert!(child.id().is_none());
+            let open = signals::list_open_content(pool, &session.id).await.unwrap();
+            let ids: Vec<_> = open.iter().map(|row| row.message.id.as_str()).collect();
+            assert_eq!(ids, [pending.id.as_str(), queued.id.as_str()]);
+        }
+        usage::drain(pool).await;
+        let outcomes: Vec<String> =
+            sqlx::query_scalar("SELECT outcome FROM assistant_usage ORDER BY rowid")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(outcomes, ["ok", "error", "ok"]);
+    }
+
     /// In one run, every copy of a call reaches the one call it opened, and
     /// its first result is the one recorded, whether it came before the call
     /// or after. A later run that reuses a CLI id opens a new call.

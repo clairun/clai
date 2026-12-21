@@ -1168,6 +1168,7 @@ struct ClaudeLiveInput {
     wake_pending: bool,
     /// A replay while the current turn runs would start a new reply row.
     unechoed: bool,
+    queued_write_failed: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -1324,9 +1325,21 @@ impl ClaudeLiveInput {
             && std::mem::take(&mut self.wake_pending)
     }
 
-    async fn abort_failed_delivery(&mut self, child: &mut tokio::process::Child) {
-        super::usage::finish(&mut self.observation, "error");
+    // A broken stdin says nothing about unread stdout. Keep draining the
+    // active reply and any earlier accepted input until Claude reports result.
+    fn finished_after_write_failure(&self) -> bool {
+        self.queued_write_failed && self.phase == ClaudeInputPhase::BetweenTurns && !self.unechoed
+    }
+
+    async fn finish_after_write_failure(
+        child: &mut tokio::process::Child,
+        reported: Option<String>,
+        stderr: &Arc<Mutex<VecDeque<String>>>,
+    ) -> Result<(), LocalAgentRunError> {
+        // The failed follow-up has its own observation. Our cleanup signal
+        // must not replace the completed turn's result with a failed exit.
         super::sandbox::runner::kill_and_reap(child).await;
+        cli_turn_outcome(reported, None, stderr)
     }
 
     async fn write_queued(
@@ -1349,6 +1362,7 @@ impl ClaudeLiveInput {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(error) => {
+                self.queued_write_failed = true;
                 if followup {
                     // A complete first line may still produce init/result. Keep
                     // the spent attempt until then so init cannot count it twice.
@@ -1435,7 +1449,6 @@ fn midrun_user_line(message: &AssistantMessage, images: &[(String, String)]) -> 
 #[derive(PartialEq, Eq)]
 enum ClaudeDelivery {
     DeferredByAsk,
-    WriteFailed,
     NoTurn,
     TurnWritten,
 }
@@ -1445,7 +1458,7 @@ enum ClaudeDelivery {
 ///
 /// `TurnWritten` means the CLI owes a reply. `DeferredByAsk`
 /// retains the wake for delivery after the question resolves. `NoTurn`
-/// covers no matching messages, read failure, or an empty batch.
+/// covers no matching messages, read or write failure, or an empty batch.
 ///
 /// Ordering: stdin write happens BEFORE marking delivered. If the mark
 /// fails (rare DB error) the followup path may re-deliver the same text —
@@ -1457,9 +1470,7 @@ enum ClaudeDelivery {
 )]
 #[allow(clippy::too_many_arguments)]
 async fn try_deliver_queued_to_claude(
-    pool: &crate::db::DbPool,
-    emit: impl FnOnce(AssistantUiEvent),
-    child: &mut tokio::process::Child,
+    deps: &impl RunReporter,
     workspace_root: &Path,
     session: &AssistantSession,
     run_id: &str,
@@ -1474,7 +1485,7 @@ async fn try_deliver_queued_to_claude(
         return ClaudeDelivery::DeferredByAsk;
     }
 
-    let read = signals::list_open_content(pool, &session.id);
+    let read = signals::list_open_content(deps.pool(), &session.id);
     let pending = match cancel.run_until_cancelled(read).await {
         None => return ClaudeDelivery::NoTurn,
         Some(Ok(pending)) => pending,
@@ -1520,20 +1531,23 @@ async fn try_deliver_queued_to_claude(
         Ok(false) => return ClaudeDelivery::NoTurn,
         Err(error) => {
             tracing::warn!(run_id, %error, "Mid-run delivery: stdin write failed; leaving messages queued");
-            live.abort_failed_delivery(child).await;
-            return ClaudeDelivery::WriteFailed;
+            return ClaudeDelivery::NoTurn;
         }
     }
 
-    if let Err(error) = signals::consume(pool, &session.id, run_id, &message_ids).await {
+    if let Err(error) = signals::consume(deps.pool(), &session.id, run_id, &message_ids).await {
         tracing::warn!(
             run_id, %error,
             "Mid-run delivery: messages reached the live process but marking delivered failed; the followup run may re-deliver them"
         );
     } else {
-        emit(AssistantUiEvent::QueuedMessagesDelivered {
-            message_ids: message_ids.clone(),
-        });
+        let _ = deps.emit(
+            session,
+            Some(run_id),
+            AssistantUiEvent::QueuedMessagesDelivered {
+                message_ids: message_ids.clone(),
+            },
+        );
     }
     // The exact rows written to the process are now part of the conversation.
     for queued in matching {
@@ -1767,7 +1781,8 @@ async fn run_claude_turn(
             Ok(written) => written,
             Err(error) => {
                 drop(stdin);
-                live.abort_failed_delivery(&mut child).await;
+                super::usage::finish(&mut live.observation, "error");
+                super::sandbox::runner::kill_and_reap(&mut child).await;
                 return Err(error);
             }
         };
@@ -1800,20 +1815,16 @@ async fn run_claude_turn(
     )
     .unwrap_or_default();
 
-    let write_failed = loop {
+    while !live.finished_after_write_failure() {
         if cancel_token.is_cancelled() {
-            break false;
+            break;
         }
         if live.take_wake(crate::assistant::tools::ask_user::session_has_pending_ask(
             &session.id,
         )) {
             if let Some(stdin) = live_stdin.as_mut() {
                 let delivery = try_deliver_queued_to_claude(
-                    &deps.pool,
-                    |event| {
-                        let _ = deps.emit(session, Some(run_id), event);
-                    },
-                    &mut child,
+                    deps,
                     workspace_root,
                     session,
                     run_id,
@@ -1824,8 +1835,8 @@ async fn run_claude_turn(
                     cancel_token,
                 )
                 .await;
-                if delivery == ClaudeDelivery::WriteFailed {
-                    break true;
+                if live.queued_write_failed {
+                    live_stdin = None;
                 }
                 if cancel_token.is_cancelled() {
                     continue;
@@ -1854,7 +1865,7 @@ async fn run_claude_turn(
         let line = emit_pending_on_err(line, deps, session, run_id, &mut state.update_throttle)?;
 
         let Some(line) = line else {
-            break false;
+            break;
         };
         if line.trim().is_empty() {
             continue;
@@ -1899,11 +1910,7 @@ async fn run_claude_turn(
                 // last delivery. Fold it in now instead of closing; if
                 // delivery declines, the followup run has it.
                 let delivery = try_deliver_queued_to_claude(
-                    &deps.pool,
-                    |event| {
-                        let _ = deps.emit(session, Some(run_id), event);
-                    },
-                    &mut child,
+                    deps,
                     workspace_root,
                     session,
                     run_id,
@@ -1914,9 +1921,6 @@ async fn run_claude_turn(
                     cancel_token,
                 )
                 .await;
-                if delivery == ClaudeDelivery::WriteFailed {
-                    break true;
-                }
                 if delivery != ClaudeDelivery::TurnWritten {
                     // Dropping stdin tells Claude no more input is coming; it
                     // still answers anything already written, then exits,
@@ -1925,13 +1929,11 @@ async fn run_claude_turn(
                 }
             }
         }
-    };
+    }
 
     drop(live_stdin);
-    let status = if write_failed {
-        Err(LocalAgentRunError::failed(
-            "Claude queued input write failed",
-        ))
+    let outcome = if live.finished_after_write_failure() {
+        ClaudeLiveInput::finish_after_write_failure(&mut child, result_error, &stderr_tail).await
     } else {
         let status = wait_cli_exit(
             &mut child,
@@ -1940,8 +1942,17 @@ async fn run_claude_turn(
             result_error.is_some(),
         )
         .await;
-        emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?
-            .ok_or(LocalAgentRunError::Cancelled)
+        let status =
+            emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+        match status {
+            Some(status) => cli_exit_outcome(
+                CliProviderRuntime::ClaudeCode.display_name(),
+                result_error,
+                status,
+                &stderr_tail,
+            ),
+            None => Err(LocalAgentRunError::Cancelled),
+        }
     };
     let finalized = finalize_assistant_message(
         deps,
@@ -1954,12 +1965,7 @@ async fn run_claude_turn(
     .await;
     emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
 
-    cli_exit_outcome(
-        CliProviderRuntime::ClaudeCode.display_name(),
-        result_error,
-        status?,
-        &stderr_tail,
-    )
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7516,69 +7522,6 @@ mod tests {
                     .unwrap();
             assert_eq!(outcomes, ["cancelled"]);
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn usage_failed_claude_delivery_reaps_child_and_keeps_queue() {
-        use crate::assistant::usage;
-        use tokio::io::AsyncReadExt;
-        let (root, pool) = crate::db::test_support::workspace_pool().await;
-        let (session, run, [_, pending, queued]) = session_with_queued_input(&pool).await;
-        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, &session.id, Some(&run), "chat", &connection).await;
-        for steering in [false, true] {
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", "exec 0<&-; printf r; exec sleep 60"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let mut stdin = child.stdin.take().unwrap();
-            let mut live = ClaudeLiveInput::new(&scope);
-            if steering {
-                live.ensure_observation();
-                live.on_event(&serde_json::json!({"type":"assistant"}));
-            } else {
-                live.on_event(&serde_json::json!({"type":"result", "is_error":false}));
-            }
-            let mut conversation = RunConversation::from_history(&[], None);
-            let limit = std::time::Duration::from_secs(10);
-            tokio::time::timeout(limit, child.stdout.as_mut().unwrap().read_exact(&mut [0]))
-                .await
-                .unwrap()
-                .unwrap();
-            let cancel = CancellationToken::new();
-            let delivery = try_deliver_queued_to_claude(
-                &pool,
-                |_| panic!("failed delivery emitted success"),
-                &mut child,
-                root.path(),
-                &session,
-                &run,
-                "other-connection",
-                &mut stdin,
-                &mut conversation,
-                &mut live,
-                &cancel,
-            );
-            assert!(
-                tokio::time::timeout(limit, delivery).await.unwrap() == ClaudeDelivery::WriteFailed
-            );
-            assert!(child.id().is_none());
-            let open = signals::list_open_content(&pool, &session.id)
-                .await
-                .unwrap();
-            let ids: Vec<_> = open.iter().map(|row| row.message.id.as_str()).collect();
-            assert_eq!(ids, [pending.id.as_str(), queued.id.as_str()]);
-        }
-        usage::drain(&pool).await;
-        let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM assistant_usage")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(outcomes, ["error", "error"]);
     }
 
     #[tokio::test]
