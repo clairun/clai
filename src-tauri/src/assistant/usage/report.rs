@@ -482,7 +482,8 @@ impl Labels {
                 .keys()
                 .map(|id| (labels.task_path(id), id.as_str())),
         );
-        // Settings always prepends this option, even without standalone rows.
+        // Settings prepends both task options regardless of the rows returned.
+        labels.task_collisions.insert("All tasks".into());
         labels.task_collisions.insert(STANDALONE.into());
         let displayed = |group| grouped.keys().filter(move |_| q.group_by == Some(group));
         labels.model_collisions = collisions(
@@ -492,6 +493,9 @@ impl Labels {
                 .chain(displayed(Group::Model))
                 .map(|key| (model_name(key), key[0].as_str())),
         );
+        // A reported model can match the built-in option verbatim. Provider
+        // labels always include the transport.
+        labels.model_collisions.insert("All".into());
         labels.provider_collisions = collisions(
             labels
                 .providers
@@ -734,23 +738,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_disambiguates_connections_and_standalone_chat_in_rows_and_options() {
+    async fn usage_disambiguates_connections_and_builtin_options_in_rows_and_selectors() {
         let (_tmp, pool) = workspace_pool().await;
         insert_task(&pool, "t", "completed", Some("T"), None).await;
         let mut db = pool.acquire().await.unwrap();
         sqlx::raw_sql("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0),('T','{}',0,0);
-            UPDATE workspace_tasks SET title='Workspace chat (no task)' WHERE id='t';
             INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,transport,connection_id,protocol_id,origin,scope,outcome,input,output) VALUES
             ('1','all','S',NULL,10,'chat','api','c1','anthropic','unknown','request','ok',3,0),
             ('2','all','T','t',11,'chat','api','c2','anthropic','unknown','request','ok',8,0);")
             .execute(&mut *db).await.unwrap();
-        let tasks = report(&mut db, settings()).await;
-        assert_eq!(tasks["groups"][0]["label"], "Workspace chat (no task) · t");
-        assert_eq!(tasks["groups"][1]["label"], "Workspace chat (no task)");
-        assert_eq!(tasks["groups"][1]["key"], json!(["A"]));
+        for title in ["Workspace chat (no task)", "All tasks"] {
+            sqlx::query("UPDATE workspace_tasks SET title=? WHERE id='t'")
+                .bind(title)
+                .execute(&mut *db)
+                .await
+                .unwrap();
+            let tasks = report(&mut db, settings()).await;
+            let label = format!("{title} · t");
+            assert_eq!(tasks["groups"][0]["label"], label);
+            assert_eq!(tasks["groups"][0]["key"], json!(["A", "t"]));
+            assert_eq!(tasks["groups"][1]["label"], "Workspace chat (no task)");
+            assert_eq!(tasks["groups"][1]["key"], json!(["A"]));
+            assert_eq!(
+                tasks["options"]["tasks"],
+                json!([{"key":["A","t"],"label":label}])
+            );
+        }
+        sqlx::query("UPDATE assistant_usage SET origin='reported', reported_model='All'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let mut query = settings();
+        query["groupBy"] = json!("model");
+        let models = report(&mut db, query).await;
+        assert_eq!(models["groups"][0]["label"], "All · anthropic");
         assert_eq!(
-            tasks["options"]["tasks"],
-            json!([{"key":["A","t"],"label":"Workspace chat (no task) · t"}])
+            models["options"]["models"],
+            json!([{"key":["anthropic","reported","All"],"label":"All · anthropic"}])
         );
         let names = Names::from([
             ("c1".into(), "Anthropic".into()),
