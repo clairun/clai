@@ -90,6 +90,7 @@ const LINK_INTERCEPTOR_SOURCE = `
 `;
 
 interface HtmlPreviewFrameProps {
+  frameRef: (frame: HTMLIFrameElement | null) => void;
   workspaceId: string;
   path: string;
   content: string;
@@ -116,7 +117,7 @@ const plural = (count: number, one: string, many: string) => `${count} ${count =
  * local files, with a short notice for anything the preview left out, or
  * `fallback` with the reason when it can't be previewed.
  */
-export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExternal, fallback }: HtmlPreviewFrameProps) {
+export default function HtmlPreviewFrame({ frameRef, workspaceId, path, content, onOpenExternal, fallback }: HtmlPreviewFrameProps) {
   // Local `preload="none"` media stays out of the bundle until asked for.
   const [includeMedia, setIncludeMedia] = useState(false);
   const [built, setBuilt] = useState<BuiltBundle | null>(null);
@@ -233,6 +234,7 @@ export default function HtmlPreviewFrame({ workspaceId, path, content, onOpenExt
         </div>
       )}
       <iframe
+        ref={frameRef}
         className={styles.htmlFrame}
         title={`${path} preview`}
         srcDoc={bundle.html}

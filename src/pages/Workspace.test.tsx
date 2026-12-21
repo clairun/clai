@@ -1,5 +1,5 @@
 import React from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
@@ -69,6 +69,8 @@ vi.mock('../workspace/client', async (importOriginal) => ({
   setWorkspaceSchedulePaused: vi.fn(async () => {}),
   importWorkspaceFiles: vi.fn(async () => []),
   getWorkspaceTask: vi.fn(async () => null),
+  openWorkspaceArtifact: vi.fn(),
+  deleteWorkspacePath: vi.fn(async () => {}),
 }));
 
 // vega-embed does real layout; a chart in the chat only needs to count renders.
@@ -105,6 +107,9 @@ const readWorkspaceFileBase64 = vi.mocked(workspaceClient.readWorkspaceFileBase6
 const runWorkspaceNow = vi.mocked(workspaceClient.runWorkspaceNow);
 const setWorkspaceSchedulePaused = vi.mocked(workspaceClient.setWorkspaceSchedulePaused);
 const importWorkspaceFiles = vi.mocked(workspaceClient.importWorkspaceFiles);
+const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
+const deleteWorkspacePath = vi.mocked(workspaceClient.deleteWorkspacePath);
+const listWorkspaceDir = vi.mocked(workspaceClient.listWorkspaceDir);
 const workspaceDeleteAgent = vi.mocked((await import('../api/client')).workspaceDeleteAgent);
 // Taken through `vi.mocked` on the real module, so the fixtures below are
 // checked against the command's actual return types: a page missing
@@ -385,6 +390,9 @@ beforeEach(() => {
   loadSessionMessagesPage.mockResolvedValue(messagePage([]));
   listRuns.mockResolvedValue([]);
   readWorkspaceFile.mockRejectedValue(new Error('File not found'));
+  // Chat file links ask the backend first; the files linked here all preview.
+  openWorkspaceArtifact.mockReset();
+  openWorkspaceArtifact.mockResolvedValue('preview');
 });
 
 afterEach(() => {
@@ -1562,6 +1570,179 @@ describe('Workspace file preview', () => {
 
     expect(await screen.findByRole('region', { name: 'Artifact: bisect.sh' })).toBeInTheDocument();
     expect(readWorkspaceFile.mock.calls.map((call) => call[1])).toContain('scratch/bisect.sh');
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', 'scratch/bisect.sh', 'chat');
+  });
+
+  it('reloads the open file from disk when its chat link is clicked again', async () => {
+    readWorkspaceFile.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [notes](notes.txt)' }] },
+      ])
+    );
+    let disk = 'version one';
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: disk }));
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+    const preview = await screen.findByRole('region', { name: 'Artifact: notes.txt' });
+    expect(await within(preview).findByText('version one', { exact: false })).toBeInTheDocument();
+
+    // An agent rewrites the file, keeping its size.
+    disk = 'version two';
+    await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+
+    expect(await within(preview).findByText('version two', { exact: false })).toBeInTheDocument();
+    expect(within(preview).queryByText('version one', { exact: false })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Artifact: notes.txt' })).toBe(preview);
+    expect(openWorkspaceArtifact.mock.calls).toEqual([
+      ['a', 'notes.txt', 'chat'],
+      ['a', 'notes.txt', 'chat'],
+    ]);
+    expect(readWorkspaceFile.mock.calls.filter((call) => call[1] === 'notes.txt')).toHaveLength(2);
+  });
+
+  it('previews a chat link to a host path outside the workspace, never asking for the default app', async () => {
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        {
+          ...streamingAssistantMessage('sess-a', 'm1'),
+          content: [{ type: 'text', text: 'Wrote [out.md](/tmp/out.md)' }],
+        },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'markdown', content: '# Out' }));
+    renderWorkspace();
+    // The workspace folder (/tmp/a) is known once the panel offers its files.
+    await screen.findByRole('button', { name: /1 memories/ });
+
+    await userEvent.click(await screen.findByRole('link', { name: 'out.md' }));
+
+    expect(await screen.findByRole('region', { name: 'Artifact: out.md' })).toBeInTheDocument();
+    expect(readWorkspaceFile.mock.calls.map((call) => call[1])).toContain('tmp/out.md');
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+  });
+
+  it('deletes exactly the file a chat link with encoded whitespace previewed', async () => {
+    deleteWorkspacePath.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        {
+          ...streamingAssistantMessage('sess-a', 'm1'),
+          content: [{ type: 'text', text: 'See [spaced](%20notes.md) next to [plain](notes.md)' }],
+        },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'markdown', content: '# Notes' }));
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'spaced' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete file' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(1));
+    expect(openWorkspaceArtifact).toHaveBeenCalledWith('a', ' notes.md', 'chat');
+    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', ' notes.md', { fileOnly: true });
+  });
+
+  it('asks for a file-only delete from the preview even when the read failed', async () => {
+    deleteWorkspacePath.mockClear();
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [data](data)' }] },
+      ])
+    );
+    // The default read fails, as it does for a folder.
+    renderWorkspace();
+
+    await userEvent.click(await screen.findByRole('link', { name: 'data' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete file' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(1));
+    expect(deleteWorkspacePath).toHaveBeenCalledWith('a', 'data', { fileOnly: true });
+  });
+
+  it('keeps an Open in default app request across closing the preview and switching workspace', async () => {
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: 'See [notes](notes.txt)' }] },
+      ])
+    );
+    readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: 'notes body' }));
+    const answers: Array<{ resolve: (value: 'opened') => void; reject: (reason: string) => void }> = [];
+    openWorkspaceArtifact.mockImplementation((_workspaceId, _path, mode) =>
+      mode === 'manual' ? new Promise((resolve, reject) => { answers.push({ resolve, reject }); }) : Promise.resolve('preview')
+    );
+    const manualOpens = () => openWorkspaceArtifact.mock.calls.filter((call) => call[2] === 'manual');
+    const reopen = async () => {
+      await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+      const preview = await screen.findByRole('region', { name: 'Artifact: notes.txt' });
+      await within(preview).findByText('notes body', { exact: false });
+      return preview;
+    };
+    renderSwitchableWorkspace();
+
+    let preview = await reopen();
+    await userEvent.click(within(preview).getByRole('button', { name: 'Open in default app' }));
+    expect(manualOpens()).toEqual([['a', 'notes.txt', 'manual']]);
+
+    // Closed and opened again, the request is still in flight: no second launch.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Close preview' }));
+    preview = await reopen();
+    const button = within(preview).getByRole('button', { name: 'Open in default app' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('title', 'Opening…');
+    await userEvent.click(button);
+    expect(manualOpens()).toHaveLength(1);
+
+    // It fails while the preview is closed and another workspace is shown.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Close preview' }));
+    await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
+    expect(await screen.findByText('Beta', { selector: 'h1' })).toBeInTheDocument();
+    await act(async () => answers[0]?.reject('No application is associated with this file'));
+    expect(screen.queryByText('No application is associated with this file')).toBeNull();
+
+    // Back on the file, the failure shows above its preview.
+    await userEvent.click(screen.getByRole('button', { name: 'go to alpha' }));
+    preview = await reopen();
+    expect(within(preview).getByRole('alert')).toHaveTextContent('No application is associated with this file');
+
+    // A retry is a new launch, and its success clears the failure.
+    await userEvent.click(within(preview).getByRole('button', { name: 'Open in default app' }));
+    expect(manualOpens()).toHaveLength(2);
+    expect(within(preview).queryByRole('alert')).toBeNull();
+    await act(async () => answers[1]?.resolve('opened'));
+    expect(within(preview).getByRole('button', { name: 'Open in default app' })).toBeEnabled();
+    expect(within(preview).queryByRole('alert')).toBeNull();
+  });
+
+  it('deletes from the artifacts tree without the file-only restriction', async () => {
+    deleteWorkspacePath.mockClear();
+    onTestFinished(() => {
+      listWorkspaceDir.mockImplementation(async () => []);
+    });
+    listWorkspaceDir.mockImplementation(async (_workspaceId, path) =>
+      path === ''
+        ? [
+            { path: 'report.md', name: 'report.md', kind: 'file', viewer: 'markdown', size: 1n, updatedAt: 1n, childCount: null },
+            { path: 'data', name: 'data', kind: 'directory', viewer: null, size: null, updatedAt: 1n, childCount: 2n },
+          ]
+        : []
+    );
+    renderWorkspace();
+    await userEvent.click(await screen.findByRole('button', { name: /artifacts/i }));
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete report.md' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete report.md' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete data' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Click again to delete data' }));
+
+    await waitFor(() => expect(deleteWorkspacePath).toHaveBeenCalledTimes(2));
+    expect(deleteWorkspacePath.mock.calls).toEqual([
+      ['a', 'report.md'],
+      ['a', 'data'],
+    ]);
   });
 
   it('opens a Markdown link rendered and switches between rendered and source', async () => {
@@ -1620,7 +1801,8 @@ describe('Workspace file preview', () => {
 
     await userEvent.click(screen.getByRole('link', { name: 'source notes' }));
     expect(within(panel).getByRole('button', { name: 'Source' })).toHaveAttribute('aria-pressed', 'true');
-    expect(panel.querySelector('[data-preview-line="2"]')).toHaveClass(previewStyles.targetLine!);
+    // The link reloads the file: the line is marked once the new read lands.
+    await waitFor(() => expect(panel.querySelector('[data-preview-line="2"]')).toHaveClass(previewStyles.targetLine!));
   });
 
   it('resets Markdown to Rendered when a memory is selected again from the list', async () => {
@@ -1677,7 +1859,539 @@ describe('Workspace file preview', () => {
     await userEvent.click(within(panel).getByRole('button', { name: 'Preview' }));
     expect(panel.querySelector('[data-preview-line="2"]')).toBeNull();
     await userEvent.click(link);
-    expect(panel.querySelector('[data-preview-line="2"]')).toBeInTheDocument();
+    // The repeat activation reads the file again before showing the line.
+    await waitFor(() => expect(panel.querySelector('[data-preview-line="2"]')).toBeInTheDocument());
+  });
+
+  describe('a chat link to the open file that fails to open again', () => {
+    const chatLinks = (text: string) =>
+      loadSessionMessagesPage.mockResolvedValue(
+        messagePage([{ ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text }] }])
+      );
+    const openNotes = async () => {
+      await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+      const preview = await screen.findByRole('region', { name: 'Artifact: notes.md' });
+      await within(preview).findByText('version one', { exact: false });
+      return preview;
+    };
+
+    it.each([
+      ['refused', (open: ReturnType<typeof deferred<'preview'>>) => open.reject('File not found: notes.md'), 'File not found: notes.md'],
+      [
+        'answered unexpectedly',
+        (open: ReturnType<typeof deferred<'preview'>>) => open.resolve('launched' as 'preview'),
+        'Unexpected response while opening notes.md.',
+      ],
+    ])('when %s, closes the stale preview without reading it, and a retry opens it again', async (_label, settle, message) => {
+      deleteWorkspacePath.mockClear();
+      chatLinks('See [notes](notes.md)');
+      let disk = 'version one';
+      readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: disk }));
+      renderWorkspace();
+
+      const preview = await openNotes();
+      await userEvent.click(within(preview).getByRole('button', { name: 'Delete file' }));
+      expect(within(preview).getByRole('button', { name: 'Click again to delete' })).toBeInTheDocument();
+
+      // The file goes; its next open is held while the backend checks it.
+      const reads = readWorkspaceFile.mock.calls.length;
+      const open = deferred<'preview'>();
+      openWorkspaceArtifact.mockImplementationOnce(() => open.promise);
+      await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+
+      // Delete is disarmed at once, without a read; a click only arms it again.
+      expect(within(preview).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+      await userEvent.click(within(preview).getByRole('button', { name: 'Delete file' }));
+      expect(deleteWorkspacePath).not.toHaveBeenCalled();
+      expect(readWorkspaceFile.mock.calls).toHaveLength(reads);
+
+      await act(async () => settle(open));
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+      expect(screen.queryByText('version one', { exact: false })).toBeNull();
+      expect(readWorkspaceFile.mock.calls).toHaveLength(reads);
+      expect(deleteWorkspacePath).not.toHaveBeenCalled();
+
+      // It is back; a retry previews it fresh, with Delete unarmed.
+      disk = 'version two';
+      await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+      const reopened = await screen.findByRole('region', { name: 'Artifact: notes.md' });
+      expect(await within(reopened).findByText('version two', { exact: false })).toBeInTheDocument();
+      expect(within(reopened).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+    });
+
+    it("leaves another file's preview alone", async () => {
+      chatLinks('See [notes](notes.md) and [other](other.md)');
+      readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: `${path} body` }));
+      renderWorkspace();
+
+      await userEvent.click(await screen.findByRole('link', { name: 'other' }));
+      const preview = await screen.findByRole('region', { name: 'Artifact: other.md' });
+      await within(preview).findByText('other.md body', { exact: false });
+      openWorkspaceArtifact.mockRejectedValueOnce('File not found: notes.md');
+      await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+
+      expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'Artifact: other.md' })).toBe(preview);
+      expect(within(preview).getByText('other.md body', { exact: false })).toBeInTheDocument();
+    });
+
+    it('leaves the preview the user opened since, even of the same file', async () => {
+      chatLinks('See [notes](notes.md)');
+      readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({
+        path,
+        viewer: 'markdown',
+        content: 'version one\n\n[again](notes.md)',
+      }));
+      renderWorkspace();
+
+      const preview = await openNotes();
+      const open = deferred<'preview'>();
+      openWorkspaceArtifact.mockImplementationOnce(() => open.promise);
+      await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+      // A link inside the preview opens the file again, without the chat.
+      const reads = readWorkspaceFile.mock.calls.length;
+      await userEvent.click(within(preview).getByRole('link', { name: 'again' }));
+      await waitFor(() => expect(readWorkspaceFile.mock.calls.length).toBeGreaterThan(reads));
+      await within(preview).findByText('version one', { exact: false });
+
+      await act(async () => open.reject('File not found: notes.md'));
+      expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'Artifact: notes.md' })).toBe(preview);
+    });
+
+    describe('while newer chat links were activated', () => {
+      const LINKS = 'See [notes](notes.md), [plot](plot.png), [other](other.md) and [up](../plot.png)';
+      const REFUSAL = 'Not opening ../plot.png: links from chat cannot use "..".';
+      const notesReads = () => readWorkspaceFile.mock.calls.filter((call) => call[1] === 'notes.md').length;
+      beforeEach(() => {
+        deleteWorkspacePath.mockClear();
+        chatLinks(LINKS);
+        readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({
+          path,
+          viewer: 'text',
+          content: path === 'notes.md' ? 'version one' : `${path} body`,
+        }));
+      });
+
+      it.each([
+        ['before', true],
+        ['after', false],
+      ])(
+        'closes the stale preview and reports why when a newer link opens in the default app %s the failure',
+        async (_label, pngFirst) => {
+          renderWorkspace();
+          await openNotes();
+          const reads = notesReads();
+          const notes = deferred<'preview'>();
+          const plot = deferred<'opened'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => plot.promise);
+
+          await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+          await userEvent.click(screen.getByRole('link', { name: 'plot' }));
+          if (pngFirst) await act(async () => plot.resolve('opened'));
+          await act(async () => notes.reject('File not found: notes.md'));
+          if (!pngFirst) await act(async () => plot.resolve('opened'));
+
+          expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+          expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+          expect(notesReads()).toBe(reads);
+          expect(deleteWorkspacePath).not.toHaveBeenCalled();
+          expect(openWorkspaceArtifact.mock.calls.filter((call) => call[1] === 'plot.png')).toHaveLength(1);
+        }
+      );
+
+      it('refreshes the previewed file and still opens a newer link whose answer was pending', async () => {
+        renderWorkspace();
+        await openNotes();
+        const reads = notesReads();
+        const notes = deferred<'preview'>();
+        const other = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => other.promise);
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        await act(async () => notes.resolve('preview'));
+        await waitFor(() => expect(notesReads()).toBe(reads + 1));
+
+        await act(async () => other.resolve('preview'));
+        const preview = await screen.findByRole('region', { name: 'Artifact: other.md' });
+        expect(await within(preview).findByText('other.md body', { exact: false })).toBeInTheDocument();
+      });
+
+      it.each([
+        ['before', 'before', true, true],
+        ['before', 'after', true, false],
+        ['after', 'before', false, true],
+        ['after', 'after', false, false],
+        ['before', 'a failure alone', true, null],
+        ['after', 'a failure alone', false, null],
+      ] as const)(
+        'refreshes the previewed file on every overlap without remounting: a newer link opens in the default app %s it, then %s',
+        async (_first, _second, firstPngFirst, secondPngFirst) => {
+          chatLinks('See [notes](notes.md), [notes at 2](/tmp/a/notes.md:2) and [plot](plot.png)');
+          let disk = 'version one';
+          readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({
+            path,
+            viewer: 'markdown',
+            content: `${disk}\nsecond line`,
+          }));
+          renderWorkspace();
+          await openNotes();
+          const region = { name: 'Artifact: notes.md' };
+          const dispatches = openWorkspaceArtifact.mock.calls.length;
+          // Arms Delete, then activates the chat link to the previewed file,
+          // which disarms it at once and reads nothing before the answer.
+          const activate = async (name: string, version: string) => {
+            const preview = screen.getByRole('region', region);
+            await userEvent.click(within(preview).getByRole('button', { name: 'Delete file' }));
+            expect(within(preview).getByRole('button', { name: 'Click again to delete' })).toBeInTheDocument();
+            disk = version;
+            const reads = notesReads();
+            await userEvent.click(screen.getByRole('link', { name }));
+            expect(within(preview).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+            expect(notesReads()).toBe(reads);
+            return reads;
+          };
+          const overlap = async (name: string, pngFirst: boolean, version: string) => {
+            const notes = deferred<'preview'>();
+            const plot = deferred<'opened'>();
+            openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => plot.promise);
+            const reads = await activate(name, version);
+            await userEvent.click(screen.getByRole('link', { name: 'plot' }));
+            if (pngFirst) await act(async () => plot.resolve('opened'));
+            await act(async () => notes.resolve('preview'));
+            if (!pngFirst) await act(async () => plot.resolve('opened'));
+
+            const preview = screen.getByRole('region', region);
+            await waitFor(() => expect(preview).toHaveTextContent(version));
+            expect(notesReads()).toBe(reads + 1);
+            expect(within(preview).getByRole('button', { name: 'Delete file' })).toBeInTheDocument();
+            expect(screen.queryByRole('alert')).toBeNull();
+            return preview;
+          };
+
+          // The first overlap reloads at the linked line.
+          const first = await overlap('notes at 2', firstPngFirst, 'version two');
+          expect(within(first).getByRole('button', { name: 'Source' })).toHaveAttribute('aria-pressed', 'true');
+          await waitFor(() => expect(first.querySelector('[data-preview-line="2"]')).toHaveClass(previewStyles.targetLine!));
+
+          if (secondPngFirst === null) {
+            // The file goes; the next open of it fails on its own.
+            const open = deferred<'preview'>();
+            openWorkspaceArtifact.mockImplementationOnce(() => open.promise);
+            const reads = await activate('notes', 'version one');
+            await act(async () => open.reject('File not found: notes.md'));
+
+            expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+            expect(screen.queryByRole('region', region)).toBeNull();
+            expect(screen.queryByText('version two', { exact: false })).toBeNull();
+            expect(notesReads()).toBe(reads);
+          } else {
+            // The second reloads again, at the line its link names: none.
+            const second = await overlap('notes', secondPngFirst, 'version three');
+            expect(second).not.toHaveTextContent('version two');
+            expect(within(second).getByRole('button', { name: 'Rendered' })).toHaveAttribute('aria-pressed', 'true');
+            expect(second.querySelector('[data-preview-line]')).toBeNull();
+          }
+
+          // One dispatch per activation, and the image is never read.
+          expect(openWorkspaceArtifact.mock.calls.slice(dispatches)).toEqual([
+            ['a', 'notes.md', 'chat'],
+            ['a', 'plot.png', 'chat'],
+            ['a', 'notes.md', 'chat'],
+            ...(secondPngFirst === null ? [] : [['a', 'plot.png', 'chat']]),
+          ]);
+          expect(readWorkspaceFile.mock.calls.some((call) => call[1] === 'plot.png')).toBe(false);
+          expect(deleteWorkspacePath).not.toHaveBeenCalled();
+        }
+      );
+
+      it.each([
+        ['a link clicked in the HTML preview, then the answer', 'link-answer'],
+        ['the answer, then a link clicked in the HTML preview', 'answer-link'],
+        ['the answer handled, then a link clicked in the HTML preview', 'handled-link'],
+      ] as const)(
+        'keeps a navigation from the HTML preview that the view does not show yet when an older chat link answers: %s',
+        async (_label, order) => {
+          chatLinks('See [start](report.html) and [older](older.md)');
+          readWorkspaceFile.mockImplementation(async (_workspaceId, path) =>
+            path === 'report.html'
+              ? { path, viewer: 'html', content: '<a href="next.md">next</a>' }
+              : { path, viewer: 'text', content: `${path} body` }
+          );
+          const earlierReads = readWorkspaceFile.mock.calls.length;
+          const reads = () => readWorkspaceFile.mock.calls.slice(earlierReads).map((call) => call[1]);
+          renderWorkspace();
+          await userEvent.click(await screen.findByRole('link', { name: 'start' }));
+          const frame = await screen.findByTitle<HTMLIFrameElement>('report.html preview');
+          const source = frame.contentWindow;
+          expect(source).not.toBeNull();
+          const older = deferred<'preview'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => older.promise);
+          await userEvent.click(screen.getByRole('link', { name: 'older' }));
+          // What the frame's injected script posts when its link is clicked.
+          const clickNext = () =>
+            window.dispatchEvent(
+              new MessageEvent('message', { source, data: { type: 'clai-html-preview-open-artifact', href: 'next.md' } })
+            );
+
+          // Both changes are queued before React renders either, as when the
+          // answer lands between the frame's message and the next render.
+          // Awaiting the open's own promise runs after the page's handler.
+          await act(async () => {
+            if (order === 'link-answer') clickNext();
+            older.resolve('preview');
+            if (order === 'answer-link') clickNext();
+            await older.promise;
+            if (order === 'handled-link') clickNext();
+          });
+
+          const preview = await screen.findByRole('region', { name: 'Artifact: next.md' });
+          expect(await within(preview).findByText('next.md body', { exact: false })).toBeVisible();
+          expect(reads().at(-1)).toBe('next.md');
+          expect(reads()).not.toContain('older.md');
+          expect(screen.queryByRole('region', { name: 'Artifact: older.md' })).toBeNull();
+          expect(openWorkspaceArtifact.mock.calls).toEqual([
+            ['a', 'report.html', 'chat'],
+            ['a', 'older.md', 'chat'],
+          ]);
+          expect(screen.queryByRole('alert')).toBeNull();
+        }
+      );
+
+      it('does not refresh the previewed file once a newer link previewed another', async () => {
+        renderWorkspace();
+        await openNotes();
+        const reads = notesReads();
+        const notes = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockResolvedValueOnce('preview');
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        const preview = await screen.findByRole('region', { name: 'Artifact: other.md' });
+        await within(preview).findByText('other.md body', { exact: false });
+        await act(async () => notes.resolve('preview'));
+
+        expect(screen.getByRole('region', { name: 'Artifact: other.md' })).toBe(preview);
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+        expect(notesReads()).toBe(reads);
+      });
+
+      it.each([
+        ['before', true],
+        ['after', false],
+      ])(
+        'reports an earlier failed launch when a newer link opens in the default app %s it',
+        async (_label, pngFirst) => {
+          chatLinks(`${LINKS} and [report](report.pdf)`);
+          renderWorkspace();
+          const report = deferred<'opened'>();
+          const plot = deferred<'opened'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => report.promise).mockImplementationOnce(() => plot.promise);
+
+          await userEvent.click(await screen.findByRole('link', { name: 'report' }));
+          await userEvent.click(screen.getByRole('link', { name: 'plot' }));
+          if (pngFirst) await act(async () => plot.resolve('opened'));
+          await act(async () => report.reject('No application is associated with report.pdf'));
+          if (!pngFirst) await act(async () => plot.resolve('opened'));
+
+          expect(await screen.findByText('No application is associated with report.pdf')).toBeInTheDocument();
+          expect(openWorkspaceArtifact.mock.calls).toEqual([
+            ['a', 'report.pdf', 'chat'],
+            ['a', 'plot.png', 'chat'],
+          ]);
+        }
+      );
+
+      it.each([
+        ['failed to open', false, 'plot', 'No application is associated with plot.png'],
+        ['failed to open', true, 'plot', 'No application is associated with plot.png'],
+        ['was refused', false, 'up', REFUSAL],
+        ['was refused', true, 'up', REFUSAL],
+      ])(
+        'closes the stale preview but leaves the banner as it was once a newer link %s (dismissed: %s)',
+        async (_label, dismissed, newer, message) => {
+          renderWorkspace();
+          await openNotes();
+          const reads = notesReads();
+          const notes = deferred<'preview'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => notes.promise);
+          if (newer === 'plot') openWorkspaceArtifact.mockRejectedValueOnce(message);
+
+          await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+          await userEvent.click(screen.getByRole('link', { name: newer }));
+          expect(await screen.findByText(message)).toBeInTheDocument();
+          if (dismissed) await userEvent.click(screen.getByRole('button', { name: 'Dismiss file error' }));
+
+          await act(async () => notes.reject('File not found: notes.md'));
+          expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+          expect(screen.queryByText('File not found: notes.md')).toBeNull();
+          if (dismissed) expect(screen.queryByRole('button', { name: 'Dismiss file error' })).toBeNull();
+          else expect(screen.getByText(message)).toBeInTheDocument();
+          expect(notesReads()).toBe(reads);
+          expect(deleteWorkspacePath).not.toHaveBeenCalled();
+        }
+      );
+
+      it.each([
+        ['opens a file', 'opened'],
+        ['fails', 'failed'],
+        ['is refused', 'refused'],
+      ])(
+        'keeps a late failure for its own workspace after a link in another workspace %s',
+        async (_label, beta) => {
+          getWorkspaceDetails.mockImplementation(async (workspaceId, options) =>
+            workspaceId === 'b'
+              ? detailsFor(options, { workspaceId: 'b', title: 'Beta', session: sessionFor('b', 10n) })
+              : detailsFor(options)
+          );
+          // Each workspace's own chat carries the links.
+          loadSessionMessagesPage.mockImplementation(async ({ sessionId }) =>
+            messagePage([
+              {
+                ...streamingAssistantMessage(sessionId, 'm1'),
+                content: [{ type: 'text', text: `${LINKS} and [report](report.pdf)` }],
+              },
+            ])
+          );
+          const report = deferred<'opened'>();
+          openWorkspaceArtifact.mockImplementationOnce(() => report.promise);
+          if (beta === 'opened') openWorkspaceArtifact.mockResolvedValueOnce('opened');
+          if (beta === 'failed') openWorkspaceArtifact.mockRejectedValueOnce('beta failed');
+          const betaError = beta === 'failed' ? 'beta failed' : beta === 'refused' ? REFUSAL : null;
+          const alphaError = 'No application is associated with report.pdf';
+          renderSwitchableWorkspace();
+
+          await userEvent.click(await screen.findByRole('link', { name: 'report' }));
+          await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
+          expect(await screen.findByText('Beta', { selector: 'h1' })).toBeInTheDocument();
+          await userEvent.click(await screen.findByRole('link', { name: beta === 'refused' ? 'up' : 'plot' }));
+          if (betaError) expect(await screen.findByText(betaError)).toBeInTheDocument();
+          expect(openWorkspaceArtifact.mock.calls).toEqual([
+            ['a', 'report.pdf', 'chat'],
+            ...(beta === 'refused' ? [] : [['b', 'plot.png', 'chat']]),
+          ]);
+
+          // It lands on its own workspace's banner, not on the one shown.
+          await act(async () => report.reject(alphaError));
+          expect(screen.queryByText(alphaError)).toBeNull();
+          if (betaError) expect(screen.getByText(betaError)).toBeInTheDocument();
+
+          await userEvent.click(screen.getByRole('button', { name: 'go to alpha' }));
+          expect(await screen.findByText(alphaError)).toBeInTheDocument();
+          if (betaError) expect(screen.queryByText(betaError)).toBeNull();
+        }
+      );
+
+      it('closes the stale preview and still opens a newer link whose answer was pending', async () => {
+        renderWorkspace();
+        await openNotes();
+        const reads = notesReads();
+        const notes = deferred<'preview'>();
+        const other = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => other.promise);
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        await act(async () => notes.reject('File not found: notes.md'));
+        expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+
+        await act(async () => other.resolve('preview'));
+        const preview = await screen.findByRole('region', { name: 'Artifact: other.md' });
+        expect(await within(preview).findByText('other.md body', { exact: false })).toBeInTheDocument();
+        expect(screen.getByText('File not found: notes.md')).toBeInTheDocument();
+        expect(notesReads()).toBe(reads);
+      });
+
+      it('does not open a newer pending link once the user moved on after the stale preview closed', async () => {
+        renderWorkspace();
+        await openNotes();
+        const notes = deferred<'preview'>();
+        const other = deferred<'preview'>();
+        openWorkspaceArtifact.mockImplementationOnce(() => notes.promise).mockImplementationOnce(() => other.promise);
+
+        await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+        await userEvent.click(screen.getByRole('link', { name: 'other' }));
+        await act(async () => notes.reject('File not found: notes.md'));
+        expect(screen.queryByRole('region', { name: 'Artifact: notes.md' })).toBeNull();
+        await userEvent.click(screen.getByRole('button', { name: /artifacts/ }));
+
+        await act(async () => other.resolve('preview'));
+        expect(screen.queryByRole('region', { name: 'Artifact: other.md' })).toBeNull();
+        expect(readWorkspaceFile.mock.calls.map((call) => call[1])).not.toContain('other.md');
+      });
+    });
+
+    it('leaves the preview shown after leaving the workspace and coming back', async () => {
+      chatLinks('See [notes](notes.md)');
+      readWorkspaceFile.mockImplementation(async (_workspaceId, path) => ({ path, viewer: 'text', content: 'version one' }));
+      renderSwitchableWorkspace();
+
+      await openNotes();
+      const open = deferred<'preview'>();
+      openWorkspaceArtifact.mockImplementationOnce(() => open.promise);
+      await userEvent.click(screen.getByRole('link', { name: 'notes' }));
+      await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
+      expect(await screen.findByText('Beta', { selector: 'h1' })).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'go to alpha' }));
+      // Shown again, the preview read the file again.
+      const preview = await screen.findByRole('region', { name: 'Artifact: notes.md' });
+      await within(preview).findByText('version one', { exact: false });
+
+      await act(async () => open.reject('File not found: notes.md'));
+      expect(await screen.findByText('File not found: notes.md')).toBeInTheDocument();
+      expect(screen.getByRole('region', { name: 'Artifact: notes.md' })).toBe(preview);
+    });
+  });
+
+  describe('the file error banner', () => {
+    beforeEach(() => {
+      loadSessionMessagesPage.mockResolvedValue(
+        messagePage([
+          {
+            ...streamingAssistantMessage('sess-a', 'm1'),
+            content: [{ type: 'text', text: 'See [first](first.md) and [second](second.md)' }],
+          },
+        ])
+      );
+    });
+
+    it.each([
+      ['refused', (open: ReturnType<typeof deferred<'preview'>>) => open.reject('first failed')],
+      ['answered unexpectedly', (open: ReturnType<typeof deferred<'preview'>>) => open.resolve('launched' as 'preview')],
+    ])('keeps a newer failure when an older open is %s later', async (_label, settle) => {
+      renderWorkspace();
+      const first = deferred<'preview'>();
+      openWorkspaceArtifact.mockImplementationOnce(() => first.promise);
+      openWorkspaceArtifact.mockRejectedValueOnce('second failed');
+
+      await userEvent.click(await screen.findByRole('link', { name: 'first' }));
+      await userEvent.click(screen.getByRole('link', { name: 'second' }));
+      expect(await screen.findByText('second failed')).toBeInTheDocument();
+
+      await act(async () => settle(first));
+      expect(screen.getByText('second failed')).toBeInTheDocument();
+      expect(screen.queryByText('first failed')).toBeNull();
+      expect(screen.queryByText('Unexpected response while opening first.md.')).toBeNull();
+    });
+
+    it('does not come back for an older failure once the newer one was dismissed', async () => {
+      renderWorkspace();
+      const first = deferred<'preview'>();
+      openWorkspaceArtifact.mockImplementationOnce(() => first.promise);
+      openWorkspaceArtifact.mockRejectedValueOnce('second failed');
+
+      await userEvent.click(await screen.findByRole('link', { name: 'first' }));
+      await userEvent.click(screen.getByRole('link', { name: 'second' }));
+      await screen.findByText('second failed');
+      await userEvent.click(screen.getByRole('button', { name: 'Dismiss file error' }));
+
+      await act(async () => first.reject('first failed'));
+      expect(screen.queryByRole('button', { name: 'Dismiss file error' })).toBeNull();
+      expect(screen.queryByText('first failed')).toBeNull();
+    });
   });
 });
 
@@ -1785,6 +2499,29 @@ describe('Workspace task transcript', () => {
 
     await waitFor(() => expect(panel).toHaveTextContent('Completed'));
     expect(panel).not.toHaveTextContent('Running');
+  });
+
+  it('opens a file clicked while the routed task was loading', async () => {
+    const task = deferred<WorkspaceTaskResponse>();
+    const file = deferred<'preview'>();
+    vi.mocked(workspaceClient.getWorkspaceTask).mockReturnValueOnce(task.promise);
+    openWorkspaceArtifact.mockReturnValueOnce(file.promise);
+    readWorkspaceFile.mockResolvedValue({ path: 'notes.md', viewer: 'text', content: 'Notes' });
+    loadSessionMessagesPage.mockResolvedValue(messagePage([
+      { ...streamingAssistantMessage('sess-a', 'm1'), content: [{ type: 'text', text: '[notes](notes.md)' }] },
+    ]));
+    render(
+      <MemoryRouter initialEntries={[{ pathname: '/workspace/a', state: { openTaskId: FAILED_TASK.id } }]}>
+        <Routes>
+          <Route path="/workspace/:workspaceId" element={<Workspace />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await userEvent.click(await screen.findByRole('link', { name: 'notes' }));
+    await act(async () => task.resolve(FAILED_TASK));
+    await screen.findByRole('region', { name: `Transcript for ${FAILED_TASK.title}` });
+    await act(async () => file.resolve('preview'));
+    await screen.findByRole('region', { name: 'Artifact: notes.md' });
   });
 
   it('opens the task a route arrives with', async () => {

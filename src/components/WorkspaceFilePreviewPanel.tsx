@@ -8,7 +8,8 @@ import { useAppTheme } from '../hooks/useAppTheme';
 import VegaChart, { isVegaLiteSpecPath } from './Chat/VegaChart';
 import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation } from './Chat/WorkspaceFileContext';
 import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
-import { resolveWorkspacePath } from '../utils/htmlBundle';
+import type { DefaultAppOpen } from '../hooks/useDefaultAppOpens';
+import { joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
 import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
@@ -33,6 +34,10 @@ interface WorkspaceFilePreviewPanelProps {
   entry: WorkspaceFileEntry | null;
   line?: number;
   navigationId?: number;
+  // A change drops an armed Delete without reading the file again: the page
+  // changes it when the previewed file is activated again, before its new
+  // activation is answered.
+  disarmKey?: number;
   onClose: () => void;
   // Called when a link inside an HTML preview points at another file in the
   // same workspace; receives the resolved workspace-relative path so the
@@ -43,6 +48,11 @@ interface WorkspaceFilePreviewPanelProps {
   // header. The parent owns the confirm/backend-call/refresh; the panel just
   // triggers it. Omit (e.g. for memory files) to hide the affordance.
   onDelete?: () => void;
+  // "Open in default app" for an artifact: the page owns the request, so it
+  // outlives the panel, and passes this file's state back. Omit to hide the
+  // button.
+  defaultAppOpen?: DefaultAppOpen;
+  onOpenInDefaultApp?: () => void;
 }
 
 // ── Syntax-highlighting setup ──────────────────────────────────────────────
@@ -294,6 +304,7 @@ const renderBody = (
   fileLocation: WorkspaceFileLocation | null,
   viewMode: ViewMode,
   onOpenExternal: () => void,
+  frameRef: (frame: HTMLIFrameElement | null) => void,
   line?: number,
   navigationId?: number,
 ) => {
@@ -341,6 +352,7 @@ const renderBody = (
     // Keyed by file so the media choice and the bundle start fresh for each.
     return (
       <HtmlPreviewFrame
+        frameRef={frameRef}
         key={`${workspaceId}\u0000${file.path}`}
         workspaceId={workspaceId}
         path={file.path}
@@ -366,25 +378,48 @@ export default function WorkspaceFilePreviewPanel({
   entry,
   line,
   navigationId,
+  disarmKey,
   onClose,
   onNavigate,
   onDelete,
+  defaultAppOpen,
+  onOpenInDefaultApp,
 }: WorkspaceFilePreviewPanelProps) {
-  const [file, setFile] = useState<LoadedFile | null>(null);
+  const [loadedFile, setFile] = useState<LoadedFile | null>(null);
+  const [loadingState, setLoading] = useState(true);
+  const [errorState, setError] = useState('');
+  // The read the file, loading and error state answer: workspace, path and
+  // activation. The panel stays mounted across workspace switches and
+  // activations, and its read effect starts the new read only after a
+  // commit. Until then the state still holds the previous read's answer;
+  // gating it here keeps that from rendering, or from being bundled and its
+  // images read, in the new workspace.
+  const readKey = entry?.path ? JSON.stringify([workspaceId, entry.path, navigationId ?? null]) : null;
+  const [loadKey, setLoadKey] = useState<string | null>(readKey);
+  const current = loadKey === readKey;
+  const file = current ? loadedFile : null;
+  const loading = !current || loadingState;
+  const error = current ? errorState : '';
   // Armed two-click delete (no blocking dialog — window.confirm never
-  // asks in the Tauri webview). First click arms (red), second
-  // deletes. The armed state stores WHICH path is armed, so navigating to
-  // another file disarms by derivation (no reset effect), and it
-  // auto-expires after a few seconds.
-  const [armedDeletePath, setArmedDeletePath] = useState<string | null>(null);
-  const deleteArmed = armedDeletePath !== null && armedDeletePath === entry?.path;
+  // asks in the Tauri webview). First click arms (red), second deletes. Every
+  // change of workspace, path or activation disarms, even a return to a
+  // file and activation shown before: an activation may show bytes that
+  // replaced the armed ones, and both clicks must be made on what the user
+  // sees. So does a change of `disarmKey`. The arming also expires after a
+  // few seconds.
+  const visitKey = JSON.stringify([readKey, disarmKey ?? null]);
+  const [armedDelete, setArmedDelete] = useState(false);
+  const [deleteVisit, setDeleteVisit] = useState(visitKey);
+  if (deleteVisit !== visitKey) {
+    setDeleteVisit(visitKey);
+    setArmedDelete(false);
+  }
+  const deleteArmed = armedDelete && deleteVisit === visitKey;
   useEffect(() => {
-    if (armedDeletePath === null) return undefined;
-    const timer = window.setTimeout(() => setArmedDeletePath(null), 3000);
+    if (!armedDelete) return undefined;
+    const timer = window.setTimeout(() => setArmedDelete(false), 3000);
     return () => window.clearTimeout(timer);
-  }, [armedDeletePath]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  }, [armedDelete]);
   const [viewSelection, setViewSelection] = useState({
     workspaceId, path: entry?.path, line, navigationId, mode: line ? 'source' : 'preview' as ViewMode,
   });
@@ -403,6 +438,11 @@ export default function WorkspaceFilePreviewPanel({
   // resets the affordance.
   const [justCopied, setJustCopied] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  // "Open in default app" for this file, by workspace and path, from the
+  // page: a request in flight (the button waits for it) or its failure,
+  // which shows above the preview instead of replacing it.
+  const openingDefaultApp = defaultAppOpen?.status === 'opening';
+  const openError = defaultAppOpen?.status === 'failed' ? defaultAppOpen.message : '';
   // Maximize the preview to fill the conversation area (keeps the artifacts
   // list + workspace rail visible). View-only; resets when the panel closes.
   const [fullscreen, setFullscreen] = useState(false);
@@ -429,9 +469,16 @@ export default function WorkspaceFilePreviewPanel({
     if (copiedFieldTimerRef.current) window.clearTimeout(copiedFieldTimerRef.current);
   }, []);
 
+  // Read the file when it opens and again on every activation (a new
+  // `navigationId`), even of the file already shown: an agent may have
+  // changed it, or only the images and stylesheets it links, on disk since.
+  // The body unmounts while reading, so the HTML bundle, images and charts in
+  // it are read again too. Ordinary re-renders keep the content. A read
+  // superseded by another activation or a workspace switch is dropped.
   useEffect(() => {
+// eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change or a new activation, with cancellation guard; setLoadKey/setLoading/setError/setFile is outside the lint's set-state model.
+    setLoadKey(readKey);
     if (!entry?.path) {
-// eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change with cancellation guard; setLoading/setError/setFile is outside the lint's set-state model.
       setLoading(false);
       return undefined;
     }
@@ -474,7 +521,7 @@ export default function WorkspaceFilePreviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, entry?.path, entry?.viewer]);
+  }, [readKey, workspaceId, entry?.path, entry?.viewer]);
 
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset copy feedback when navigating to another file or source line.
@@ -563,20 +610,28 @@ export default function WorkspaceFilePreviewPanel({
   // parent so it can swap the previewed artifact. The href is resolved
   // against the file currently on screen, which is what the link is relative
   // to. No-ops without an `onNavigate` handler.
+  //
+  // Only the frame showing the current file may navigate: a message from an
+  // earlier frame or any other window is ignored. A link to the file already
+  // shown is ignored too: navigating counts as an activation, which reads the
+  // file again and remounts the frame, so a page that requests its own path
+  // as it loads would reload forever.
+  const [previewFrame, setPreviewFrame] = useState<HTMLIFrameElement | null>(null);
   useEffect(() => {
     const currentPath = file?.path || entry?.path;
-    if (!onNavigate || !currentPath) return undefined;
+    if (!onNavigate || !currentPath || !previewFrame) return undefined;
     const handler = (event: MessageEvent) => {
-      const data = event?.data as { type?: string; href?: string } | null;
+      if (!event.source || event.source !== previewFrame.contentWindow) return;
+      const data = event.data as { type?: string; href?: string } | null;
       if (!data || data.type !== INTERNAL_LINK_MESSAGE_TYPE) return;
       const { href } = data;
       if (typeof href !== 'string' || href.length === 0) return;
       const resolved = resolveWorkspacePath(currentPath, href);
-      if (resolved) onNavigate(resolved);
+      if (resolved && resolved !== joinWorkspacePath('', currentPath)) onNavigate(resolved);
     };
     window.addEventListener('message', handler);
     return () => window.removeEventListener('message', handler);
-  }, [file?.path, entry?.path, onNavigate]);
+  }, [file?.path, entry?.path, onNavigate, previewFrame]);
 
   // Stable per file so chart effects keyed on it don't re-run on unrelated
   // panel re-renders (copy feedback, fullscreen toggle, …). Markdown links to
@@ -627,6 +682,33 @@ export default function WorkspaceFilePreviewPanel({
               <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
             </svg>
           </button>
+          {kind === 'artifact' && onOpenInDefaultApp && (
+            <button
+              type="button"
+              className={styles.iconButton}
+              onClick={(event) => {
+                // The later clicks of a double click are not new requests:
+                // the first launch may already have returned. Keyboard
+                // activation reports 0.
+                if (event.detail <= 1) onOpenInDefaultApp();
+              }}
+              onKeyDown={(event) => {
+                // A held Enter repeats its keydown, and the browser clicks the
+                // button on each one once the launch settled. A press is one
+                // request, so the repeats do nothing.
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
+              }}
+              disabled={!entry?.path || openingDefaultApp}
+              title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
+              aria-label="Open in default app"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
             className={styles.iconButton}
@@ -666,11 +748,17 @@ export default function WorkspaceFilePreviewPanel({
               className={`${styles.iconButton} ${deleteArmed ? styles.iconButtonArmed : ''}`}
               onClick={() => {
                 if (!deleteArmed) {
-                  setArmedDeletePath(entry?.path ?? null);
+                  setArmedDelete(Boolean(entry?.path));
                   return;
                 }
-                setArmedDeletePath(null);
+                setArmedDelete(false);
                 onDelete();
+              }}
+              onKeyDown={(event) => {
+                // A held Enter repeats its keydown, and the browser clicks the
+                // button on each one: the repeat after the arming press would
+                // delete. Each of the two clicks must be its own press.
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
               }}
               disabled={!entry?.path}
               title={deleteArmed ? 'Click again to delete' : 'Delete file'}
@@ -764,9 +852,10 @@ export default function WorkspaceFilePreviewPanel({
             )}
           </div>
         )}
+        {openError && <div className={styles.error} role="alert">{openError}</div>}
         {loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
-        {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, line, navigationId)}
+        {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
       </div>
     </aside>
   );

@@ -1,0 +1,146 @@
+import { useCallback, useLayoutEffect, useRef } from 'react';
+import { unsafeLinkSyntax, type FileActivation } from '../components/Chat/WorkspaceFileContext';
+import { openWorkspaceArtifact } from '../workspace/client';
+
+interface ChatFileActivationOptions<View> {
+  workspaceId: string;
+  /**
+   * What the user sees, captured at each activation and handed back with its
+   * answer, for the page to tell whether the answer still applies.
+   */
+  captureView: () => View;
+  /**
+   * Opens the file in the app's preview panel, at `line` when given. For a
+   * backend answer, `asked` is the view captured when it was asked: open only
+   * if the user is still there when the change applies.
+   */
+  openPreview: (path: string, line?: number, asked?: View) => void;
+  /**
+   * A preview answer for an activation that newer ones in its workspace
+   * followed: if `asked` showed a preview of `path` that is still shown,
+   * reload it at `line`. A newer link that opened in the default app, or has
+   * not answered yet, does not supersede it.
+   */
+  refreshPreview?: (path: string, line: number | undefined, asked: View) => void;
+  /** Shows a failure to the user. */
+  onError: (message: string) => void;
+  /**
+   * The backend failed to open `path`, whether or not newer activations
+   * followed: a preview of it shown in `asked` is stale.
+   */
+  onOpenFailed?: (path: string, asked: View) => void;
+}
+
+// Memories are private app state the backend never opens externally; chat
+// links to them keep the preview route.
+const isMemoryPath = (path: string): boolean => path.startsWith('.clai/memory/');
+
+const errorText = (err: unknown, path: string): string => {
+  if (typeof err === 'string' && err) return err;
+  if (err instanceof Error && err.message) return err.message;
+  return `Failed to open ${path}.`;
+};
+
+/**
+ * The handler for a deliberate click or keyboard activation of a workspace
+ * file link in chat. The backend previews files the app can show (the panel
+ * then opens at `line`) and hands every other file to the OS default app,
+ * leaving the panel as it was. Refusals and launch failures reach `onError`;
+ * nothing falls back to another route.
+ *
+ * - A link whose target climbs with `..`, or ends as a folder does
+ *   (`plot.png/`), is refused before anything is asked: resolution would
+ *   quietly reach another file, such as the workspace's own `plot.png`.
+ * - A leading `/` that resolution could not match to the workspace folder
+ *   never reaches the OS. While the folder is unknown it is refused. Outside
+ *   the known folder it takes the preview route, whose header names the
+ *   workspace file it resolved to: it may mean a host path (`/tmp/out.png`)
+ *   whose workspace namesake the OS would otherwise open.
+ * - Activating a file still pending in this visit sends nothing new, but its
+ *   answer serves the newer activation.
+ * - Answers count only in the workspace visit they were asked from. There,
+ *   the latest request in the workspace opens its preview; an older one may
+ *   only refresh the same file's preview. Failures reach `onOpenFailed`.
+ * - A failure is reported unless a newer activation in the same workspace
+ *   has reported an error, including a refusal: it never replaces a newer
+ *   error or brings back one the user dismissed. Activations in other
+ *   workspaces, and newer ones that succeeded, do not hide it.
+ */
+export function useChatFileActivation<View>({
+  workspaceId,
+  captureView,
+  openPreview,
+  refreshPreview,
+  onError,
+  onOpenFailed,
+}: ChatFileActivationOptions<View>) {
+  // In-flight opens by visit and path: the latest request for each, with
+  // its line, workspace visit and view.
+  const pending = useRef(new Map<string, { request: number; line?: number; visit: number; view: View }>());
+  const requests = useRef(0);
+  // By workspace: the newest request, and the newest one that reported an
+  // error.
+  const latest = useRef(new Map<string, number>());
+  const lastError = useRef(new Map<string, number>());
+  // Counts the workspaces the page has shown, so a switch away and back still
+  // tells an answer that it is late.
+  const visit = useRef(0);
+  useLayoutEffect(() => {
+    visit.current += 1;
+  }, [workspaceId]);
+
+  return useCallback(
+    ({ path, line, href, absolute }: FileActivation) => {
+      const request = ++requests.current;
+      latest.current.set(workspaceId, request);
+      const report = (message: string) => {
+        lastError.current.set(workspaceId, request);
+        onError(message);
+      };
+      const unsafe = unsafeLinkSyntax(href);
+      if (unsafe === 'parent') {
+        report(`Not opening ${href}: links from chat cannot use "..".`);
+        return;
+      }
+      if (unsafe === 'directory') {
+        report(`Not opening ${href}: links from chat must name a file, not a folder.`);
+        return;
+      }
+      if (absolute === 'unresolved') {
+        report(`Not opening ${href} yet: the workspace folder is still loading. Try again in a moment.`);
+        return;
+      }
+      if (absolute === 'outside' || isMemoryPath(path)) {
+        openPreview(path, line);
+        return;
+      }
+      const key = `${visit.current}\u0000${path}`;
+      const inFlight = pending.current.has(key);
+      pending.current.set(key, { request, line, visit: visit.current, view: captureView() });
+      if (inFlight) return;
+      const fail = (message: string) => {
+        const asked = pending.current.get(key);
+        if (!asked) return;
+        if (asked.visit === visit.current) onOpenFailed?.(path, asked.view);
+        if ((lastError.current.get(workspaceId) ?? 0) > asked.request) return;
+        lastError.current.set(workspaceId, asked.request);
+        onError(message);
+      };
+      openWorkspaceArtifact(workspaceId, path, 'chat')
+        .then((result) => {
+          if (result === 'opened') return;
+          if (result !== 'preview') {
+            fail(`Unexpected response while opening ${path}.`);
+            return;
+          }
+          const asked = pending.current.get(key);
+          if (!asked || asked.visit !== visit.current) return;
+          if (asked.request === latest.current.get(workspaceId)) openPreview(path, asked.line, asked.view);
+          else refreshPreview?.(path, asked.line, asked.view);
+        })
+        .catch((err: unknown) => fail(errorText(err, path)))
+        .finally(() => pending.current.delete(key));
+    },
+    [workspaceId, captureView, openPreview, refreshPreview, onError, onOpenFailed]
+  );
+}

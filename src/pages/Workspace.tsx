@@ -22,7 +22,13 @@ import { useSessionMessageCount } from '../assistant/useSessionMessageCount';
 import ChatMessageList from '../components/AssistantChat/ChatMessageList';
 import CompactionStatus, { CompactionTimerBar } from '../components/AssistantChat/CompactionStatus';
 import RunFailureBanner from '../components/RunFailureBanner/RunFailureBanner';
-import { WorkspaceFileContext, type WorkspaceFileLocation } from '../components/Chat/WorkspaceFileContext';
+import {
+  WorkspaceFileContext,
+  type ActivateFile,
+  type WorkspaceFileLocation,
+} from '../components/Chat/WorkspaceFileContext';
+import { useChatFileActivation } from '../hooks/useChatFileActivation';
+import { useDefaultAppOpens } from '../hooks/useDefaultAppOpens';
 import { resolveSessionOwner, rosterAgent } from '../components/AssistantChat/messageSender';
 import { runFailure, type RunFailure } from '../assistant/runErrors';
 import { mainIdentity } from '../components/Agents/agentIdentity';
@@ -96,6 +102,8 @@ type ActivePanel = 'agents' | 'tasks' | 'memories' | 'artifacts' | null;
 // on the panel already showing it closes the drawer.
 const togglePanel = (panel: ActivePanel) => (current: ActivePanel) => (current === panel ? null : panel);
 type PreviewEntry = { kind: 'memory' | 'artifact'; entry: WorkspaceFileEntry; line?: number; navigationId?: number };
+// What a chat file link was activated from (see `captureChatView`).
+type ChatView = { user: WorkspaceUiState | undefined; preview: PreviewEntry | null | undefined };
 type ArtifactImportKind = 'files' | 'folders';
 
 // A minimal entry for a workspace-relative path the page has no listing for;
@@ -1402,6 +1410,8 @@ interface ChatFirstLayoutProps {
   // keep a stable identity across details polls; see `chatRoster` below.
   taskRoster: readonly WorkspaceAgentResponse[];
   onOpenTask: (taskId: string) => void;
+  /** A deliberate click or keyboard activation of a file link in chat. */
+  onActivateFile: ActivateFile;
   /** The latest polled tasks, read when a request card draws its asker. */
   loadedTasks: () => readonly WorkspaceTaskResponse[];
   /** The workspace's provider selection as a string, so the compaction pause is re-read when it changes. */
@@ -1426,6 +1436,7 @@ const ChatFirstLayout = ({
   onLoadOlderMessages,
   taskRoster,
   onOpenTask,
+  onActivateFile,
   loadedTasks,
   compactionRouteKey,
 }: ChatFirstLayoutProps) => {
@@ -1517,6 +1528,7 @@ const ChatFirstLayout = ({
             onLoadOlderMessages={onLoadOlderMessages}
             taskRoster={taskRoster}
             onOpenTask={onOpenTask}
+            onActivateFile={onActivateFile}
             owner={owner}
           />
           {sessionId && (
@@ -1624,6 +1636,9 @@ const Workspace = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useByWorkspace(workspaceId, '');
   const [launcherWarning, setLauncherWarning] = useByWorkspace(workspaceId, '');
+  // Failures opening a file from a chat link. Kept apart from `error`, which
+  // every details refresh clears, so the user sees it until dismissed.
+  const [fileOpenError, setFileOpenError] = useByWorkspace(workspaceId, '');
   // The drawer chip that's open plus its contextual slide-out panel. The
   // Workspace component instance is REUSED across workspace→workspace
   // navigations (both routes resolve to the same element), so a plain useState
@@ -1902,12 +1917,14 @@ const Workspace = () => {
   // Delete the file currently open in the preview panel (artifacts only —
   // memory files are protected). Confirmation is the armed two-click on the
   // panel's own delete button. Deletes, closes the panel, and refreshes the
-  // workspace details so the artifact tree/count update promptly.
+  // workspace details so the artifact tree/count update promptly. The button
+  // says "Delete file": the backend refuses a folder rather than removing it
+  // recursively, as it may be when the preview could not read the path.
   const handlePreviewDelete = useCallback(async () => {
     const entry = previewEntry?.entry;
     if (!entry?.path) return;
     try {
-      await deleteWorkspacePath(workspaceId, entry.path);
+      await deleteWorkspacePath(workspaceId, entry.path, { fileOnly: true });
       patchWorkspaceUi({ previewEntry: null });
       await loadDetails();
     } catch (error) {
@@ -2099,26 +2116,123 @@ const Workspace = () => {
   // Also opens files linked from chat, where no drawer may be open: the
   // preview only shows under the memories/artifacts drawer, so open the one
   // that owns the file unless one of them already is.
+  const previewNavigation = useCallback(
+    (current: WorkspaceUiState, path: string, line?: number): WorkspaceUiState => {
+      const next = { ...previewEntryForPath(path), line, navigationId: (current.previewEntry?.navigationId ?? 0) + 1 };
+      const showsPreview = current.activePanel === 'memories' || current.activePanel === 'artifacts';
+      return {
+        ...current,
+        activePanel: showsPreview ? current.activePanel : next.kind === 'memory' ? 'memories' : 'artifacts',
+        previewEntry: next,
+        viewingTask: null,
+        previousTasks: EMPTY_TASKS,
+        crewPickerOpen: false,
+      };
+    },
+    [previewEntryForPath]
+  );
   const navigatePreviewFile = useCallback(
     (path: string, line?: number) => {
+      setUiByWorkspace((prev) => ({
+        ...prev,
+        [workspaceId]: previewNavigation(prev[workspaceId] ?? EMPTY_WORKSPACE_UI, path, line),
+      }));
+    },
+    [previewNavigation, workspaceId]
+  );
+  // "Open in default app" from the preview, kept here so a request in flight
+  // or its failure survives closing the preview and switching workspace.
+  const defaultAppOpens = useDefaultAppOpens();
+  const previewPath = previewEntry?.entry.path;
+  // Any change to this workspace's view state is the user moving on, which a
+  // late answer to a chat link must not undo.
+  const workspaceUiRef = useRef<WorkspaceUiState | undefined>(undefined);
+  useLayoutEffect(() => {
+    workspaceUiRef.current = uiByWorkspace[workspaceId];
+  });
+  // App updates preserve the user's last navigation so they don't cancel
+  // pending chat links. Discarded state updates leave only weak entries.
+  const appViews = useRef(new WeakMap<WorkspaceUiState, WorkspaceUiState>());
+  const userView = useCallback(
+    (view: WorkspaceUiState) => appViews.current.get(view) ?? view,
+    []
+  );
+  // What a chat link was activated from: where the user was, and the preview
+  // on screen, which an in-place refresh replaces without the user moving.
+  const captureChatView = useCallback(
+    (): ChatView => {
+      const view = workspaceUiRef.current;
+      return { user: view && userView(view), preview: view?.previewEntry };
+    },
+    [userView]
+  );
+  // Every check below runs in the state updater, after any change already
+  // queued but not shown yet, such as a link clicked in an HTML preview.
+  const openChatPreview = useCallback(
+    (path: string, line?: number, asked?: ChatView) => {
       setUiByWorkspace((prev) => {
-        const current = prev[workspaceId] ?? EMPTY_WORKSPACE_UI;
-        const next = { ...previewEntryForPath(path), line, navigationId: (current.previewEntry?.navigationId ?? 0) + 1 };
-        const showsPreview = current.activePanel === 'memories' || current.activePanel === 'artifacts';
-        return {
-          ...prev,
-          [workspaceId]: {
-            ...current,
-            activePanel: showsPreview ? current.activePanel : next.kind === 'memory' ? 'memories' : 'artifacts',
-            previewEntry: next,
-            viewingTask: null,
-            previousTasks: EMPTY_TASKS,
-            crewPickerOpen: false,
-          },
-        };
+        const current = prev[workspaceId];
+        if (asked && (current && userView(current)) !== asked.user) return prev;
+        return { ...prev, [workspaceId]: previewNavigation(current ?? EMPTY_WORKSPACE_UI, path, line) };
       });
     },
-    [previewEntryForPath, workspaceId]
+    [previewNavigation, userView, workspaceId]
+  );
+  // Replaces the preview of `path` that `asked` showed, if it is still shown.
+  // Without `refresh` it closes it: a failed chat open shows it is stale, and
+  // reading it again could show a refused file. A refresh also needs the
+  // user still where they were; a close does not, so a stale preview never
+  // stays up.
+  const replaceChatPreview = useCallback(
+    (path: string, asked: ChatView, refresh?: (shown: PreviewEntry) => PreviewEntry) => {
+      const shown = asked.preview;
+      if (shown?.entry.path !== path) return;
+      setUiByWorkspace((prev) => {
+        const current = prev[workspaceId];
+        if (!current || current.previewEntry !== shown) return prev;
+        if (refresh && userView(current) !== asked.user) return prev;
+        const next = { ...current, previewEntry: refresh ? refresh(shown) : null };
+        appViews.current.set(next, userView(current));
+        return { ...prev, [workspaceId]: next };
+      });
+    },
+    [userView, workspaceId]
+  );
+  // An older chat link to the previewed file answered with a preview after
+  // newer links that left the view as it was: read the file again, at the
+  // linked line. The navigation id follows the preview on screen, so every
+  // refresh is a new read.
+  const refreshChatPreview = useCallback(
+    (path: string, line: number | undefined, asked: ChatView) =>
+      replaceChatPreview(path, asked, (shown) => ({
+        ...previewEntryForPath(path),
+        line,
+        navigationId: (shown.navigationId ?? 0) + 1,
+      })),
+    [previewEntryForPath, replaceChatPreview]
+  );
+  // The chat's own file links: supported files preview here, the rest open
+  // in the OS default app. Task logs and previews keep `navigatePreviewFile`.
+  const activateChatFileRoute = useChatFileActivation({
+    workspaceId,
+    captureView: captureChatView,
+    openPreview: openChatPreview,
+    refreshPreview: refreshChatPreview,
+    onError: setFileOpenError,
+    onOpenFailed: replaceChatPreview,
+  });
+  // Bumped when a chat link to the previewed file is activated: the panel
+  // drops an armed Delete at once, before the backend answers, without
+  // reading the file.
+  const [previewDisarms, setPreviewDisarms] = useState(0);
+  const activateChatFile = useCallback<ActivateFile>(
+    (activation) => {
+      if (activation.path === workspaceUiRef.current?.previewEntry?.entry.path) {
+        setPreviewDisarms((count) => count + 1);
+      }
+      activateChatFileRoute(activation);
+    },
+    [activateChatFileRoute]
   );
   // Lets markdown anywhere on the page (chat, task logs, previews) open
   // workspace files and resolve absolute paths inside the workspace.
@@ -2229,10 +2343,14 @@ const Workspace = () => {
         const current = prev[workspaceId] ?? EMPTY_WORKSPACE_UI;
         const patch = update(current);
         if (!patch) return prev;
-        return { ...prev, [workspaceId]: { ...current, ...patch } };
+        // showTasksPanel already recorded the click. Filling in its transcript
+        // must not supersede a file link clicked while the task was loading.
+        const next = { ...current, ...patch };
+        appViews.current.set(next, userView(current));
+        return { ...prev, [workspaceId]: next };
       });
     },
-    [workspaceId]
+    [userView, workspaceId]
   );
   const handleTaskNotFound = useCallback(() => setError('Task not found.'), [setError]);
   const openTaskById = useOpenTask({
@@ -2427,6 +2545,19 @@ const Workspace = () => {
       />
 
       {error && <div className={styles.errorBanner}>{error}</div>}
+      {fileOpenError && (
+        <div className={`${styles.errorBanner} ${styles.dismissibleBanner}`} role="alert">
+          <span>{fileOpenError}</span>
+          <button
+            type="button"
+            className={styles.bannerDismiss}
+            onClick={() => setFileOpenError('')}
+            aria-label="Dismiss file error"
+          >
+            ×
+          </button>
+        </div>
+      )}
       {launcherWarning && <div className={styles.errorBanner} role="alert">{launcherWarning}</div>}
 
 
@@ -2461,6 +2592,7 @@ const Workspace = () => {
             onLoadOlderMessages={handleLoadOlderMessages}
             taskRoster={chatRoster}
             onOpenTask={openTask}
+            onActivateFile={activateChatFile}
             loadedTasks={loadedTasks}
             compactionRouteKey={details?.providerConnectionIds.join(',') ?? ''}
           />
@@ -2473,9 +2605,12 @@ const Workspace = () => {
             entry={previewEntry.entry}
             line={previewEntry.line}
             navigationId={previewEntry.navigationId}
+            disarmKey={previewDisarms}
             onClose={closePreview}
             onNavigate={navigatePreviewFile}
             onDelete={previewEntry.kind === 'artifact' ? handlePreviewDelete : undefined}
+            defaultAppOpen={previewPath ? defaultAppOpens.statusOf(workspaceId, previewPath) : undefined}
+            onOpenInDefaultApp={previewPath ? () => void defaultAppOpens.open(workspaceId, previewPath) : undefined}
           />
         )}
 

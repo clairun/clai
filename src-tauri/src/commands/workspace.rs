@@ -465,7 +465,7 @@ fn load_workspace_config_for_id(
 // Artifact tree — directory walking, MIME inference, viewer routing
 // ===============================================================================
 
-fn viewer_for_path(path: &Path) -> String {
+pub(crate) fn viewer_for_path(path: &Path) -> String {
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
@@ -1875,6 +1875,10 @@ pub struct WorkspaceDeletePathRequest {
     pub workspace_id: String,
     /// Path to delete, relative to the workspace root.
     pub path: String,
+    /// The preview's "Delete file": remove only a regular file or a symlink,
+    /// never a folder. Absent (the artifacts tree) deletes folders too.
+    #[serde(default)]
+    pub file_only: bool,
 }
 
 /// Validate + resolve a delete target relative to `root_path`.
@@ -1889,9 +1893,12 @@ pub struct WorkspaceDeletePathRequest {
 ///
 /// The FINAL component is deliberately *not* dereferenced: deleting a symlink
 /// must stay possible, and must remove only the link, never its target.
+///
+/// `rel` is used exactly as given: file names may start or end with
+/// whitespace, and trimming would delete a sibling such as `notes.md` when
+/// ` notes.md` was asked for. A blank path is refused as the root.
 fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String> {
-    let rel = rel.trim();
-    if rel.is_empty() {
+    if rel.trim().is_empty() {
         return Err("Cannot delete the workspace root.".to_string());
     }
 
@@ -1901,11 +1908,7 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
         match component {
             Component::Normal(name) => {
                 has_name = true;
-                if name
-                    .to_str()
-                    .map(|n| SKIPPED_ARTIFACT_DIRS.contains(&n))
-                    .unwrap_or(false)
-                {
+                if is_protected_from_deletion(name) {
                     return Err(format!("Refusing to delete a protected path: {}", rel));
                 }
             }
@@ -1938,6 +1941,16 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
     if !canon_parent.starts_with(&canon_root) {
         return Err(format!("Path {} is outside the workspace root", rel));
     }
+    // A symlinked parent (`alias -> .clai`) can reach a protected directory
+    // the requested components never name, so check where it resolves too.
+    let protected_parent = canon_parent
+        .strip_prefix(&canon_root)
+        .map_err(|_| format!("Path {} is outside the workspace root", rel))?
+        .components()
+        .any(|component| is_protected_from_deletion(component.as_os_str()));
+    if protected_parent {
+        return Err(format!("Refusing to delete a protected path: {}", rel));
+    }
 
     let name = requested
         .file_name()
@@ -1950,13 +1963,21 @@ fn resolve_deletable_path(root_path: &Path, rel: &str) -> Result<PathBuf, String
     Ok(target)
 }
 
+/// A path component that makes a delete refused: a skipped artifact directory
+/// by its exact name, or CLAI's private `.clai` in any letter case, since a
+/// case-insensitive filesystem resolves `.CLAI` to `.clai`.
+fn is_protected_from_deletion(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".clai") || name.to_str().is_some_and(is_skipped_artifact_dir_name)
+}
+
 /// Delete a single artifact file or folder (recursive) from the workspace.
 ///
 /// Guards (see [`resolve_deletable_path`]): the path is resolved through
 /// intermediate symlinks and must stay inside the canonical workspace root,
 /// must not be the root itself, and must not name a protected directory
 /// (`SKIPPED_ARTIFACT_DIRS`) at any depth. Folders are removed recursively; a
-/// symlink is unlinked without following it.
+/// symlink is unlinked without following it. With `file_only`, anything but
+/// a regular file or a symlink is refused, so a folder is never removed.
 #[tauri::command]
 pub async fn workspace_delete_path(
     request: WorkspaceDeletePathRequest,
@@ -1970,12 +1991,23 @@ pub async fn workspace_delete_path(
         .ok_or_else(|| "This workspace does not expose a filesystem root".to_string())?;
     ensure_agent_workspace_root(root_path)?;
 
-    let rel = request.path.trim();
+    delete_artifact_within_workspace_root(root_path, &request.path, request.file_only)
+}
+
+fn delete_artifact_within_workspace_root(
+    root_path: &Path,
+    rel: &str,
+    file_only: bool,
+) -> Result<(), String> {
     let target = resolve_deletable_path(root_path, rel)?;
 
     let metadata = fs::symlink_metadata(&target)
         .map_err(|error| format!("Path not found: {}: {}", rel, error))?;
-    if metadata.is_dir() {
+    let file_type = metadata.file_type();
+    if file_only && !(file_type.is_file() || file_type.is_symlink()) {
+        return Err(format!("Cannot delete {}: it is not a file", rel));
+    }
+    if file_type.is_dir() {
         remove_dir_all_forcing_permissions(&target)
             .map_err(|error| format!("Failed to delete {}: {}", rel, error))?;
     } else {
@@ -4061,6 +4093,173 @@ mod tests {
         remove_dir_all_forcing_permissions(&folder).unwrap();
         assert!(!root.join("sub/deep").exists());
         assert!(root.join("sub").exists(), "only the target is removed");
+    }
+
+    #[test]
+    fn delete_removes_exactly_the_named_path_not_a_trimmed_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("notes.md"), "keep");
+        write_file(&root.join(" notes.md"), "delete");
+        write_file(&root.join("docs/keep.md"), "keep");
+        write_file(&root.join(" docs/old.md"), "delete");
+        write_file(&root.join("sub/report.md"), "keep");
+        write_file(&root.join("sub/  report.md"), "delete");
+
+        for rel in [" notes.md", " docs", "sub/  report.md"] {
+            delete_artifact_within_workspace_root(&root, rel, false).expect(rel);
+            assert!(root.join(rel).symlink_metadata().is_err(), "{rel} remains");
+        }
+        for (rel, body) in [
+            ("notes.md", "keep"),
+            ("docs/keep.md", "keep"),
+            ("sub/report.md", "keep"),
+        ] {
+            assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), body, "{rel}");
+        }
+
+        // A missing exact name is not found, even when its trimmed form exists.
+        for rel in [" docs/keep.md", " sub"] {
+            let err = delete_artifact_within_workspace_root(&root, rel, false).unwrap_err();
+            assert!(err.contains("Path not found"), "{rel}: {err}");
+        }
+        assert!(root.join("docs/keep.md").exists() && root.join("sub/report.md").exists());
+
+        // A blank path still names the root and deletes nothing.
+        for rel in ["", "   ", "\t\n"] {
+            assert_eq!(
+                delete_artifact_within_workspace_root(&root, rel, false).unwrap_err(),
+                "Cannot delete the workspace root."
+            );
+        }
+        assert!(root.join("notes.md").exists() && root.join("docs").exists());
+    }
+
+    /// Windows drops trailing spaces from file names and forbids control
+    /// characters, so only Unix can hold both `notes.md` and `notes.md `.
+    #[cfg(unix)]
+    #[test]
+    fn delete_keeps_trailing_and_control_whitespace_in_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("notes.md"), "keep");
+        write_file(&root.join("notes.md "), "delete");
+        write_file(&root.join("\tnotes.md"), "delete");
+        write_file(&root.join("docs/keep.md"), "keep");
+        write_file(&root.join("docs\n/old.md"), "delete");
+
+        for rel in ["notes.md ", "\tnotes.md", "docs\n"] {
+            delete_artifact_within_workspace_root(&root, rel, false).expect(rel);
+            assert!(
+                root.join(rel).symlink_metadata().is_err(),
+                "{rel:?} remains"
+            );
+        }
+        for rel in ["notes.md", "docs/keep.md"] {
+            assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), "keep", "{rel}");
+        }
+
+        // A missing exact name is not found, even when its trimmed form exists.
+        let err = delete_artifact_within_workspace_root(&root, "docs ", false).unwrap_err();
+        assert!(err.contains("Path not found"), "{err}");
+        assert!(root.join("docs/keep.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_a_protected_directory_reached_through_a_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join(".Clai/memory/notes.md"), "private");
+        write_file(&root.join("work/.git/config"), "cfg");
+        std::os::unix::fs::symlink(root.join(".Clai"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/.git"), root.join("git-alias")).unwrap();
+
+        for rel in ["alias/memory", "alias/memory/notes.md", "git-alias/config"] {
+            for file_only in [false, true] {
+                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
+                assert!(err.contains("protected path"), "{rel}: {err}");
+            }
+        }
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
+        assert_eq!(read(&root, "work/.git/config"), "cfg");
+
+        // The link itself is not protected: deleting it leaves `.Clai` alone.
+        delete_artifact_within_workspace_root(&root, "alias", true).unwrap();
+        assert!(root.join("alias").symlink_metadata().is_err());
+        assert_eq!(read(&root, ".Clai/memory/notes.md"), "private");
+    }
+
+    #[test]
+    fn delete_refuses_private_state_in_any_letter_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join(".CLAI/memory/notes.md"), "private");
+        write_file(&root.join("sub/.cLaI"), "private");
+        write_file(&root.join("Target/old.md"), "delete");
+
+        for rel in [
+            ".CLAI",
+            ".CLAI/memory",
+            ".CLAI/memory/notes.md",
+            "sub/.cLaI",
+        ] {
+            for file_only in [false, true] {
+                let err = delete_artifact_within_workspace_root(&root, rel, file_only).unwrap_err();
+                assert!(err.contains("protected path"), "{rel}: {err}");
+            }
+        }
+        assert_eq!(read(&root, ".CLAI/memory/notes.md"), "private");
+        assert_eq!(read(&root, "sub/.cLaI"), "private");
+
+        // Other protected names stay exact: `Target` is not `target`.
+        delete_artifact_within_workspace_root(&root, "Target/old.md", true).unwrap();
+        assert!(!root.join("Target/old.md").exists());
+    }
+
+    #[test]
+    fn only_the_tree_deletes_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("docs/deep/keep.md"), "keep");
+        write_file(&root.join("keep.md"), "keep");
+        write_file(&root.join("docs/report.md"), "delete");
+
+        let err = delete_artifact_within_workspace_root(&root, "docs", true).unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
+        assert_eq!(read(&root, "docs/deep/keep.md"), "keep");
+
+        delete_artifact_within_workspace_root(&root, "docs/report.md", true).unwrap();
+        assert!(!root.join("docs/report.md").exists());
+        assert_eq!(read(&root, "docs/deep/keep.md"), "keep");
+
+        // The artifacts tree still removes the folder recursively.
+        delete_artifact_within_workspace_root(&root, "docs", false).unwrap();
+        assert!(root.join("docs").symlink_metadata().is_err());
+        assert_eq!(read(&root, "keep.md"), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_final_symlink_keeps_its_target_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root.join("notes.md"), "keep");
+        write_file(&root.join("docs/keep.md"), "keep");
+
+        for file_only in [false, true] {
+            for (link, target) in [("link.md", "notes.md"), ("dir-link", "docs")] {
+                std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+                delete_artifact_within_workspace_root(&root, link, file_only).expect(link);
+                assert!(root.join(link).symlink_metadata().is_err(), "{link}");
+            }
+            assert_eq!(read(&root, "notes.md"), "keep");
+            assert_eq!(read(&root, "docs/keep.md"), "keep");
+        }
+    }
+
+    fn read(root: &Path, rel: &str) -> String {
+        fs::read_to_string(root.join(rel)).unwrap()
     }
 
     #[test]

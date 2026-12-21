@@ -601,6 +601,7 @@ pub fn run() {
             commands::system_apps::get_system_apps_settings,
             commands::system_apps::set_system_apps_settings,
             commands::system_apps::open_workspace_path,
+            commands::artifact_open::open_workspace_artifact,
             commands::system_apps::workspace_import_files,
             commands::workspace::workspace_get_details,
             commands::workspace::workspace_get_or_create_session,

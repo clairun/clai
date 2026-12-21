@@ -1,11 +1,16 @@
 import React, { memo, useMemo } from 'react';
-import ReactMarkdown, { type Components, type Options } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components, type Options, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import CodeBlock from './CodeBlock';
 import MermaidDiagram from './MermaidDiagram';
 import VegaChart, { isVegaLiteSpecPath } from './VegaChart';
 import WorkspaceImage from './WorkspaceImage';
-import { resolveWorkspaceFileLink, useWorkspaceFileLocation } from './WorkspaceFileContext';
+import {
+  isBareFileLineHref,
+  resolveActivatedFileLink,
+  resolveWorkspaceFileLink,
+  useWorkspaceFileLocation,
+} from './WorkspaceFileContext';
 import { isWorkspaceRelativeHref } from '../../utils/htmlBundle';
 import styles from './MarkdownMessage.module.css';
 
@@ -55,27 +60,73 @@ const containsChartLink = (node: HastNodeLike | undefined): boolean =>
       containsChartLink(child),
   );
 
-// A link to a workspace file opens it in the app's preview panel. It must
-// never reach the WebView, which would resolve it against the app origin.
-// Without an opener (no workspace UI around) it renders as plain text.
-const WorkspaceLink = ({ href, children }: { href: string; children: React.ReactNode }) => {
+// Whether a link wraps an image. The image is a zoom button whose loading
+// and error states and zoom overlay all sit inside the link, so such a link
+// never takes the activation route, whatever part of it is clicked or
+// activated by keyboard.
+const containsImage = (node: HastNodeLike | undefined): boolean =>
+  (node?.children ?? []).some(
+    (child) => (child.type === 'element' && child.tagName === 'img') || containsImage(child),
+  );
+
+const preventRepeatedEnter = (event: React.KeyboardEvent) => {
+  if (event.key === 'Enter' && event.repeat) event.preventDefault();
+};
+
+// A link to a workspace file opens it in the app's preview panel, or, where
+// the location provides `activateFile` (the workspace chat) and the link wraps
+// no image, through that route, which may hand the file to the OS default
+// app. It must never reach the WebView, which would resolve it against the
+// app origin. Without an opener (no workspace UI around) it renders as plain
+// text.
+const WorkspaceLink = ({
+  href,
+  wrapsImage,
+  children,
+}: {
+  href: string;
+  wrapsImage: boolean;
+  children: React.ReactNode;
+}) => {
   const location = useWorkspaceFileLocation();
-  const { path, line } = resolveWorkspaceFileLink(location, href);
-  const openFile = location?.openFile;
-  if (!openFile || !path) {
+  const activateFile = wrapsImage ? undefined : location?.activateFile;
+  const previewFile = location?.openFile;
+  const { path, line, absolute } = activateFile
+    ? resolveActivatedFileLink(location, href)
+    : resolveWorkspaceFileLink(location, href);
+  // A bare `plot.png:2` reaches here only through chat's URL transform, and
+  // is a file link only where it is activated.
+  const bareFileLine = isBareFileLineHref(href);
+  if (!(activateFile ?? previewFile) || !path || (bareFileLine && !activateFile)) {
     return <span title={href}>{children}</span>;
   }
   return (
     <a
-      href={href}
+      // As written, a bare `plot.png:2` is a URL with the scheme `plot.png`;
+      // anything that navigates the element must see a relative path.
+      href={bareFileLine ? `./${href}` : href}
       className={styles.link}
       title={path}
       onClick={(event) => {
+        // React bubbles events out of portals (an image's zoom overlay) along
+        // the component tree; they are not clicks on this link.
+        if (!(event.target instanceof Node && event.currentTarget.contains(event.target))) return;
         event.preventDefault();
-        if (line) openFile(path, line);
-        else openFile(path);
+        if (activateFile) {
+          // The later clicks of a double click are not new activations: the
+          // first one's open may already have finished. Keyboard activation
+          // reports 0.
+          if (event.detail <= 1) activateFile({ path, line, href, absolute });
+          return;
+        }
+        if (line) previewFile?.(path, line);
+        else previewFile?.(path);
       }}
       onAuxClick={(event) => event.preventDefault()}
+      // A held Enter repeats its keydown, and the browser clicks the link on
+      // each one: once an open settled, every repeat would open the file
+      // again. A press is one activation, so the repeats do nothing.
+      onKeyDown={activateFile ? preventRepeatedEnter : undefined}
     >
       {children}
     </a>
@@ -172,8 +223,12 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     },
     a: ({ href, children, node }) => {
       if (containsChartLink(node)) return <>{children}</>;
-      if (href && isWorkspaceRelativeHref(href)) {
-        return <WorkspaceLink href={href}>{children}</WorkspaceLink>;
+      if (href && (isWorkspaceRelativeHref(href) || isBareFileLineHref(href))) {
+        return (
+          <WorkspaceLink href={href} wrapsImage={containsImage(node)}>
+            {children}
+          </WorkspaceLink>
+        );
       }
       return (
         <a href={href} className={styles.link} target="_blank" rel="noopener noreferrer">
@@ -198,14 +253,26 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     ...overrides,
   }), [isStreaming, overrides]); // styles object is stable; isStreaming feeds mermaid/vega-lite blocks
 
+// The default sanitizing, except that a link whose whole target is a bare
+// file name and line (`plot.png:2`) survives where chat activation can open
+// it; the default reads the name as an unknown scheme and drops it. Every
+// other target, images included, is sanitized as usual.
+const chatUrlTransform: UrlTransform = (value, key, node) => {
+  const safe = defaultUrlTransform(value);
+  if (safe || key !== 'href' || node.tagName !== 'a' || !isBareFileLineHref(value)) return safe;
+  return value;
+};
+
 export const MarkdownBlock = memo(({ content, isStreaming = false, components: overrides, rehypePlugins }: MarkdownMessageProps) => {
   const components = useMarkdownComponents(isStreaming, overrides);
+  const activates = !!useWorkspaceFileLocation()?.activateFile;
 
   return (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
       components={components}
+      urlTransform={activates ? chatUrlTransform : defaultUrlTransform}
     >
       {content}
     </ReactMarkdown>

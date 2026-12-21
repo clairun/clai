@@ -200,6 +200,35 @@
   flex-shrink: 0;
 }
 
+.dismissibleBanner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bannerDismiss {
+  appearance: none;
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.bannerDismiss:hover {
+  background: color-mix(in srgb, var(--color-critical) 14%, transparent);
+}
+
+.bannerDismiss:focus-visible {
+  outline: 2px solid var(--color-critical);
+  outline-offset: 1px;
+}
+
 /* ── Workspace Agents ────────────────────────────────── */
 
 /* ── Workspace body: chat (full width) + floating side drawer ──
