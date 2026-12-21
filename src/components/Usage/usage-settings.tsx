@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { useMatch } from 'react-router';
 import { listWorkspaces } from '../../workspace/client';
 import type { ReportFilters } from '../../assistant/usage';
@@ -26,10 +27,22 @@ export default function UsageSettings() {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let disposed = false;
-    listWorkspaces().then((items) => {
-      if (!disposed) setWorkspaces(items);
-    }, () => { if (!disposed) setFailed(true); });
-    return () => { disposed = true; };
+    const deleted = new Set<string>();
+    // Subscribe before listing so an older list cannot restore a removed workspace.
+    const subscription = listen<{ workspaceId: string }>('workspace://deleted', ({ payload }) => {
+      if (disposed) return;
+      deleted.add(payload.workspaceId);
+      setWorkspaces((items) => items?.filter((item) => item.id !== payload.workspaceId));
+    });
+    void subscription.then(async () => {
+      if (disposed) return;
+      const items = await listWorkspaces();
+      if (!disposed) setWorkspaces(items.filter((item) => !deleted.has(item.id)));
+    }).catch(() => { if (!disposed) setFailed(true); });
+    return () => {
+      disposed = true;
+      void subscription.then((unlisten) => unlisten(), () => {});
+    };
   }, [attempt]);
   if (failed) return <div role="alert">Couldn’t list workspaces. <button type="button" onClick={() => {
     setFailed(false);
@@ -45,14 +58,18 @@ function Report({ workspaces, initial }: ReportProps) {
   const [filters, setFilters] = useState<ReportFilters & { workspaceIds: [string] }>(() => ({
     ...preset(7), groupBy: 'task', workspaceIds: [initial],
   }));
+  const selected = workspaces.find((item) => item.id === filters.workspaceIds[0]);
   const [workspace] = filters.workspaceIds;
+  if (workspace && !selected) {
+    setFilters({ ...filters, workspaceIds: [''], task: undefined, model: undefined, provider: undefined });
+  }
   const [draft, setDraft] = useState<{ from: string; to: string }>();
   const dates = draft ?? { from: iso(filters.fromMs), to: iso(filters.toMs - DAY) };
   const invalid = dates.to < dates.from && !!dates.to;
   const errorId = useId();
-  const query = workspace && !draft ? filters : null;
+  const query = selected && !draft ? filters : null;
   const { report, loading, status, action, error, cancel, options } = useUsage(query);
-  const title = workspaces.find((item) => item.id === workspace)?.title;
+  const title = selected?.title;
   const range = `${date.formatRange(filters.fromMs, filters.toMs - DAY)} (UTC)`;
 
   function update(change: Partial<ReportFilters>, id = workspace) {

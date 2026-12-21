@@ -7,6 +7,8 @@ import type { UsageQuery, UsageReport } from '../../assistant/usage';
 import UsageSettings from './usage-settings';
 import { TaskUsage } from './task-usage';
 
+const listen = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
@@ -22,7 +24,13 @@ function fixture(query: Query): UsageReport {
   };
 }
 const reports = vi.fn<(query: Query) => Promise<UsageReport>>();
+let removeWorkspace: (id: string) => void;
 beforeEach(() => {
+  listen.mockReset().mockImplementation(async (name, handler) => {
+    expect(name).toBe('workspace://deleted');
+    removeWorkspace = (workspaceId) => act(() => handler({ payload: { workspaceId } }));
+    return vi.fn();
+  });
   reports.mockReset().mockImplementation(async (query) => fixture(query));
   invoke.mockReset().mockImplementation(async (command, args) => {
     if (command === 'workspace_list') return [{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }];
@@ -34,6 +42,60 @@ const button = (name: string) => screen.getByRole('button', { name });
 const select = (name: string) => screen.getByRole('combobox', { name });
 
 describe('Usage', () => {
+  it('drops the deleted Fleet selection and its labels without reloading unrelated workspaces', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
+    await screen.findByText('Select a workspace.');
+    await user.selectOptions(select('Workspace'), 'A');
+    await screen.findByRole('table');
+    removeWorkspace('B');
+    expect(screen.queryByRole('option', { name: 'Beta' })).toBeNull();
+    expect(select('Workspace')).toHaveValue('A');
+    expect(screen.getByRole('table')).toHaveTextContent('Parent');
+    removeWorkspace('A');
+    expect(select('Workspace')).toHaveValue('');
+    expect(screen.queryByText(/Alpha/)).toBeNull();
+    expect(screen.queryByText(/Parent/)).toBeNull();
+    expect(screen.queryByText(/140/)).toBeNull();
+    expect(reports).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.filter(([name]) => name === 'workspace_list')).toHaveLength(1);
+  });
+
+  it('cancels a deleted workspace read and ignores its late success', async () => {
+    const user = userEvent.setup();
+    let finish = () => {};
+    reports.mockImplementationOnce((query) => new Promise<UsageReport>((resolve) => {
+      finish = () => resolve(fixture(query));
+    }));
+    render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);
+    await screen.findByText('Select a workspace.');
+    await user.selectOptions(select('Workspace'), 'A');
+    removeWorkspace('A');
+    expect(invoke).toHaveBeenCalledWith('assistant_cancel_usage_report', {
+      requestId: reports.mock.calls[0]?.[0].requestId,
+    });
+    await act(async () => finish());
+    expect(select('Workspace')).toHaveValue('');
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText(/Alpha/)).toBeNull();
+    expect(reports).toHaveBeenCalledTimes(1);
+  });
+
+  it('excludes deletions that arrive while the initial workspace list is pending', async () => {
+    let finish = () => {};
+    invoke.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve([{ id: 'A', title: 'Alpha' }, { id: 'B', title: 'Beta' }]);
+    }));
+    render(<MemoryRouter initialEntries={['/workspace/A']}><UsageSettings /></MemoryRouter>);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('workspace_list'));
+    removeWorkspace('A');
+    await act(async () => finish());
+    expect(select('Workspace')).toHaveValue('');
+    expect(screen.queryByRole('option', { name: 'Alpha' })).toBeNull();
+    expect(screen.getByRole('option', { name: 'Beta' })).toBeInTheDocument();
+    expect(reports).not.toHaveBeenCalled();
+  });
+
   it('only reads the selected workspace and resets task and model before switching', async () => {
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={['/fleet']}><UsageSettings /></MemoryRouter>);

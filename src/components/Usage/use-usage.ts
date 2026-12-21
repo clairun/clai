@@ -23,6 +23,9 @@ type Result = { report: UsageReport; asOf: string } | { error: string };
 export function useUsage(query: UsageQuery | null) {
   const [reply, setReply] = useState<{ query: UsageQuery; result: Result }>();
   const [cancelled, setCancelled] = useState<UsageQuery>();
+  // Release labels and totals when the selection is cleared, including on deletion.
+  if (!query && reply) setReply(undefined);
+  if (!query && cancelled) setCancelled(undefined);
   const result = reply?.query === query ? reply?.result : undefined;
   const active = query && query !== cancelled ? query : null;
   useEffect(() => {
