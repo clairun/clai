@@ -469,7 +469,7 @@ async fn run_cli_json_command_with_timeout(
         ))
     })?;
 
-    let mut observation = crate::assistant::usage::Attempt::arm("cli", None, false);
+    let mut observation = None;
     let stdout = child
         .stdout
         .take()
@@ -480,10 +480,11 @@ async fn run_cli_json_command_with_timeout(
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
     let stdin = child.stdin.take();
     // Dropping `stdin` when the write ends is the child's EOF.
-    let write = async move {
+    let write = async {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
+        observation = crate::assistant::usage::Attempt::arm("cli", None, false);
         stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
     };

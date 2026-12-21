@@ -1188,12 +1188,36 @@ struct StreamStep {
 }
 
 impl ClaudeLiveInput {
-    fn submitted(usage: &super::usage::Scope) -> Self {
+    fn new(usage: &super::usage::Scope) -> Self {
         Self {
             usage: usage.clone(),
-            observation: usage.cli(),
             ..Self::default()
         }
+    }
+
+    // Stop during image preparation leaves the turn unsubmitted. The run
+    // loop owns child cleanup and finalization in either case.
+    async fn write_initial(
+        &mut self,
+        stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
+        prepare: impl std::future::Future<Output = String>,
+        cancel: &CancellationToken,
+    ) -> Result<bool, LocalAgentRunError> {
+        use tokio::io::AsyncWriteExt;
+        let payload = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(false),
+            payload = prepare => payload,
+        };
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        self.ensure_observation();
+        stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {}", e)))?;
+        Ok(true)
     }
 
     // Steering stays in the active turn. A later init can also confirm a
@@ -1593,30 +1617,33 @@ async fn run_claude_turn(
     // it is the channel queued user messages are delivered through. In
     // legacy mode it is closed right after the prompt, as before.
     let mut live_stdin: Option<tokio::process::ChildStdin> = None;
-    let mut live = ClaudeLiveInput::submitted(usage);
+    let mut live = ClaudeLiveInput::new(usage);
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
-        let initial = if midrun_input {
-            // stream-json carries image content blocks on the user turn; the
-            // legacy `-p` text path can't, so images only ride the modern
-            // (default-on) mid-run input mode.
-            let images = resolve_cli_user_images(workspace_root, run_input).await;
-            let fresh_context = is_new_session.then(|| {
-                (
-                    &*conversation,
-                    reply_order_key.expect("CLI reply order was reserved"),
-                )
-            });
-            let synthetic = claude_prompt_is_synthetic(trigger_message, run_input, fresh_context);
-            claude_stream_json_user_message(&prompt, &images, synthetic)
-        } else {
-            prompt
+        let initial = async {
+            if midrun_input {
+                // stream-json carries image content blocks on the user turn; the
+                // legacy `-p` text path can't, so images only ride the modern
+                // (default-on) mid-run input mode.
+                let images = resolve_cli_user_images(workspace_root, run_input).await;
+                let fresh_context = is_new_session.then(|| {
+                    (
+                        &*conversation,
+                        reply_order_key.expect("CLI reply order was reserved"),
+                    )
+                });
+                let synthetic =
+                    claude_prompt_is_synthetic(trigger_message, run_input, fresh_context);
+                claude_stream_json_user_message(&prompt, &images, synthetic)
+            } else {
+                prompt
+            }
         };
-        stdin
-            .write_all(initial.as_bytes())
-            .await
-            .map_err(|e| LocalAgentRunError::failed(format!("Failed to write prompt: {}", e)))?;
-        if midrun_input {
+        if live
+            .write_initial(&mut stdin, initial, cancel_token)
+            .await?
+            && midrun_input
+        {
             let _ = stdin.flush().await;
             live_stdin = Some(stdin);
         } else {
@@ -1647,6 +1674,21 @@ async fn run_claude_turn(
     .unwrap_or_default();
 
     loop {
+        if cancel_token.is_cancelled() {
+            super::usage::finish(&mut live.observation, "cancelled");
+            let _ = child.kill().await;
+            let finalized = finalize_assistant_message(
+                deps,
+                session,
+                run_id,
+                &assistant_message,
+                &mut state,
+                conversation,
+            )
+            .await;
+            emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
+            return Err(LocalAgentRunError::Cancelled);
+        }
         if live.take_wake(crate::assistant::tools::ask_user::session_has_pending_ask(
             &session.id,
         )) {
@@ -1670,21 +1712,7 @@ async fn run_claude_turn(
         }
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                super::usage::finish(&mut live.observation, "cancelled");
-                let _ = child.kill().await;
-                let finalized = finalize_assistant_message(
-                    deps,
-                    session,
-                    run_id,
-                    &assistant_message,
-                    &mut state,
-                    conversation,
-                )
-                .await;
-                emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
-                return Err(LocalAgentRunError::Cancelled);
-            }
+            _ = cancel_token.cancelled() => continue,
             _ = midrun.notified(), if live_stdin.is_some() => {
                 live.wake();
                 continue;
@@ -1909,9 +1937,10 @@ async fn run_codex_turn(
             binary, e
         ))
     })?;
-    let mut observation = usage.cli();
+    let mut observation = None;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
+        observation = usage.cli();
         stdin
             .write_all(prompt.as_bytes())
             .await
@@ -2917,9 +2946,10 @@ async fn run_opencode_turn(
             binary, e
         ))
     })?;
-    let mut observation = usage.cli();
+    let mut observation = None;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
+        observation = usage.cli();
         stdin
             .write_all(prompt.as_bytes())
             .await
@@ -7169,15 +7199,47 @@ mod tests {
     #[tokio::test]
     async fn usage_claude_counts_followups_but_not_steering_in_one_process() {
         use crate::assistant::usage;
+        use futures::FutureExt;
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
         let result = serde_json::json!({"type":"result", "is_error":false});
         let init = serde_json::json!({"type":"system", "subtype":"init"});
+        let scope = usage::context(&pool, "s", Some("preparing"), "chat", &connection).await;
+        let cancel = CancellationToken::new();
+        let mut live = ClaudeLiveInput::new(&scope);
+        let mut sink = tokio::io::sink();
+        assert!(live
+            .write_initial(&mut sink, std::future::pending(), &cancel)
+            .now_or_never()
+            .is_none());
+        {
+            let mut preparing =
+                Box::pin(live.write_initial(&mut sink, std::future::pending(), &cancel));
+            assert!(preparing.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            assert!(matches!(preparing.await, Ok(false)));
+        }
+        drop(live);
+        let scope = usage::context(&pool, "s", Some("failed"), "chat", &connection).await;
+        let (mut stdin, reader) = tokio::io::duplex(1);
+        drop(reader);
+        let mut live = ClaudeLiveInput::new(&scope);
+        let cancel = CancellationToken::new();
+        assert!(live
+            .write_initial(&mut stdin, std::future::ready("prompt".into()), &cancel)
+            .await
+            .is_err());
+        drop(live);
         for run in ["completed", "cancelled", "deferred"] {
             let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
-            let mut live = ClaudeLiveInput::submitted(&scope);
+            let mut live = ClaudeLiveInput::new(&scope);
+            assert!(matches!(
+                live.write_initial(&mut sink, std::future::ready("prompt".into()), &cancel)
+                    .await,
+                Ok(true)
+            ));
             live.on_event(&serde_json::json!({"type":"assistant"}));
             live.delivered(true);
             live.on_event(&result);
@@ -7202,6 +7264,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
+                ("failed".into(), "error".into()),
                 ("completed".into(), "ok".into()),
                 ("completed".into(), "ok".into()),
                 ("cancelled".into(), "ok".into()),
