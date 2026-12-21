@@ -2356,9 +2356,6 @@ async fn run_codex_turn_app_server(
     let mut inflight_steer: HashSet<String> = HashSet::new();
     let mut steer_poll =
         tokio::time::interval(std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS));
-    steer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut interrupted_write = false;
     loop {
         let update_due = state.update_throttle.due();
         let message = tokio::select! {
@@ -2366,7 +2363,7 @@ async fn run_codex_turn_app_server(
             _ = cancel_token.cancelled() => {
                 super::usage::finish(&mut observation, "cancelled");
                 // A partial JSON line cannot carry another request.
-                if !interrupted_write {
+                if transport.can_send() {
                     let interrupt = aps::turn_interrupt_request(next_request_id, &thread_id);
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(100), transport.send(&interrupt)).await;
                 }
@@ -2383,29 +2380,16 @@ async fn run_codex_turn_app_server(
                 emit_pending_on_err(finalized, deps, session, run_id, &mut state.update_throttle)?;
                 return Err(LocalAgentRunError::Cancelled);
             }
-            _ = steer_poll.tick() => {
-                // Steer queued messages into the *live* turn (the win over the
-                // exec stop-and-restart model). Only while a turn is active.
-                if let Some(turn_id) = active_turn_id.clone() {
-                    if let Some((request, messages)) = build_codex_steer(
-                        deps,
-                        session,
-                        connection.id.as_str(),
-                        &thread_id,
-                        &turn_id,
-                        next_request_id,
-                        &mut inflight_steer,
-                    )
-                    .await
-                    {
-                        if cancel_token.is_cancelled() {
-                            continue;
-                        }
-                        match cancel_token.run_until_cancelled(transport.send(&request)).await {
-                            Some(Ok(())) => { pending_steer.insert(next_request_id, messages); }
-                            Some(Err(error)) => { result_error = Some(error); break; }
-                            None => { interrupted_write = true; continue; }
-                        }
+            _ = steer_poll.tick(), if transport.can_send() && active_turn_id.is_some() => {
+                if let Some(turn_id) = active_turn_id.as_deref() {
+                    let lookup = build_codex_steer(
+                        &deps.pool, session, &connection.id, &thread_id, turn_id,
+                        next_request_id, &mut inflight_steer,
+                    );
+                    if let Some(messages) = poll_codex_steer(
+                        &mut steer_poll, cancel_token, &mut transport, lookup,
+                    ).await {
+                        pending_steer.insert(next_request_id, messages);
                         next_request_id += 1;
                     }
                 }
@@ -2432,16 +2416,13 @@ async fn run_codex_turn_app_server(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let response = aps::server_request_response(id, method);
-                match cancel_token
-                    .run_until_cancelled(transport.send(&response))
-                    .await
-                {
-                    Some(Ok(())) => {}
-                    Some(Err(error)) => {
-                        result_error = Some(error);
-                        break;
+                if transport.can_send() {
+                    if let Some(Err(error)) = cancel_token
+                        .run_until_cancelled(transport.send(&response))
+                        .await
+                    {
+                        tracing::warn!(%error, "Codex response write failed; draining stdout");
                     }
-                    None => interrupted_write = true,
                 }
             }
             continue;
@@ -2758,6 +2739,30 @@ async fn handle_app_server_notification(
     Ok(false)
 }
 
+async fn poll_codex_steer(
+    interval: &mut tokio::time::Interval,
+    cancel: &CancellationToken,
+    transport: &mut codex_app_server::AppServerTransport,
+    lookup: impl std::future::Future<Output = Option<(Value, Vec<AssistantMessage>)>>,
+) -> Option<Vec<AssistantMessage>> {
+    let poll = async {
+        let (request, messages) = lookup.await?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Err(error) = transport.send(&request).await {
+            tracing::warn!(%error, "Codex steering write failed; leaving messages queued and draining stdout");
+            return None;
+        }
+        Some(messages)
+    };
+    let sent = cancel.run_until_cancelled(poll).await.flatten();
+    // Start the next interval after the lookup and write. An overdue tick
+    // must not repeatedly win the biased select ahead of buffered replies.
+    interval.reset();
+    sent
+}
+
 /// Read pending queued user messages for this connection and build a
 /// `turn/steer` request carrying their text. Image-bearing messages are left
 /// queued for the followup run (which resolves image paths); steering carries
@@ -2765,7 +2770,7 @@ async fn handle_app_server_notification(
 /// them before the accept/reject response lands. Returns `None` when there is
 /// nothing steerable right now.
 async fn build_codex_steer(
-    deps: &AssistantDeps,
+    pool: &crate::db::DbPool,
     session: &AssistantSession,
     connection_id: &str,
     thread_id: &str,
@@ -2778,9 +2783,7 @@ async fn build_codex_steer(
     if crate::assistant::tools::ask_user::session_has_pending_ask(&session.id) {
         return None;
     }
-    let pending = signals::list_open_content(&deps.pool, &session.id)
-        .await
-        .ok()?;
+    let pending = signals::list_open_content(pool, &session.id).await.ok()?;
     let mut input = Vec::new();
     let mut messages = Vec::new();
     let mut total_chars = 0usize;

@@ -681,6 +681,134 @@ async fn codex_exec_records_a_repeated_completion_once() {
     assert_uses_stored(&reporter, &session, &rows).await;
 }
 
+#[cfg(unix)]
+async fn codex_with_closed_stdin() -> codex_app_server::AppServerTransport {
+    let mut command = tokio::process::Command::new("sh");
+    use tokio::io::AsyncReadExt;
+    let script = r#"exec 0<&-
+        echo '{"method":"turn/started"}'
+        echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"final"}}}'
+        echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}'"#;
+    command.kill_on_drop(true).args(["-c", script]);
+    let mut transport = codex_app_server::AppServerTransport::spawn(command).unwrap();
+    // EOF on stderr proves the child has written the entire reply and exited.
+    let mut stderr = transport.take_stderr().unwrap();
+    assert_eq!(stderr.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(transport.recv().await.unwrap()["method"], "turn/started");
+    transport
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn usage_codex_broken_steer_preserves_queue_and_buffered_completion() {
+    use crate::assistant::usage;
+    let (_tmp, reporter, mut session) = setup().await;
+    let pool = reporter.pool();
+    let mut run = start_run(pool, &session, CODEX_PROVIDER_ID).await;
+    let conn = connection(CODEX_PROVIDER_ID);
+    let queued =
+        repository::create_user_message(pool, session.id.clone(), "queued".into(), Some("conn"))
+            .await
+            .unwrap();
+    let scope = usage::context(pool, &session.id, Some(&run.id), "chat", &conn).await;
+    let mut observation = scope.cli();
+    let mut transport = codex_with_closed_stdin().await;
+    let mut interval =
+        tokio::time::interval(std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS));
+    let mut inflight = HashSet::new();
+    let lookup = build_codex_steer(pool, &session, &conn.id, "thread", "t", 10, &mut inflight);
+    assert!(poll_codex_steer(
+        &mut interval,
+        &CancellationToken::new(),
+        &mut transport,
+        lookup
+    )
+    .await
+    .is_none());
+    assert!(inflight.contains(&queued.id));
+    assert!(!transport.can_send());
+    let mut state = CodexStreamState::app_server();
+    let mut result_error = None;
+    let mut active = Some("t".to_owned());
+    loop {
+        let msg = transport.recv().await.expect("completion before EOF");
+        let method = codex_app_server::notification_method(&msg).unwrap();
+        observe_app_server_terminal(method, &msg, &mut observation);
+        let handled = handle_app_server_notification(
+            &reporter,
+            &mut session,
+            &conn,
+            &run.id,
+            &run.assistant_message,
+            method,
+            &msg,
+            &mut state,
+            &mut result_error,
+            &mut active,
+            &mut run.conversation,
+        )
+        .await;
+        match handled {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(_) => panic!("failed to handle {method}"),
+        }
+    }
+    usage::finish(&mut observation, "error");
+    transport.kill().await;
+    assert!(result_error.is_none());
+    assert!(matches!(state.parts.as_slice(), [ContentPart::Text {text}] if text == "final"));
+    let open = signals::list_open_content(pool, &session.id).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].message.id, queued.id);
+    usage::drain(pool).await;
+    let outcomes: Vec<String> = sqlx::query_scalar("SELECT outcome FROM assistant_usage")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(outcomes, ["ok"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_codex_steer_lookups_leave_time_for_ready_replies() {
+    let mut transport = codex_with_closed_stdin().await;
+    tokio::time::pause();
+    let period = std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS);
+    let mut interval = tokio::time::interval(period);
+    let cancel = CancellationToken::new();
+    for _ in 0..8 {
+        interval.tick().await;
+        let slow = async {
+            tokio::time::sleep(period * 2).await;
+            None
+        };
+        assert!(
+            poll_codex_steer(&mut interval, &cancel, &mut transport, slow)
+                .await
+                .is_none()
+        );
+        tokio::select! {
+            biased;
+            _ = interval.tick() => panic!("overdue steering tick starved a ready reply"),
+            () = std::future::ready(()) => {},
+        }
+    }
+    let stalled = std::future::pending();
+    let stop = async {
+        tokio::task::yield_now().await;
+        cancel.cancel();
+    };
+    let poll = poll_codex_steer(&mut interval, &cancel, &mut transport, stalled);
+    let (sent, ()) = tokio::time::timeout(period, async { tokio::join!(poll, stop) })
+        .await
+        .expect("Stop interrupts a stalled lookup");
+    assert!(sent.is_none());
+    assert!(transport.can_send());
+    tokio::time::resume();
+    transport.kill().await;
+}
+
 /// The app server reports the model's call id as the item id, which is
 /// stored as the provider's. A repeated completion is recorded once.
 #[tokio::test]
