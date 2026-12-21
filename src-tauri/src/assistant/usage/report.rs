@@ -436,12 +436,20 @@ fn model_name(key: &[String]) -> String {
         _ => "Unknown model".into(),
     }
 }
+// Match the workspace selector's JavaScript trim and whitespace collapse.
+fn visible(text: &str) -> String {
+    text.split(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 // A selector and a row may repeat the same key. Only distinct identities
 // sharing a display name need a suffix.
 fn collisions<'a>(entries: impl Iterator<Item = (String, &'a str)>) -> HashSet<String> {
     let mut seen = HashMap::new();
     let mut duplicates = HashSet::new();
     for (name, id) in entries {
+        let name = visible(&name);
         if seen.insert(name.clone(), id).is_some_and(|old| old != id) {
             duplicates.insert(name);
         }
@@ -499,10 +507,15 @@ impl Labels {
                 keys.push(serde_json::from_str(&row).map_err(|_| Unavailable)?);
             }
         }
+        // Deleted tasks appear in results but not in the live task selector.
+        let deleted = roots
+            .into_iter()
+            .filter(|id| !labels.tasks.contains_key(*id));
         labels.task_collisions = collisions(
             labels
                 .tasks
                 .keys()
+                .chain(deleted)
                 .map(|id| (labels.task_path(id), id.as_str())),
         );
         // Settings prepends both task options regardless of the rows returned.
@@ -556,7 +569,7 @@ impl Labels {
                     return STANDALONE.into();
                 };
                 let path = self.task_path(id);
-                if self.tasks.contains_key(id) && self.task_collisions.contains(&path) {
+                if self.tasks.contains_key(id) && self.task_collisions.contains(&visible(&path)) {
                     format!("{path} · {id}")
                 } else {
                     path
@@ -568,10 +581,11 @@ impl Labels {
                 } else {
                     (model_name(key), &self.model_collisions)
                 };
-                let suffix = duplicates.contains(&name);
+                let display = visible(&name);
+                let suffix = duplicates.contains(&display);
                 let mut label = if group == Group::Model
                     && key[1] == "reported"
-                    && self.origin_collisions.contains(&name)
+                    && self.origin_collisions.contains(&display)
                 {
                     format!("{name} (reported)")
                 } else {
@@ -585,26 +599,70 @@ impl Labels {
             }
         }
     }
-    fn options(&self, workspace: &str, providers: &Names) -> Value {
-        let option =
-            |group, key: &Key| json!({"key":key,"label":self.label(group,key,"",providers)});
-        let tasks = self
+    fn options(
+        &self,
+        q: &Query,
+        grouped: &BTreeMap<Key, Counts>,
+        providers: &Names,
+    ) -> (Value, BTreeMap<Key, String>) {
+        let tasks: Vec<Key> = self
             .tasks
             .keys()
             .take(501)
-            .map(|id| option(Group::Task, &vec![workspace.into(), id.clone()]))
-            .collect::<Vec<_>>();
-        let models = self
-            .models
-            .iter()
-            .map(|key| option(Group::Model, key))
-            .collect::<Vec<_>>();
-        let connections = self
-            .providers
-            .iter()
-            .map(|key| option(Group::Provider, key))
-            .collect::<Vec<_>>();
-        json!({"tasks":tasks,"models":models,"providers":connections})
+            .map(|id| vec![q.workspace_ids[0].clone(), id.clone()])
+            .collect();
+        let mut options = json!({});
+        let mut rows = BTreeMap::new();
+        for (group, field, keys) in [
+            (Group::Task, "tasks", &tasks),
+            (Group::Model, "models", &self.models),
+            (Group::Provider, "providers", &self.providers),
+        ] {
+            let displayed = grouped.keys().filter(|_| q.group_by == Some(group));
+            let mut names: BTreeMap<_, _> = keys
+                .iter()
+                .chain(displayed)
+                .map(|key| (key.clone(), self.label(group, key, "", providers)))
+                .collect();
+            distinguish_final_labels(&mut names);
+            options[field] = Value::Array(
+                keys.iter()
+                    .map(|key| json!({"key":key,"label":names[key]}))
+                    .collect(),
+            );
+            if q.group_by == Some(group) {
+                rows = names;
+            }
+        }
+        (options, rows)
+    }
+}
+
+// A literal title can itself equal a generated label. Reserve every original
+// label first. Each rejected number consumes a different reserved name, so
+// the whole set takes at most twice its size in probes.
+fn distinguish_final_labels(names: &mut BTreeMap<Key, String>) {
+    let mut reserved = HashSet::new();
+    let mut repeated = HashSet::new();
+    for name in names.values() {
+        let name = visible(name);
+        if !reserved.insert(name.clone()) {
+            repeated.insert(name);
+        }
+    }
+    let mut number = 0;
+    for name in names
+        .values_mut()
+        .filter(|name| repeated.contains(&visible(name)))
+    {
+        loop {
+            number += 1;
+            let candidate = format!("{name} · #{number}");
+            if !reserved.contains(&visible(&candidate)) {
+                *name = candidate;
+                break;
+            }
+        }
     }
 }
 async fn snapshot(
@@ -643,13 +701,18 @@ async fn snapshot(
         }
     }
     let mut groups = Vec::new();
-    let mut labels = Labels::default();
+    let mut options = json!({"tasks":[],"models":[],"providers":[]});
     if let Some(group) = q.group_by {
-        labels = Labels::for_range(db, q, &grouped, providers).await?;
+        let labels = Labels::for_range(db, q, &grouped, providers).await?;
+        let (choices, mut names) = labels.options(q, &grouped, providers);
+        options = choices;
         let mut sorted: Vec<_> = grouped.into_iter().collect();
         sorted.sort_by(|(ka, a), (kb, b)| b.total().cmp(&a.total()).then_with(|| ka.cmp(kb)));
         for (key, counts) in sorted {
-            groups.push(json!({"key":key,"label":labels.label(group,&key,title,providers),"counts":counts.value()}));
+            let label = names
+                .remove(&key)
+                .unwrap_or_else(|| labels.label(group, &key, title, providers));
+            groups.push(json!({"key":key,"label":label,"counts":counts.value()}));
         }
     }
     let id = &q.workspace_ids[0];
@@ -660,7 +723,7 @@ async fn snapshot(
         "chat": chat.total().map(|n| n.to_string()),
         "summaries": summaries.total().map(|n| n.to_string()),
         "chatMissing": chat.missing(), "summaryMissing": summaries.missing(),
-        "options": labels.options(id, providers)
+        "options": options
     }))
 }
 
@@ -880,6 +943,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_literal_titles_cannot_shadow_generated_labels() {
+        let (_tmp, pool) = workspace_pool().await;
+        for id in ["a", "b", "c"] {
+            insert_task(&pool, id, "completed", None, None).await;
+        }
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0);
+            UPDATE workspace_tasks SET title=CASE id WHEN 'a' THEN 'All  tasks'
+                WHEN 'b' THEN 'All tasks · a' ELSE 'All tasks · a ·  #1' END;
+            INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,
+                transport,connection_id,protocol_id,origin,scope,outcome,input,output)
+            SELECT id,'all','S',id,10,'chat','api','c','api1','unknown','request','ok',1,0 FROM workspace_tasks;")
+            .execute(&mut *db).await.unwrap();
+        let table = report(&mut db, settings()).await;
+        assert_eq!(table["counts"]["total"], "3");
+        let mut seen = HashSet::new();
+        for (index, row) in table["groups"].as_array().unwrap().iter().enumerate() {
+            assert!(seen.insert(visible(row["label"].as_str().unwrap())));
+            let option = &table["options"]["tasks"][index];
+            assert_eq!(option["key"], row["key"]);
+            assert_eq!(option["label"], row["label"]);
+        }
+        assert_eq!(seen.len(), 3);
+        assert_eq!(table["groups"][2]["label"], "All tasks · a ·  #1");
+        sqlx::query("UPDATE workspace_tasks SET title=CASE id WHEN 'a' THEN 'Build docs' ELSE 'Build  docs' END WHERE id IN ('a','b')")
+            .execute(&mut *db).await.unwrap();
+        let table = report(&mut db, settings()).await;
+        assert_eq!(table["groups"][0]["label"], "Build docs · a");
+        assert_eq!(table["options"]["tasks"][1]["label"], "Build  docs · b");
+    }
+
+    #[tokio::test]
     async fn usage_model_and_provider_collisions_include_rows_beyond_selector_limit() {
         let (_tmp, pool) = workspace_pool().await;
         let mut db = pool.acquire().await.unwrap();
@@ -979,6 +1074,16 @@ mod tests {
             report(&mut db, lifetime(true)).await["counts"]["counted"],
             "0"
         );
+        sqlx::query("UPDATE workspace_tasks SET title='Parent (deleted)',parent_task_id=NULL WHERE id='Child'")
+            .execute(&mut *db).await.unwrap();
+        let collision = report(&mut db, settings()).await;
+        assert_eq!(collision["groups"][0]["label"], "Parent (deleted)");
+        assert_eq!(collision["groups"][1]["label"], "Parent (deleted) · Child");
+        assert_eq!(
+            collision["options"]["tasks"][0]["label"],
+            collision["groups"][1]["label"]
+        );
+        assert_eq!(collision["counts"]["total"], "210");
         sqlx::query("DELETE FROM assistant_sessions WHERE id='S'")
             .execute(&mut *db)
             .await

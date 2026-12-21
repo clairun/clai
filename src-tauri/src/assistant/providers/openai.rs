@@ -167,7 +167,7 @@ impl ProviderAdapter for OpenAiAdapter {
     }
 }
 
-async fn stream_chat_completion(
+pub(super) async fn stream_chat_completion(
     connection: &ProviderConnection,
     api_key: Option<String>,
     request: CompletionRequest,
@@ -188,9 +188,12 @@ async fn stream_chat_completion(
     for (name, value) in catalog_extra_headers(connection) {
         builder = builder.header(name, value);
     }
-    let mut attempt = crate::assistant::usage::Attempt::arm("api", Some(&request.model_id), false);
-    let resp = builder
-        .send()
+    let outbound = builder
+        .build()
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, false);
+    let resp = client
+        .execute(outbound)
         .await
         .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;

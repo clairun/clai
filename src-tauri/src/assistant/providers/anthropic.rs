@@ -169,7 +169,7 @@ fn native_messages(url: &str) -> bool {
     url == "https://api.anthropic.com/v1/messages" && ANTHROPIC_API_VERSION == "2023-06-01"
 }
 
-async fn stream_messages(
+pub(super) async fn stream_messages(
     connection: &ProviderConnection,
     api_key: String,
     request: CompletionRequest,
@@ -185,13 +185,12 @@ async fn stream_messages(
         .header("anthropic-version", ANTHROPIC_API_VERSION)
         .header("Content-Type", "application/json")
         .json(&body);
-    let mut attempt = crate::assistant::usage::Attempt::arm(
-        "api",
-        Some(&request.model_id),
-        native_messages(&url),
-    );
-    let resp = builder
-        .send()
+    let outbound = builder
+        .build()
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, native_messages(&url));
+    let resp = client
+        .execute(outbound)
         .await
         .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;

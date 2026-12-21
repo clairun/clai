@@ -186,6 +186,21 @@ pub(crate) fn parse_tool_arguments(tool_name: &str, raw: &str) -> serde_json::Va
     }
 }
 
+// Mirror reqwest 0.12's Client::new().execute checks before transport.
+// A redirect can also return a builder error after submission, so checking
+// the final error would discard real attempts. Let execute return its own error.
+fn api_attempt(
+    request: &reqwest::Request,
+    model: &str,
+    supported: bool,
+) -> Option<super::usage::Attempt> {
+    let url = request.url();
+    if !matches!(url.scheme(), "http" | "https") || url.as_str().parse::<http::Uri>().is_err() {
+        return None;
+    }
+    super::usage::Attempt::arm("api", Some(model), supported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::cli::{CLAUDE_CODE_PROVIDER_ID, CODEX_PROVIDER_ID, OPENCODE_PROVIDER_ID};
@@ -208,6 +223,92 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             env: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_build_failures_are_not_submissions_but_transport_failures_are() {
+        use super::types::{MalformedFrames, ProviderError};
+        use crate::assistant::{types::CompletionRequest, usage};
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let request = CompletionRequest {
+            run_id: "r".into(),
+            session_id: "s".into(),
+            model_id: "m".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            images: Default::default(),
+        };
+        for protocol in ["anthropic", "openai"] {
+            for (purpose, policy) in [
+                ("chat", MalformedFrames::Skip),
+                ("manual", MalformedFrames::Fail),
+            ] {
+                let mut conn = connection(protocol, protocol, "m");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                conn.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+                let scope = usage::context(&pool, "s", None, purpose, &conn).await;
+                let send = |conn: ProviderConnection, key: String| {
+                    let request = request.clone();
+                    scope.run(async move {
+                        if protocol == "anthropic" {
+                            super::anthropic::stream_messages(&conn, key, request, policy).await
+                        } else {
+                            super::openai::stream_chat_completion(&conn, Some(key), request, policy)
+                                .await
+                        }
+                    })
+                };
+                let limit = std::time::Duration::from_secs(5);
+                assert!(matches!(
+                    tokio::time::timeout(limit, send(conn.clone(), "bad\nheader".into()))
+                        .await
+                        .unwrap(),
+                    Err(ProviderError::RequestFailed(_))
+                ));
+                for url in ["ftp://example.org", "https://{{hostname}}"] {
+                    let mut invalid = conn.clone();
+                    invalid.base_url = Some(url.into());
+                    assert!(matches!(
+                        tokio::time::timeout(limit, send(invalid, "test".into()))
+                            .await
+                            .unwrap(),
+                        Err(ProviderError::RequestFailed(_))
+                    ));
+                }
+                usage::drain(&pool).await;
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM assistant_usage")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 0);
+                // Close the socket without a response after the client connects.
+                let close = async {
+                    drop(listener.accept().await.unwrap());
+                };
+                let (result, ()) = tokio::time::timeout(limit, async {
+                    tokio::join!(send(conn, "test".into()), close)
+                })
+                .await
+                .unwrap();
+                assert!(matches!(result, Err(ProviderError::RequestFailed(_))));
+                usage::drain(&pool).await;
+                let rows = sqlx::query_as::<_, (String, String)>(
+                    "SELECT outcome, gap FROM assistant_usage",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(rows, [("error".to_owned(), "unsupported".to_owned())]);
+                sqlx::query("DELETE FROM assistant_usage")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
         }
     }
 
