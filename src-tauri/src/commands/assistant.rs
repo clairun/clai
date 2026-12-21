@@ -18,6 +18,7 @@ use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantMessageCursor, AssistantMessagePage,
     AssistantRun, AssistantSession, ContentPart, RunStatus,
 };
+use crate::assistant::usage::report as usage_report;
 use crate::assistant::workspace_tasks_repo;
 use crate::db::DbPool;
 use crate::AppState;
@@ -254,17 +255,24 @@ pub async fn assistant_list_runs(
 }
 
 #[tauri::command]
+pub(crate) fn assistant_usage_workspaces(
+    state: State<'_, AppState>,
+) -> Result<Vec<usage_report::Workspace>, usage_report::Failure> {
+    usage_report::workspaces(state.inner())
+}
+
+#[tauri::command]
 pub(crate) async fn assistant_usage_report(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     query: serde_json::Value,
-) -> Result<serde_json::Value, crate::assistant::usage::report::Failure> {
-    crate::assistant::usage::report::load(state.inner(), window.label(), query).await
+) -> Result<serde_json::Value, usage_report::Failure> {
+    usage_report::load(state.inner(), window.label(), query).await
 }
 
 #[tauri::command]
 pub(crate) fn assistant_cancel_usage_report(window: tauri::WebviewWindow, request_id: String) {
-    crate::assistant::usage::report::cancel(window.label(), request_id);
+    usage_report::cancel(window.label(), request_id);
 }
 
 #[tauri::command]

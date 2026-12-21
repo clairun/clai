@@ -171,6 +171,28 @@ fn check_read(token: &CancellationToken, deadline: Instant) -> Result<(), Failur
     Ok(())
 }
 
+#[derive(Serialize)]
+pub(crate) struct Workspace {
+    id: String,
+    title: String,
+}
+
+// The picker must not initialize databases for unselected workspaces.
+pub(crate) fn workspaces(state: &AppState) -> Result<Vec<Workspace>, Failure> {
+    let locators = state
+        .workspace_index
+        .read()
+        .map_err(|_| Unavailable)?
+        .locators_sorted();
+    Ok(locators
+        .into_iter()
+        .map(|locator| Workspace {
+            id: locator.id,
+            title: locator.title,
+        })
+        .collect())
+}
+
 pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result<Value, Failure> {
     let q = Query::parse(value)?;
     let key = (window.to_owned(), q.request_id.clone());
@@ -396,6 +418,7 @@ struct Labels {
     providers: Vec<Key>,
     task_collisions: HashSet<String>,
     model_collisions: HashSet<String>,
+    origin_collisions: HashSet<String>,
     provider_collisions: HashSet<String>,
 }
 fn provider_name(key: &[String], providers: &Names) -> String {
@@ -486,13 +509,10 @@ impl Labels {
         labels.task_collisions.insert("All tasks".into());
         labels.task_collisions.insert(STANDALONE.into());
         let displayed = |group| grouped.keys().filter(move |_| q.group_by == Some(group));
-        labels.model_collisions = collisions(
-            labels
-                .models
-                .iter()
-                .chain(displayed(Group::Model))
-                .map(|key| (model_name(key), key[0].as_str())),
-        );
+        let models = labels.models.iter().chain(displayed(Group::Model));
+        labels.model_collisions =
+            collisions(models.clone().map(|key| (model_name(key), key[0].as_str())));
+        labels.origin_collisions = collisions(models.map(|key| (model_name(key), key[1].as_str())));
         // A reported model can match the built-in option verbatim. Provider
         // labels always include the transport.
         labels.model_collisions.insert("All".into());
@@ -548,11 +568,20 @@ impl Labels {
                 } else {
                     (model_name(key), &self.model_collisions)
                 };
-                if duplicates.contains(&name) {
-                    format!("{name} · {}", key[0])
+                let suffix = duplicates.contains(&name);
+                let mut label = if group == Group::Model
+                    && key[1] == "reported"
+                    && self.origin_collisions.contains(&name)
+                {
+                    format!("{name} (reported)")
                 } else {
                     name
+                };
+                if suffix {
+                    label.push_str(" · ");
+                    label.push_str(&key[0]);
                 }
+                label
             }
         }
     }
@@ -651,6 +680,40 @@ mod tests {
             .await
             .unwrap()
     }
+    #[tokio::test]
+    async fn usage_picker_and_report_leave_unselected_workspace_cold() {
+        let (root, pool) = workspace_pool().await;
+        pool.close().await;
+        let missing = root.path().join("unavailable");
+        let mut index = crate::WorkspaceIndex::default();
+        for (id, path, updated) in [("A", root.path().to_owned(), 2), ("B", missing.clone(), 1)] {
+            index.insert_config(
+                path,
+                &crate::config::WorkspaceConfig::new(
+                    id.into(),
+                    "Select workspace".into(),
+                    updated,
+                    "manager".into(),
+                ),
+            );
+        }
+        let config = crate::ConfigManager::new_for_tests(
+            Default::default(),
+            root.path().join("config.json"),
+        );
+        let state = AppState::new_for_tests(config, index).unwrap();
+        assert_eq!(
+            json!(workspaces(&state).unwrap()),
+            json!([
+                {"id":"A","title":"Select workspace"}, {"id":"B","title":"Select workspace"}
+            ])
+        );
+        let result = load(&state, "usage-picker", settings()).await.unwrap();
+        assert_eq!(result["sources"][0]["id"], "A");
+        assert!(state.workspace_index.read().unwrap().pool("B").is_none());
+        assert!(!missing.exists());
+    }
+
     #[test]
     fn usage_progress_reports_timeout_unless_cancelled() {
         let token = CancellationToken::new();
@@ -775,6 +838,22 @@ mod tests {
         assert_eq!(
             models["options"]["models"],
             json!([{"key":["anthropic","reported","All"],"label":"All · anthropic"}])
+        );
+        sqlx::raw_sql("UPDATE assistant_usage SET reported_model='M (requested)' WHERE attempt_id='1';
+            UPDATE assistant_usage SET origin='requested', requested_model='M', reported_model=NULL WHERE attempt_id='2';")
+            .execute(&mut *db).await.unwrap();
+        let mut query = settings();
+        query["groupBy"] = json!("model");
+        let models = report(&mut db, query).await;
+        assert_eq!(models["groups"][0]["label"], "M (requested)");
+        assert_eq!(models["groups"][1]["label"], "M (requested) (reported)");
+        assert_eq!(
+            models["options"]["models"][0]["label"],
+            models["groups"][1]["label"]
+        );
+        assert_eq!(
+            models["options"]["models"][1]["label"],
+            models["groups"][0]["label"]
         );
         let names = Names::from([
             ("c1".into(), "Anthropic".into()),
