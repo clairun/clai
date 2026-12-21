@@ -469,6 +469,7 @@ async fn run_cli_json_command_with_timeout(
         ))
     })?;
 
+    let mut observation = crate::assistant::usage::Attempt::arm("cli", None, false);
     let stdout = child
         .stdout
         .take()
@@ -503,6 +504,8 @@ async fn run_cli_json_command_with_timeout(
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
+    let success = matches!(&exchange,Ok((Ok(()),Ok(status),Ok(_),Ok(_))) if status.success());
+    crate::assistant::usage::cli_finished(&mut observation, success);
     let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();

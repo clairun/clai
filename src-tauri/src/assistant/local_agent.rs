@@ -410,6 +410,8 @@ pub async fn run_session_turn(
     let mut recoveries_used = RecoveriesUsed::default();
     let mut claude_tool_calls = ClaudeToolCalls::default();
 
+    let usage =
+        super::usage::context(&deps.pool, &session.id, Some(&run_id), "chat", &connection).await;
     let run_result = loop {
         // Recovery restarts the CLI; after a Stop it must not.
         if input.cancel_token.is_cancelled() {
@@ -421,6 +423,7 @@ pub async fn run_session_turn(
                     ensure_cli_session_id(deps, &mut session, &connection).await?;
                 run_claude_turn(
                     deps,
+                    &usage,
                     &run_context.workspace_root,
                     &session,
                     &connection,
@@ -444,6 +447,7 @@ pub async fn run_session_turn(
                 if codex_app_server::app_server_enabled() {
                     run_codex_turn_app_server(
                         deps,
+                        &usage,
                         &run_context.workspace_root,
                         &mut session,
                         &connection,
@@ -462,6 +466,7 @@ pub async fn run_session_turn(
                 } else {
                     run_codex_turn(
                         deps,
+                        &usage,
                         &run_context.workspace_root,
                         &mut session,
                         &connection,
@@ -482,6 +487,7 @@ pub async fn run_session_turn(
             CliProviderRuntime::OpenCode => {
                 run_opencode_turn(
                     deps,
+                    &usage,
                     &run_context.workspace_root,
                     &mut session,
                     &connection,
@@ -1490,6 +1496,7 @@ async fn start_claude_process<'run, P>(
 )]
 async fn run_claude_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &AssistantSession,
     connection: &ProviderConnection,
@@ -1558,6 +1565,7 @@ async fn run_claude_turn(
     // it is the channel queued user messages are delivered through. In
     // legacy mode it is closed right after the prompt, as before.
     let mut live_stdin: Option<tokio::process::ChildStdin> = None;
+    let mut observation = usage.cli();
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let initial = if midrun_input {
@@ -1636,6 +1644,7 @@ async fn run_claude_turn(
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
             _ = cancel_token.cancelled() => {
+                super::usage::finish(&mut observation, "cancelled");
                 let _ = child.kill().await;
                 let finalized = finalize_assistant_message(
                     deps,
@@ -1734,6 +1743,7 @@ async fn run_claude_turn(
         .await
         .map_err(|e| LocalAgentRunError::failed(e.to_string()));
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
     let finalized = finalize_assistant_message(
         deps,
         session,
@@ -1760,6 +1770,7 @@ async fn run_claude_turn(
 )]
 async fn run_codex_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -1868,6 +1879,7 @@ async fn run_codex_turn(
             binary, e
         ))
     })?;
+    let mut observation = usage.cli();
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin
@@ -1899,6 +1911,7 @@ async fn run_codex_turn(
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
             _ = cancel_token.cancelled() => {
+                super::usage::finish(&mut observation, "cancelled");
                 let _ = child.kill().await;
                 let finalized = finalize_assistant_message_from_parts(
                     deps,
@@ -1952,6 +1965,7 @@ async fn run_codex_turn(
         .await
         .map_err(|e| LocalAgentRunError::failed(e.to_string()));
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
     let finalized = finalize_assistant_message_from_parts(
         deps,
         session,
@@ -1992,6 +2006,7 @@ async fn run_codex_turn(
 )]
 async fn run_codex_turn_app_server(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -2116,6 +2131,7 @@ async fn run_codex_turn_app_server(
     for image_path in resolve_codex_image_paths(workspace_root, run_input) {
         input.push(aps::local_image_user_input(&image_path.to_string_lossy()));
     }
+    let mut observation = usage.cli();
     transport
         .send(&aps::turn_start_request(
             TURN_START_REQUEST_ID,
@@ -2151,6 +2167,7 @@ async fn run_codex_turn_app_server(
         let update_due = state.update_throttle.due();
         let message = tokio::select! {
             _ = cancel_token.cancelled() => {
+                super::usage::finish(&mut observation, "cancelled");
                 let _ = transport
                     .send(&aps::turn_interrupt_request(next_request_id, &thread_id))
                     .await;
@@ -2307,6 +2324,10 @@ async fn run_codex_turn_app_server(
         }
     }
 
+    super::usage::cli_finished(
+        &mut observation,
+        !connection_closed && result_error.is_none(),
+    );
     transport.kill().await;
     let finalized = finalize_assistant_message_from_parts(
         deps,
@@ -2790,6 +2811,7 @@ fn codex_input_too_large_message(actual_chars: usize) -> String {
 )]
 async fn run_opencode_turn(
     deps: &AssistantDeps,
+    usage: &super::usage::Scope,
     workspace_root: &Path,
     session: &mut AssistantSession,
     connection: &ProviderConnection,
@@ -2865,6 +2887,7 @@ async fn run_opencode_turn(
             binary, e
         ))
     })?;
+    let mut observation = usage.cli();
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin
@@ -2896,6 +2919,7 @@ async fn run_opencode_turn(
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
             _ = cancel_token.cancelled() => {
+                super::usage::finish(&mut observation, "cancelled");
                 let _ = child.kill().await;
                 let finalized = finalize_assistant_message_from_parts(
                     deps,
@@ -2950,6 +2974,7 @@ async fn run_opencode_turn(
         .await
         .map_err(|e| LocalAgentRunError::failed(e.to_string()));
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
+    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
     let finalized = finalize_assistant_message_from_parts(
         deps,
         session,

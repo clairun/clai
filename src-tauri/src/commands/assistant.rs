@@ -254,6 +254,20 @@ pub async fn assistant_list_runs(
 }
 
 #[tauri::command]
+pub(crate) async fn assistant_usage_report(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    query: serde_json::Value,
+) -> Result<serde_json::Value, crate::assistant::usage::report::Failure> {
+    crate::assistant::usage::report::load(state.inner(), window.label(), query).await
+}
+
+#[tauri::command]
+pub(crate) fn assistant_cancel_usage_report(window: tauri::WebviewWindow, request_id: String) {
+    crate::assistant::usage::report::cancel(window.label(), request_id);
+}
+
+#[tauri::command]
 pub async fn assistant_get_tool_call_input(
     workspace_id: String,
     session_id: String,

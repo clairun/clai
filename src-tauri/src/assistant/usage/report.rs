@@ -1,0 +1,681 @@
+//! A report owns one read-only connection and snapshot. No pool initialization.
+use super::{now_ms, valid, writer};
+use crate::{config::workspace_config::data_path, AppState};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteRow},
+    Connection, Row, SqliteConnection,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+type Key = Vec<String>;
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(tag = "code", rename_all = "camelCase")]
+pub(crate) enum Failure {
+    InvalidQuery,
+    Cancelled,
+    TooManyGroups,
+    Unavailable,
+    Overflow,
+}
+use Failure::{InvalidQuery, Overflow, Unavailable};
+impl From<sqlx::Error> for Failure {
+    fn from(error: sqlx::Error) -> Self {
+        if error
+            .as_database_error()
+            .is_some_and(|e| e.message().contains("integer overflow"))
+        {
+            Overflow
+        } else {
+            Unavailable
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tasks {
+    ids: Key,
+    descendants: bool,
+}
+#[derive(Default)]
+enum Selection {
+    #[default]
+    All,
+    Standalone,
+    Tasks(Tasks),
+}
+fn selection<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Selection, D::Error> {
+    Ok(Option::<Tasks>::deserialize(d)?.map_or(Selection::Standalone, Selection::Tasks))
+}
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Group {
+    Task,
+    Model,
+    Workspace,
+    Day,
+    Purpose,
+    Provider,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Query {
+    request_id: String,
+    workspace_ids: Key,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    #[serde(default, deserialize_with = "selection")]
+    task: Selection,
+    view: Option<String>,
+    model: Option<Key>,
+    provider: Option<Key>,
+    purpose: Option<String>,
+    group_by: Option<Group>,
+}
+impl Query {
+    fn parse(value: Value) -> Result<Self, Failure> {
+        if value
+            .as_object()
+            .is_none_or(|obj| obj.iter().any(|(k, v)| k != "task" && v.is_null()))
+        {
+            return Err(InvalidQuery);
+        }
+        let q: Self = serde_json::from_value(value).map_err(|_| InvalidQuery)?;
+        if !valid(&q.request_id) || q.workspace_ids.len() != 1 || !valid(&q.workspace_ids[0]) {
+            return Err(InvalidQuery);
+        }
+        if let Selection::Tasks(t) = &q.task {
+            if !(1..=100).contains(&t.ids.len())
+                || !t.ids.iter().all(|id| valid(id))
+                || t.ids.iter().collect::<HashSet<_>>().len() != t.ids.len()
+            {
+                return Err(InvalidQuery);
+            }
+        }
+        if let Some(view) = &q.view {
+            if view != "taskLifetime"
+                || !matches!(&q.task,Selection::Tasks(t) if t.ids.len()==1)
+                || q.from_ms.is_some()
+                || q.to_ms.is_some()
+                || q.model.is_some()
+                || q.provider.is_some()
+                || q.purpose.is_some()
+                || q.group_by.is_some()
+            {
+                return Err(InvalidQuery);
+            }
+        } else if !matches!((q.from_ms,q.to_ms),(Some(a),Some(b)) if a>=0 && a<b && b<=253402300800000)
+            || q.group_by.is_none()
+        {
+            return Err(InvalidQuery);
+        }
+        if let Some(m) = &q.model {
+            if !m.iter().all(|s| valid(s))
+                || !match m.as_slice() {
+                    [_, o] => matches!(o.as_str(), "unknown" | "mixed"),
+                    [_, o, _] => matches!(o.as_str(), "requested" | "reported"),
+                    _ => false,
+                }
+            {
+                return Err(InvalidQuery);
+            }
+        }
+        if q.provider.as_ref().is_some_and(
+            |p| !matches!(p.as_slice(),[id,t] if valid(id) && matches!(t.as_str(),"api"|"cli")),
+        ) || !matches!(q.purpose.as_deref(), None | Some("chat" | "summary"))
+        {
+            return Err(InvalidQuery);
+        }
+        Ok(q)
+    }
+}
+
+type Request = (String, String);
+static ACTIVE: LazyLock<Mutex<HashMap<Request, CancellationToken>>> =
+    LazyLock::new(Default::default);
+struct Registration(Request);
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = ACTIVE.lock() {
+            if let Some(token) = map.remove(&self.0) {
+                token.cancel();
+            }
+        }
+    }
+}
+pub(crate) fn cancel(window: &str, id: String) {
+    if let Some(token) = ACTIVE
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(window.into(), id)).cloned())
+    {
+        token.cancel();
+    }
+}
+
+pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result<Value, Failure> {
+    let q = Query::parse(value)?;
+    let key = (window.to_owned(), q.request_id.clone());
+    let token = CancellationToken::new();
+    {
+        let mut map = ACTIVE.lock().map_err(|_| Unavailable)?;
+        if map.contains_key(&key) {
+            return Err(InvalidQuery);
+        }
+        map.insert(key.clone(), token.clone());
+    }
+    let _registration = Registration(key);
+    let id = &q.workspace_ids[0];
+    let location = state
+        .workspace_index
+        .read()
+        .ok()
+        .and_then(|index| index.locator(id))
+        .ok_or(Unavailable)?;
+    let path = data_path(&location.root_path);
+    let providers = if q.group_by.is_none() {
+        Names::new()
+    } else {
+        state
+            .config_manager
+            .lock()
+            .map_err(|_| Unavailable)?
+            .get_provider_connections()
+            .into_iter()
+            .map(|p| (p.id, p.name))
+            .collect()
+    };
+    let budget = Duration::from_secs(5);
+    let deadline = Instant::now() + budget;
+    let stop = token.clone();
+    let work = async {
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .busy_timeout(Duration::from_millis(100));
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        db.lock_handle()
+            .await?
+            .set_progress_handler(10000, move || {
+                !stop.is_cancelled() && Instant::now() < deadline
+            });
+        let mut tx = db.begin().await?;
+        let mut result = snapshot(&mut tx, &q, &location.title, &providers).await?;
+        tx.commit().await?;
+        result["writeLossPossible"] = json!(writer::loss(&path));
+        Ok::<_, Failure>(result)
+    };
+    let result = tokio::select! {
+        biased;
+        () = token.cancelled() => return Err(Failure::Cancelled),
+        result = tokio::time::timeout(budget, work) => result.map_err(|_| Unavailable)?,
+    };
+    if token.is_cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    if Instant::now() >= deadline || state.workspace_root(id).as_ref() != Some(&location.root_path)
+    {
+        return Err(Unavailable);
+    }
+    result
+}
+
+const MODEL: &str = "CASE origin
+    WHEN 'reported' THEN json_array(protocol_id, origin, reported_model)
+    WHEN 'requested' THEN json_array(protocol_id, origin, requested_model)
+    ELSE json_array(protocol_id, origin) END";
+const PROVIDER: &str = "json_array(connection_id,transport)";
+const PURPOSE: &str = "CASE WHEN purpose='chat' THEN 'chat' ELSE 'summary' END";
+const RANGE: &str = "received_ms>=?1 AND received_ms<?2";
+fn expression(group: Option<Group>) -> String {
+    match group {
+        Some(Group::Task) => {
+            "CASE WHEN task_id IS NULL THEN json_array(?3) ELSE json_array(?3,task_id) END".into()
+        }
+        Some(Group::Workspace) => "json_array(?3)".into(),
+        Some(Group::Model) => MODEL.into(),
+        Some(Group::Provider) => PROVIDER.into(),
+        Some(Group::Purpose) => format!("json_array({PURPOSE})"),
+        Some(Group::Day) => "json_array(date(received_ms/1000,'unixepoch'))".into(),
+        None => "'[]'".into(),
+    }
+}
+
+// Split by purpose inside each group so the header and table share one scan.
+async fn aggregate(db: &mut SqliteConnection, q: &Query) -> Result<Vec<SqliteRow>, Failure> {
+    let mut filters = Vec::new();
+    let mut params = Vec::new();
+    if q.view.is_none() {
+        filters.push(RANGE.to_owned());
+    }
+    match &q.task {
+        Selection::All => {}
+        Selection::Standalone => filters.push("task_id IS NULL".into()),
+        Selection::Tasks(t) => {
+            let descendants = if t.descendants {
+                " UNION SELECT w.id FROM workspace_tasks w JOIN tree ON w.parent_task_id=tree.id"
+            } else {
+                ""
+            };
+            filters.push(format!(
+                "task_id IN (WITH RECURSIVE tree(id) AS (
+                    SELECT id FROM workspace_tasks WHERE id IN (SELECT value FROM json_each(?{}))
+                    {descendants}
+                ) SELECT id FROM tree)",
+                4 + params.len()
+            ));
+            params.push(json!(t.ids).to_string());
+        }
+    }
+    for (expr, key) in [(MODEL, &q.model), (PROVIDER, &q.provider)] {
+        if let Some(key) = key {
+            filters.push(format!("{expr}=?{}", 4 + params.len()));
+            params.push(json!(key).to_string());
+        }
+    }
+    if let Some(purpose) = &q.purpose {
+        filters.push(format!("{PURPOSE}=?{}", 4 + params.len()));
+        params.push(purpose.clone());
+    }
+    // Two purposes per bucket at most, so a 1001st row proves overflow.
+    let sql = format!(
+        "SELECT {} AS bucket, {PURPOSE} AS kind,
+            count(input), sum(input), sum(output),
+            count(cache_read), sum(cache_read), count(cache_write), sum(cache_write),
+            count(reasoning), sum(reasoning), count(partial_input), sum(partial_input),
+            count(partial_output), sum(partial_output),
+            count(*) FILTER(WHERE gap='unsupported'), count(*) FILTER(WHERE gap='absent'),
+            count(*) FILTER(WHERE gap='interrupted'), count(*) FILTER(WHERE gap='ambiguous'),
+            count(*) FILTER(WHERE gap='invalid'), count(*) FILTER(WHERE gap='partial')
+         FROM assistant_usage WHERE {} GROUP BY bucket, kind LIMIT 1001",
+        expression(q.group_by),
+        filters.join(" AND ")
+    );
+    let mut query = sqlx::query(&sql).bind(q.from_ms).bind(q.to_ms);
+    // Numbered slots 1..3 are reserved even when some filters are absent.
+    if !params.is_empty() || matches!(q.group_by, Some(Group::Task | Group::Workspace)) {
+        query = query.bind(&q.workspace_ids[0]);
+    }
+    for p in params {
+        query = query.bind(p);
+    }
+    Ok(query.fetch_all(db).await?)
+}
+
+const GAPS: [&str; 6] = [
+    "unsupported",
+    "absent",
+    "interrupted",
+    "ambiguous",
+    "invalid",
+    "partial",
+];
+const DETAILS: [&str; 5] = [
+    "cacheRead",
+    "cacheWrite",
+    "reasoning",
+    "partialInput",
+    "partialOutput",
+];
+#[derive(Default)]
+struct Counts {
+    counted: i64,
+    input: i64,
+    output: i64,
+    details: [(i64, i64); 5],
+    gaps: [i64; 6],
+}
+fn add(value: &mut i64, row: &SqliteRow, index: usize) -> Result<(), Failure> {
+    let n = row.try_get::<Option<i64>, _>(index)?.unwrap_or_default();
+    *value = value.checked_add(n).ok_or(Overflow)?;
+    Ok(())
+}
+impl Counts {
+    fn include(&mut self, row: &SqliteRow) -> Result<(), Failure> {
+        add(&mut self.counted, row, 2)?;
+        add(&mut self.input, row, 3)?;
+        add(&mut self.output, row, 4)?;
+        self.input.checked_add(self.output).ok_or(Overflow)?;
+        for (i, (n, sum)) in self.details.iter_mut().enumerate() {
+            add(n, row, 5 + 2 * i)?;
+            add(sum, row, 6 + 2 * i)?;
+        }
+        for (i, n) in self.gaps.iter_mut().enumerate() {
+            add(n, row, 15 + i)?;
+        }
+        Ok(())
+    }
+    fn total(&self) -> Option<i64> {
+        (self.counted > 0).then_some(self.input + self.output)
+    }
+    fn missing(&self) -> String {
+        self.gaps.iter().sum::<i64>().to_string()
+    }
+    fn value(&self) -> Value {
+        let measured = |n: i64| (self.counted > 0).then(|| n.to_string());
+        let mut result = json!({
+            "input": measured(self.input), "output": measured(self.output),
+            "total": self.total().map(|v| v.to_string()),
+            "counted": self.counted.to_string(), "missing": self.missing()
+        });
+        for (key, (n, sum)) in DETAILS.into_iter().zip(self.details) {
+            if n > 0 {
+                result[key] = json!({"value":sum.to_string(),"reporters":n.to_string()});
+            }
+        }
+        for (key, n) in GAPS.into_iter().zip(self.gaps) {
+            if n > 0 {
+                result["gaps"][key] = json!(n.to_string());
+            }
+        }
+        result
+    }
+}
+
+type Names = HashMap<String, String>;
+type TasksById = BTreeMap<String, (String, Option<String>)>;
+#[derive(Default)]
+struct Labels {
+    tasks: TasksById,
+    models: Vec<Key>,
+    providers: Vec<Key>,
+    collisions: HashSet<String>,
+}
+fn model_name(key: &[String]) -> String {
+    match key[1].as_str() {
+        "reported" => key[2].clone(),
+        "requested" => format!("{} (requested)", key[2]),
+        "mixed" => "Mixed models".into(),
+        _ => "Unknown model".into(),
+    }
+}
+impl Labels {
+    async fn for_range(db: &mut SqliteConnection, q: &Query) -> Result<Self, Failure> {
+        let mut labels = Self::default();
+        let sql = format!(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT DISTINCT task_id FROM assistant_usage WHERE {RANGE} AND task_id IS NOT NULL
+                UNION SELECT t.parent_task_id FROM workspace_tasks t JOIN ancestors a ON t.id=a.id
+                WHERE t.parent_task_id IS NOT NULL
+             ) SELECT t.id, t.title, t.parent_task_id FROM ancestors a
+               JOIN workspace_tasks t ON t.id=a.id ORDER BY t.id LIMIT 501"
+        );
+        let tasks: Vec<(String, String, Option<String>)> = sqlx::query_as(&sql)
+            .bind(q.from_ms)
+            .bind(q.to_ms)
+            .fetch_all(&mut *db)
+            .await?;
+        for (id, title, parent) in tasks {
+            labels.tasks.insert(id, (title, parent));
+        }
+        for (expr, keys) in [
+            (MODEL, &mut labels.models),
+            (PROVIDER, &mut labels.providers),
+        ] {
+            let sql = format!(
+                "SELECT DISTINCT {expr} FROM assistant_usage WHERE {RANGE} ORDER BY 1 LIMIT 501"
+            );
+            let rows: Vec<String> = sqlx::query_scalar(&sql)
+                .bind(q.from_ms)
+                .bind(q.to_ms)
+                .fetch_all(&mut *db)
+                .await?;
+            for row in rows {
+                keys.push(serde_json::from_str(&row).map_err(|_| Unavailable)?);
+            }
+        }
+        let mut protocols = HashMap::new();
+        for key in &labels.models {
+            let name = model_name(key);
+            if protocols
+                .insert(name.clone(), &key[0])
+                .is_some_and(|old| old != &key[0])
+            {
+                labels.collisions.insert(name);
+            }
+        }
+        Ok(labels)
+    }
+    fn task(&self, id: &str) -> String {
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        let mut next = Some(id);
+        while let Some(current) = next {
+            if !seen.insert(current) {
+                return id.into();
+            }
+            let Some((title, parent)) = self.tasks.get(current) else {
+                return id.into();
+            };
+            path.push(title.as_str());
+            next = parent.as_deref();
+        }
+        path.reverse();
+        path.join(" › ")
+    }
+    fn label(&self, group: Group, key: &[String], title: &str, providers: &Names) -> String {
+        match group {
+            Group::Workspace => title.into(),
+            Group::Day => key[0].clone(),
+            Group::Purpose => if key[0] == "chat" { "Chat" } else { "Summary" }.into(),
+            Group::Provider => format!(
+                "{} ({})",
+                providers.get(&key[0]).unwrap_or(&key[0]),
+                key[1].to_uppercase()
+            ),
+            Group::Task => key
+                .get(1)
+                .map_or_else(|| "Workspace chat (no task)".into(), |id| self.task(id)),
+            Group::Model => {
+                let name = model_name(key);
+                if self.collisions.contains(&name) {
+                    format!("{name} · {}", key[0])
+                } else {
+                    name
+                }
+            }
+        }
+    }
+    fn options(&self, workspace: &str, providers: &Names) -> Value {
+        let option =
+            |group, key: &Key| json!({"key":key,"label":self.label(group,key,"",providers)});
+        let tasks = self
+            .tasks
+            .keys()
+            .map(|id| option(Group::Task, &vec![workspace.into(), id.clone()]))
+            .collect::<Vec<_>>();
+        let models = self
+            .models
+            .iter()
+            .map(|key| option(Group::Model, key))
+            .collect::<Vec<_>>();
+        let connections = self
+            .providers
+            .iter()
+            .map(|key| option(Group::Provider, key))
+            .collect::<Vec<_>>();
+        json!({"tasks":tasks,"models":models,"providers":connections})
+    }
+}
+async fn snapshot(
+    db: &mut SqliteConnection,
+    q: &Query,
+    title: &str,
+    providers: &Names,
+) -> Result<Value, Failure> {
+    let read_ms = now_ms();
+    let rows = aggregate(db, q).await?;
+    let mut all = Counts::default();
+    let mut chat = Counts::default();
+    let mut summaries = Counts::default();
+    let mut grouped = BTreeMap::<Key, Counts>::new();
+    for row in rows {
+        all.include(&row)?;
+        if row.try_get::<&str, _>(1)? == "chat" {
+            chat.include(&row)?;
+        } else {
+            summaries.include(&row)?;
+        }
+        if q.group_by.is_some() {
+            let key = serde_json::from_str(row.try_get(0)?).map_err(|_| Unavailable)?;
+            grouped.entry(key).or_default().include(&row)?;
+            if grouped.len() > 500 {
+                return Err(Failure::TooManyGroups);
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    let mut labels = Labels::default();
+    if let Some(group) = q.group_by {
+        labels = Labels::for_range(db, q).await?;
+        let mut sorted: Vec<_> = grouped.into_iter().collect();
+        sorted.sort_by(|(ka, a), (kb, b)| b.total().cmp(&a.total()).then_with(|| ka.cmp(kb)));
+        for (key, counts) in sorted {
+            groups.push(json!({"key":key,"label":labels.label(group,&key,title,providers),"counts":counts.value()}));
+        }
+    }
+    let id = &q.workspace_ids[0];
+    Ok(json!({
+        "requestId": q.request_id, "counts": all.value(), "groups": groups,
+        "sources": [{"id": id, "status": "ok", "readMs": read_ms}],
+        "writeLossPossible": false,
+        "chat": chat.total().map(|n| n.to_string()),
+        "summaries": summaries.total().map(|n| n.to_string()),
+        "chatMissing": chat.missing(), "summaryMissing": summaries.missing(),
+        "options": labels.options(id, providers)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_support::{insert_task, workspace_pool};
+
+    fn lifetime(expand: bool) -> Value {
+        json!({"requestId":"q","workspaceIds":["A"],"task":{"ids":["Parent"],"descendants":expand},"view":"taskLifetime"})
+    }
+    fn settings() -> Value {
+        json!({"requestId":"q","workspaceIds":["A"],"fromMs":10,"toMs":14,"groupBy":"task"})
+    }
+    async fn report(db: &mut SqliteConnection, query: Value) -> Value {
+        snapshot(db, &Query::parse(query).unwrap(), "A", &Names::new())
+            .await
+            .unwrap()
+    }
+    #[test]
+    fn usage_query_rejects_mixed_views_or_invalid_scope() {
+        for (mut query, field, value) in [
+            (lifetime(false), "fromMs", json!(0)),
+            (lifetime(false), "task", Value::Null),
+            (settings(), "workspaceIds", json!(["A", "B"])),
+            (settings(), "toMs", json!(10)),
+            (settings(), "model", json!(["api", "unknown", "name"])),
+            (
+                settings(),
+                "task",
+                json!({"ids":["t","t"],"descendants":true}),
+            ),
+        ] {
+            query[field] = value;
+            assert!(matches!(Query::parse(query), Err(InvalidQuery)));
+        }
+        assert_eq!(json!(InvalidQuery), json!({"code":"invalidQuery"}));
+    }
+    #[tokio::test]
+    async fn usage_lifetime_still_counts_every_descendant_above_the_settings_limit() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_task(&pool, "Parent", "completed", None, None).await;
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
+             INSERT INTO workspace_tasks(id,assigned_to_workspace_agent_id,assigned_agent_definition_id,
+                title,instructions,status,parent_task_id,created_at,updated_at)
+             SELECT 't'||i,'a','a','task','work','completed','Parent',0,0 FROM n;
+             INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,
+                transport,connection_id,protocol_id,origin,scope,outcome,input,output)
+             SELECT id,'all','S',id,10,'chat','api','c','api1','unknown','request','ok',1,0
+             FROM workspace_tasks WHERE parent_task_id='Parent';"
+        ).execute(&mut *db).await.unwrap();
+        let q = Query::parse(settings()).unwrap();
+        assert_eq!(
+            snapshot(&mut db, &q, "A", &Names::new()).await,
+            Err(Failure::TooManyGroups)
+        );
+        let mut day = settings();
+        day["groupBy"] = json!("day");
+        let table = report(&mut db, day).await;
+        assert_eq!(table["options"]["tasks"].as_array().unwrap().len(), 501);
+        assert_eq!(table["groups"][0]["key"], json!(["1970-01-01"]));
+        assert_eq!(
+            report(&mut db, lifetime(true)).await["counts"]["total"],
+            "501"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_task_lifetime_and_settings_share_disjoint_counts_through_cycles() {
+        let (_tmp, pool) = workspace_pool().await;
+        insert_task(&pool, "Parent", "completed", Some("S"), None).await;
+        insert_task(&pool, "Child", "completed", Some("T"), None).await;
+        let mut db = pool.acquire().await.unwrap();
+        sqlx::raw_sql("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0),('T','{}',0,0);
+ UPDATE workspace_tasks SET title=id,parent_task_id='Parent' WHERE id='Child';
+ UPDATE workspace_tasks SET title=id WHERE id='Parent';
+ INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,transport,connection_id,protocol_id,reported_model,origin,scope,outcome,input,output,cache_read,gap) VALUES
+ ('1','all','S','Parent',10,'chat','api','c1','api1','M','reported','request','ok',100,20,40,NULL),
+ ('2','all','T','Child',11,'chat','cli','c2','cli1','N','reported','aggregate','ok',60,10,NULL,NULL),
+ ('3','all','S','Parent',12,'manual','api','c1','api1','M','reported','request','ok',15,5,NULL,NULL),
+ ('4','all','T','Child',13,'chat','cli','c2','cli1',NULL,'unknown','aggregate','error',NULL,NULL,NULL,'unsupported'),
+ ('5','all','T','Child',14,'auto','cli','c2','cli1',NULL,'unknown','aggregate','ok',0,0,NULL,NULL);").execute(&mut *db).await.unwrap();
+        let table = report(&mut db, settings()).await;
+        assert_eq!(table["counts"]["total"], "210");
+        assert_eq!(
+            table["counts"]["cacheRead"],
+            json!({"value":"40","reporters":"1"})
+        );
+        assert_eq!(table["groups"][1]["label"], "Parent › Child");
+        assert_eq!(table["counts"]["gaps"], json!({"unsupported":"1"}));
+        assert_eq!(table["chat"], "190");
+        assert_eq!(table["summaries"], "20");
+        let direct = report(&mut db, lifetime(false)).await;
+        assert_eq!(direct["counts"]["total"], "140");
+        assert_eq!(direct["groups"], json!([]));
+        assert_eq!(
+            direct["options"],
+            json!({"tasks":[],"models":[],"providers":[]})
+        );
+        sqlx::query("UPDATE workspace_tasks SET parent_task_id='Child' WHERE id='Parent'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let tree = report(&mut db, lifetime(true)).await;
+        assert_eq!(tree["counts"]["total"], "210");
+        assert_eq!(tree["counts"]["counted"], "4");
+        let mut filtered = settings();
+        filtered["model"] = json!(["api1", "reported", "M"]);
+        filtered["purpose"] = json!("summary");
+        let filtered = report(&mut db, filtered).await;
+        assert_eq!(filtered["counts"]["total"], "20");
+        assert_eq!(filtered["options"]["models"].as_array().unwrap().len(), 3);
+        sqlx::query("DELETE FROM assistant_sessions WHERE id='S'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert_eq!(report(&mut db, settings()).await["counts"]["total"], "70");
+        let mut q = settings();
+        q["fromMs"] = json!(13);
+        let unsupported = report(&mut db, q.clone()).await;
+        assert!(unsupported["counts"]["total"].is_null());
+        assert_eq!(unsupported["counts"]["missing"], "1");
+        q["fromMs"] = json!(14);
+        q["toMs"] = json!(15);
+        assert_eq!(report(&mut db, q).await["counts"]["total"], "0");
+    }
+}

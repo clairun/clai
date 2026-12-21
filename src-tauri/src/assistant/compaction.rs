@@ -532,13 +532,9 @@ impl SummaryJob {
             };
             // The deadline is checked before the request is polled again, so
             // one that expired during synchronous preparation sends nothing.
-            let reply = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(interrupts.deadline) => {
-                    Err(CompactionFailureKind::TimedOut.into())
-                }
-                reply = summarize(chunk) => reply,
-            }?;
+            let reply = super::usage::summary_call(interrupts.deadline, summarize(chunk))
+                .await
+                .ok_or(CompactionFailureKind::TimedOut)??;
             carry = Some(checked_summary_body(&reply)?);
             next = end;
             requests += 1;
@@ -682,11 +678,9 @@ impl SummaryJob {
             messages: Vec::new(),
             request_text,
         };
-        let reply = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(cutoff) => Err(CompactionFailureKind::TimedOut.into()),
-            reply = summarize(chunk) => reply,
-        }?;
+        let reply = super::usage::summary_call(cutoff, summarize(chunk))
+            .await
+            .ok_or(CompactionFailureKind::TimedOut)??;
         checked_summary_body(&reply).map(Some)
     }
 }
@@ -879,7 +873,7 @@ fn summary_request(
 }
 
 /// The text stays private to this attempt until the provider confirms completion.
-async fn collect_summary(
+pub(super) async fn collect_summary(
     mut stream: ProviderStream,
 ) -> Result<(String, Option<String>), ProviderError> {
     let mut summary = String::new();

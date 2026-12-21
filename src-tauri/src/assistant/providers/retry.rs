@@ -78,10 +78,14 @@ async fn unless_cancelled<T>(
     cancel: &CancellationToken,
     work: impl Future<Output = T>,
 ) -> Result<T, RetryStop> {
+    tokio::pin!(work);
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(RetryStop::Cancelled),
-        output = work => Ok(output),
+        () = cancel.cancelled() => {
+            crate::assistant::usage::stopped();
+            Err(RetryStop::Cancelled)
+        },
+        output = &mut work => Ok(output),
     }
 }
 

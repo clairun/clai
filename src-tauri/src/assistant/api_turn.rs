@@ -60,6 +60,8 @@ pub async fn run_session_turn(
         return Ok(());
     };
 
+    let usage =
+        super::usage::context(&deps.pool, &session.id, Some(&run_id), "chat", &connection).await;
     // No iteration cap: the agent runs as long as the LLM keeps emitting
     // tool calls. The cancel token is the only stop — surfaced as the
     // "Stop" button in the UI and any explicit cancel from upstream.
@@ -83,12 +85,13 @@ pub async fn run_session_turn(
         .await?;
 
         let retry = run_retry_hooks(deps, &session, &run_id, &input.cancel_token);
-        let stream_result = retry_transient(&retry, || {
-            adapter
-                .stream_completion(&connection, request.clone())
-                .and_then(until_first_output)
-        })
-        .await;
+        let stream_result = usage
+            .run(retry_transient(&retry, || {
+                adapter
+                    .stream_completion(&connection, request.clone())
+                    .and_then(until_first_output)
+            }))
+            .await;
 
         let stream = match stream_result {
             Ok(s) => s,

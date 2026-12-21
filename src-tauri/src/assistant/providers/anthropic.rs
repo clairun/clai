@@ -165,6 +165,10 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 }
 
+fn native_messages(url: &str) -> bool {
+    url == "https://api.anthropic.com/v1/messages" && ANTHROPIC_API_VERSION == "2023-06-01"
+}
+
 async fn stream_messages(
     connection: &ProviderConnection,
     api_key: String,
@@ -175,23 +179,36 @@ async fn stream_messages(
     let body = build_request_body(connection, &request);
 
     let client = Client::new();
-    let resp = client
+    let builder = client
         .post(&url)
         .header("x-api-key", &api_key)
         .header("anthropic-version", ANTHROPIC_API_VERSION)
         .header("Content-Type", "application/json")
-        .json(&body)
+        .json(&body);
+    let mut attempt = crate::assistant::usage::Attempt::arm(
+        "api",
+        Some(&request.model_id),
+        native_messages(&url),
+    );
+    let resp = builder
         .send()
         .await
+        .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
 
     let brand = catalog::error_code_brand(connection);
     if !resp.status().is_success() {
+        crate::assistant::usage::finish(&mut attempt, "error");
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
+    if resp.url().as_str() != url {
+        if let Some(a) = &mut attempt {
+            a.unsupported();
+        }
+    }
     let byte_stream = resp.bytes_stream();
-    let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
+    let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed, attempt);
 
     Ok(Box::pin(event_stream))
 }
@@ -444,6 +461,7 @@ fn user_content_parts(
 ///   event: message_stop
 ///   event: ping
 struct SseState {
+    attempt: Option<crate::assistant::usage::Attempt>,
     events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     emitted_start: bool,
     tool_calls: ToolBatch,
@@ -472,15 +490,17 @@ pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
-    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip)
+    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip, None)
 }
 
 fn sse_to_provider_events_with(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
     malformed: MalformedFrames,
+    attempt: Option<crate::assistant::usage::Attempt>,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
+        attempt,
         events: sse_events(byte_stream).boxed(),
         emitted_start: false,
         tool_calls: ToolBatch::default(),
@@ -492,8 +512,9 @@ fn sse_to_provider_events_with(
         loop {
             let events = match state.events.next().await {
                 Some(Ok(event)) => handle_malformed_frames(
-                    parse_sse_frame(
+                    parse_observed_frame(
                         &event,
+                        &mut state.attempt,
                         &state.brand,
                         &mut state.emitted_start,
                         &mut state.tool_calls,
@@ -502,8 +523,22 @@ fn sse_to_provider_events_with(
                     &state.brand,
                 ),
                 Some(Err(error)) => vec![Err(error)],
-                None => return None,
+                None => {
+                    crate::assistant::usage::finish(&mut state.attempt, "error");
+                    return None;
+                }
             };
+            for event in &events {
+                match event {
+                    Ok(ProviderEvent::MessageComplete) => {
+                        crate::assistant::usage::finish(&mut state.attempt, "ok")
+                    }
+                    Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
+                        crate::assistant::usage::finish(&mut state.attempt, "error")
+                    }
+                    _ => {}
+                }
+            }
             if !events.is_empty() {
                 return Some((events, state));
             }
@@ -521,8 +556,9 @@ fn sse_to_provider_events_with(
     clippy::too_many_lines,
     reason = "lint debt: 147 lines against a 100-line budget; split it, do not raise the budget"
 )]
-fn parse_sse_frame(
+fn parse_observed_frame(
     event: &SseEvent,
+    attempt: &mut Option<crate::assistant::usage::Attempt>,
     brand: &str,
     emitted_start: &mut bool,
     tool_calls: &mut ToolBatch,
@@ -552,6 +588,9 @@ fn parse_sse_frame(
     let json: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(_) => {
+            if let Some(a) = attempt {
+                a.frame(&event_type, &serde_json::Value::Null);
+            }
             if !data.is_empty() {
                 events.push(Err(ProviderError::malformed_frame()));
             }
@@ -559,6 +598,9 @@ fn parse_sse_frame(
         }
     };
 
+    if let Some(a) = attempt {
+        a.frame(&event_type, &json);
+    }
     match event_type.as_str() {
         "message_start" => {
             if !*emitted_start {
@@ -725,6 +767,16 @@ fn parse_sse_frame(
     }
 
     events
+}
+
+#[cfg(test)]
+fn parse_sse_frame(
+    event: &SseEvent,
+    brand: &str,
+    emitted_start: &mut bool,
+    tool_calls: &mut ToolBatch,
+) -> Vec<Result<ProviderEvent, ProviderError>> {
+    parse_observed_frame(event, &mut None, brand, emitted_start, tool_calls)
 }
 
 #[cfg(test)]
@@ -936,6 +988,245 @@ mod tests {
         }
     }
 
+    // Reduced from anthropics/anthropic-sdk-python at
+    // bf66a99f6773d0df1946f966f28df46e65737af8, tests/lib/streaming/fixtures/
+    // message_delta_{fields,omitted_usage}_response.txt.
+    fn usage_body(usage: serde_json::Value) -> String {
+        let events = [
+            json!({"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":25,"cache_creation_input_tokens":10,"cache_read_input_tokens":5,"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":10}}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello there!"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage}),
+            json!({"type":"message_stop"}),
+        ];
+        events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    async fn usage_stream(
+        pool: &crate::db::DbPool,
+        body: String,
+        summary: bool,
+        native: bool,
+    ) -> ProviderStream {
+        use crate::assistant::usage;
+        let connection = connection_at("anthropic", (!native).then_some("https://example.org"));
+        let (policy, run, purpose) = if summary {
+            (MalformedFrames::Fail, None, "manual")
+        } else {
+            (MalformedFrames::Skip, Some("r"), "chat")
+        };
+        let scope = usage::context(pool, "s", run, purpose, &connection).await;
+        let attempt = scope
+            .run(async {
+                usage::Attempt::arm(
+                    "api",
+                    Some("requested"),
+                    native_messages(&endpoint_url(&connection, "messages")),
+                )
+            })
+            .await;
+        Box::pin(sse_to_provider_events_with(
+            futures::stream::iter([Ok(Bytes::from(body))]),
+            "anthropic".into(),
+            policy,
+            attempt,
+        ))
+    }
+    async fn usage_pool() -> (tempfile::TempDir, crate::db::DbPool) {
+        let (tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)").execute(&pool).await.unwrap();
+        crate::db::test_support::insert_task(&pool, "task", "running", Some("s"), None).await;
+        (tmp, pool)
+    }
+    #[tokio::test]
+    async fn usage_native_chat_and_summary_replace_only_reported_counters() {
+        let (_tmp, pool) = usage_pool().await;
+        for (fields, expected) in [
+            (
+                json!({"input_tokens":40,"cache_creation_input_tokens":12,"cache_read_input_tokens":7,"output_tokens":8,"output_tokens_details":{"thinking_tokens":3}}),
+                (59, 12, 7),
+            ),
+            (json!({"output_tokens":8}), (40, 10, 5)),
+            (
+                json!({"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":8}),
+                (60, 20, 30),
+            ),
+        ] {
+            let body = usage_body(fields);
+            let chat = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(matches!(
+                chat.last(),
+                Some(Ok(ProviderEvent::MessageComplete))
+            ));
+            let summary = crate::assistant::compaction::collect_summary(
+                usage_stream(&pool, body, true, true).await,
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary.0, "Hello there!");
+            crate::assistant::usage::drain(&pool).await;
+            let rows = sqlx::query_as::<_, (String, Option<String>, i64, i64, i64)>(
+                "SELECT purpose, run_id, input, cache_write, cache_read FROM assistant_usage
+                 WHERE output=8 AND reasoning IS NULL AND task_id='task'
+                   AND reported_model='claude-sonnet-4-5' ORDER BY purpose",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let (i, w, r) = expected;
+            assert_eq!(
+                rows,
+                vec![
+                    ("chat".into(), Some("r".into()), i, w, r),
+                    ("manual".into(), None, i, w, r)
+                ]
+            );
+            assert_eq!(
+                sqlx::query("DELETE FROM assistant_usage")
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                2
+            );
+        }
+    }
+    #[tokio::test]
+    async fn usage_pending_summary_distinguishes_deadline_from_stop() {
+        use crate::assistant::{
+            providers::retry::{retry_transient, RetryHooks, RetryStop},
+            usage,
+        };
+        use tokio::time::{Duration, Instant};
+        use tokio_util::sync::CancellationToken;
+        let (_tmp, pool) = usage_pool().await;
+        let connection = connection_at("anthropic", None);
+        let scope = usage::context(&pool, "s", None, "manual", &connection).await;
+        for stop in [true, false] {
+            let token = CancellationToken::new();
+            let hooks = RetryHooks::silent(&token);
+            let request = retry_transient(&hooks, || async {
+                let _guard = usage::Attempt::arm("api", Some("m"), true);
+                if stop {
+                    token.cancel();
+                }
+                std::future::pending::<Result<(), ProviderError>>().await
+            });
+            let timeout = if stop {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(100)
+            };
+            let result = scope
+                .run(usage::summary_call(Instant::now() + timeout, request))
+                .await;
+            if stop {
+                assert!(matches!(result, Some(Err(RetryStop::Cancelled))));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        usage::drain(&pool).await;
+        let outcomes = sqlx::query_scalar::<_, String>(
+            "SELECT outcome FROM assistant_usage WHERE gap='interrupted' ORDER BY outcome",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(outcomes, ["cancelled", "error"]);
+    }
+
+    #[tokio::test]
+    async fn usage_cumulative_deltas_count_once_only_with_a_stop_event() {
+        let (_tmp, pool) = usage_pool().await;
+        let replay = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":8}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        for summary in [false, true] {
+            let events = usage_stream(&pool, replay.into(), summary, true)
+                .await
+                .collect::<Vec<_>>()
+                .await;
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Ok(ProviderEvent::MessageStart),
+                    Ok(ProviderEvent::MessageComplete)
+                ]
+            ));
+            let without_names = replay.replace("event: ", ": ");
+            let events = usage_stream(&pool, without_names, summary, true)
+                .await
+                .collect::<Vec<_>>()
+                .await;
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::MessageComplete))));
+        }
+        crate::assistant::usage::drain(&pool).await;
+        let result = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*), count(input),sum(input+output) FROM assistant_usage",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(result, (4, 2, 136));
+    }
+
+    #[tokio::test]
+    async fn usage_drops_truncation_and_compatible_endpoint_never_publish_provisional_counts() {
+        let (_tmp, pool) = usage_pool().await;
+        let body = usage_body(json!({"output_tokens":8}));
+        drop(usage_stream(&pool, body.clone(), false, true).await);
+        let mut partial = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
+            .await
+            .unwrap();
+        assert!(partial.next().await.is_some());
+        drop(partial);
+        let truncated = body.split("event: message_stop").next().unwrap().to_owned();
+        for (input, native) in [
+            (truncated, true),
+            (usage_body(json!({"output_tokens":-3})), true),
+            (body.clone(), false),
+            (body.replace("\"cache_read_input_tokens\":5,", ""), true),
+        ] {
+            let _ = usage_stream(&pool, input, true, native)
+                .await
+                .collect::<Vec<_>>()
+                .await;
+        }
+        crate::assistant::usage::drain(&pool).await;
+        let gaps:Vec<(String,Option<i64>)>=sqlx::query_as("SELECT gap,partial_output FROM assistant_usage WHERE input IS NULL AND output IS NULL ORDER BY gap").fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            gaps,
+            vec![
+                ("interrupted".into(), None),
+                ("interrupted".into(), None),
+                ("interrupted".into(), None),
+                ("invalid".into(), None),
+                ("partial".into(), Some(8)),
+                ("unsupported".into(), None)
+            ]
+        );
+    }
+
     #[test]
     fn endpoint_url_falls_back_to_the_brand_base_then_anthropic() {
         #[rustfmt::skip]
@@ -1036,6 +1327,7 @@ mod tests {
                 futures::stream::iter([Ok(Bytes::from(body))]),
                 "anthropic".into(),
                 malformed,
+                None,
             )
             .collect::<Vec<_>>()
         };

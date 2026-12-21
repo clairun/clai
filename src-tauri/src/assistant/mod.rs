@@ -31,6 +31,7 @@ pub mod token_estimate;
 pub mod tools;
 mod turn_common;
 pub mod types;
+pub(crate) mod usage;
 pub mod workspace_agents;
 pub mod workspace_tasks_repo;
 

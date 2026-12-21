@@ -188,19 +188,28 @@ async fn stream_chat_completion(
     for (name, value) in catalog_extra_headers(connection) {
         builder = builder.header(name, value);
     }
+    let mut attempt = crate::assistant::usage::Attempt::arm("api", Some(&request.model_id), false);
     let resp = builder
         .send()
         .await
+        .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
 
     if !resp.status().is_success() {
+        crate::assistant::usage::finish(&mut attempt, "error");
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
     let byte_stream = resp.bytes_stream();
     let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
 
-    Ok(Box::pin(event_stream))
+    Ok(Box::pin(event_stream.inspect(move |event| match event {
+        Ok(ProviderEvent::MessageComplete) => crate::assistant::usage::finish(&mut attempt, "ok"),
+        Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
+            crate::assistant::usage::finish(&mut attempt, "error")
+        }
+        _ => {}
+    })))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
