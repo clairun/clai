@@ -1161,6 +1161,8 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 /// drains previously written lines before exiting.
 #[derive(Default)]
 struct ClaudeLiveInput {
+    usage: super::usage::Scope,
+    observation: Option<super::usage::Attempt>,
     phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
@@ -1186,6 +1188,22 @@ struct StreamStep {
 }
 
 impl ClaudeLiveInput {
+    fn submitted(usage: &super::usage::Scope) -> Self {
+        Self {
+            usage: usage.clone(),
+            observation: usage.cli(),
+            ..Self::default()
+        }
+    }
+
+    // Steering stays in the active turn. A later init can also confirm a
+    // separate turn for input written before the previous result arrived.
+    fn ensure_observation(&mut self) {
+        if self.observation.is_none() {
+            self.observation = self.usage.cli();
+        }
+    }
+
     fn wake(&mut self) {
         self.wake_pending = true;
     }
@@ -1202,6 +1220,9 @@ impl ClaudeLiveInput {
     }
 
     fn delivered(&mut self, owes_turn: bool) {
+        if owes_turn && self.phase == ClaudeInputPhase::BetweenTurns {
+            self.ensure_observation();
+        }
         self.unechoed |= owes_turn;
     }
 
@@ -1209,11 +1230,15 @@ impl ClaudeLiveInput {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
             Some("result") => {
+                super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
                 self.phase = ClaudeInputPhase::BetweenTurns;
                 step.may_close = true;
             }
             Some("system") if value["subtype"] == "init" => {
                 step.rotate = self.phase == ClaudeInputPhase::BetweenTurns;
+                if step.rotate {
+                    self.ensure_observation();
+                }
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
             }
@@ -1296,6 +1321,7 @@ async fn try_deliver_queued_to_claude(
     connection_id: &str,
     stdin: &mut tokio::process::ChildStdin,
     conversation: &mut RunConversation,
+    live: &mut ClaudeLiveInput,
 ) -> ClaudeDelivery {
     // Leave messages queued while the user is being asked a question.
     if crate::assistant::tools::ask_user::session_has_pending_ask(&session.id) {
@@ -1344,6 +1370,7 @@ async fn try_deliver_queued_to_claude(
             tracing::warn!(run_id, %error, "Mid-run delivery: stdin write failed; leaving messages queued");
             return ClaudeDelivery::NoTurn;
         }
+        live.delivered(true);
         let _ = stdin.flush().await;
     }
 
@@ -1565,7 +1592,7 @@ async fn run_claude_turn(
     // it is the channel queued user messages are delivered through. In
     // legacy mode it is closed right after the prompt, as before.
     let mut live_stdin: Option<tokio::process::ChildStdin> = None;
-    let mut observation = usage.cli();
+    let mut live = ClaudeLiveInput::submitted(usage);
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let initial = if midrun_input {
@@ -1611,7 +1638,6 @@ async fn run_claude_turn(
         .ok_or_else(|| LocalAgentRunError::failed("Claude stdout was not captured"))?;
     let mut lines = BufReader::new(stdout).lines();
     let mut result_error: Option<String> = None;
-    let mut live = ClaudeLiveInput::default();
     // The dispatcher wakes this run when input is pending for the session.
     let midrun = crate::assistant::runtime::midrun(
         &crate::assistant::runtime::LiveRunKey::new(&deps.workspace_id, &session.id),
@@ -1632,9 +1658,9 @@ async fn run_claude_turn(
                     &connection.id,
                     stdin,
                     conversation,
+                    &mut live,
                 )
                 .await;
-                live.delivered(delivery == ClaudeDelivery::TurnWritten);
                 if delivery == ClaudeDelivery::DeferredByAsk {
                     // The ask registered after take_wake checked it.
                     live.wake();
@@ -1644,7 +1670,7 @@ async fn run_claude_turn(
         let update_due = state.update_throttle.due();
         let line = tokio::select! {
             _ = cancel_token.cancelled() => {
-                super::usage::finish(&mut observation, "cancelled");
+                super::usage::finish(&mut live.observation, "cancelled");
                 let _ = child.kill().await;
                 let finalized = finalize_assistant_message(
                     deps,
@@ -1725,9 +1751,9 @@ async fn run_claude_turn(
                     &connection.id,
                     stdin,
                     conversation,
+                    &mut live,
                 )
                 .await;
-                live.delivered(delivery == ClaudeDelivery::TurnWritten);
                 if delivery != ClaudeDelivery::TurnWritten {
                     // Dropping stdin tells Claude no more input is coming; it
                     // still answers anything already written, then exits,
@@ -1743,7 +1769,10 @@ async fn run_claude_turn(
         .await
         .map_err(|e| LocalAgentRunError::failed(e.to_string()));
     let status = emit_pending_on_err(status, deps, session, run_id, &mut state.update_throttle)?;
-    super::usage::cli_finished(&mut observation, status.success() && result_error.is_none());
+    super::usage::cli_finished(
+        &mut live.observation,
+        status.success() && result_error.is_none(),
+    );
     let finalized = finalize_assistant_message(
         deps,
         session,
@@ -6951,6 +6980,52 @@ mod tests {
         ]);
         assert_eq!(rows, ["A:", "U:early", "A:answer"]);
         assert!(queued.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_claude_counts_followups_but_not_steering_in_one_process() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        let result = serde_json::json!({"type":"result", "is_error":false});
+        let init = serde_json::json!({"type":"system", "subtype":"init"});
+        for run in ["completed", "cancelled", "deferred"] {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::submitted(&scope);
+            live.on_event(&serde_json::json!({"type":"assistant"}));
+            live.delivered(true);
+            live.on_event(&result);
+            if run != "deferred" {
+                live.delivered(true);
+            }
+            if run == "cancelled" {
+                usage::finish(&mut live.observation, "cancelled");
+            } else {
+                live.on_event(&init);
+                live.on_event(&result);
+            }
+            usage::cli_finished(&mut live.observation, true);
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT run_id, outcome FROM assistant_usage WHERE gap='unsupported' ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("completed".into(), "ok".into()),
+                ("completed".into(), "ok".into()),
+                ("cancelled".into(), "ok".into()),
+                ("cancelled".into(), "cancelled".into()),
+                ("deferred".into(), "ok".into()),
+                ("deferred".into(), "ok".into()),
+            ]
+        );
     }
 
     #[test]

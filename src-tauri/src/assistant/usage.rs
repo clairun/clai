@@ -31,6 +31,7 @@ fn valid(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.contains('\0')
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Scope(Option<Arc<Context>>);
 impl Scope {
     pub(super) fn cli(&self) -> Option<Attempt> {

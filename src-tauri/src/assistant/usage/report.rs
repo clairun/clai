@@ -403,19 +403,34 @@ fn model_name(key: &[String]) -> String {
     }
 }
 impl Labels {
-    async fn for_range(db: &mut SqliteConnection, q: &Query) -> Result<Self, Failure> {
+    async fn for_range(
+        db: &mut SqliteConnection,
+        q: &Query,
+        grouped: &BTreeMap<Key, Counts>,
+    ) -> Result<Self, Failure> {
         let mut labels = Self::default();
+        // A displayed task beyond the 501 selector entries must still be
+        // distinguished from a deleted task. Include these roots in the lookup.
+        let roots: Vec<_> = grouped
+            .keys()
+            .filter(|_| q.group_by == Some(Group::Task))
+            .filter_map(|key| key.get(1))
+            .collect();
         let sql = format!(
             "WITH RECURSIVE ancestors(id) AS (
                 SELECT DISTINCT task_id FROM assistant_usage WHERE {RANGE} AND task_id IS NOT NULL
                 UNION SELECT t.parent_task_id FROM workspace_tasks t JOIN ancestors a ON t.id=a.id
                 WHERE t.parent_task_id IS NOT NULL
-             ) SELECT t.id, t.title, t.parent_task_id FROM ancestors a
-               JOIN workspace_tasks t ON t.id=a.id ORDER BY t.id LIMIT 501"
+             ), choices AS (
+                SELECT t.id FROM ancestors a JOIN workspace_tasks t ON t.id=a.id
+                ORDER BY t.id LIMIT 501
+             ) SELECT id, title, parent_task_id FROM workspace_tasks
+               WHERE id IN (SELECT id FROM choices UNION SELECT value FROM json_each(?3))"
         );
         let tasks: Vec<(String, String, Option<String>)> = sqlx::query_as(&sql)
             .bind(q.from_ms)
             .bind(q.to_ms)
+            .bind(json!(roots).to_string())
             .fetch_all(&mut *db)
             .await?;
         for (id, title, parent) in tasks {
@@ -458,7 +473,11 @@ impl Labels {
                 return id.into();
             }
             let Some((title, parent)) = self.tasks.get(current) else {
-                return id.into();
+                return if current == id {
+                    format!("{id} (deleted)")
+                } else {
+                    id.into()
+                };
             };
             path.push(title.as_str());
             next = parent.as_deref();
@@ -495,6 +514,7 @@ impl Labels {
         let tasks = self
             .tasks
             .keys()
+            .take(501)
             .map(|id| option(Group::Task, &vec![workspace.into(), id.clone()]))
             .collect::<Vec<_>>();
         let models = self
@@ -540,7 +560,7 @@ async fn snapshot(
     let mut groups = Vec::new();
     let mut labels = Labels::default();
     if let Some(group) = q.group_by {
-        labels = Labels::for_range(db, q).await?;
+        labels = Labels::for_range(db, q, &grouped).await?;
         let mut sorted: Vec<_> = grouped.into_iter().collect();
         sorted.sort_by(|(ka, a), (kb, b)| b.total().cmp(&a.total()).then_with(|| ka.cmp(kb)));
         for (key, counts) in sorted {
@@ -630,6 +650,11 @@ mod tests {
         let table = report(&mut db, day).await;
         assert_eq!(table["options"]["tasks"].as_array().unwrap().len(), 501);
         assert_eq!(table["groups"][0]["key"], json!(["1970-01-01"]));
+        let mut selected = settings();
+        selected["task"] = json!({"ids":["t99"],"descendants":false});
+        let outside = report(&mut db, selected).await;
+        assert_eq!(outside["groups"][0]["label"], "Title › task");
+        assert_eq!(outside["options"]["tasks"].as_array().unwrap().len(), 501);
         assert_eq!(
             report(&mut db, lifetime(true)).await["counts"]["total"],
             "501"
@@ -681,6 +706,19 @@ mod tests {
         let filtered = report(&mut db, filtered).await;
         assert_eq!(filtered["counts"]["total"], "20");
         assert_eq!(filtered["options"]["models"].as_array().unwrap().len(), 3);
+        assert_eq!(filtered["groups"][0]["label"], "Parent");
+        sqlx::query("DELETE FROM workspace_tasks WHERE id='Parent'")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let deleted = report(&mut db, settings()).await;
+        assert_eq!(deleted["groups"][0]["label"], "Parent (deleted)");
+        assert_eq!(deleted["groups"][1]["label"], "Child");
+        assert_eq!(deleted["options"]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            report(&mut db, lifetime(true)).await["counts"]["counted"],
+            "0"
+        );
         sqlx::query("DELETE FROM assistant_sessions WHERE id='S'")
             .execute(&mut *db)
             .await
