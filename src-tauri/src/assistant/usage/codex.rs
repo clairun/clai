@@ -1,5 +1,5 @@
 //! Token usage reported by the Codex app server.
-use super::{now_ms, token_count, valid, Attempt, Counts};
+use super::{now_ms, token_count, valid, Attempt, Counts, Scope};
 use crate::assistant::codex_app_server::{IsolatingCodex, TOKEN_USAGE_UPDATED};
 use serde_json::Value;
 
@@ -25,10 +25,25 @@ pub(super) struct Thread {
     baseline_turn: Option<String>,
 }
 
+impl Scope {
+    /// Arms an app-server turn. It counts only if the answers to `initialize`,
+    /// `config/read` and `thread/start` or `thread/resume` show a verified
+    /// setup.
+    pub(in crate::assistant) fn codex_turn(
+        &self,
+        codex: &IsolatingCodex,
+        config_read_result: &Value,
+        thread_result: &Value,
+        resumed: bool,
+    ) -> Option<Attempt> {
+        let mut attempt = self.cli()?;
+        attempt.codex_thread(codex, config_read_result, thread_result, resumed);
+        Some(attempt)
+    }
+}
+
 impl Attempt {
-    /// Starts counting if the answers to `initialize`, `config/read` and
-    /// `thread/start` or `thread/resume` show a verified setup.
-    pub(in crate::assistant) fn codex_thread(
+    fn codex_thread(
         &mut self,
         codex: &IsolatingCodex,
         config_read_result: &Value,

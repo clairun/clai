@@ -1190,16 +1190,16 @@ struct StreamStep {
     may_close: bool,
 }
 
-// Poll the send only after the last preparation step and Stop check.
+// Arm and poll the send only after the last preparation step and Stop check.
 async fn submit_cli_turn(
-    usage: &super::usage::Scope,
+    arm: impl FnOnce() -> Option<super::usage::Attempt>,
     cancel: &CancellationToken,
     send: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<Option<super::usage::Attempt>, LocalAgentRunError> {
     if cancel.is_cancelled() {
         return Err(LocalAgentRunError::Cancelled);
     }
-    let mut observation = usage.cli();
+    let mut observation = arm();
     let Some(result) = cancel.run_until_cancelled(send).await else {
         super::usage::finish(&mut observation, "cancelled");
         return Err(LocalAgentRunError::Cancelled);
@@ -1218,7 +1218,7 @@ async fn write_cli_prompt(
     let Some(mut stdin) = child.stdin.take() else {
         return Ok(None);
     };
-    let result = submit_cli_turn(usage, cancel, async {
+    let result = submit_cli_turn(|| usage.cli(), cancel, async {
         stdin
             .write_all(prompt.as_bytes())
             .await
@@ -2354,18 +2354,15 @@ async fn run_codex_turn_app_server(
         input.push(aps::local_image_user_input(&image_path.to_string_lossy()));
     }
     let request = aps::turn_start_request(TURN_START_REQUEST_ID, &thread_id, input);
-    let mut observation = match submit_cli_turn(usage, cancel_token, transport.send(&request)).await
-    {
+    let resumed = thread_options.thread_id.is_some();
+    let arm = || usage.codex_turn(&codex, &effective_config, &thread_result, resumed);
+    let mut observation = match submit_cli_turn(arm, cancel_token, transport.send(&request)).await {
         Ok(observation) => observation,
         Err(error) => {
             transport.kill().await;
             return Err(error);
         }
     };
-    if let Some(observation) = &mut observation {
-        let resumed = thread_options.thread_id.is_some();
-        observation.codex_thread(&codex, &effective_config, &thread_result, resumed);
-    }
 
     let mut state = CodexStreamState::app_server();
     let mut result_error: Option<String> = None;
@@ -7531,7 +7528,7 @@ mod tests {
                                 .map_err(|e| e.to_string())
                         };
                         assert!(matches!(
-                            submit_cli_turn(&scope, &cancel, send).await,
+                            submit_cli_turn(|| scope.cli(), &cancel, send).await,
                             Err(LocalAgentRunError::Cancelled)
                         ));
                     }
@@ -7582,7 +7579,7 @@ mod tests {
         };
         cancel.cancel();
         assert!(matches!(
-            submit_cli_turn(&scope, &cancel, send).await,
+            submit_cli_turn(|| scope.cli(), &cancel, send).await,
             Err(LocalAgentRunError::Cancelled)
         ));
         assert!(!sent);
@@ -8164,9 +8161,7 @@ mod tests {
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
         let scope = usage::context(&pool, "s", None, "chat", &connection).await;
         let codex = codex_app_server::isolating_codex(initialized).unwrap();
-        let mut observation = scope.cli();
-        let attempt = observation.as_mut().unwrap();
-        attempt.codex_thread(&codex, config, thread, resumed);
+        let mut observation = scope.codex_turn(&codex, config, thread, resumed);
         let mut turn = None;
         for (time, frame) in (1..).zip(frames) {
             usage::TEST_TIME.sync_scope(time, || {
@@ -8181,16 +8176,72 @@ mod tests {
             }
         }
         usage::TEST_TIME.sync_scope(99, || usage::finish(&mut observation, "cancelled"));
-        usage::drain(&pool).await;
+        codex_rows(&pool).await
+    }
+
+    async fn codex_rows(pool: &crate::db::DbPool) -> Vec<String> {
+        crate::assistant::usage::drain(pool).await;
         sqlx::query_scalar(
             "SELECT concat_ws(' ', unit_id, outcome, origin, reported_model, gap,
                 input || '/' || output, 'read ' || cache_read, 'write ' || cache_write,
                 'reasoning ' || reasoning, 'at ' || received_ms)
              FROM assistant_usage ORDER BY rowid",
         )
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_codex_unfinished_submission_is_interrupted_if_verified() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::AsyncWriteExt;
+        let mut unverified = codex_setup();
+        unverified[0]["userAgent"] = "clai/0.179.1 (Linux)".into();
+        for ([initialized, config, thread], gap) in [
+            (codex_setup(), "reported m interrupted"),
+            (unverified, "unknown unsupported"),
+        ] {
+            let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+            sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+                .execute(&pool).await.unwrap();
+            let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+            let scope = usage::context(&pool, "s", None, "chat", &connection).await;
+            let codex = codex_app_server::isolating_codex(&initialized).unwrap();
+            let arm = || scope.codex_turn(&codex, &config, &thread, false);
+            let send = |mut stdin: tokio::io::DuplexStream| async move {
+                let written = stdin.write_all(b"request\n").await;
+                written.map_err(|error| error.to_string())
+            };
+
+            // The unread pipe is full when Stop arrives.
+            let (stdin, _reader) = tokio::io::duplex(4);
+            let cancel = CancellationToken::new();
+            let mut blocked = Box::pin(submit_cli_turn(arm, &cancel, send(stdin)));
+            assert!(blocked.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            let stopped = usage::TEST_TIME.sync_scope(1, || blocked.as_mut().now_or_never());
+            assert!(matches!(stopped, Some(Err(LocalAgentRunError::Cancelled))));
+
+            // Stop before submission records nothing.
+            let (stdin, _reader) = tokio::io::duplex(64);
+            assert!(submit_cli_turn(arm, &cancel, send(stdin)).await.is_err());
+
+            let (stdin, reader) = tokio::io::duplex(4);
+            drop(reader);
+            let cancel = CancellationToken::new();
+            let broken = submit_cli_turn(arm, &cancel, send(stdin));
+            assert!(usage::TEST_TIME.scope(2, broken).await.is_err());
+
+            assert_eq!(
+                codex_rows(&pool).await,
+                [
+                    format!("all cancelled {gap} at 1"),
+                    format!("all error {gap} at 2"),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
