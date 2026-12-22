@@ -18,6 +18,7 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
+use super::openrouter::OPENROUTER_PROVIDER_ID;
 use super::sse::{sse_events, SseEvent};
 use super::types::{
     handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
@@ -28,6 +29,7 @@ use super::ModelsSource;
 pub const OPENAI_PROVIDER_ID: &str = "openai";
 const DEFAULT_API_ROOT: &str = "https://api.openai.com/v1";
 const NATIVE_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 pub fn provider_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
@@ -176,9 +178,9 @@ pub(super) async fn stream_chat_completion(
 ) -> Result<ProviderStream, ProviderError> {
     let brand = catalog::error_code_brand(connection);
     let client = Client::new();
-    let (outbound, native) =
+    let (outbound, reports_usage) =
         chat_request(&client, connection, &brand, api_key.as_deref(), &request)?;
-    let mut attempt = super::api_attempt(&outbound, &request.model_id, native);
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, reports_usage);
     let resp = client
         .execute(outbound)
         .await
@@ -194,7 +196,7 @@ async fn read_chat_response(
     mut attempt: Option<crate::assistant::usage::Attempt>,
 ) -> Result<ProviderStream, ProviderError> {
     // A redirect may have moved the request to another service.
-    if resp.url().as_str() != NATIVE_CHAT_URL {
+    if !reports_chat_usage(&brand, resp.url().as_str()) {
         if let Some(a) = &mut attempt {
             a.unsupported();
         }
@@ -213,15 +215,20 @@ async fn read_chat_response(
     )))
 }
 
-/// Whether a chat request goes to OpenAI itself, whose usage contract CLAI
-/// relies on. Takes the URL as configured, because reqwest moves URL
-/// credentials into a header when it builds the request.
-fn is_native_chat(brand: &str, url: &str) -> bool {
-    brand == OPENAI_PROVIDER_ID
-        && reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == NATIVE_CHAT_URL)
+/// Whether `url` is the brand's own chat endpoint, for the brands whose usage
+/// contract CLAI relies on. Takes the URL as configured, because reqwest moves
+/// URL credentials into a header when it builds the request.
+fn reports_chat_usage(brand: &str, url: &str) -> bool {
+    let endpoint = match brand {
+        OPENAI_PROVIDER_ID => NATIVE_CHAT_URL,
+        OPENROUTER_PROVIDER_ID => OPENROUTER_CHAT_URL,
+        _ => return false,
+    };
+    reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == endpoint)
 }
 
-/// The chat request, and whether it is native and so asks for token usage.
+/// The chat request, and whether its response reports token usage. OpenAI has
+/// to be asked for it; OpenRouter always sends it.
 fn chat_request(
     client: &Client,
     connection: &ProviderConnection,
@@ -230,9 +237,9 @@ fn chat_request(
     request: &CompletionRequest,
 ) -> Result<(reqwest::Request, bool), ProviderError> {
     let url = endpoint_url(connection, "chat/completions");
-    let native = is_native_chat(brand, &url);
+    let reports_usage = reports_chat_usage(brand, &url);
     let mut body = build_request_body(request, brand == catalog::GEMINI_ID);
-    if native {
+    if reports_usage && brand == OPENAI_PROVIDER_ID {
         body["stream_options"] = json!({ "include_usage": true });
     }
     let mut builder = client
@@ -248,7 +255,7 @@ fn chat_request(
     let outbound = builder
         .build()
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-    Ok((outbound, native))
+    Ok((outbound, reports_usage))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
@@ -759,7 +766,7 @@ fn parse_observed_frame(
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(json) => {
             if let Some(a) = attempt {
-                a.completion_chunk(&json);
+                a.completion_chunk(&json, brand == OPENROUTER_PROVIDER_ID);
             }
             if *is_first {
                 *is_first = false;
@@ -1166,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_requested_only_from_the_native_endpoint() {
+    fn usage_is_read_from_exact_endpoints_and_requested_only_from_openai() {
         let client = Client::new();
         let request = CompletionRequest {
             run_id: "r".into(),
@@ -1182,7 +1189,22 @@ mod tests {
             ("openai", None, true),
             ("openai", Some("https://API.openai.com:443/v1/"), true),
             ("custom-openai", Some("https://api.openai.com"), true),
-            ("openrouter", None, false),
+            ("openrouter", None, true),
+            (
+                "openrouter",
+                Some("https://OpenRouter.ai:443/api/v1/"),
+                true,
+            ),
+            ("custom-openai", Some("https://openrouter.ai/api/v1"), true),
+            ("openrouter", Some("https://eu.openrouter.ai/api/v1"), false),
+            ("openrouter", Some("https://us.openrouter.ai/api/v1"), false),
+            ("openrouter", Some("https://openrouter.ai/proxy/v1"), false),
+            ("openrouter", Some("http://openrouter.ai/api/v1"), false),
+            (
+                "openrouter",
+                Some("https://user@openrouter.ai/api/v1"),
+                false,
+            ),
             ("openrouter", Some("https://api.openai.com/v1"), false),
             ("gemini", None, false),
             ("openai", Some("https://user:pass@api.openai.com/v1"), false),
@@ -1200,22 +1222,22 @@ mod tests {
             let mut connection = conn_with_brand(brand);
             connection.base_url = base.map(Into::into);
             let brand = catalog::error_code_brand(&connection);
-            let (outbound, native) =
+            let (outbound, reports_usage) =
                 chat_request(&client, &connection, &brand, None, &request).unwrap();
-            assert_eq!(native, expected, "{brand} at {base:?}");
+            assert_eq!(reports_usage, expected, "{brand} at {base:?}");
             let mut body = build_request_body(&request, brand == catalog::GEMINI_ID);
-            if expected {
+            if expected && brand == OPENAI_PROVIDER_ID {
                 body["stream_options"] = json!({"include_usage": true});
             }
             let sent = outbound.body().and_then(reqwest::Body::as_bytes).unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(sent).unwrap(),
-                body,
+                sent,
+                serde_json::to_vec(&body).unwrap(),
                 "{brand} at {base:?}"
             );
             if base.is_some_and(|base| base.contains('@')) {
                 // The built request no longer shows the URL credentials.
-                assert_eq!(outbound.url().as_str(), NATIVE_CHAT_URL);
+                assert!(reports_chat_usage(&brand, outbound.url().as_str()));
             }
         }
     }
@@ -1280,6 +1302,15 @@ mod tests {
         async fn stream(
             pool: &DbPool,
             frames: &[&str],
+            flags: (bool, bool, bool),
+        ) -> ProviderStream {
+            stream_from(pool, "openai", frames, flags).await
+        }
+
+        async fn stream_from(
+            pool: &DbPool,
+            brand: &str,
+            frames: &[&str],
             (summary, native, ends): (bool, bool, bool),
         ) -> ProviderStream {
             let policy = if summary {
@@ -1296,7 +1327,7 @@ mod tests {
             };
             Box::pin(sse_to_provider_events_with(
                 body,
-                "openai".into(),
+                brand.into(),
                 policy,
                 attempt,
             ))
@@ -1305,12 +1336,16 @@ mod tests {
         /// Reads the response as a chat turn and as a summary, which must
         /// both succeed with the same text whatever the usage says.
         async fn consume_both(pool: &DbPool, frames: &[&str], native: bool) {
-            let chat = stream(pool, frames, (false, native, true)).await;
+            consume_both_from(pool, "openai", frames, native).await;
+        }
+
+        async fn consume_both_from(pool: &DbPool, brand: &str, frames: &[&str], native: bool) {
+            let chat = stream_from(pool, brand, frames, (false, native, true)).await;
             let parts = api_turn::consume_chat_for_test(chat).await;
             assert!(
                 matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "San Francisco")
             );
-            let summary = stream(pool, frames, (true, native, true)).await;
+            let summary = stream_from(pool, brand, frames, (true, native, true)).await;
             let (text, reason) = compaction::collect_summary(summary).await.unwrap();
             assert_eq!(
                 (text.as_str(), reason.as_deref()),
@@ -1687,6 +1722,206 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(total, 93);
+        }
+
+        /// OpenRouter's final chunk: the finished choice again, with usage.
+        fn router_final(finish: serde_json::Value, usage: serde_json::Value) -> String {
+            json!({
+                "model": "gpt-4o-2024-08-06",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": finish}],
+                "usage": usage,
+            })
+            .to_string()
+        }
+
+        /// A direct OpenRouter response, reduced in the public report
+        /// github.com/BerriAI/litellm/issues/50156.
+        #[tokio::test]
+        async fn usage_openrouter_capture_counts_only_from_the_direct_endpoint() {
+            use reqwest::ResponseBuilderExt;
+            const CAPTURE: &str = r#"data: {"object":"chat.completion.chunk","model":"openai/gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"OK","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","model":"openai/gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"completed"}]}
+
+data: {"object":"chat.completion.chunk","model":"openai/gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"completed"}],"usage":{"prompt_tokens":14,"completion_tokens":2,"total_tokens":16,"cost":0.0000088,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.0000088,"upstream_inference_prompt_cost":0.0000056,"upstream_inference_completions_cost":0.0000032},"completion_tokens_details":{"reasoning_tokens":0,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+
+"#;
+            let (_tmp, pool) = pool().await;
+            let none = (None, None, None, None, None);
+            for (url, gap, counts) in [
+                (
+                    OPENROUTER_CHAT_URL,
+                    None,
+                    (Some(14), Some(2), Some(0), None, Some(0)),
+                ),
+                (
+                    "https://eu.openrouter.ai/api/v1/chat/completions",
+                    Some("unsupported"),
+                    none,
+                ),
+                (NATIVE_CHAT_URL, Some("unsupported"), none),
+            ] {
+                let respond = |summary, policy| {
+                    let pool = &pool;
+                    async move {
+                        let response = http::Response::builder()
+                            .url(reqwest::Url::parse(url).unwrap())
+                            .body(CAPTURE)
+                            .unwrap();
+                        let attempt = arm(pool, summary, true).await;
+                        read_chat_response(response.into(), "openrouter".into(), policy, attempt)
+                            .await
+                            .unwrap()
+                    }
+                };
+                let chat = respond(false, MalformedFrames::Skip).await;
+                let parts = api_turn::consume_chat_for_test(chat).await;
+                assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "OK"));
+                let summary = respond(true, MalformedFrames::Fail).await;
+                let (text, reason) = compaction::collect_summary(summary).await.unwrap();
+                assert_eq!((text.as_str(), reason.as_deref()), ("OK", Some("stop")));
+                usage::drain(&pool).await;
+                assert_both(&pool, gap, counts, url).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_openrouter_final_chunk_repeats_the_finished_choice() {
+            let (_tmp, pool) = pool().await;
+            let tokens = json!({
+                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 7},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            });
+            let with = |field: &str, value: serde_json::Value| {
+                let mut usage = tokens.clone();
+                usage[field] = value;
+                router_final(json!("stop"), usage)
+            };
+            let last = router_final(json!("stop"), tokens.clone());
+            let unfinished = router_final(json!(null), tokens.clone());
+            let no_choices = final_chunk(tokens.clone());
+            let zero = router_final(
+                json!("stop"),
+                json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+            );
+            let deferred = with(
+                "deferred_tools_details",
+                json!({"turns": 2, "prompt_tokens": 180, "completion_tokens": 30, "total_tokens": 210}),
+            );
+            let not_deferred = with("deferred_tools_details", json!(null));
+            let wrong_total = with("total_tokens", json!(121));
+            let excess_cache = with("prompt_tokens_details", json!({"cached_tokens": 101}));
+            let excess_reasoning =
+                with("completion_tokens_details", json!({"reasoning_tokens": 21}));
+            let conflict = router_final(
+                json!("stop"),
+                json!({"prompt_tokens": 100, "completion_tokens": 21, "total_tokens": 121}),
+            );
+            let other_model = last.replace("gpt-4o-2024-08-06", "other");
+            let none = (None, None, None, None, None);
+            let counted = (Some(100), Some(20), Some(40), None, Some(5));
+            for (finals, gap, counts) in [
+                (vec![&last], None, counted),
+                (vec![&last, &last], None, counted),
+                (vec![&no_choices], None, counted),
+                (vec![&not_deferred], None, counted),
+                (vec![&unfinished, &last], None, counted),
+                (vec![&zero], None, (Some(0), Some(0), None, None, None)),
+                (vec![], Some("absent"), none),
+                (vec![&unfinished], Some("absent"), none),
+                (vec![&deferred], Some("ambiguous"), none),
+                (vec![&last, &deferred, &last], Some("ambiguous"), none),
+                (vec![&last, &conflict], Some("ambiguous"), none),
+                (vec![&last, &other_model], Some("ambiguous"), none),
+                (vec![&wrong_total], Some("invalid"), none),
+                (vec![&excess_cache], Some("invalid"), none),
+                (vec![&excess_reasoning], Some("invalid"), none),
+            ] {
+                let mut frames = vec![TEXT, STOP];
+                frames.extend(finals.iter().map(|chunk| chunk.as_str()));
+                frames.push(DONE);
+                consume_both_from(&pool, "openrouter", &frames, true).await;
+                assert_both(&pool, gap, counts, &frames.join("\n")).await;
+            }
+
+            // OpenAI reports usage only on a chunk without choices.
+            consume_both(&pool, &[TEXT, STOP, &last, DONE], true).await;
+            assert_both(&pool, Some("absent"), none, &last).await;
+        }
+
+        #[tokio::test]
+        async fn usage_openrouter_interruption_keeps_only_a_received_final_chunk() {
+            let (_tmp, pool) = pool().await;
+            let last = router_final(
+                json!("stop"),
+                json!({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+            );
+            let error = r#"{"error":{"message":"overloaded","code":502},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#;
+            let filtered = STOP.replace("stop", "content_filter");
+            for summary in [false, true] {
+                for (frames, outcome, total) in [
+                    (vec![TEXT, STOP], "cancelled", None),
+                    (vec![TEXT, STOP, &last], "cancelled", Some(16)),
+                    (vec![TEXT, error], "error", None),
+                    (vec![TEXT, STOP, &last, error], "error", Some(16)),
+                    // The filtered finish ends the response before its usage.
+                    (vec![TEXT, &filtered, &last], "error", None),
+                ] {
+                    let mut stream =
+                        stream_from(&pool, "openrouter", &frames, (summary, true, false)).await;
+                    while let Some(Some(_)) = stream.next().now_or_never() {}
+                    drop(stream);
+                    usage::drain(&pool).await;
+                    let rows = sqlx::query_as::<_, (String, Option<String>, Option<i64>)>(
+                        "SELECT outcome, gap, input+output FROM assistant_usage",
+                    )
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                    let gap = total.is_none().then(|| "interrupted".to_owned());
+                    assert_eq!(rows, [(outcome.to_owned(), gap, total)], "{frames:?}");
+                    clear(&pool).await;
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_openrouter_final_chunk_emits_tool_calls_once() {
+            let (_tmp, pool) = pool().await;
+            let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"example_lookup","arguments":"{\"q\":1}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let last = router_final(
+                json!("tool_calls"),
+                json!({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
+            );
+            let events = stream_from(
+                &pool,
+                "openrouter",
+                &[call, &last, DONE],
+                (false, true, true),
+            )
+            .await
+            .collect::<Vec<_>>()
+            .await;
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Ok(ProviderEvent::MessageStart),
+                    Ok(ProviderEvent::ToolCallReady { tool_call }),
+                    Ok(ProviderEvent::StopReason { reason }),
+                    Ok(ProviderEvent::MessageComplete),
+                ] if tool_call.params == json!({"q": 1}) && reason == "tool_calls"
+            ));
+            usage::drain(&pool).await;
+            let total: i64 = sqlx::query_scalar(
+                "SELECT sum(input+output) FROM assistant_usage WHERE gap IS NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(total, 16);
         }
     }
 

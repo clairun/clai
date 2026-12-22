@@ -315,9 +315,11 @@ impl Attempt {
     }
 
     /// A Chat Completions chunk. Only the one with no choices reports usage
-    /// for the whole request, and it is final on receipt. All chunks that name
-    /// a model must name the same one.
-    pub(super) fn completion_chunk(&mut self, json: &Value) {
+    /// for the whole request, and it is final on receipt. OpenRouter instead
+    /// repeats the finished choice there
+    /// (openrouter.ai/docs/api_reference/streaming). All chunks that name a
+    /// model must name the same one.
+    pub(super) fn completion_chunk(&mut self, json: &Value, openrouter: bool) {
         let Some(row) = self.row.as_mut() else { return };
         if row.gap == Some("unsupported") {
             return;
@@ -334,7 +336,16 @@ impl Attempt {
             return;
         }
         let usage = &json["usage"];
-        if usage.is_null() || json["choices"].as_array().is_none_or(|c| !c.is_empty()) {
+        let last = json["choices"].as_array().is_some_and(|choices| {
+            choices.is_empty() || (openrouter && choices[0]["finish_reason"].is_string())
+        });
+        if usage.is_null() || !last {
+            return;
+        }
+        // The main counts then cover only the last of several model calls
+        // (openrouter.ai/openapi.json, `DeferredToolsDetails`).
+        if openrouter && !usage["deferred_tools_details"].is_null() {
+            row.reject("ambiguous");
             return;
         }
         match Counts::completion(usage) {
