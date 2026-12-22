@@ -70,10 +70,6 @@ fn valid_series(series: &Series, from_ms: i64, to_ms: i64) -> bool {
     let (size, offset) = series.bucket.size_and_offset();
     let bucket = |ms: i64| (ms + offset) / size;
     bucket(to_ms - 1) - bucket(from_ms) < MAX_BUCKETS
-        && matches!(
-            series.split_by,
-            None | Some(Group::Model | Group::Provider | Group::Purpose | Group::Task)
-        )
 }
 
 pub(super) fn valid(q: &Query, from_ms: i64, to_ms: i64) -> bool {
@@ -201,7 +197,7 @@ async fn combinations(
     q: &Query,
     filters: &Filters,
 ) -> Result<(Counts, [Values; 5]), Failure> {
-    let keys = FACETS.map(|(group, _)| expression(Some(group))).join(", ");
+    let keys = FACETS.map(|(group, _)| expression(group)).join(", ");
     // The keys decide every condition, so grouping by the keys is enough.
     let sql = format!(
         "SELECT {keys}, {}, {COUNTS} FROM assistant_usage WHERE {RANGE}
@@ -370,7 +366,7 @@ fn add_labels(facets: &mut [Facet; 5], mut labels: Labels, providers: &Names) {
         let mut names: BTreeMap<Key, String> = facet
             .values
             .iter()
-            .map(|v| (v.key.clone(), labels.label(group, &v.key, "", providers)))
+            .map(|v| (v.key.clone(), labels.label(group, &v.key, providers)))
             .collect();
         distinguish_final_labels(&mut names);
         for value in &mut facet.values {
@@ -397,7 +393,7 @@ async fn time_series(
     let top = facet.map(|facet| &facet.values[..own]).unwrap_or_default();
     let keys: Vec<_> = top.iter().map(|v| &v.key).collect();
     let part = series.split_by.map_or("NULL".to_owned(), |group| {
-        let key = expression(Some(group));
+        let key = expression(group);
         let slot = filters.extra_slot();
         format!("CASE WHEN {key} IN (SELECT value FROM json_each(?{slot})) THEN {key} END")
     });
@@ -524,7 +520,7 @@ mod tests {
         json!({"ids": [id], "standalone": standalone, "descendants": descendants})
     }
     async fn try_report(db: &mut SqliteConnection, query: Value) -> Result<Value, Failure> {
-        snapshot(db, &Query::parse(query)?, "", &Names::new()).await
+        snapshot(db, &Query::parse(query)?, &Names::new()).await
     }
     async fn report(db: &mut SqliteConnection, fields: Value) -> Value {
         let report = try_report(db, query(fields)).await.unwrap();
@@ -883,9 +879,6 @@ mod tests {
             json!({"tasks": {"ids": ["t"], "descendants": true}}),
             json!({"toMs": START}),
             json!({"color": "red"}),
-            json!({"groupBy": "task"}),
-            json!({"task": null}),
-            json!({"model": ["p", "mixed"]}),
             json!({"series": {"bucket": "month"}}),
             json!({"series": {"bucket": "day", "splitBy": "status"}}),
             json!({"series": {"bucket": "day", "splitBy": "day"}}),
@@ -898,9 +891,6 @@ mod tests {
             let parsed = Query::parse(query(invalid.clone()));
             assert!(matches!(parsed, Err(Failure::InvalidQuery)), "{invalid}");
         }
-        let mut grouped = query(json!({"groupBy": "task", "statuses": ["absent"]}));
-        grouped.as_object_mut().unwrap().remove("view");
-        assert!(matches!(Query::parse(grouped), Err(Failure::InvalidQuery)));
     }
 
     #[tokio::test]
@@ -971,17 +961,19 @@ mod tests {
         )
         .await;
         // The parent has no usage, so it ranks last unless it is selected.
-        for (filter, total, rest) in [
-            (json!({}), "501", json!("1")),
+        for (filter, total, rest, first) in [
+            (json!({}), "501", json!("1"), "Parent › task · t1"),
             (
                 json!({"tasks": task("Parent", false, true)}),
                 "501",
                 json!("2"),
+                "Parent › task · t1",
             ),
             (
                 json!({"tasks": task("t501", false, false)}),
                 "1",
                 Value::Null,
+                "Parent › task · t501",
             ),
         ] {
             let report = report(&mut db, filter.clone()).await;
@@ -989,6 +981,7 @@ mod tests {
             let facet = &report["facets"]["task"];
             let values = facet["values"].as_array().unwrap();
             assert_eq!(values.len(), 500, "{filter}");
+            assert_eq!(values[0]["label"], first, "{filter}");
             assert_eq!(facet["more"], 2, "{filter}");
             assert_eq!(facet["rest"]["total"], rest, "{filter}");
             if let Some(id) = filter["tasks"]["ids"].get(0) {
