@@ -101,10 +101,17 @@ function bucketStart(ms: number, bucket: UsageBucket) {
   return Math.floor((ms + offset) / size) * size - offset;
 }
 
-export function offeredBuckets({ fromMs, toMs }: TimeRange) {
-  const days = (toMs - fromMs) / DAY;
-  const weeks = (toMs - bucketStart(fromMs, 'week')) / buckets.week.size;
-  return { hour: days <= 3, day: days <= MAX_SLOTS, week: weeks <= MAX_SLOTS };
+// The backend counts every bucket the range touches, also those it only covers in part.
+function touchedBuckets({ fromMs, toMs }: TimeRange, bucket: UsageBucket) {
+  return Math.ceil((toMs - bucketStart(fromMs, bucket)) / buckets[bucket].size);
+}
+
+export function offeredBuckets(range: TimeRange) {
+  return {
+    hour: range.toMs - range.fromMs <= 3 * DAY,
+    day: touchedBuckets(range, 'day') <= MAX_SLOTS,
+    week: touchedBuckets(range, 'week') <= MAX_SLOTS,
+  };
 }
 
 // Undefined when even weeks do not fit.

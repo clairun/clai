@@ -70,6 +70,17 @@ describe('time', () => {
     expect(bucketSize(days(30), 'week')).toBe('week');
   });
 
+  it('counts every bar the range touches, as the backend does', () => {
+    const noon = Date.UTC(2026, 11, 21, 12);
+    expect(offeredBuckets(days(399, noon)).day).toBe(true);
+    expect(offeredBuckets(days(400, noon)).day).toBe(false);
+    expect(bucketSize(days(400, noon), 'day')).toBe('week');
+    const friday = Date.UTC(2026, 11, 18);
+    expect(offeredBuckets(days(399 * 7, friday)).week).toBe(true);
+    expect(offeredBuckets(days(400 * 7, friday)).week).toBe(false);
+    expect(bucketSize(days(400 * 7, friday), 'auto')).toBeUndefined();
+  });
+
   it('fills days without usage and starts weeks on Monday', () => {
     const { slots } = chart('daily');
     expect(slots.map(({ title, counts }) => [title, counts?.total])).toEqual([
