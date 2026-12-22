@@ -253,15 +253,8 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
 }
 
 /// A Codex known to apply [`clai_tools_only`] and [`thread_config`]'s
-/// isolation, with its version. Only the checks below make one, so a turn
-/// can't skip them.
-pub(crate) struct IsolatingCodex(semver::Version);
-
-impl IsolatingCodex {
-    pub(crate) fn version(&self) -> &semver::Version {
-        &self.0
-    }
-}
+/// isolation. Only the checks below make one, so a turn can't skip them.
+pub(crate) struct IsolatingCodex(());
 
 /// Checks the app server that sent this `initialize` result, whose
 /// `userAgent` reads `<client>/<version> (<os>; <arch>) ...`, before anything
@@ -322,7 +315,7 @@ pub(crate) fn isolating_codex_cli(version_output: &str) -> Result<IsolatingCodex
 fn checked_version(version: Option<semver::Version>) -> Result<IsolatingCodex, String> {
     let minimum = semver::Version::new(ISOLATION_SINCE.0, ISOLATION_SINCE.1, ISOLATION_SINCE.2);
     let found = match version {
-        Some(version) if version >= minimum => return Ok(IsolatingCodex(version)),
+        Some(version) if version >= minimum => return Ok(IsolatingCodex(())),
         Some(version)
             if (version.major, version.minor, version.patch) == DEVELOPMENT_BUILD
                 && version.pre.is_empty() =>

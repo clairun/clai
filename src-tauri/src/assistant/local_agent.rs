@@ -1423,7 +1423,7 @@ impl ClaudeLiveInput {
                     self.ensure_observation();
                 }
                 if let Some(attempt) = &mut self.observation {
-                    attempt.claude_init(value);
+                    attempt.claude_init();
                 }
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
@@ -2355,7 +2355,7 @@ async fn run_codex_turn_app_server(
     }
     let request = aps::turn_start_request(TURN_START_REQUEST_ID, &thread_id, input);
     let resumed = thread_options.thread_id.is_some();
-    let arm = || usage.codex_turn(&codex, &effective_config, &thread_result, resumed);
+    let arm = || usage.codex_turn(&effective_config, &thread_result, resumed);
     let mut observation = match submit_cli_turn(arm, cancel_token, transport.send(&request)).await {
         Ok(observation) => observation,
         Err(error) => {
@@ -7694,7 +7694,7 @@ mod tests {
         }
         usage::drain(&pool).await;
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT run_id, outcome FROM assistant_usage WHERE gap='unsupported' ORDER BY rowid",
+            "SELECT run_id, outcome FROM assistant_usage ORDER BY rowid",
         )
         .fetch_all(&pool)
         .await
@@ -7783,7 +7783,8 @@ mod tests {
     async fn usage_claude_turns_count_only_what_each_result_adds() {
         use serde_json::json;
         let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
-        let old = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.354"});
+        let other = json!({"type":"system", "subtype":"init", "claude_code_version":"1.0.0"});
+        let unversioned = json!({"type":"system", "subtype":"init"});
         let answer = json!({"type":"assistant"});
         let steered = json!({"type":"user", "isReplay":true, "isSynthetic":true});
         let result = |turn: i64, main: i64, session: i64| {
@@ -7823,7 +7824,8 @@ mod tests {
             ),
             ("failed", vec![init.clone(), failed]),
             ("fallback", vec![init.clone(), fallback]),
-            ("old", vec![old, result(1, 1, 1)]),
+            ("other version", vec![other, result(1, 1, 1)]),
+            ("no version", vec![unversioned, result(1, 1, 1)]),
             ("no init", vec![result(1, 1, 1)]),
             ("stopped", vec![init, answer]),
         ])
@@ -7839,7 +7841,8 @@ mod tests {
                 "failed: all error reported m 540/72 read 270 write 180",
                 "fallback: all ok reported m 540/72 read 270 write 180",
                 "fallback: unfinished ok requested interrupted",
-                "old: all ok requested unsupported",
+                "other version: all ok reported m 60/8 read 30 write 20",
+                "no version: all ok reported m 60/8 read 30 write 20",
                 "no init: all ok requested unsupported",
                 "stopped: all cancelled requested interrupted",
             ]
@@ -7850,7 +7853,6 @@ mod tests {
     async fn usage_claude_first_result_of_each_index_is_final() {
         use serde_json::json;
         let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
-        let old = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.354"});
         let error = json!({"type":"error"});
         let next = json!("next");
         let result =
@@ -7892,10 +7894,6 @@ mod tests {
             ),
             ("no init", turn(&[&init, &one, &two])),
             (
-                "old",
-                turn(&[&old, &one, &old, &result(2, 2), &old, &unnumbered]),
-            ),
-            (
                 "no init or index",
                 turn(&[&init, &one, &unnumbered, &init, &two]),
             ),
@@ -7933,9 +7931,6 @@ mod tests {
                 "after last: all ok requested ambiguous",
                 "no init: all ok reported m 60/8 read 30 write 20",
                 "no init: all ok requested unsupported",
-                "old: all ok requested unsupported",
-                "old: all ok requested unsupported",
-                "old: all ok requested unsupported",
                 "no init or index: all ok reported m 60/8 read 30 write 20",
                 "no init or index: all ok requested unsupported",
                 "no init or index: all ok reported m 120/16 read 60 write 40",
@@ -8160,8 +8155,8 @@ mod tests {
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
         let scope = usage::context(&pool, "s", None, "chat", &connection).await;
-        let codex = codex_app_server::isolating_codex(initialized).unwrap();
-        let mut observation = scope.codex_turn(&codex, config, thread, resumed);
+        codex_app_server::isolating_codex(initialized).unwrap();
+        let mut observation = scope.codex_turn(config, thread, resumed);
         let mut turn = None;
         for (time, frame) in (1..).zip(frames) {
             usage::TEST_TIME.sync_scope(time, || {
@@ -8193,23 +8188,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_codex_unfinished_submission_is_interrupted_if_verified() {
+    async fn usage_codex_unfinished_submission_is_interrupted_if_supported() {
         use crate::assistant::usage;
         use futures::FutureExt;
         use tokio::io::AsyncWriteExt;
-        let mut unverified = codex_setup();
-        unverified[0]["userAgent"] = "clai/0.179.1 (Linux)".into();
-        for ([initialized, config, thread], gap) in [
+        let mut unsupported = codex_setup();
+        unsupported[2]["modelProvider"] = "proxy".into();
+        for ([_, config, thread], gap) in [
             (codex_setup(), "reported m interrupted"),
-            (unverified, "unknown unsupported"),
+            (unsupported, "unknown unsupported"),
         ] {
             let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
             sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
                 .execute(&pool).await.unwrap();
             let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
             let scope = usage::context(&pool, "s", None, "chat", &connection).await;
-            let codex = codex_app_server::isolating_codex(&initialized).unwrap();
-            let arm = || scope.codex_turn(&codex, &config, &thread, false);
+            let arm = || scope.codex_turn(&config, &thread, false);
             let send = |mut stdin: tokio::io::DuplexStream| async move {
                 let written = stdin.write_all(b"request\n").await;
                 written.map_err(|error| error.to_string())
@@ -8490,7 +8484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_codex_counts_only_verified_setups() {
+    async fn usage_codex_counts_only_supported_setups() {
         use serde_json::json;
         let frames = [
             codex_started("new"),
@@ -8500,13 +8494,7 @@ mod tests {
         let counted = "all ok reported m 30/10 at 2";
         let unsupported = "all ok unknown unsupported at 3";
         for (answer, pointer, value, expected) in [
-            (0, "/userAgent", json!("clai/0.179.1 (Linux)"), unsupported),
-            (
-                0,
-                "/userAgent",
-                json!("clai/0.179.0+dev (Linux)"),
-                unsupported,
-            ),
+            (0, "/userAgent", json!("clai/0.200.1 (Linux)"), counted),
             (
                 1,
                 "/config",
