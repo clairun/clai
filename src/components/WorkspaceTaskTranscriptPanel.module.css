@@ -49,11 +49,27 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--color-border-light);
+  padding: 12px 14px 4px;
+  flex: none;
   background: var(--color-bg-secondary);
-  min-height: 48px;
+  min-height: 40px;
   box-sizing: border-box;
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  container-type: size;
+}
+
+.header:has(.headerLeft > button) + .content {
+  --back-offset: 44px;
+}
+
+.headerLeft > button {
+  width: 36px;
 }
 
 .headerLeft {

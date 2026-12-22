@@ -1,21 +1,9 @@
-.task, .page {
+.page {
   font-size: 13px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
-}
-
-.task {
-  flex: none;
-  max-height: 35%;
-  overflow: auto;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--color-border-light);
-  font-size: 12px;
-}
-
-.page {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;

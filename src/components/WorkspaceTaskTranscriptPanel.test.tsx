@@ -138,14 +138,14 @@ describe('WorkspaceTaskTranscriptPanel', () => {
     expect(screen.getByText('porting the reducer')).toBeVisible();
     rerender(panel('parent', 2n));
     rerender(panel('child', 1n));
-    await screen.findByText('70 tokens');
+    await screen.findByText('↑ 70');
     expect(mockInvoke.mock.calls.filter(([name]) => name === 'assistant_usage_report')).toHaveLength(2);
     expect(mockInvoke).toHaveBeenCalledWith('assistant_cancel_usage_report', {
       requestId: mockInvoke.mock.calls.find(([name]) => name === 'assistant_usage_report')?.[1].query.requestId,
     });
     await act(async () => finishParent());
-    expect(screen.getByText('70 tokens')).toBeVisible();
-    expect(screen.queryByText('140 tokens')).toBeNull();
+    expect(screen.getByText('↑ 70')).toBeVisible();
+    expect(screen.queryByText('↑ 140')).toBeNull();
   });
 
   it('never shows a running footer in the transcript, streaming or not', () => {

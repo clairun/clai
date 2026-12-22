@@ -232,6 +232,77 @@ describe('Usage', () => {
     expect(button('Refresh')).toHaveFocus();
   });
 
+  it('keeps exact lifetime counts available from the keyboard without another read', async () => {
+    const user = userEvent.setup();
+    reports.mockImplementationOnce(async (query) => {
+      const report = fixture(query);
+      return { ...report, writeLossPossible: true, chat: '8350',
+        counts: { ...report.counts, input: '8345', total: '8370' } };
+    });
+    render(<TaskUsage workspaceId="A" taskId="p" />);
+    expect(await screen.findByText('↑ 8.3k')).toBeVisible();
+    expect(screen.getByText('↓ 25')).toBeVisible();
+    expect(screen.getByText('Unsaved')).toBeVisible();
+    await user.tab();
+    const snapshot = screen.getByRole('group', { name: 'Token counts' });
+    expect(snapshot).toHaveFocus();
+    expect(snapshot).toHaveAccessibleDescription(/All recorded history · As of 00:00:00 UTC/);
+    expect(snapshot).toHaveAccessibleDescription(/Input sent 8.?345/);
+    expect(snapshot).toHaveAccessibleDescription(/Input read from cache 40 \(1 of 2\)/);
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('tooltip')).toHaveAttribute('data-visible', 'false');
+    expect(reports).toHaveBeenCalledTimes(1);
+  });
+
+  it('scrolls overflowing details from the focused counts until dismissed', async () => {
+    const user = userEvent.setup();
+    render(<TaskUsage workspaceId="A" taskId="p" />);
+    const tooltip = await screen.findByRole('tooltip');
+    // jsdom has no layout. Simulate a short transcript with overflowing details.
+    Object.defineProperties(tooltip, { clientHeight: { value: 80 }, scrollHeight: { value: 240 } });
+    await user.tab();
+    await user.keyboard('{ArrowDown}');
+    expect(tooltip.scrollTop).toBeGreaterThan(0);
+    await user.keyboard('{Home}');
+    expect(tooltip.scrollTop).toBe(0);
+    await user.keyboard('{End}');
+    expect(tooltip.scrollTop).toBeGreaterThanOrEqual(160);
+    const position = tooltip.scrollTop;
+    await user.keyboard('{Escape}{ArrowUp}');
+    expect(tooltip.scrollTop).toBe(position);
+    expect(screen.getByRole('group', { name: 'Token counts' })).toHaveFocus();
+    expect(reports).toHaveBeenCalledTimes(1);
+  });
+
+  it('consumes Escape only while the hovered tooltip is visible and leaves focus in place', async () => {
+    const user = userEvent.setup();
+    const close = vi.fn();
+    render(
+      <div onKeyDown={(event) => { if (event.key === 'Escape') close(); }}>
+        <input aria-label="Message" />
+        <TaskUsage workspaceId="A" taskId="p" />
+      </div>
+    );
+    const snapshot = await screen.findByRole('group', { name: 'Token counts' });
+    const tooltip = screen.getByRole('tooltip');
+    const message = screen.getByRole('textbox');
+    await user.click(message);
+    await user.hover(snapshot);
+    expect(tooltip).toHaveAttribute('data-visible', 'true');
+    await user.keyboard('{Escape}');
+    expect(tooltip).toHaveAttribute('data-visible', 'false');
+    expect(message).toHaveFocus();
+    expect(close).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    expect(close).toHaveBeenCalledTimes(1);
+    await user.unhover(snapshot);
+    await user.hover(snapshot);
+    expect(tooltip).toHaveAttribute('data-visible', 'true');
+    await user.unhover(snapshot);
+    await user.keyboard('{Escape}');
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   it('loads retained task history once, then distinguishes missing usage from measured zero on refresh', async () => {
     const user = userEvent.setup();
     const view = () => <StrictMode><TaskUsage workspaceId="A" taskId="p" /></StrictMode>;
@@ -246,7 +317,9 @@ describe('Usage', () => {
       counts: { total: null, input: null, output: null, counted: '0', missing: '2',
         gaps: { unsupported: '1', partial: '1' }, partialInput: { value: '19', reporters: '1' } },
     }));
-    await user.click(screen.getByRole('radio', { name: 'Including subtasks' }));
+    await user.click(screen.getByRole('radio', { name: '+ Subtasks' }));
+    expect(screen.getByText('Not reported', { selector: '[aria-hidden] > span' })).toBeVisible();
+    expect(screen.getByText('Gaps')).toBeVisible();
     expect(screen.getByRole('status')).toHaveTextContent('Not reported tokens');
     expect(screen.getByRole('status')).toHaveTextContent('1 unsupported · 1 partial (input 19 from 1)');
     reports.mockImplementationOnce(async (query) => ({
@@ -254,6 +327,7 @@ describe('Usage', () => {
       counts: { total: '0', input: '0', output: '0', counted: '1', missing: '1', gaps: { absent: '1' } },
     }));
     await user.click(button('Refresh'));
+    expect(screen.getByText('↑ 0')).toBeVisible();
     expect(screen.getByRole('status')).toHaveTextContent('0+');
     expect(reports).toHaveBeenCalledTimes(3);
     expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({ task: { ids: ['p'], descendants: true } }));
