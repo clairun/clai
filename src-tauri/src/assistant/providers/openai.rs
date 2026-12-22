@@ -1394,6 +1394,13 @@ mod tests {
                 cached,
                 reasoning,
                 detail,
+                // One count is missing and the rest cannot add up.
+                json!({"prompt_tokens": 12, "total_tokens": 5}),
+                json!({"completion_tokens": 12, "total_tokens": 5}),
+                json!({"prompt_tokens": 1, "total_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 6}}),
+                json!({"prompt_tokens": 12, "total_tokens": 14, "completion_tokens_details": {"reasoning_tokens": 3}}),
+                json!({"completion_tokens": 4, "total_tokens": 8, "prompt_tokens_details": {"cached_tokens": 5}}),
+                json!({"prompt_tokens": i64::MAX, "completion_tokens_details": {"reasoning_tokens": 1}}),
             ] {
                 let chunk = final_chunk(malformed);
                 consume_both(&pool, &[TEXT, STOP, &chunk, DONE], true).await;
@@ -1417,15 +1424,28 @@ mod tests {
                 assert_both(&pool, Some(gap), none, &frames.join("\n")).await;
             }
 
-            let input_only = final_chunk(json!({"prompt_tokens": 12}));
-            consume_both(&pool, &[TEXT, STOP, &input_only, DONE], true).await;
-            let partial = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
-                "SELECT partial_input, partial_output FROM assistant_usage WHERE gap='partial'",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            assert_eq!(partial, [(Some(12), None); 2]);
+            for (usage, expected) in [
+                (json!({"prompt_tokens": 12}), (Some(12), None)),
+                (
+                    json!({"prompt_tokens": 12, "total_tokens": 15, "completion_tokens_details": {"reasoning_tokens": 3}}),
+                    (Some(12), None),
+                ),
+                (
+                    json!({"completion_tokens": 4, "total_tokens": 9, "prompt_tokens_details": {"cached_tokens": 5}}),
+                    (None, Some(4)),
+                ),
+            ] {
+                let chunk = final_chunk(usage);
+                consume_both(&pool, &[TEXT, STOP, &chunk, DONE], true).await;
+                let partial = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+                    "SELECT partial_input, partial_output FROM assistant_usage WHERE gap='partial'",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                assert_eq!(partial, [expected; 2], "{chunk}");
+                assert_both(&pool, Some("partial"), none, &chunk).await;
+            }
         }
 
         #[tokio::test]

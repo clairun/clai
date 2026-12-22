@@ -376,12 +376,14 @@ impl Counts {
             ..Self::default()
         };
         let total = token_count(usage.get("total_tokens"))?;
+        // A side without its own count is at least as large as its subset.
+        let input = counts.input.or(counts.read).unwrap_or(0);
+        let output = counts.output.or(counts.reasoning).unwrap_or(0);
+        let least = input.checked_add(output).ok_or(())?;
         let consistent = match (counts.input, counts.output) {
-            (Some(input), Some(output)) => input
-                .checked_add(output)
-                .is_some_and(|sum| total.is_none_or(|total| total == sum)),
+            (Some(_), Some(_)) => total.is_none_or(|total| total == least),
             (None, None) => false,
-            _ => true,
+            _ => total.is_none_or(|total| total >= least),
         };
         let exceeds = |part: Option<i64>, whole: Option<i64>| {
             part.zip(whole).is_some_and(|(part, whole)| part > whole)
