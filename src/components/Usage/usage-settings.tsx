@@ -99,8 +99,8 @@ function Report({ workspaces, initial }: ReportProps) {
   const taskKey = filters.task ? [workspace, ...filters.task.ids] : undefined;
   return (
     <div className={styles.page}>
-      <div>Token counts reported by providers. Not a bill. Only native Anthropic Messages API counts are supported.
-        Summaries include manual and automatic compaction.</div>
+      <div>Token counts reported by providers. Not a bill. Only native Anthropic Messages and OpenAI Chat
+        Completions API counts are supported, not CLIs or compatible endpoints. Summaries include manual and automatic compaction.</div>
       <div className={styles.row}>
         <label>Workspace<select value={workspace} onChange={(event) => {
           update({ task: undefined, model: undefined, provider: undefined }, event.target.value);
