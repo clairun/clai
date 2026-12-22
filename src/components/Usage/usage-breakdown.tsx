@@ -12,7 +12,7 @@ const TOP = 7;
 
 type BarProps = { label: string; counts: UsageCounts; measure: Measure; max: number };
 function BarContent({ label, counts, measure, max }: BarProps) {
-  const { value, missing } = cellOf(counts, measure);
+  const { value, missing, reported } = cellOf(counts, measure);
   const style = { '--share': Number(value ?? 0) / (max || 1) } as CSSProperties;
   return <>
     <span className={styles.name}>{label}</span>
@@ -22,6 +22,7 @@ function BarContent({ label, counts, measure, max }: BarProps) {
     </span>
     <span className={styles.amount}>
       {shortCount(value, missing)}
+      {reported && <small>{reported}</small>}
       {missing !== '0' && <small>{plural(missing, 'gap')}</small>}
     </span>
   </>;

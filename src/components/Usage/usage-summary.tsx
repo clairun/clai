@@ -43,7 +43,9 @@ export function describeCounts(counts: UsageCounts, measure: Measure) {
   if (isEmpty(counts)) return 'no matches';
   const cell = cellOf(counts, measure);
   if (cell.value === null) return counts.missing === '0' ? 'not reported' : `not reported, ${plural(counts.missing, 'gap')}`;
-  return measure === 'observations' ? plural(cell.value, 'observation') : `${countWords({ ...cell, reported: undefined })} tokens`;
+  if (measure === 'observations') return plural(cell.value, 'observation');
+  const { reported, ...tokens } = cell;
+  return `${countWords(tokens)} tokens${reported ? `, reported by ${reported}` : ''}`;
 }
 
 export function gaps({ gaps, partialInput, partialOutput }: UsageCounts) {

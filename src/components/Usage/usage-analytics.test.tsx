@@ -137,6 +137,15 @@ describe('UsageBreakdown', () => {
     expect(bars()).toEqual(['c2 (CLI), 240 or more tokens']);
   });
 
+  it('says how many observations report a detail, also when others have no counts', () => {
+    const { unmount } = breakdown('daily', { measure: 'cacheRead' });
+    expect(screen.getByRole('button', { name: 'opus, 40 tokens, reported by 2 of 3' })).toHaveTextContent(/402 of 3$/);
+    unmount();
+    breakdown('daily', { measure: 'reasoning' });
+    expect(screen.getByRole('button', { name: 'haiku, 10 or more tokens, reported by 1 of 2' }))
+      .toHaveTextContent(/10\+.*1 of 22 gaps$/);
+  });
+
   it('marks a ticked value and one that is only covered by its parent', () => {
     breakdown('taskWithSubtasks', {
       values: fixtures.taskWithSubtasks.report.facets.task, selected: [{ key: ['A', 'P'], label: 'Parent' }],

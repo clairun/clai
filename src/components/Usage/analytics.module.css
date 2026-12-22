@@ -500,6 +500,11 @@ button.bar:hover {
   flex-shrink: 0;
   margin-left: auto;
   color: var(--color-text-tertiary);
+  text-align: right;
+}
+
+.reported {
+  display: block;
 }
 
 .rail [role='radiogroup'] {

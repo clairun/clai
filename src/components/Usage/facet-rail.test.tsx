@@ -3,15 +3,15 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { FacetValue, UsageAnalytics } from '../../assistant/usage';
-import { noSelection, toggle, type Selection } from './analytics-model';
+import { noSelection, toggle, type Measure, type Selection } from './analytics-model';
 import { FacetRail, FilterChips } from './facet-rail';
 import { fixtures } from './fixtures';
 
 type HarnessProps = {
-  facets?: UsageAnalytics['facets']; initial?: Partial<Selection>; descendants?: boolean; updating?: boolean;
+  facets?: UsageAnalytics['facets']; initial?: Partial<Selection>; descendants?: boolean; updating?: boolean; measure?: Measure;
   onToggle?: (...args: unknown[]) => void; onChange?: (selected: Selection) => void;
 };
-function Harness({ facets, initial, descendants = false, updating = false, onToggle, onChange }: HarnessProps) {
+function Harness({ facets, initial, descendants = false, updating = false, measure = 'total', onToggle, onChange }: HarnessProps) {
   const [selected, setSelected] = useState<Selection>({ ...noSelection, ...initial });
   const refresh = useRef<HTMLButtonElement>(null);
   function change(next: Selection) {
@@ -22,7 +22,7 @@ function Harness({ facets, initial, descendants = false, updating = false, onTog
     <button ref={refresh} type="button">Refresh</button>
     <FilterChips selected={selected} descendants={descendants} fallback={refresh}
       onRemove={(facet, option) => change(toggle(selected, facet, option))} onClear={() => change(noSelection)} />
-    <FacetRail facets={facets} selected={selected} descendants={descendants} measure="total" updating={updating}
+    <FacetRail facets={facets} selected={selected} descendants={descendants} measure={measure} updating={updating}
       onDescendantsChange={vi.fn()}
       onToggle={(facet, option) => { onToggle?.(facet, option); change(toggle(selected, facet, option)); }} />
   </>;
@@ -30,6 +30,12 @@ function Harness({ facets, initial, descendants = false, updating = false, onTog
 const button = (name: string | RegExp) => screen.getByRole('button', { name });
 const names = (list: string) => within(screen.getByRole('list', { name: list })).queryAllByRole('checkbox')
   .map((box) => box.getAttribute('aria-label'));
+// What a sighted user reads beside each value, without the text for screen readers.
+const numbers = (list: string) => [...screen.getByRole('list', { name: list }).querySelectorAll('li')].map((row) => {
+  const copy = row.cloneNode(true) as HTMLElement;
+  copy.querySelectorAll('[class*="sr_"]').forEach((node) => node.remove());
+  return copy.textContent;
+});
 const haiku = { key: ['anthropic', 'reported', 'haiku'], label: 'haiku' };
 const opus = { key: ['anthropic', 'reported', 'opus'], label: 'opus' };
 
@@ -54,6 +60,22 @@ describe('FacetRail', () => {
     expect(names('Reporting status')).toEqual([
       'With counts, 1 observation', 'Not reported, 1 observation', 'Partly reported, 1 observation', 'Unsupported, 1 observation',
     ]);
+  });
+
+  it('shows lower bounds and gaps beside the values, not only in their names', () => {
+    render(<Harness facets={fixtures.daily.report.facets} />);
+    expect(numbers('Model')).toEqual(['haiku240+', 'opus215', 'Unknown model— 1 gap']);
+    expect(numbers('Provider')).toEqual(['c2 (CLI)240+', 'c1 (API)215']);
+  });
+
+  it('says how many observations report a detail, also when others have no counts', () => {
+    const { rerender } = render(<Harness facets={fixtures.daily.report.facets} measure="cacheRead" />);
+    expect(numbers('Model')).toContain('opus402 of 3');
+    expect(names('Model')).toContain('opus, 40 tokens, reported by 2 of 3');
+    expect(numbers('Provider')).toContain('c1 (API)402 of 4');
+    rerender(<Harness facets={fixtures.daily.report.facets} measure="reasoning" />);
+    expect(numbers('Model')).toContain('haiku10+1 of 2');
+    expect(names('Model')).toContain('haiku, 10 or more tokens, reported by 1 of 2');
   });
 
   it('sends the key of the ticked value and keeps the focus on it', async () => {

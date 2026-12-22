@@ -13,8 +13,12 @@ type Row = UsageOption & Partial<FacetValue>;
 
 function RowCount({ counts, measure }: Pick<Row, 'counts'> & { measure: Measure }) {
   if (!counts || isEmpty(counts)) return noMatches;
-  const { value, missing } = cellOf(counts, measure);
-  return <>{shortCount(value, missing)}{value === null && missing !== '0' && <small> {plural(missing, 'gap')}</small>}</>;
+  const { value, missing, reported } = cellOf(counts, measure);
+  return <>
+    {shortCount(value, missing)}
+    {value === null && missing !== '0' && <small> {plural(missing, 'gap')}</small>}
+    {reported && <small className={styles.reported}>{reported}</small>}
+  </>;
 }
 
 type FacetProps = {
