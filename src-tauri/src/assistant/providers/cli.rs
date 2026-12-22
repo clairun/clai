@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{stream, Stream};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::assistant::auth::env_vars::{resolve_env_value, EnvSecrets};
 use crate::assistant::auth::Vault;
@@ -469,7 +469,6 @@ async fn run_cli_json_command_with_timeout(
         ))
     })?;
 
-    let mut observation = None;
     let stdout = child
         .stdout
         .take()
@@ -479,12 +478,14 @@ async fn run_cli_json_command_with_timeout(
         .take()
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
     let stdin = child.stdin.take();
+    let mut observation = stdin
+        .as_ref()
+        .and_then(|_| crate::assistant::usage::Attempt::arm("cli", None, false));
     // Dropping `stdin` when the write ends is the child's EOF.
     let write = async {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
-        observation = crate::assistant::usage::Attempt::arm("cli", None, false);
         stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
     };
@@ -499,7 +500,11 @@ async fn run_cli_json_command_with_timeout(
     // drops the pipe ends with it, so nothing keeps reading for a helper
     // that inherited them and escaped the process group.
     let exchange = tokio::time::timeout(timeout, async {
-        tokio::join!(write, child.wait(), read_pipe(stdout), read_pipe(stderr))
+        let observed = observation
+            .as_mut()
+            .filter(|_| matches!(runtime, CliRuntime::ClaudeCode));
+        let stdout = read_stdout(stdout, observed);
+        tokio::join!(write, child.wait(), stdout, read_pipe(stderr))
     })
     .await;
     // Finished or timed out: no longer abandoned. The timeout path below
@@ -554,6 +559,29 @@ where
     let mut buffer = Vec::new();
     pipe.read_to_end(&mut buffer).await?;
     Ok(buffer)
+}
+
+/// Reads like [`read_pipe`], but shows each line to a Claude Code usage
+/// observation as it arrives: a timeout, a failed exit or a Stop after the
+/// `result` keeps its counts.
+async fn read_stdout<R>(
+    pipe: R,
+    mut observation: Option<&mut crate::assistant::usage::Attempt>,
+) -> Result<Vec<u8>, std::io::Error>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut pipe = BufReader::new(pipe);
+    let mut buffer = Vec::new();
+    loop {
+        let start = buffer.len();
+        if pipe.read_until(b'\n', &mut buffer).await? == 0 {
+            return Ok(buffer);
+        }
+        if let Some(observation) = observation.as_deref_mut() {
+            observation.claude_line(&buffer[start..]);
+        }
+    }
 }
 
 fn command_failed(
@@ -1533,6 +1561,81 @@ mod tests {
         assert!(
             marker.exists(),
             "the helper could still write: the abandoned exchange left its pipe open"
+        );
+    }
+
+    /// Counts are kept from the `result` line on, however the process ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_claude_summary_keeps_reported_counts_when_the_process_fails() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
+        let oversized = "x".repeat((1 << 20) + 1);
+        // Seconds until the exchange times out and until its caller drops it.
+        for (run, lines, end, timeout, deadline) in [
+            ("finished", vec![init, result], "exit 0", 30, 60),
+            ("failed", vec![init, result], "exit 3", 30, 60),
+            ("timed out", vec![init, result], "sleep 60", 2, 60),
+            ("dropped", vec![init, result], "sleep 60", 30, 2),
+            ("unreported", vec![init], "sleep 60", 2, 60),
+            ("repeated", vec![init, result, result], "exit 0", 30, 60),
+            (
+                "oversized",
+                vec![init, oversized.as_str(), result],
+                "exit 0",
+                30,
+                60,
+            ),
+            ("unknown version", vec![result], "exit 0", 30, 60),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("output");
+            std::fs::write(&output, lines.join("\n")).unwrap();
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(format!("cat >/dev/null; cat \"$1\"; {end}"))
+                .arg("sh")
+                .arg(&output);
+            let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID);
+            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let summary = run_cli_json_command_with_timeout(
+                CliRuntime::ClaudeCode,
+                command,
+                "prompt",
+                Duration::from_secs(timeout),
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline);
+            let stdout = scope
+                .run(usage::summary_call(deadline, summary))
+                .await
+                .and_then(Result::ok);
+            assert_eq!(stdout, (end == "exit 0").then(|| lines.join("\n")));
+        }
+        usage::drain(&pool).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', run_id || ':', outcome, gap, input || '/' || output)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "finished: ok 600/80",
+                "failed: error 600/80",
+                "timed out: error 600/80",
+                "dropped: error 600/80",
+                "unreported: error interrupted",
+                "repeated: ok ambiguous",
+                "oversized: ok ambiguous",
+                "unknown version: ok unsupported",
+            ]
         );
     }
 

@@ -9,6 +9,7 @@ use std::{
     future::Future,
     sync::{Arc, OnceLock},
 };
+mod claude;
 pub(crate) mod report;
 mod writer;
 #[cfg(test)]
@@ -134,9 +135,11 @@ struct Counts {
 struct Observation {
     context: Arc<Context>,
     attempt: String,
+    unit: &'static str,
     transport: &'static str,
     model: String,
     reported: Option<String>,
+    mixed: bool,
     outcome: &'static str,
     received: i64,
     gap: Option<&'static str>,
@@ -146,6 +149,9 @@ pub(super) struct Attempt {
     row: Option<Observation>,
     exit: Option<Exit>,
     started: bool,
+    /// The provider reported tokens outside its final counts. They get a gap
+    /// of their own beside the counted row.
+    unfinished: bool,
 }
 impl Attempt {
     pub(super) fn unsupported(&mut self) {
@@ -176,9 +182,11 @@ impl Attempt {
         Some(Self {
             row: Some(Observation {
                 attempt: uuid::Uuid::new_v4().to_string(),
+                unit: "all",
                 transport,
                 model: model.into(),
                 reported: None,
+                mixed: false,
                 context,
                 outcome: "cancelled",
                 received: 0,
@@ -191,6 +199,7 @@ impl Attempt {
             }),
             exit: EXIT.try_with(Clone::clone).ok(),
             started: false,
+            unfinished: false,
         })
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
@@ -205,7 +214,23 @@ impl Attempt {
                 row.received = time;
                 row.counts = Counts::default();
             }
+            let unfinished = (self.unfinished && row.gap.is_none()).then(|| Observation {
+                context: row.context.clone(),
+                attempt: row.attempt.clone(),
+                unit: "unfinished",
+                transport: row.transport,
+                model: row.model.clone(),
+                reported: row.reported.clone(),
+                mixed: row.mixed,
+                outcome,
+                received: row.received,
+                gap: Some("interrupted"),
+                counts: Counts::default(),
+            });
             writer::enqueue(row);
+            if let Some(unfinished) = unfinished {
+                writer::enqueue(unfinished);
+            }
         }
     }
     pub(super) fn frame(&mut self, event: &str, json: &Value) {
