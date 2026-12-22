@@ -32,7 +32,9 @@
   cursor: help;
 }
 
-.metrics, .controls, .controls [role='radiogroup'] {
+.metrics,
+.controls,
+.controls [role='radiogroup'] {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -47,15 +49,21 @@
 }
 
 @container (width < 32em) {
-  .cacheRead { display: none; }
+  .cacheRead {
+    display: none;
+  }
 }
 
 @container (width < 40em) {
-  .cacheWrite { display: none; }
+  .cacheWrite {
+    display: none;
+  }
 }
 
 @container (width < 49em) {
-  .reasoning { display: none; }
+  .reasoning {
+    display: none;
+  }
 }
 
 .controls {
@@ -70,7 +78,8 @@
   padding: 2px;
 }
 
-.controls label, .controls button {
+.controls label,
+.controls button {
   cursor: pointer;
   padding: 2px 6px;
   border-radius: var(--radius-sm);
@@ -83,12 +92,15 @@
   height: 1px;
 }
 
-.controls label:has(:checked), .controls button:hover {
+.controls label:has(:checked),
+.controls button:hover {
   background: var(--color-bg-elevated);
   color: var(--color-text-primary);
 }
 
-.controls label:has(:focus-visible), .controls button:focus-visible, .snapshot:focus-visible {
+.controls label:has(:focus-visible),
+.controls button:focus-visible,
+.snapshot:focus-visible {
   outline: 2px solid var(--color-primary);
 }
 
