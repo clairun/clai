@@ -266,6 +266,19 @@ describe('Usage reads', () => {
     expect(reports.mock.lastCall?.[0].series).toEqual({ bucket: 'hour', splitBy: undefined });
   });
 
+  it('forgets unsent dates when a preset is chosen', async () => {
+    const user = userEvent.setup();
+    await openLoaded();
+    await user.click(button('Custom'));
+    const from = screen.getByLabelText<HTMLInputElement>('From (UTC)').value;
+    await user.clear(screen.getByLabelText('From (UTC)'));
+    await user.type(screen.getByLabelText('From (UTC)'), '2020-01-01');
+    await user.click(button('30 days'));
+    await user.click(button('7 days'));
+    await user.click(button('Custom'));
+    expect(screen.getByLabelText('From (UTC)')).toHaveValue(from);
+  });
+
   it('makes no call while the page sits open', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

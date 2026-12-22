@@ -26,7 +26,7 @@ export function TimeRangePicker({ days, range, onDaysChange, onRangeChange }: Pi
       <div className={`${form.segmented} ${styles.tabs}`} role="group" aria-label="Time range">
         {presets.map(([length, label]) => (
           <button key={length} type="button" className={form.segment} aria-pressed={!custom && days === length}
-            onClick={() => { setEditing(false); onDaysChange(length); }}>{label}</button>
+            onClick={() => { setEditing(false); setDraft(undefined); onDaysChange(length); }}>{label}</button>
         ))}
         <button type="button" className={form.segment} aria-pressed={custom} onClick={() => setEditing(true)}>Custom</button>
       </div>
