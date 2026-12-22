@@ -160,7 +160,7 @@ pub(super) struct Attempt {
     exit: Option<Exit>,
     started: bool,
     /// Reason and time of the first sign of tokens outside the final counts.
-    /// They get a gap of their own beside the counted row.
+    /// They get a gap of their own beside the counted row, without its model.
     unfinished: Option<(&'static str, i64)>,
     /// Time of the first error reported before the end. It outweighs any later
     /// outcome and dates the gap if no result follows.
@@ -248,8 +248,8 @@ impl Attempt {
                         unit: "unfinished",
                         transport: row.transport,
                         model: row.model.clone(),
-                        reported: row.reported.clone(),
-                        mixed: row.mixed,
+                        reported: None,
+                        mixed: false,
                         outcome,
                         received,
                         gap: Some(gap),

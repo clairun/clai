@@ -1,5 +1,5 @@
 //! Token usage reported by the Claude Code CLI.
-use super::{now_ms, token_count, valid, Attempt, Counts, Observation};
+use super::{now_ms, token_count, valid, Attempt, Counts};
 use serde_json::Value;
 
 /// The only Claude Code release whose per-turn usage has been verified.
@@ -41,15 +41,11 @@ impl Attempt {
             row.received = now_ms();
             return;
         }
-        let expected = json["result_index"].as_u64() == Some(index);
-        if row.received != 0 {
-            if !expected {
-                self.unfinished.get_or_insert(("ambiguous", now_ms()));
-            }
+        if json["result_index"].as_u64() != Some(index) {
+            self.claude_doubt();
             return;
         }
-        if !expected {
-            row.distrust();
+        if row.received != 0 {
             return;
         }
         row.received = now_ms();
@@ -92,6 +88,17 @@ impl Attempt {
         };
     }
 
+    /// Notes output that cannot be matched to the turn. An accepted result
+    /// keeps its counts; without one, none that follows can be trusted.
+    fn claude_doubt(&mut self) {
+        let Some(row) = self.row.as_mut() else { return };
+        if row.received == 0 {
+            row.gap = Some("ambiguous");
+        } else {
+            self.unfinished.get_or_insert(("ambiguous", now_ms()));
+        }
+    }
+
     /// One stdout line of a Claude Code summary, whose only turn has result 0.
     pub(in crate::assistant) fn claude_line(&mut self, line: &[u8]) {
         const MAX_LINE: usize = 1 << 20;
@@ -100,8 +107,8 @@ impl Attempt {
             return;
         }
         if line.len() > MAX_LINE {
-            // It may have been the result, so no other one can be trusted.
-            row.distrust();
+            // It may have been a result.
+            self.claude_doubt();
             return;
         }
         let Ok(json) = serde_json::from_slice::<Value>(line) else {
@@ -112,15 +119,6 @@ impl Attempt {
         } else if json["type"] == "system" && json["subtype"] == "init" {
             self.claude_init(&json);
         }
-    }
-}
-
-impl Observation {
-    /// Drops counts and model: which result they belong to is in doubt.
-    fn distrust(&mut self) {
-        self.reported = None;
-        self.mixed = false;
-        self.reject("ambiguous");
     }
 }
 

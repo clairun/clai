@@ -7836,7 +7836,7 @@ mod tests {
                 "tool steer: all ok reported m 180/24 read 90 write 60",
                 "failed: all error reported m 540/72 read 270 write 180",
                 "fallback: all ok reported m 540/72 read 270 write 180",
-                "fallback: unfinished ok reported m interrupted",
+                "fallback: unfinished ok requested interrupted",
                 "old: all ok requested unsupported",
                 "no init: all ok requested unsupported",
                 "stopped: all cancelled requested interrupted",
@@ -7956,8 +7956,8 @@ mod tests {
         for (time, frame) in [
             (BEFORE - 1, &init),
             (BEFORE - 1, &result(0)),
-            (BEFORE, &result(1)),
-            (AFTER, &result(2)),
+            (BEFORE, &json!("x".repeat(1 << 20))),
+            (AFTER, &result(1)),
         ] {
             let line = frame.to_string();
             let attempt = summary.as_mut().unwrap();
@@ -7979,6 +7979,52 @@ mod tests {
                 ("late result: error 60/8".to_owned(), AFTER),
                 ("summary: ok 60/8".to_owned(), BEFORE - 1),
                 ("summary: ok ambiguous".to_owned(), BEFORE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_extra_gaps_do_not_take_the_model_of_the_counts() {
+        use crate::assistant::usage;
+        use serde_json::json;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let model = claude_model_usage;
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let one = claude_result(0, &json!({"A": model(10)}), 10, 10);
+        let mixed = claude_result(0, &json!({"A": model(4), "C": model(6)}), 10, 10);
+        let other = claude_result(1, &json!({"B": model(1)}), 1, 11);
+        // A summary does not pass the "default" model on, so none is requested.
+        for (requested, first) in [("R", &one), ("default", &one), ("R", &mixed)] {
+            let mut connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+            connection.model_id = requested.into();
+            let scope = usage::context(&pool, "s", None, "auto", &connection).await;
+            let mut summary = scope.cli();
+            for frame in [&init, first, &other] {
+                let attempt = summary.as_mut().unwrap();
+                attempt.claude_line(frame.to_string().as_bytes());
+            }
+            usage::cli_finished(&mut summary, true);
+        }
+        usage::drain(&pool).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', origin, 'requested ' || requested_model,
+                'reported ' || reported_model, gap, input || '/' || output)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "reported requested R reported A 600/80",
+                "requested requested R ambiguous",
+                "reported reported A 600/80",
+                "unknown ambiguous",
+                "mixed requested R 600/80",
+                "requested requested R ambiguous",
             ]
         );
     }

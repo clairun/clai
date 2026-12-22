@@ -1628,7 +1628,7 @@ mod tests {
             ("unnumbered", format!("{init}{unnumbered}{line}"), "exit 0"),
             ("long first", format!("{oversized}{init}{line}"), "exit 0"),
             ("long last", format!("{init}{line}{oversized}"), "exit 0"),
-            ("unknown version", format!("{line}{another}"), "exit 0"),
+            ("no init", format!("{line}{another}{oversized}"), "exit 0"),
         ] {
             // Seconds until the exchange times out and until its caller drops it.
             let (timeout, deadline) = match (run, end) {
@@ -1683,14 +1683,15 @@ mod tests {
                 "unreported: error interrupted",
                 "conflict: ok m 600/80",
                 "another: ok m 600/80",
-                "another: ok m ambiguous",
+                "another: ok ambiguous",
                 "two more: ok m 600/80",
-                "two more: ok m ambiguous",
+                "two more: ok ambiguous",
                 "another first: ok ambiguous",
                 "unnumbered: ok ambiguous",
                 "long first: ok ambiguous",
+                "long last: ok m 600/80",
                 "long last: ok ambiguous",
-                "unknown version: ok unsupported",
+                "no init: ok unsupported",
             ]
         );
     }
