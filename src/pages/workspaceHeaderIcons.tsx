@@ -48,3 +48,9 @@ export const ArtifactsIcon = () => (
     <polyline points="14 2 14 8 20 8" />
   </Icon>
 );
+
+export const UsageIcon = () => (
+  <Icon>
+    <path d="M4 3v17h17M9 16v-6m5 6V4m5 12V8" />
+  </Icon>
+);

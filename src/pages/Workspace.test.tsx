@@ -7,6 +7,7 @@ import { MemoryRouter, Outlet, Route, Routes, useNavigate } from 'react-router';
 import Workspace from './Workspace';
 import { WindowUiProvider, useWindowUi } from '../windowUi';
 import WorkspaceRail from '../components/Fleet/WorkspaceRail';
+import GlobalSettingsHost from '../components/Settings/GlobalSettingsHost';
 import TerminalEmulator from '../components/TerminalEmulator/TerminalEmulator';
 import styles from './Workspace.module.css';
 import terminalStyles from '../components/TerminalEmulator/TerminalEmulator.module.css';
@@ -1076,6 +1077,47 @@ describe('Workspace header', () => {
     expect(artifacts).toHaveAttribute('aria-pressed', 'true');
     // Opening another window moved to the rail's rows.
     expect(within(artifacts.closest<HTMLElement>(`.${styles.header}`)!).queryByRole('button', { name: /new window/i })).toBeNull();
+  });
+
+  it('opens Settings on the usage of this workspace, read only then, and gets focus back on close', async () => {
+    const invoke = vi.fn<(command: string, args?: unknown) => Promise<unknown>>(async (command) => {
+      if (command === 'assistant_usage_workspaces') return [{ id: 'a', title: 'Alpha' }, { id: 'b', title: 'Beta' }];
+      throw new Error(`No backend for ${command}`);
+    });
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const usageReads = () =>
+      invoke.mock.calls.flatMap(([command, args]) => (command === 'assistant_usage_report' ? [args] : []));
+    getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
+      detailsFor(options, { workspaceId: 'b', title: 'Beta', session: sessionFor('b', 10n) })
+    );
+    render(
+      <MemoryRouter initialEntries={['/workspace/b']}>
+        <GlobalSettingsHost />
+        <Routes>
+          <Route element={<FleetOutlet />}>
+            <Route path="/workspace/:workspaceId" element={<Workspace />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+    await screen.findByRole('button', { name: '7 artifacts' });
+    const usage = screen.getByRole('button', { name: 'Usage' });
+    expect(usage).not.toHaveAttribute('aria-pressed');
+    // What the compact layout needs to leave the icon alone (see the counters above).
+    expect(within(usage).getByText('usage')).toHaveClass(styles.metricLabel!);
+    expect(usage.querySelector(`.${styles.metricIcon} svg`)).toHaveAttribute('aria-hidden', 'true');
+    expect(usageReads()).toEqual([]);
+
+    await userEvent.click(usage);
+    const settings = within(screen.getByRole('dialog', { name: 'Settings' }));
+    expect(settings.getByRole('button', { name: 'Usage' })).toHaveAttribute('aria-current', 'page');
+    expect(await settings.findByRole('combobox', { name: 'Workspace' })).toHaveValue('b');
+    await waitFor(() => expect(usageReads()).toMatchObject([{ query: { workspaceIds: ['b'] } }]));
+
+    await userEvent.click(settings.getByRole('button', { name: 'Close settings' }));
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull();
+    expect(usage).toHaveFocus();
   });
 
   it('spells out the cadence and resumes from an icon button like Run now and Pause', async () => {
