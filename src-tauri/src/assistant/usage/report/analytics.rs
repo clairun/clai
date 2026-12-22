@@ -175,6 +175,12 @@ struct FacetValue {
     /// Named in the query.
     selected: bool,
 }
+impl FacetValue {
+    /// Has rows that pass every filter.
+    fn matches(&self) -> bool {
+        self.included && self.counts.observations() > 0
+    }
+}
 /// By the JSON text of the key.
 type Values = BTreeMap<String, FacetValue>;
 fn entry<'a>(values: &'a mut Values, text: &str) -> Result<&'a mut FacetValue, Failure> {
@@ -301,10 +307,13 @@ async fn add_ancestors(
 
 struct Facet {
     values: Vec<FacetValue>,
-    /// How many values, from the first, have rows that pass every filter.
+    /// How many values match, listed or not. They come first.
     matching: usize,
+    /// How many values are not listed.
     more: usize,
-    rest: Option<Counts>,
+    /// The unlisted values that match: their sum and how many they are.
+    rest: Counts,
+    rest_values: usize,
 }
 impl Facet {
     /// Included values first, then by total, observations and key. The values
@@ -312,26 +321,25 @@ impl Facet {
     fn new(values: Values) -> Result<Self, Failure> {
         let mut values: Vec<_> = values.into_values().collect();
         values.sort_by_key(|v| Reverse((v.included, v.counts.total(), v.counts.observations())));
-        let matching = values
-            .iter()
-            .take_while(|v| v.included && v.counts.observations() > 0)
-            .count();
+        let matching = values.iter().filter(|v| v.matches()).count();
         let mut free = LISTED - values.iter().filter(|v| v.selected).count();
         let (values, unlisted): (Vec<_>, Vec<_>) = values.into_iter().partition(|v| {
             let fits = !v.selected && free > 0;
             free -= usize::from(fits);
             v.selected || fits
         });
-        let mut rest = None;
-        for value in unlisted.iter().filter(|v| v.included) {
-            rest.get_or_insert_with(Counts::default)
-                .add(&value.counts)?;
+        let mut rest = Counts::default();
+        let mut rest_values = 0;
+        for value in unlisted.iter().filter(|v| v.matches()) {
+            rest.add(&value.counts)?;
+            rest_values += 1;
         }
         Ok(Self {
             values,
             matching,
             more: unlisted.len(),
             rest,
+            rest_values,
         })
     }
     fn keys(&self) -> Vec<Key> {
@@ -346,9 +354,10 @@ impl Facet {
                     "included": v.included})
             })
             .collect();
-        let mut facet = json!({"values": values, "more": self.more});
-        if let Some(rest) = &self.rest {
-            facet["rest"] = rest.value();
+        let mut facet = json!({"values": values, "more": self.more,
+            "restValues": self.rest_values});
+        if self.rest_values > 0 {
+            facet["rest"] = self.rest.value();
         }
         facet
     }
@@ -630,6 +639,8 @@ mod tests {
                 sum([&report["counts"]]),
                 "{name}"
             );
+            let has_rest = facet.get("rest").is_some();
+            assert_eq!(facet["restValues"] != 0, has_rest, "{name}");
         }
         let Some(series) = report.get("series") else {
             return;
@@ -948,32 +959,54 @@ mod tests {
 
     #[tokio::test]
     async fn usage_analytics_lists_500_values_and_adds_up_the_rest() {
-        let children = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)";
+        // 501 children of a task without usage, and 100 unrelated tasks.
+        let numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)";
         let (_root, mut db) = database(&format!(
-            "{children} SELECT 'Parent','Parent',NULL UNION ALL SELECT 't'||i,'task','Parent' FROM n"
+            "{numbers} SELECT 'Parent','Parent',NULL
+             UNION ALL SELECT 't'||i,'task','Parent' FROM n
+             UNION ALL SELECT 'u'||i,'unrelated',NULL FROM n WHERE i<=100"
         ))
         .await;
         insert(
             &mut db,
             &format!(
-                "{children} SELECT i,1797588000000,'t'||i,'chat','c1','m',NULL,NULL,1,0,NULL,NULL FROM n"
+                "{numbers}, used(id,task) AS (SELECT i,'t'||i FROM n
+                    UNION ALL SELECT 501+i,'u'||i FROM n WHERE i<=100)
+                 SELECT id,1797588000000,task,'chat','c1','m',NULL,NULL,1,0,NULL,NULL FROM used"
             ),
         )
         .await;
-        // The parent has no usage, so it ranks last unless it is selected.
-        for (filter, total, rest, first) in [
-            (json!({}), "501", json!("1"), "Parent › task · t1"),
+        // Every case leaves 102 of the 602 tasks unlisted. The parent has no
+        // usage, so it is one of them unless it is selected or sorts first.
+        for (filter, total, rest, rest_values, first) in [
+            (
+                json!({}),
+                json!("601"),
+                json!("101"),
+                101,
+                "Parent › task · t1",
+            ),
             (
                 json!({"tasks": task("Parent", false, true)}),
-                "501",
+                json!("501"),
                 json!("2"),
+                2,
                 "Parent › task · t1",
             ),
             (
                 json!({"tasks": task("t501", false, false)}),
-                "1",
+                json!("1"),
                 Value::Null,
+                0,
                 "Parent › task · t501",
+            ),
+            // Every task is included, but none has a row that matches.
+            (
+                json!({"purposes": ["summary"]}),
+                Value::Null,
+                Value::Null,
+                0,
+                "Parent",
             ),
         ] {
             let report = report(&mut db, filter.clone()).await;
@@ -982,8 +1015,9 @@ mod tests {
             let values = facet["values"].as_array().unwrap();
             assert_eq!(values.len(), 500, "{filter}");
             assert_eq!(values[0]["label"], first, "{filter}");
-            assert_eq!(facet["more"], 2, "{filter}");
+            assert_eq!(facet["more"], 102, "{filter}");
             assert_eq!(facet["rest"]["total"], rest, "{filter}");
+            assert_eq!(facet["restValues"], rest_values, "{filter}");
             if let Some(id) = filter["tasks"]["ids"].get(0) {
                 assert!(values.iter().any(|value| value["key"][1] == *id));
             }
