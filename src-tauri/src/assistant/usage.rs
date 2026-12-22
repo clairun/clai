@@ -173,11 +173,6 @@ impl Attempt {
     pub(super) fn fail(&mut self) {
         self.failed.get_or_insert_with(now_ms);
     }
-    pub(super) fn unsupported(&mut self) {
-        if let Some(row) = &mut self.row {
-            row.gap = Some("unsupported");
-        }
-    }
     pub(super) fn arm(
         transport: &'static str,
         model: Option<&str>,
@@ -322,16 +317,13 @@ impl Attempt {
         }
     }
 
-    /// A Chat Completions chunk. Only the one with no choices reports usage
-    /// for the whole request, and it is final on receipt. OpenRouter instead
-    /// repeats the finished choice there
-    /// (openrouter.ai/docs/api_reference/streaming). All chunks that name a
-    /// model must name the same one.
-    pub(super) fn completion_chunk(&mut self, json: &Value, openrouter: bool) {
+    /// A Chat Completions chunk. Usage covers the whole request, and is final
+    /// on receipt, on a chunk with no choices (OpenAI) or with a finished one
+    /// (OpenRouter, Z.ai, DeepSeek). Some servers also send running counts
+    /// on unfinished chunks; those are ignored. All chunks that name a model
+    /// must name the same one.
+    pub(super) fn completion_chunk(&mut self, json: &Value) {
         let Some(row) = self.row.as_mut() else { return };
-        if row.gap == Some("unsupported") {
-            return;
-        }
         let model = json["model"].as_str().filter(|id| valid(id));
         let seen = row.reported.as_deref();
         if seen.zip(model).is_some_and(|(seen, model)| seen != model) {
@@ -345,14 +337,19 @@ impl Attempt {
         }
         let usage = &json["usage"];
         let last = json["choices"].as_array().is_some_and(|choices| {
-            choices.is_empty() || (openrouter && choices[0]["finish_reason"].is_string())
+            // Some servers send an empty reason until the choice finishes.
+            choices.first().is_none_or(|choice| {
+                choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty())
+            })
         });
         if usage.is_null() || !last {
             return;
         }
-        // The main counts then cover only the last of several model calls
+        // OpenRouter's main counts then cover only the last of several model calls
         // (openrouter.ai/openapi.json, `DeferredToolsDetails`).
-        if openrouter && !usage["deferred_tools_details"].is_null() {
+        if !usage["deferred_tools_details"].is_null() {
             row.reject("ambiguous");
             return;
         }

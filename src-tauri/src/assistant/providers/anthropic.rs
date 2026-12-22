@@ -165,18 +165,6 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 }
 
-fn native_messages(url: &reqwest::Url) -> bool {
-    url.as_str() == "https://api.anthropic.com/v1/messages" && ANTHROPIC_API_VERSION == "2023-06-01"
-}
-
-fn native_request(request: &reqwest::Request) -> bool {
-    // Reqwest moves URL credentials into Authorization when building a request.
-    native_messages(request.url())
-        && !request
-            .headers()
-            .contains_key(reqwest::header::AUTHORIZATION)
-}
-
 pub(super) async fn stream_messages(
     connection: &ProviderConnection,
     api_key: String,
@@ -196,7 +184,7 @@ pub(super) async fn stream_messages(
     let outbound = builder
         .build()
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-    let mut attempt = super::api_attempt(&outbound, &request.model_id, native_request(&outbound));
+    let mut attempt = super::api_attempt(&outbound, &request.model_id);
     let resp = client
         .execute(outbound)
         .await
@@ -209,11 +197,6 @@ pub(super) async fn stream_messages(
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
-    if !native_messages(resp.url()) {
-        if let Some(a) = &mut attempt {
-            a.unsupported();
-        }
-    }
     let byte_stream = resp.bytes_stream();
     let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed, attempt);
 
@@ -1018,14 +1001,9 @@ mod tests {
             .collect()
     }
 
-    async fn usage_stream(
-        pool: &crate::db::DbPool,
-        body: String,
-        summary: bool,
-        native: bool,
-    ) -> ProviderStream {
+    async fn usage_stream(pool: &crate::db::DbPool, body: String, summary: bool) -> ProviderStream {
         use crate::assistant::usage;
-        let connection = connection_at("anthropic", (!native).then_some("https://example.org"));
+        let connection = connection_at("anthropic", None);
         let (policy, run, purpose) = if summary {
             (MalformedFrames::Fail, None, "manual")
         } else {
@@ -1040,15 +1018,7 @@ mod tests {
                 .await
         };
         let attempt = scope
-            .run(async {
-                usage::Attempt::arm(
-                    "api",
-                    Some("requested"),
-                    native_messages(
-                        &reqwest::Url::parse(&endpoint_url(&connection, "messages")).unwrap(),
-                    ),
-                )
-            })
+            .run(async { usage::Attempt::arm("api", Some("requested"), true) })
             .await;
         Box::pin(sse_to_provider_events_with(
             futures::stream::iter([Ok(Bytes::from(body))]),
@@ -1082,7 +1052,7 @@ mod tests {
             ),
         ] {
             let body = usage_body(fields);
-            let chat = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
+            let chat = until_first_output(usage_stream(&pool, body.clone(), false).await)
                 .await
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -1092,7 +1062,7 @@ mod tests {
                 Some(Ok(ProviderEvent::MessageComplete))
             ));
             let summary = crate::assistant::compaction::collect_summary(
-                usage_stream(&pool, body, true, true).await,
+                usage_stream(&pool, body, true).await,
             )
             .await
             .unwrap();
@@ -1132,7 +1102,7 @@ mod tests {
         for _ in 0..pool.options().get_max_connections() {
             held.push(pool.acquire().await.unwrap());
         }
-        let chat = usage_stream(&pool, usage_body(json!({"output_tokens":8})), false, true)
+        let chat = usage_stream(&pool, usage_body(json!({"output_tokens":8})), false)
             .now_or_never()
             .expect("chat accounting must not wait for a connection");
         let events = chat.collect::<Vec<_>>().await;
@@ -1150,22 +1120,103 @@ mod tests {
         assert_eq!(rows, [("task".to_owned(), 8)]);
     }
 
-    #[test]
-    fn usage_native_profile_uses_normalized_request_and_response_urls() {
-        let client = Client::new();
-        for (base, native) in [
-            ("https://api.anthropic.com:443", true),
-            ("https://user:pass@api.anthropic.com", false),
-            ("https://api.anthropic.com:8443", false),
-            ("https://api.anthropic.com/proxy", false),
-            ("https://api.anthropic.com.example.org", false),
-            ("http://api.anthropic.com", false),
+    /// MiniMax's documented stream, trimmed: platform.minimax.io/docs/
+    /// api-reference/text/api/openapi-chat-anthropic.json, read 2026-12-22.
+    /// Sent through the real request path to a local server.
+    #[tokio::test]
+    async fn usage_minimax_stream_replaces_its_start_counts() {
+        use crate::assistant::{api_turn, compaction, usage};
+        const BODY: &str = r#"event: message_start
+data: {"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"MiniMax-M4","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":1366}}}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The user"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"The image shows a close-up portrait of a young girl"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1252,"output_tokens":213,"cache_creation_input_tokens":0,"cache_read_input_tokens":114}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+        const TEXT: &str = "The image shows a close-up portrait of a young girl";
+        let (_tmp, pool) = usage_pool().await;
+        let router = axum::Router::new().route(
+            "/anthropic/v1/messages",
+            axum::routing::post(|| async { BODY }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/anthropic", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let connection = connection_at("minimax", Some(&base));
+        let request = CompletionRequest {
+            run_id: "r".into(),
+            session_id: "s".into(),
+            model_id: "MiniMax-M4".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            images: HashMap::new(),
+        };
+        for (purpose, policy) in [
+            ("chat", MalformedFrames::Skip),
+            ("manual", MalformedFrames::Fail),
         ] {
-            let url = format!("{base}/v1/messages");
-            let request = client.post(&url).build().unwrap();
-            assert_eq!(native_request(&request), native);
-            assert_eq!(native_messages(&reqwest::Url::parse(&url).unwrap()), native);
+            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            let stream = scope
+                .run(stream_messages(
+                    &connection,
+                    "key".into(),
+                    request.clone(),
+                    policy,
+                ))
+                .await
+                .unwrap();
+            if purpose == "chat" {
+                let parts = api_turn::consume_chat_for_test(stream).await;
+                assert!(
+                    matches!(parts.last(), Some(ContentPart::Text { text }) if text == TEXT),
+                    "{parts:?}"
+                );
+            } else {
+                let (text, reason) = compaction::collect_summary(stream).await.unwrap();
+                assert_eq!((text.as_str(), reason.as_deref()), (TEXT, Some("end_turn")));
+            }
         }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, Option<String>, i64, i64, i64, i64)>(
+            "SELECT purpose, gap, input, output, cache_read, cache_write FROM assistant_usage
+             ORDER BY purpose",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("chat".into(), None, 1366, 213, 114, 0),
+                ("manual".into(), None, 1366, 213, 114, 0)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1252,16 +1303,15 @@ mod tests {
     }
 
     async fn consume_both(pool: &crate::db::DbPool, body: String) {
-        let chat = until_first_output(usage_stream(pool, body.clone(), false, true).await)
+        let chat = until_first_output(usage_stream(pool, body.clone(), false).await)
             .await
             .unwrap();
         let parts = crate::assistant::api_turn::consume_chat_for_test(chat).await;
         assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "Hello there!"));
-        let (text, _) = crate::assistant::compaction::collect_summary(
-            usage_stream(pool, body, true, true).await,
-        )
-        .await
-        .unwrap();
+        let (text, _) =
+            crate::assistant::compaction::collect_summary(usage_stream(pool, body, true).await)
+                .await
+                .unwrap();
         assert_eq!(text, "Hello there!");
         crate::assistant::usage::drain(pool).await;
     }
@@ -1322,7 +1372,7 @@ mod tests {
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         );
         for summary in [false, true] {
-            let events = usage_stream(&pool, replay.into(), summary, true)
+            let events = usage_stream(&pool, replay.into(), summary)
                 .await
                 .collect::<Vec<_>>()
                 .await;
@@ -1334,7 +1384,7 @@ mod tests {
                 ]
             ));
             let without_names = replay.replace("event: ", ": ");
-            let events = usage_stream(&pool, without_names, summary, true)
+            let events = usage_stream(&pool, without_names, summary)
                 .await
                 .collect::<Vec<_>>()
                 .await;
@@ -1353,33 +1403,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_drops_truncation_and_compatible_endpoint_never_publish_provisional_counts() {
+    async fn usage_drops_and_truncation_never_publish_provisional_counts() {
         let (_tmp, pool) = usage_pool().await;
         let body = usage_body(json!({"output_tokens":8}));
-        drop(usage_stream(&pool, body.clone(), false, true).await);
-        let mut partial = until_first_output(usage_stream(&pool, body.clone(), false, true).await)
+        drop(usage_stream(&pool, body.clone(), false).await);
+        let mut partial = until_first_output(usage_stream(&pool, body.clone(), false).await)
             .await
             .unwrap();
         assert!(partial.next().await.is_some());
         drop(partial);
         let truncated = body.split("event: message_stop").next().unwrap().to_owned();
-        for (input, native) in [
-            (truncated, true),
-            (body.replace("\"input_tokens\":25,", ""), true),
-            (body.replace(",\"usage\":{\"output_tokens\":8}", ""), true),
-            (
-                body.replace("\"output_tokens\":1", "\"output_tokens\":-1"),
-                true,
-            ),
-            (
-                body.replace("\"output_tokens\":1", "\"output_tokens\":1.5"),
-                true,
-            ),
-            (usage_body(json!({"output_tokens":-3})), true),
-            (body.clone(), false),
-            (body.replace("\"cache_read_input_tokens\":5,", ""), true),
+        for input in [
+            truncated,
+            body.replace("\"input_tokens\":25,", ""),
+            body.replace(",\"usage\":{\"output_tokens\":8}", ""),
+            body.replace("\"output_tokens\":1", "\"output_tokens\":-1"),
+            body.replace("\"output_tokens\":1", "\"output_tokens\":1.5"),
+            usage_body(json!({"output_tokens":-3})),
+            body.replace("\"cache_read_input_tokens\":5,", ""),
         ] {
-            let _ = usage_stream(&pool, input, true, native)
+            let _ = usage_stream(&pool, input, true)
                 .await
                 .collect::<Vec<_>>()
                 .await;
@@ -1397,8 +1440,7 @@ mod tests {
                 ("invalid".into(), None),
                 ("invalid".into(), None),
                 ("invalid".into(), None),
-                ("partial".into(), Some(8)),
-                ("unsupported".into(), None)
+                ("partial".into(), Some(8))
             ]
         );
     }

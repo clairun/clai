@@ -18,7 +18,6 @@ use crate::assistant::types::{
 
 use super::catalog;
 use super::failure::{classify_stream_finish, read_failure};
-use super::openrouter::OPENROUTER_PROVIDER_ID;
 use super::sse::{sse_events, SseEvent};
 use super::types::{
     handle_malformed_frames, read_off_worker, MalformedFrames, ProviderAdapter, ProviderError,
@@ -29,7 +28,6 @@ use super::ModelsSource;
 pub const OPENAI_PROVIDER_ID: &str = "openai";
 const DEFAULT_API_ROOT: &str = "https://api.openai.com/v1";
 const NATIVE_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
-const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 pub fn provider_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
@@ -178,9 +176,8 @@ pub(super) async fn stream_chat_completion(
 ) -> Result<ProviderStream, ProviderError> {
     let brand = catalog::error_code_brand(connection);
     let client = Client::new();
-    let (outbound, reports_usage) =
-        chat_request(&client, connection, &brand, api_key.as_deref(), &request)?;
-    let mut attempt = super::api_attempt(&outbound, &request.model_id, reports_usage);
+    let outbound = chat_request(&client, connection, &brand, api_key.as_deref(), &request)?;
+    let mut attempt = super::api_attempt(&outbound, &request.model_id);
     let resp = client
         .execute(outbound)
         .await
@@ -195,12 +192,6 @@ async fn read_chat_response(
     malformed: MalformedFrames,
     mut attempt: Option<crate::assistant::usage::Attempt>,
 ) -> Result<ProviderStream, ProviderError> {
-    // A redirect may have moved the request to another service.
-    if !reports_chat_usage(&brand, resp.url().as_str()) {
-        if let Some(a) = &mut attempt {
-            a.unsupported();
-        }
-    }
     if !resp.status().is_success() {
         crate::assistant::usage::finish(&mut attempt, "error");
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
@@ -215,31 +206,27 @@ async fn read_chat_response(
     )))
 }
 
-/// Whether `url` is the brand's own chat endpoint, for the brands whose usage
-/// contract CLAI relies on. Takes the URL as configured, because reqwest moves
-/// URL credentials into a header when it builds the request.
-fn reports_chat_usage(brand: &str, url: &str) -> bool {
-    let endpoint = match brand {
-        OPENAI_PROVIDER_ID => NATIVE_CHAT_URL,
-        OPENROUTER_PROVIDER_ID => OPENROUTER_CHAT_URL,
-        _ => return false,
-    };
-    reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == endpoint)
+/// Whether to ask for token usage: only servers known to need it and accept
+/// the option, because a server that rejects it would fail every message.
+///
+/// LiteLLM goes by the stored brand. `brand` also names whatever server runs
+/// at LiteLLM's default local address.
+fn asks_for_usage(connection: &ProviderConnection, brand: &str, url: &str) -> bool {
+    connection.provider_id == "litellm"
+        || (brand == OPENAI_PROVIDER_ID
+            && reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == NATIVE_CHAT_URL))
 }
 
-/// The chat request, and whether its response reports token usage. OpenAI has
-/// to be asked for it; OpenRouter always sends it.
 fn chat_request(
     client: &Client,
     connection: &ProviderConnection,
     brand: &str,
     api_key: Option<&str>,
     request: &CompletionRequest,
-) -> Result<(reqwest::Request, bool), ProviderError> {
+) -> Result<reqwest::Request, ProviderError> {
     let url = endpoint_url(connection, "chat/completions");
-    let reports_usage = reports_chat_usage(brand, &url);
     let mut body = build_request_body(request, brand == catalog::GEMINI_ID);
-    if reports_usage && brand == OPENAI_PROVIDER_ID {
+    if asks_for_usage(connection, brand, &url) {
         body["stream_options"] = json!({ "include_usage": true });
     }
     let mut builder = client
@@ -252,10 +239,9 @@ fn chat_request(
     for (name, value) in catalog_extra_headers(connection) {
         builder = builder.header(name, value);
     }
-    let outbound = builder
+    builder
         .build()
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-    Ok((outbound, reports_usage))
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
@@ -766,7 +752,7 @@ fn parse_observed_frame(
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(json) => {
             if let Some(a) = attempt {
-                a.completion_chunk(&json, brand == OPENROUTER_PROVIDER_ID);
+                a.completion_chunk(&json);
             }
             if *is_first {
                 *is_first = false;
@@ -1173,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_read_from_exact_endpoints_and_requested_only_from_openai() {
+    fn usage_is_requested_only_from_native_openai_and_litellm() {
         let client = Client::new();
         let request = CompletionRequest {
             run_id: "r".into(),
@@ -1185,28 +1171,16 @@ mod tests {
             max_output_tokens: Some(64),
             images: HashMap::new(),
         };
-        for (brand, base, expected) in [
+        for (brand, base, asks) in [
             ("openai", None, true),
             ("openai", Some("https://API.openai.com:443/v1/"), true),
             ("custom-openai", Some("https://api.openai.com"), true),
-            ("openrouter", None, true),
-            (
-                "openrouter",
-                Some("https://OpenRouter.ai:443/api/v1/"),
-                true,
-            ),
-            ("custom-openai", Some("https://openrouter.ai/api/v1"), true),
-            ("openrouter", Some("https://eu.openrouter.ai/api/v1"), false),
-            ("openrouter", Some("https://us.openrouter.ai/api/v1"), false),
-            ("openrouter", Some("https://openrouter.ai/proxy/v1"), false),
-            ("openrouter", Some("http://openrouter.ai/api/v1"), false),
-            (
-                "openrouter",
-                Some("https://user@openrouter.ai/api/v1"),
-                false,
-            ),
-            ("openrouter", Some("https://api.openai.com/v1"), false),
-            ("gemini", None, false),
+            ("litellm", None, true),
+            ("litellm", Some("https://llm.example.com"), true),
+            // Any server may listen at LiteLLM's default local address.
+            ("custom-openai", Some("http://localhost:4000"), false),
+            ("openai", Some("http://localhost:4000"), false),
+            ("openai", Some("https://llm.example.com/v1"), false),
             ("openai", Some("https://user:pass@api.openai.com/v1"), false),
             ("openai", Some("https://user@api.openai.com/v1"), false),
             ("openai", Some("https://eu.api.openai.com/v1"), false),
@@ -1218,15 +1192,30 @@ mod tests {
                 false,
             ),
             ("openai", Some("http://api.openai.com/v1"), false),
+            ("openrouter", None, false),
+            ("openrouter", Some("https://api.openai.com/v1"), false),
+            ("zai", None, false),
+            ("zai", Some("https://api.z.ai/api/coding/paas/v4"), false),
+            (
+                "custom-openai",
+                Some("https://api.z.ai/api/coding/paas/v4"),
+                false,
+            ),
+            ("deepseek", None, false),
+            ("perplexity", None, false),
+            ("gemini", None, false),
+            ("ollama", None, false),
+            ("lmstudio", None, false),
+            ("vllm", None, false),
+            ("custom-openai", Some("https://api.minimax.io/v1"), false),
+            ("custom-openai", Some("https://llm.example.com/v1"), false),
         ] {
             let mut connection = conn_with_brand(brand);
             connection.base_url = base.map(Into::into);
             let brand = catalog::error_code_brand(&connection);
-            let (outbound, reports_usage) =
-                chat_request(&client, &connection, &brand, None, &request).unwrap();
-            assert_eq!(reports_usage, expected, "{brand} at {base:?}");
+            let outbound = chat_request(&client, &connection, &brand, None, &request).unwrap();
             let mut body = build_request_body(&request, brand == catalog::GEMINI_ID);
-            if expected && brand == OPENAI_PROVIDER_ID {
+            if asks {
                 body["stream_options"] = json!({"include_usage": true});
             }
             let sent = outbound.body().and_then(reqwest::Body::as_bytes).unwrap();
@@ -1235,10 +1224,6 @@ mod tests {
                 serde_json::to_vec(&body).unwrap(),
                 "{brand} at {base:?}"
             );
-            if base.is_some_and(|base| base.contains('@')) {
-                // The built request no longer shows the URL credentials.
-                assert!(reports_chat_usage(&brand, outbound.url().as_str()));
-            }
         }
     }
 
@@ -1289,21 +1274,17 @@ mod tests {
             (tmp, pool)
         }
 
-        async fn arm(pool: &DbPool, summary: bool, native: bool) -> Option<usage::Attempt> {
+        async fn arm(pool: &DbPool, summary: bool) -> Option<usage::Attempt> {
             let purpose = if summary { "manual" } else { "chat" };
             let connection = conn_with_brand("openai");
             let scope = usage::context(pool, "s", None, purpose, &connection).await;
             scope
-                .run(async move { usage::Attempt::arm("api", Some("requested"), native) })
+                .run(async move { usage::Attempt::arm("api", Some("requested"), true) })
                 .await
         }
 
         /// A response with these frames, which then ends or stays open.
-        async fn stream(
-            pool: &DbPool,
-            frames: &[&str],
-            flags: (bool, bool, bool),
-        ) -> ProviderStream {
+        async fn stream(pool: &DbPool, frames: &[&str], flags: (bool, bool)) -> ProviderStream {
             stream_from(pool, "openai", frames, flags).await
         }
 
@@ -1311,14 +1292,14 @@ mod tests {
             pool: &DbPool,
             brand: &str,
             frames: &[&str],
-            (summary, native, ends): (bool, bool, bool),
+            (summary, ends): (bool, bool),
         ) -> ProviderStream {
             let policy = if summary {
                 MalformedFrames::Fail
             } else {
                 MalformedFrames::Skip
             };
-            let attempt = arm(pool, summary, native).await;
+            let attempt = arm(pool, summary).await;
             let body = futures::stream::iter([Ok(sse(frames))]);
             let body = if ends {
                 body.boxed()
@@ -1335,22 +1316,17 @@ mod tests {
 
         /// Reads the response as a chat turn and as a summary, which must
         /// both succeed with the same text whatever the usage says.
-        async fn consume_both(pool: &DbPool, frames: &[&str], native: bool) {
-            consume_both_from(pool, "openai", frames, native).await;
+        async fn consume_both(pool: &DbPool, frames: &[&str]) {
+            consume_both_from(pool, "openai", frames, "San Francisco").await;
         }
 
-        async fn consume_both_from(pool: &DbPool, brand: &str, frames: &[&str], native: bool) {
-            let chat = stream_from(pool, brand, frames, (false, native, true)).await;
+        async fn consume_both_from(pool: &DbPool, brand: &str, frames: &[&str], expected: &str) {
+            let chat = stream_from(pool, brand, frames, (false, true)).await;
             let parts = api_turn::consume_chat_for_test(chat).await;
-            assert!(
-                matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "San Francisco")
-            );
-            let summary = stream_from(pool, brand, frames, (true, native, true)).await;
+            assert!(matches!(parts.as_slice(), [ContentPart::Text { text }] if text == expected));
+            let summary = stream_from(pool, brand, frames, (true, true)).await;
             let (text, reason) = compaction::collect_summary(summary).await.unwrap();
-            assert_eq!(
-                (text.as_str(), reason.as_deref()),
-                ("San Francisco", Some("stop"))
-            );
+            assert_eq!((text.as_str(), reason.as_deref()), (expected, Some("stop")));
             usage::drain(pool).await;
         }
 
@@ -1408,7 +1384,7 @@ mod tests {
                     (Some(0), Some(0), None, None, None),
                 ),
             ] {
-                consume_both(&pool, &frames, true).await;
+                consume_both(&pool, &frames).await;
                 let models = sqlx::query_scalar::<_, Option<String>>(
                     "SELECT reported_model FROM assistant_usage",
                 )
@@ -1452,24 +1428,19 @@ mod tests {
                 json!({"prompt_tokens": i64::MAX, "completion_tokens_details": {"reasoning_tokens": 1}}),
             ] {
                 let chunk = final_chunk(malformed);
-                consume_both(&pool, &[TEXT, STOP, &chunk, DONE], true).await;
+                consume_both(&pool, &[TEXT, STOP, &chunk, DONE]).await;
                 assert_both(&pool, Some("invalid"), none, &chunk).await;
                 // Neither an earlier nor a later good final rescues it.
-                consume_both(&pool, &[TEXT, STOP, USAGE, &chunk, USAGE, DONE], true).await;
+                consume_both(&pool, &[TEXT, STOP, USAGE, &chunk, USAGE, DONE]).await;
                 assert_both(&pool, Some("invalid"), none, &chunk).await;
             }
             let other = final_chunk(tokens(79, 15, 94));
-            for (frames, native, gap) in [
-                (
-                    vec![TEXT, STOP, USAGE, &other, USAGE, DONE],
-                    true,
-                    "ambiguous",
-                ),
-                (vec![TEXT, STOP, DONE], true, "absent"),
-                (vec![TEXT, STOP], true, "absent"),
-                (vec![TEXT, STOP, USAGE, DONE], false, "unsupported"),
+            for (frames, gap) in [
+                (vec![TEXT, STOP, USAGE, &other, USAGE, DONE], "ambiguous"),
+                (vec![TEXT, STOP, DONE], "absent"),
+                (vec![TEXT, STOP], "absent"),
             ] {
-                consume_both(&pool, &frames, native).await;
+                consume_both(&pool, &frames).await;
                 assert_both(&pool, Some(gap), none, &frames.join("\n")).await;
             }
 
@@ -1489,7 +1460,7 @@ mod tests {
                 report(12, 15, 4, 3),
             ] {
                 for (a, b) in [(&first, &second), (&second, &first)] {
-                    consume_both(&pool, &[TEXT, STOP, a, b, DONE], true).await;
+                    consume_both(&pool, &[TEXT, STOP, a, b, DONE]).await;
                     assert_both(&pool, Some("ambiguous"), none, &format!("{a}\n{b}")).await;
                 }
             }
@@ -1507,7 +1478,7 @@ mod tests {
             ] {
                 let chunk = final_chunk(usage);
                 // An identical repeat changes nothing.
-                consume_both(&pool, &[TEXT, STOP, &chunk, &chunk, DONE], true).await;
+                consume_both(&pool, &[TEXT, STOP, &chunk, &chunk, DONE]).await;
                 let partial = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
                     "SELECT partial_input, partial_output FROM assistant_usage WHERE gap='partial'",
                 )
@@ -1572,7 +1543,7 @@ mod tests {
                 ),
             ] {
                 let case = frames.join("\n");
-                consume_both(&pool, &frames, true).await;
+                consume_both(&pool, &frames).await;
                 let labels = sqlx::query_as::<_, (String, Option<String>, String)>(
                     "SELECT requested_model, reported_model, origin FROM assistant_usage",
                 )
@@ -1595,23 +1566,18 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn usage_after_a_redirect_is_unsupported_whatever_the_status() {
+        async fn usage_counts_from_any_endpoint_and_a_failed_status_is_a_gap() {
             use reqwest::ResponseBuilderExt;
             let (_tmp, pool) = pool().await;
             for (url, status, outcome, gap) in [
                 (NATIVE_CHAT_URL, 200_u16, "ok", None),
                 (NATIVE_CHAT_URL, 503, "error", Some("interrupted")),
-                (
-                    "https://example.org/v1/chat",
-                    200,
-                    "ok",
-                    Some("unsupported"),
-                ),
+                ("https://example.org/v1/chat", 200, "ok", None),
                 (
                     "https://example.org/v1/chat",
                     503,
                     "error",
-                    Some("unsupported"),
+                    Some("interrupted"),
                 ),
             ] {
                 for (summary, policy) in [
@@ -1623,7 +1589,7 @@ mod tests {
                         .url(reqwest::Url::parse(url).unwrap())
                         .body(sse(&[TEXT, STOP, USAGE, DONE]))
                         .unwrap();
-                    let attempt = arm(&pool, summary, true).await;
+                    let attempt = arm(&pool, summary).await;
                     let result =
                         read_chat_response(response.into(), "openai".into(), policy, attempt).await;
                     match result {
@@ -1658,14 +1624,14 @@ mod tests {
             let (_tmp, pool) = pool().await;
             let error = r#"{"error":{"message":"overloaded","code":"server_error"}}"#;
             for summary in [false, true] {
-                drop(stream(&pool, &[TEXT, STOP, USAGE], (summary, true, false)).await);
+                drop(stream(&pool, &[TEXT, STOP, USAGE], (summary, false)).await);
                 for frames in [
                     &[TEXT][..],
                     &[TEXT, STOP, USAGE],
                     &[TEXT, USAGE, error],
                     &[TEXT, STOP, error],
                 ] {
-                    let mut stream = stream(&pool, frames, (summary, true, false)).await;
+                    let mut stream = stream(&pool, frames, (summary, false)).await;
                     usage::TEST_TIME.sync_scope(RECEIVED, || {
                         while let Some(Some(_)) = stream.next().now_or_never() {}
                     });
@@ -1699,7 +1665,7 @@ mod tests {
         async fn usage_chunk_leaves_tool_calls_and_their_finish_unchanged() {
             let (_tmp, pool) = pool().await;
             let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"example_lookup","arguments":"{\"q\":1}"}}]},"finish_reason":"tool_calls"}]}"#;
-            let events = stream(&pool, &[call, USAGE, DONE], (false, true, true))
+            let events = stream(&pool, &[call, USAGE, DONE], (false, true))
                 .await
                 .collect::<Vec<_>>()
                 .await;
@@ -1737,7 +1703,7 @@ mod tests {
         /// A direct OpenRouter response, reduced in the public report
         /// github.com/BerriAI/litellm/issues/50156.
         #[tokio::test]
-        async fn usage_openrouter_capture_counts_only_from_the_direct_endpoint() {
+        async fn usage_openrouter_capture_counts_from_any_endpoint() {
             use reqwest::ResponseBuilderExt;
             const CAPTURE: &str = r#"data: {"object":"chat.completion.chunk","model":"openai/gpt-4.1-mini","choices":[{"index":0,"delta":{"content":"OK","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
 
@@ -1749,19 +1715,10 @@ data: [DONE]
 
 "#;
             let (_tmp, pool) = pool().await;
-            let none = (None, None, None, None, None);
-            for (url, gap, counts) in [
-                (
-                    OPENROUTER_CHAT_URL,
-                    None,
-                    (Some(14), Some(2), Some(0), None, Some(0)),
-                ),
-                (
-                    "https://eu.openrouter.ai/api/v1/chat/completions",
-                    Some("unsupported"),
-                    none,
-                ),
-                (NATIVE_CHAT_URL, Some("unsupported"), none),
+            let counts = (Some(14), Some(2), Some(0), None, Some(0));
+            for url in [
+                "https://openrouter.ai/api/v1/chat/completions",
+                "https://eu.openrouter.ai/api/v1/chat/completions",
             ] {
                 let respond = |summary, policy| {
                     let pool = &pool;
@@ -1770,7 +1727,7 @@ data: [DONE]
                             .url(reqwest::Url::parse(url).unwrap())
                             .body(CAPTURE)
                             .unwrap();
-                        let attempt = arm(pool, summary, true).await;
+                        let attempt = arm(pool, summary).await;
                         read_chat_response(response.into(), "openrouter".into(), policy, attempt)
                             .await
                             .unwrap()
@@ -1783,7 +1740,7 @@ data: [DONE]
                 let (text, reason) = compaction::collect_summary(summary).await.unwrap();
                 assert_eq!((text.as_str(), reason.as_deref()), ("OK", Some("stop")));
                 usage::drain(&pool).await;
-                assert_both(&pool, gap, counts, url).await;
+                assert_both(&pool, None, counts, url).await;
             }
         }
 
@@ -1843,13 +1800,86 @@ data: [DONE]
                 let mut frames = vec![TEXT, STOP];
                 frames.extend(finals.iter().map(|chunk| chunk.as_str()));
                 frames.push(DONE);
-                consume_both_from(&pool, "openrouter", &frames, true).await;
+                consume_both_from(&pool, "openrouter", &frames, "San Francisco").await;
                 assert_both(&pool, gap, counts, &frames.join("\n")).await;
             }
+        }
 
-            // OpenAI reports usage only on a chunk without choices.
-            consume_both(&pool, &[TEXT, STOP, &last, DONE], true).await;
-            assert_both(&pool, Some("absent"), none, &last).await;
+        /// The documented streams, trimmed: docs.z.ai/guides/capabilities/
+        /// streaming and api-docs.deepseek.com/api/create-chat-completion,
+        /// both read 2026-12-22.
+        #[tokio::test]
+        async fn usage_on_the_finish_chunk_counts_once() {
+            let (_tmp, pool) = pool().await;
+            let zai = [
+                r#"{"id":"1","created":1677652288,"model":"glm-5.4","choices":[{"index":0,"delta":{"content":"Spring"},"finish_reason":null}]}"#,
+                r#"{"id":"1","created":1677652288,"model":"glm-5.4","choices":[{"index":0,"delta":{"content":" comes"},"finish_reason":null}]}"#,
+                r#"{"id":"1","created":1677652288,"model":"glm-5.4","choices":[{"index":0,"finish_reason":"stop","delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":8,"completion_tokens":262,"total_tokens":270,"prompt_tokens_details":{"cached_tokens":0}}}"#,
+                DONE,
+            ];
+            let deepseek = [
+                r#"{"object":"chat.completion.chunk","model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}"#,
+                r#"{"object":"chat.completion.chunk","model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":null}],"usage":null}"#,
+                r#"{"object":"chat.completion.chunk","model":"deepseek-flash","choices":[{"index":0,"delta":{"content":"!"},"logprobs":null,"finish_reason":null}],"usage":null}"#,
+                r#"{"object":"chat.completion.chunk","model":"deepseek-flash","choices":[{"index":0,"delta":{"content":""},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7}}"#,
+                DONE,
+            ];
+            for (brand, frames, text, input, output) in [
+                ("zai", &zai[..], "Spring comes", 8, 262),
+                ("deepseek", &deepseek[..], "Hello!", 7, 11),
+            ] {
+                consume_both_from(&pool, brand, frames, text).await;
+                let counts = (Some(input), Some(output), Some(0), None, None);
+                assert_both(&pool, None, counts, brand).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_from_compatible_servers_counts_only_a_final_report() {
+            let (_tmp, pool) = pool().await;
+            let running = |finish: serde_json::Value, output: i64| {
+                json!({
+                    "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": output, "total_tokens": 9 + output},
+                })
+                .to_string()
+            };
+            let (first, second) = (running(json!(null), 1), running(json!(""), 2));
+            let last = running(json!("stop"), 3);
+            let conflict = running(json!("stop"), 4);
+            let none = (None, None, None, None, None);
+            let counted = (Some(9), Some(3), None, None, None);
+            let separate = (Some(79), Some(14), None, None, Some(0));
+            for (brand, frames, gap, counts) in [
+                ("litellm", vec![TEXT, STOP, USAGE, DONE], None, separate),
+                (
+                    "custom-openai",
+                    vec![TEXT, &first, &second, &last, DONE],
+                    None,
+                    counted,
+                ),
+                (
+                    "custom-openai",
+                    vec![TEXT, &first, &second, STOP, DONE],
+                    Some("absent"),
+                    none,
+                ),
+                (
+                    "custom-openai",
+                    vec![TEXT, STOP, DONE],
+                    Some("absent"),
+                    none,
+                ),
+                (
+                    "custom-openai",
+                    vec![TEXT, &last, &conflict, DONE],
+                    Some("ambiguous"),
+                    none,
+                ),
+            ] {
+                consume_both_from(&pool, brand, &frames, "San Francisco").await;
+                assert_both(&pool, gap, counts, &frames.join("\n")).await;
+            }
         }
 
         #[tokio::test]
@@ -1871,7 +1901,7 @@ data: [DONE]
                     (vec![TEXT, &filtered, &last], "error", None),
                 ] {
                     let mut stream =
-                        stream_from(&pool, "openrouter", &frames, (summary, true, false)).await;
+                        stream_from(&pool, "openrouter", &frames, (summary, false)).await;
                     while let Some(Some(_)) = stream.next().now_or_never() {}
                     drop(stream);
                     usage::drain(&pool).await;
@@ -1896,15 +1926,10 @@ data: [DONE]
                 json!("tool_calls"),
                 json!({"prompt_tokens": 14, "completion_tokens": 2, "total_tokens": 16}),
             );
-            let events = stream_from(
-                &pool,
-                "openrouter",
-                &[call, &last, DONE],
-                (false, true, true),
-            )
-            .await
-            .collect::<Vec<_>>()
-            .await;
+            let events = stream_from(&pool, "openrouter", &[call, &last, DONE], (false, true))
+                .await
+                .collect::<Vec<_>>()
+                .await;
             assert!(matches!(
                 events.as_slice(),
                 [

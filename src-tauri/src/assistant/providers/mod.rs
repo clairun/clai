@@ -189,16 +189,12 @@ pub(crate) fn parse_tool_arguments(tool_name: &str, raw: &str) -> serde_json::Va
 // Mirror reqwest 0.12's Client::new().execute checks before transport.
 // A redirect can also return a builder error after submission, so checking
 // the final error would discard real attempts. Let execute return its own error.
-fn api_attempt(
-    request: &reqwest::Request,
-    model: &str,
-    supported: bool,
-) -> Option<super::usage::Attempt> {
+fn api_attempt(request: &reqwest::Request, model: &str) -> Option<super::usage::Attempt> {
     let url = request.url();
     if !matches!(url.scheme(), "http" | "https") || url.as_str().parse::<http::Uri>().is_err() {
         return None;
     }
-    super::usage::Attempt::arm("api", Some(model), supported)
+    super::usage::Attempt::arm("api", Some(model), true)
 }
 
 #[cfg(test)]
@@ -303,7 +299,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-                assert_eq!(rows, [("error".to_owned(), "unsupported".to_owned())]);
+                assert_eq!(rows, [("error".to_owned(), "interrupted".to_owned())]);
                 sqlx::query("DELETE FROM assistant_usage")
                     .execute(&pool)
                     .await
