@@ -43,7 +43,7 @@ function manyTasks(count: number): FacetValue[] {
   });
 }
 function withTasks(count: number, more = 0): UsageAnalytics['facets'] {
-  return { ...fixtures.daily.report.facets, task: { values: manyTasks(count), more } };
+  return { ...fixtures.daily.report.facets, task: { values: manyTasks(count), more, restValues: 0 } };
 }
 
 describe('FacetRail', () => {

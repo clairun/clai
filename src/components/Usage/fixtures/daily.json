@@ -69,7 +69,8 @@
             "included": true
           }
         ],
-        "more": 0
+        "more": 0,
+        "restValues": 0
       },
       "provider": {
         "values": [
@@ -103,7 +104,8 @@
             "included": true
           }
         ],
-        "more": 0
+        "more": 0,
+        "restValues": 0
       },
       "purpose": {
         "values": [
@@ -137,7 +139,8 @@
             "included": true
           }
         ],
-        "more": 0
+        "more": 0,
+        "restValues": 0
       },
       "task": {
         "values": [
@@ -197,7 +200,8 @@
             "included": true
           }
         ],
-        "more": 0
+        "more": 0,
+        "restValues": 0
       },
       "status": {
         "values": [
@@ -256,7 +260,8 @@
             "included": true
           }
         ],
-        "more": 0
+        "more": 0,
+        "restValues": 0
       }
     },
     "series": {

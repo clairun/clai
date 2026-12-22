@@ -37,7 +37,7 @@ type BreakdownProps = {
   onToggle: (option: UsageOption) => void;
 };
 export function UsageBreakdown({ facet, values, selected, measure, caption, onFacetChange, onToggle }: BreakdownProps) {
-  const { more, rest } = values;
+  const { rest, restValues } = values;
   const rows = values.values.filter(({ included, counts }) => included && !isEmpty(counts))
     .sort((a, b) => compareCounts(a.counts, b.counts, measure));
   // One more bar takes no more room than an Other that holds one value.
@@ -45,7 +45,7 @@ export function UsageBreakdown({ facet, values, selected, measure, caption, onFa
   const folded = rows.slice(top.length).map(({ counts }) => counts);
   if (rest) folded.push(rest);
   const other = folded.length > 0 && {
-    label: `Other (${(rows.length - top.length + (rest ? more : 0)).toLocaleString()})`, counts: addCounts(folded),
+    label: `Other (${(rows.length - top.length + restValues).toLocaleString()})`, counts: addCounts(folded),
   };
   const max = Math.max(...[...top, ...(other ? [other] : [])].map(({ counts }) => Number(valueOf(counts, measure) ?? 0)));
   const ticked = new Set(selected.map(({ key }) => keyId(key)));
@@ -71,7 +71,7 @@ export function UsageBreakdown({ facet, values, selected, measure, caption, onFa
         {other && <div className={styles.bar} data-other><BarContent {...other} measure={measure} max={max} /></div>}
       </div>
       <UsageTable rows={rows} group={facetLabels[facet]} caption={caption}
-        rest={rest && { label: `Other (${more.toLocaleString()})`, counts: rest }} />
+        rest={rest && { label: `Other (${restValues.toLocaleString()})`, counts: rest }} />
     </section>
   );
 }

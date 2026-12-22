@@ -69,7 +69,8 @@ export type FacetValue = {
 export type FacetValues = {
   values: FacetValue[]; // Included first, then by total tokens, observations and key.
   more: number; // Values that exist but are not listed.
-  rest?: UsageCounts; // Sum of the unlisted values that are included.
+  rest?: UsageCounts; // Sum of the unlisted values that are included and have observations. Absent without any.
+  restValues: number; // How many values `rest` adds up.
 };
 export type SeriesBucket = {
   startMs: number; // UTC start of the hour, the day, or the week from Monday.

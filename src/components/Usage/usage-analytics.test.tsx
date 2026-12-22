@@ -152,9 +152,17 @@ describe('UsageBreakdown', () => {
     unmount();
     const { model } = fixtures.otherWithGaps.report.facets;
     const rest = { input: '5', output: '0', total: '5', counted: '1', missing: '0' };
-    const cut = breakdown('otherWithGaps', { values: { ...model, more: 740, rest } });
-    expect(cut.container.querySelector('[data-other]')).toHaveTextContent(/^Other \(742\)6\+/);
-    expect(rowTexts().at(-1)).toMatch(/^Other \(740\)5/);
+    const cut = breakdown('otherWithGaps', { values: { ...model, more: 740, rest, restValues: 12 } });
+    expect(cut.container.querySelector('[data-other]')).toHaveTextContent(/^Other \(14\)6\+/);
+    expect(rowTexts().at(-1)).toMatch(/^Other \(12\)5/);
+  });
+
+  it('has no Other when no unlisted value has observations', () => {
+    const { model } = fixtures.daily.report.facets;
+    const { container } = breakdown('daily', { values: { ...model, more: 100 } });
+    expect(bars()).toHaveLength(3);
+    expect(container).not.toHaveTextContent('Other');
+    expect(rowTexts()).toHaveLength(3);
   });
 
   it('sorts the table by any column and keeps unknown totals last', async () => {
