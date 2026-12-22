@@ -41,11 +41,15 @@ impl Attempt {
             row.received = now_ms();
             return;
         }
-        if json["result_index"].as_u64() != Some(index) {
-            row.distrust();
+        let expected = json["result_index"].as_u64() == Some(index);
+        if row.received != 0 {
+            if !expected {
+                self.unfinished.get_or_insert(("ambiguous", now_ms()));
+            }
             return;
         }
-        if row.received != 0 {
+        if !expected {
+            row.distrust();
             return;
         }
         row.received = now_ms();
@@ -68,7 +72,8 @@ impl Attempt {
         self.unfinished = CLAUDE_MAIN_LOOP_FIELDS
             .into_iter()
             .zip([counts.base, counts.write, counts.read, counts.output])
-            .any(|(field, counted)| json["usage"][field].as_i64() > counted);
+            .any(|(field, counted)| json["usage"][field].as_i64() > counted)
+            .then_some(("interrupted", row.received));
         let mut used = usage
             .as_object()
             .into_iter()

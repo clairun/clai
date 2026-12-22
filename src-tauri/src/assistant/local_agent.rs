@@ -7928,6 +7928,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_claude_gaps_date_from_their_first_sign_across_midnight() {
+        use crate::assistant::usage;
+        use serde_json::json;
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let error = json!({"type":"error"});
+        let result = |index| claude_result(index, &json!({"m": claude_model_usage(1)}), 1, 1);
+        for (run, last) in [("error", &error), ("late result", &result(0))] {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::new(&scope);
+            live.ensure_observation();
+            live.on_event(&init);
+            usage::TEST_TIME.sync_scope(BEFORE, || live.on_event(&error));
+            usage::TEST_TIME.sync_scope(AFTER, || {
+                live.on_event(last);
+                usage::finish(&mut live.observation, "cancelled");
+            });
+        }
+        let scope = usage::context(&pool, "s", Some("summary"), "auto", &connection).await;
+        let mut summary = scope.cli();
+        for (time, frame) in [
+            (BEFORE - 1, &init),
+            (BEFORE - 1, &result(0)),
+            (BEFORE, &result(1)),
+            (AFTER, &result(2)),
+        ] {
+            let line = frame.to_string();
+            let attempt = summary.as_mut().unwrap();
+            usage::TEST_TIME.sync_scope(time, || attempt.claude_line(line.as_bytes()));
+        }
+        usage::TEST_TIME.sync_scope(AFTER, || usage::cli_finished(&mut summary, true));
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT concat_ws(' ', run_id || ':', outcome, gap, input || '/' || output), received_ms
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("error: error interrupted".to_owned(), BEFORE),
+                ("late result: error 60/8".to_owned(), AFTER),
+                ("summary: ok 60/8".to_owned(), BEFORE - 1),
+                ("summary: ok ambiguous".to_owned(), BEFORE),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn usage_claude_results_without_usable_counts_leave_gaps() {
         use serde_json::json;
         let model = claude_model_usage;
