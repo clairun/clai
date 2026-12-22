@@ -194,7 +194,9 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
         let ctx = &row.context;
         let counts = &row.counts;
         let model = (!row.model.is_empty()).then_some(&row.model);
-        let origin = if row.reported.is_some() {
+        let origin = if row.mixed {
+            "mixed"
+        } else if row.reported.is_some() {
             "reported"
         } else if model.is_some() {
             "requested"
@@ -206,6 +208,7 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
         let bind = |sql: &'static str| {
             sqlx::query(sql)
                 .bind(&row.attempt)
+                .bind(row.unit)
                 .bind(&ctx.session)
                 .bind(&ctx.task)
                 .bind(&ctx.run)
@@ -238,7 +241,7 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
                 transport, connection_id, protocol_id, requested_model, reported_model,
                 origin, scope, outcome, gap, partial_input, partial_output,
                 input, output, cache_read, cache_write, reasoning
-             ) VALUES (?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(attempt_id, unit_id) DO NOTHING",
         )
         .execute(&mut *tx)
@@ -248,7 +251,7 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
         // row-value IS treats two absent optional fields as equal.
         if inserted == 0
             && bind(
-                "SELECT 1 FROM assistant_usage WHERE attempt_id=? AND unit_id='all'
+                "SELECT 1 FROM assistant_usage WHERE attempt_id=? AND unit_id=?
              AND (session_id, task_id, run_id, received_ms, purpose, transport,
                   connection_id, protocol_id, requested_model, reported_model,
                   origin, scope, outcome, gap, partial_input, partial_output,
@@ -295,9 +298,11 @@ mod tests {
             .map(|(index, input)| Observation {
                 context: context.clone(),
                 attempt: index.to_string(),
+                unit: "all",
                 transport: "api",
                 model: "m".into(),
                 reported: None,
+                mixed: false,
                 outcome: "ok",
                 received: 10,
                 gap: None,

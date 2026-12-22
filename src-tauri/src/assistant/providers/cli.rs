@@ -222,12 +222,7 @@ async fn prepare_cli_summary(
         }
     };
     Ok(Box::pin(async move {
-        let output = run_cli_json_command(runtime, command, &prompt).await?;
-        let summary = match runtime {
-            CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
-            CliRuntime::Codex => parse_codex_summary(&output)?,
-            CliRuntime::OpenCode => parse_opencode_summary(&output)?,
-        };
+        let summary = run_cli_summary(runtime, command, &prompt, CLI_SUMMARY_TIMEOUT).await?;
         let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
         if let Some(reason) = summary.stop_reason {
             events.push(Ok(ProviderEvent::StopReason { reason }));
@@ -420,12 +415,20 @@ fn process_env(
     Ok(env)
 }
 
-async fn run_cli_json_command(
+/// Runs a CLI summarizer and parses its answer. The outcome recorded for its
+/// usage is the one returned, as a CLI can report a failure and exit with 0.
+async fn run_cli_summary(
     runtime: CliRuntime,
     command: tokio::process::Command,
     prompt: &str,
-) -> Result<String, ProviderError> {
-    run_cli_json_command_with_timeout(runtime, command, prompt, CLI_SUMMARY_TIMEOUT).await
+    timeout: Duration,
+) -> Result<CliSummary, ProviderError> {
+    let mut observation = None;
+    let summary = run_cli_json_command(runtime, command, prompt, timeout, &mut observation)
+        .await
+        .and_then(|output| parse_summary(runtime, &output));
+    crate::assistant::usage::cli_finished(&mut observation, summary.is_ok());
+    summary
 }
 
 /// Feed `prompt` to a CLI summarizer on stdin and collect its stdout.
@@ -446,11 +449,15 @@ async fn run_cli_json_command(
 /// direct child, then bound the reap. These CLIs spawn helpers of their own
 /// (MCP servers, sandbox helpers, an OpenCode server), and orphaning them is
 /// how the pipes stay open.
-async fn run_cli_json_command_with_timeout(
+///
+/// `observation` is armed here. A failed exchange finishes it before the
+/// cleanup; after a clean one the caller does, once it has read the answer.
+async fn run_cli_json_command(
     runtime: CliRuntime,
     mut command: tokio::process::Command,
     prompt: &str,
     timeout: Duration,
+    observation: &mut Option<crate::assistant::usage::Attempt>,
 ) -> Result<String, ProviderError> {
     command
         .stdin(Stdio::piped())
@@ -469,7 +476,6 @@ async fn run_cli_json_command_with_timeout(
         ))
     })?;
 
-    let mut observation = None;
     let stdout = child
         .stdout
         .take()
@@ -479,12 +485,14 @@ async fn run_cli_json_command_with_timeout(
         .take()
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
     let stdin = child.stdin.take();
+    *observation = stdin
+        .as_ref()
+        .and_then(|_| crate::assistant::usage::Attempt::arm("cli", None, false));
     // Dropping `stdin` when the write ends is the child's EOF.
     let write = async {
         let Some(mut stdin) = stdin else {
             return Ok(());
         };
-        observation = crate::assistant::usage::Attempt::arm("cli", None, false);
         stdin.write_all(prompt.as_bytes()).await?;
         stdin.shutdown().await
     };
@@ -499,14 +507,19 @@ async fn run_cli_json_command_with_timeout(
     // drops the pipe ends with it, so nothing keeps reading for a helper
     // that inherited them and escaped the process group.
     let exchange = tokio::time::timeout(timeout, async {
-        tokio::join!(write, child.wait(), read_pipe(stdout), read_pipe(stderr))
+        let observed = observation
+            .as_mut()
+            .filter(|_| matches!(runtime, CliRuntime::ClaudeCode));
+        let stdout = read_stdout(stdout, observed);
+        tokio::join!(write, child.wait(), stdout, read_pipe(stderr))
     })
     .await;
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
-    let success = matches!(&exchange,Ok((Ok(()),Ok(status),Ok(_),Ok(_))) if status.success());
-    crate::assistant::usage::cli_finished(&mut observation, success);
+    if !matches!(&exchange, Ok((Ok(()), Ok(status), Ok(_), Ok(_))) if status.success()) {
+        crate::assistant::usage::cli_finished(observation, false);
+    }
     let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();
@@ -554,6 +567,42 @@ where
     let mut buffer = Vec::new();
     pipe.read_to_end(&mut buffer).await?;
     Ok(buffer)
+}
+
+/// Reads like [`read_pipe`], but shows each line to a Claude Code usage
+/// observation as it arrives: a timeout, a failed exit or a Stop after the
+/// `result` keeps its counts, and so does the gap of a line that grew too long
+/// before it ended.
+async fn read_stdout<R>(
+    mut pipe: R,
+    mut observation: Option<&mut crate::assistant::usage::Attempt>,
+) -> Result<Vec<u8>, std::io::Error>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut line = 0;
+    loop {
+        buffer.reserve(8 * 1024);
+        let mut unread = buffer.len();
+        let ended = pipe.read_buf(&mut buffer).await? == 0;
+        if let Some(observation) = observation.as_deref_mut() {
+            while let Some(length) = buffer[unread..].iter().position(|byte| *byte == b'\n') {
+                let end = unread + length;
+                observation.claude_line(&buffer[line..end]);
+                line = end + 1;
+                unread = line;
+            }
+            if ended {
+                observation.claude_line(&buffer[line..]);
+            } else {
+                observation.claude_partial_line(buffer.len() - line);
+            }
+        }
+        if ended {
+            return Ok(buffer);
+        }
+    }
 }
 
 fn command_failed(
@@ -642,6 +691,14 @@ fn role_label(role: &MessageRole) -> &'static str {
 struct CliSummary {
     text: String,
     stop_reason: Option<String>,
+}
+
+fn parse_summary(runtime: CliRuntime, stdout: &str) -> Result<CliSummary, ProviderError> {
+    match runtime {
+        CliRuntime::ClaudeCode => parse_claude_summary(stdout),
+        CliRuntime::Codex => parse_codex_summary(stdout),
+        CliRuntime::OpenCode => parse_opencode_summary(stdout),
+    }
 }
 
 /// Claude Code finishes with a `result` event: `subtype` `success` and not
@@ -1371,7 +1428,13 @@ mod tests {
 
         let output = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &prompt),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &prompt,
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("writing and draining must be concurrent, not sequential")
@@ -1390,11 +1453,12 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 &oversized_prompt(),
                 Duration::from_millis(250),
+                &mut None,
             ),
         )
         .await
@@ -1427,11 +1491,12 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_millis(250),
+                &mut None,
             ),
         )
         .await
@@ -1470,11 +1535,12 @@ mod tests {
 
         let abandoned = tokio::time::timeout(
             Duration::from_millis(250),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_secs(30),
+                &mut None,
             ),
         )
         .await;
@@ -1516,11 +1582,12 @@ mod tests {
 
         let abandoned = tokio::time::timeout(
             Duration::from_millis(500),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_secs(30),
+                &mut None,
             ),
         )
         .await;
@@ -1533,6 +1600,174 @@ mod tests {
         assert!(
             marker.exists(),
             "the helper could still write: the abandoned exchange left its pipe open"
+        );
+    }
+
+    /// Counts are kept once the `result` line is complete, however the
+    /// process ends. A newline completes it, or the end of the output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn usage_claude_summary_keeps_reported_counts_when_the_process_fails() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","result_index":0,"model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
+        let init = &format!("{init}\n");
+        let line = &format!("{result}\n");
+        let rejected = &line.replace(r#""is_error":false"#, r#""is_error":true"#);
+        let conflicting = &line.replace(r#"{"m":"#, r#"{"n":"#);
+        let another = &line.replace(r#""result_index":0"#, r#""result_index":1"#);
+        let unnumbered = &line.replace(r#""result_index":0,"#, "");
+        let open = &format!("\"{}\"", "x".repeat(1 << 20));
+        let oversized = &format!("{open}\n");
+        for (run, stdout, end) in [
+            ("finished", format!("{init}{line}"), "exit 0"),
+            ("ended by EOF", format!("{init}{result}"), "exit 0"),
+            ("cut off", format!("{init}{result}"), "sleep 60"),
+            ("rejected", format!("{init}{rejected}"), "exit 0"),
+            ("failed", format!("{init}{line}"), "exit 3"),
+            ("timed out", format!("{init}{line}"), "sleep 60"),
+            ("dropped", format!("{init}{line}"), "sleep 60"),
+            ("unreported", init.clone(), "sleep 60"),
+            ("conflict", format!("{init}{line}{conflicting}"), "exit 0"),
+            (
+                "two more",
+                format!("{init}{line}{unnumbered}{another}"),
+                "exit 0",
+            ),
+            ("another first", format!("{init}{another}{line}"), "exit 0"),
+            ("unnumbered", format!("{init}{unnumbered}{line}"), "exit 0"),
+            ("long first", format!("{oversized}{init}{line}"), "exit 0"),
+            ("long last", format!("{init}{line}{oversized}"), "exit 0"),
+            ("long open", format!("{init}{line}{open}"), "sleep 60"),
+            ("no init", format!("{line}{another}{oversized}"), "exit 0"),
+        ] {
+            // Seconds until the exchange times out and until its caller drops it.
+            let (timeout, deadline) = match (run, end) {
+                ("dropped", _) => (30, 2),
+                (_, "sleep 60") => (2, 60),
+                _ => (30, 60),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join("output");
+            std::fs::write(&output, &stdout).unwrap();
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(format!("cat >/dev/null; cat \"$1\"; {end}"))
+                .arg("sh")
+                .arg(&output);
+            let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID);
+            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let summary = run_cli_summary(
+                CliRuntime::ClaudeCode,
+                command,
+                "prompt",
+                Duration::from_secs(timeout),
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline);
+            let delivered = scope
+                .run(usage::summary_call(deadline, summary))
+                .await
+                .and_then(Result::ok)
+                .map(|summary| summary.text);
+            let accepted = end == "exit 0" && run != "rejected";
+            assert_eq!(delivered.as_deref(), accepted.then_some("ok"));
+        }
+        usage::drain(&pool).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', run_id || ':', outcome, reported_model, gap, input || '/' || output)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "finished: ok m 600/80",
+                "ended by EOF: ok m 600/80",
+                "cut off: error interrupted",
+                "rejected: error m 600/80",
+                "failed: error m 600/80",
+                "timed out: error m 600/80",
+                "dropped: error m 600/80",
+                "unreported: error interrupted",
+                "conflict: ok m 600/80",
+                "two more: ok m 600/80",
+                "two more: ok ambiguous",
+                "another first: ok ambiguous",
+                "unnumbered: ok ambiguous",
+                "long first: ok ambiguous",
+                "long last: ok m 600/80",
+                "long last: ok ambiguous",
+                "long open: error m 600/80",
+                "long open: error ambiguous",
+                "no init: ok unsupported",
+            ]
+        );
+    }
+
+    /// A line is too long from its first byte over 1 MiB, not counting the
+    /// newline, even if the caller gives up before it ends.
+    #[tokio::test]
+    async fn usage_claude_summary_notices_a_long_line_before_it_ends() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        const LIMIT: usize = 1 << 20;
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
+        let result = r#"{"type":"result","result_index":0,"model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}}}"#;
+        let padding = " ".repeat(LIMIT - result.len());
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID);
+        for (run, stdout) in [
+            ("full result", format!("{init}\n{result}{padding}\n")),
+            (
+                "full line",
+                format!("{init}\n{result}\n{}", "x".repeat(LIMIT)),
+            ),
+            (
+                "long line",
+                format!("{init}\n{result}\n{}", "x".repeat(LIMIT + 1)),
+            ),
+            ("long first", format!("{init}\n{}", "x".repeat(LIMIT + 1))),
+        ] {
+            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let mut observation = scope.cli();
+            // The writer stays open, so the reader never sees the end.
+            let (mut writer, reader) = tokio::io::duplex(4 * LIMIT);
+            writer.write_all(stdout.as_bytes()).await.unwrap();
+            {
+                let mut read = Box::pin(read_stdout(reader, observation.as_mut()));
+                let read = usage::TEST_TIME.sync_scope(BEFORE, || read.as_mut().now_or_never());
+                assert!(read.is_none());
+            }
+            usage::TEST_TIME.sync_scope(AFTER, || usage::finish(&mut observation, "cancelled"));
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT concat_ws(' ', run_id || ':', gap, input || '/' || output), received_ms
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "full result: 600/80",
+                "full line: 600/80",
+                "long line: 600/80",
+                "long line: ambiguous",
+                "long first: ambiguous",
+            ]
+            .map(|row| (row.to_owned(), BEFORE))
         );
     }
 
@@ -1554,7 +1789,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &oversized_prompt()),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &oversized_prompt(),
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("an early exit must not hang the write");
@@ -1581,7 +1822,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &oversized_prompt()),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &oversized_prompt(),
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("a silent early exit must not hang the write");

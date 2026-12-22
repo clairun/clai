@@ -9,6 +9,7 @@ use std::{
     future::Future,
     sync::{Arc, OnceLock},
 };
+mod claude;
 pub(crate) mod report;
 mod writer;
 #[cfg(test)]
@@ -137,9 +138,11 @@ struct Counts {
 struct Observation {
     context: Arc<Context>,
     attempt: String,
+    unit: &'static str,
     transport: &'static str,
     model: String,
     reported: Option<String>,
+    mixed: bool,
     outcome: &'static str,
     received: i64,
     gap: Option<&'static str>,
@@ -156,8 +159,17 @@ pub(super) struct Attempt {
     row: Option<Observation>,
     exit: Option<Exit>,
     started: bool,
+    /// Reason and time of the first sign of tokens outside the final counts.
+    /// They get a gap of their own beside the counted row, without its model.
+    unfinished: Option<(&'static str, i64)>,
+    /// Time of the first error reported before the end. It outweighs any later
+    /// outcome and dates the gap if no result follows.
+    failed: Option<i64>,
 }
 impl Attempt {
+    pub(super) fn fail(&mut self) {
+        self.failed.get_or_insert_with(now_ms);
+    }
     pub(super) fn unsupported(&mut self) {
         if let Some(row) = &mut self.row {
             row.gap = Some("unsupported");
@@ -186,9 +198,11 @@ impl Attempt {
         Some(Self {
             row: Some(Observation {
                 attempt: uuid::Uuid::new_v4().to_string(),
+                unit: "all",
                 transport,
                 model: model.into(),
                 reported: None,
+                mixed: false,
                 context,
                 outcome: "cancelled",
                 received: 0,
@@ -201,10 +215,16 @@ impl Attempt {
             }),
             exit: EXIT.try_with(Clone::clone).ok(),
             started: false,
+            unfinished: None,
+            failed: None,
         })
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
         if let Some(mut row) = self.row.take() {
+            let (outcome, time) = match self.failed {
+                Some(time) => ("error", time),
+                None => (outcome, now_ms()),
+            };
             // The response completed without ever reporting usage.
             if outcome == "ok" && row.gap == Some("interrupted") {
                 row.gap = Some("absent");
@@ -213,13 +233,32 @@ impl Attempt {
                 .exit
                 .as_ref()
                 .and_then(|exit| exit.get().copied())
-                .unwrap_or_else(|| (outcome, now_ms()));
+                .unwrap_or((outcome, time));
             row.outcome = outcome;
             if row.received == 0 {
                 row.received = time;
                 row.counts = Counts::default();
             }
+            let unfinished =
+                self.unfinished
+                    .filter(|_| row.gap.is_none())
+                    .map(|(gap, received)| Observation {
+                        context: row.context.clone(),
+                        attempt: row.attempt.clone(),
+                        unit: "unfinished",
+                        transport: row.transport,
+                        model: row.model.clone(),
+                        reported: None,
+                        mixed: false,
+                        outcome,
+                        received,
+                        gap: Some(gap),
+                        counts: Counts::default(),
+                    });
             writer::enqueue(row);
+            if let Some(unfinished) = unfinished {
+                writer::enqueue(unfinished);
+            }
         }
     }
     pub(super) fn frame(&mut self, event: &str, json: &Value) {

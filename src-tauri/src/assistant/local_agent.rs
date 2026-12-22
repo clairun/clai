@@ -1163,6 +1163,8 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 struct ClaudeLiveInput {
     usage: super::usage::Scope,
     observation: Option<super::usage::Attempt>,
+    /// The `result_index` that ends the current turn.
+    next_result: u64,
     phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
@@ -1310,6 +1312,26 @@ impl ClaudeLiveInput {
         }
     }
 
+    // The CLI numbers the results of a process in the order it writes them. A
+    // lower index than expected repeats a turn that is already saved; a higher
+    // one means a result was lost.
+    fn observe_result(&mut self, value: &Value) {
+        // The maximum has no successor, so it is as invalid as a missing index.
+        let index = value["result_index"].as_u64().filter(|i| *i < u64::MAX);
+        if index.is_some_and(|index| index < self.next_result) {
+            return;
+        }
+        // Without an init of its own the turn still leaves a gap.
+        self.ensure_observation();
+        if let Some(attempt) = &mut self.observation {
+            attempt.claude_result(value, index == Some(self.next_result));
+        }
+        super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
+        if let Some(index) = index {
+            self.next_result = index + 1;
+        }
+    }
+
     fn wake(&mut self) {
         self.wake_pending = true;
     }
@@ -1384,9 +1406,14 @@ impl ClaudeLiveInput {
     fn on_event(&mut self, value: &Value) -> StreamStep {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
-            Some("error") => super::usage::cli_finished(&mut self.observation, false),
+            Some("error") => {
+                // The turn's result can still follow with its counts.
+                if let Some(attempt) = &mut self.observation {
+                    attempt.fail();
+                }
+            }
             Some("result") => {
-                super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
+                self.observe_result(value);
                 self.phase = ClaudeInputPhase::BetweenTurns;
                 step.may_close = true;
             }
@@ -1394,6 +1421,9 @@ impl ClaudeLiveInput {
                 step.rotate = self.phase == ClaudeInputPhase::BetweenTurns;
                 if step.rotate {
                     self.ensure_observation();
+                }
+                if let Some(attempt) = &mut self.observation {
+                    attempt.claude_init(value);
                 }
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
@@ -7483,7 +7513,7 @@ mod tests {
                         Ok(false)
                     )),
                     "queued" => {
-                        live.on_event(&serde_json::json!({"type":"result", "is_error":false}));
+                        live.phase = ClaudeInputPhase::BetweenTurns;
                         assert!(!live
                             .write_queued(&mut stdin, payload, &cancel)
                             .await
@@ -7539,7 +7569,7 @@ mod tests {
         let scope = usage::context(&pool, "s", Some("queued"), "chat", &connection).await;
         let mut live = ClaudeLiveInput::new(&scope);
         let result = serde_json::json!({"type":"result", "is_error":false});
-        live.on_event(&result);
+        live.phase = ClaudeInputPhase::BetweenTurns;
         let cancel = CancellationToken::new();
         let mut sent = false;
         let send = async {
@@ -7678,6 +7708,396 @@ mod tests {
                 ("cancelled".into(), "cancelled".into()),
                 ("deferred".into(), "ok".into()),
                 ("deferred".into(), "ok".into()),
+            ]
+        );
+    }
+
+    /// Usage of request `n` in the Claude Code 2.1.355 replays, whose mock
+    /// reports n times 10 base, 20 write, 30 read and 8 output tokens.
+    fn claude_model_usage(n: i64) -> Value {
+        serde_json::json!({
+            "inputTokens": 10 * n, "cacheCreationInputTokens": 20 * n,
+            "cacheReadInputTokens": 30 * n, "outputTokens": 8 * n,
+        })
+    }
+
+    /// The `result` numbered `index`, with the turn's models, the units its
+    /// main loop used and the units of the whole session.
+    fn claude_result(index: i64, turn: &Value, main: i64, session: i64) -> Value {
+        serde_json::json!({
+            "type": "result", "is_error": false, "result_index": index,
+            "model_usage_since_last_result": turn,
+            "usage": {
+                "input_tokens": 10 * main, "cache_creation_input_tokens": 20 * main,
+                "cache_read_input_tokens": 30 * main, "output_tokens": 8 * main,
+            },
+            "modelUsage": { "m": claude_model_usage(session) },
+        })
+    }
+
+    /// Runs each turn's frames through the live input state and returns the
+    /// observations as text, absent columns left out. A string is a follow-up
+    /// written to the CLI.
+    async fn claude_observations(turns: &[(&str, Vec<Value>)]) -> Vec<String> {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        for (run, frames) in turns {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::new(&scope);
+            let prompt = std::future::ready("prompt".to_owned());
+            assert!(matches!(
+                live.write_initial(&mut tokio::io::sink(), prompt, &CancellationToken::new())
+                    .await,
+                Ok(true)
+            ));
+            for frame in frames {
+                if let Some(text) = frame.as_str() {
+                    let cancel = CancellationToken::new();
+                    assert!(live
+                        .write_queued(&mut tokio::io::sink(), text, &cancel)
+                        .await
+                        .unwrap());
+                } else {
+                    live.on_event(frame);
+                }
+            }
+            usage::finish(&mut live.observation, "cancelled");
+        }
+        usage::drain(&pool).await;
+        sqlx::query_scalar(
+            "SELECT concat_ws(' ', run_id || ':', unit_id, outcome, origin, reported_model, gap,
+                input || '/' || output, 'read ' || cache_read, 'write ' || cache_write,
+                'output ' || partial_output)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_claude_turns_count_only_what_each_result_adds() {
+        use serde_json::json;
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let old = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.354"});
+        let answer = json!({"type":"assistant"});
+        let steered = json!({"type":"user", "isReplay":true, "isSynthetic":true});
+        let result = |turn: i64, main: i64, session: i64| {
+            claude_result(0, &json!({"m": claude_model_usage(turn)}), main, session)
+        };
+        let mut failed = result(9, 9, 9);
+        failed["is_error"] = json!(true);
+        let mut second = result(2, 2, 3);
+        second["result_index"] = json!(1);
+        // Request 8 broke off mid-stream and 9 replaced it.
+        let mut fallback = result(9, 17, 9);
+        fallback["usage"]["output_tokens"] = json!(73);
+        let rows = claude_observations(&[
+            ("fresh", vec![init.clone(), result(1, 1, 1)]),
+            // Requests 3 and 4 compacted the resumed session, 5 answered.
+            ("compacted", vec![init.clone(), result(12, 5, 13)]),
+            (
+                "text steer",
+                vec![
+                    init.clone(),
+                    answer.clone(),
+                    result(1, 1, 1),
+                    init.clone(),
+                    answer.clone(),
+                    second,
+                ],
+            ),
+            (
+                "tool steer",
+                vec![
+                    init.clone(),
+                    answer.clone(),
+                    steered,
+                    answer.clone(),
+                    result(3, 3, 3),
+                ],
+            ),
+            ("failed", vec![init.clone(), failed]),
+            ("fallback", vec![init.clone(), fallback]),
+            ("old", vec![old, result(1, 1, 1)]),
+            ("no init", vec![result(1, 1, 1)]),
+            ("stopped", vec![init, answer]),
+        ])
+        .await;
+        assert_eq!(
+            rows,
+            [
+                "fresh: all ok reported m 60/8 read 30 write 20",
+                "compacted: all ok reported m 720/96 read 360 write 240",
+                "text steer: all ok reported m 60/8 read 30 write 20",
+                "text steer: all ok reported m 120/16 read 60 write 40",
+                "tool steer: all ok reported m 180/24 read 90 write 60",
+                "failed: all error reported m 540/72 read 270 write 180",
+                "fallback: all ok reported m 540/72 read 270 write 180",
+                "fallback: unfinished ok requested interrupted",
+                "old: all ok requested unsupported",
+                "no init: all ok requested unsupported",
+                "stopped: all cancelled requested interrupted",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_first_result_of_each_index_is_final() {
+        use serde_json::json;
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let old = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.354"});
+        let error = json!({"type":"error"});
+        let next = json!("next");
+        let result =
+            |index: i64, n: i64| claude_result(index, &json!({"m": claude_model_usage(n)}), n, n);
+        let (one, two) = (result(0, 1), result(1, 2));
+        let other_model = claude_result(0, &json!({"n": claude_model_usage(2)}), 2, 2);
+        let mut unnumbered = result(1, 2);
+        unnumbered["result_index"] = Value::Null;
+        let (mut last, mut maximum) = (result(1, 2), result(1, 2));
+        last["result_index"] = json!(u64::MAX - 1);
+        maximum["result_index"] = json!(u64::MAX);
+        let turn = |frames: &[&Value]| frames.iter().copied().cloned().collect::<Vec<_>>();
+        let rows = claude_observations(&[
+            // Each run ends with a Stop, which only an open turn records.
+            ("stale", turn(&[&init, &one, &init, &two, &init, &one])),
+            ("repeated", turn(&[&init, &one, &one, &init, &two, &two])),
+            ("same counts", turn(&[&init, &one, &init, &result(1, 1)])),
+            (
+                "conflicting",
+                turn(&[&init, &one, &other_model, &init, &two]),
+            ),
+            ("follow-up", turn(&[&init, &one, &next, &one, &init, &two])),
+            (
+                "lost",
+                turn(&[&init, &one, &init, &result(2, 2), &init, &result(3, 3)]),
+            ),
+            (
+                "unnumbered",
+                turn(&[&init, &one, &init, &unnumbered, &init, &two]),
+            ),
+            ("invalid", turn(&[&init, &result(-1, 2), &init, &one])),
+            (
+                "maximum",
+                turn(&[&init, &maximum, &init, &maximum, &init, &one]),
+            ),
+            (
+                "after last",
+                turn(&[&init, &last, &init, &maximum, &init, &maximum]),
+            ),
+            ("no init", turn(&[&init, &one, &two])),
+            (
+                "old",
+                turn(&[&old, &one, &old, &result(2, 2), &old, &unnumbered]),
+            ),
+            (
+                "no init or index",
+                turn(&[&init, &one, &unnumbered, &init, &two]),
+            ),
+            ("error", turn(&[&init, &error, &one, &init, &two])),
+            ("only error", turn(&[&init, &error])),
+        ])
+        .await;
+        assert_eq!(
+            rows,
+            [
+                "stale: all ok reported m 60/8 read 30 write 20",
+                "stale: all ok reported m 120/16 read 60 write 40",
+                "stale: all cancelled requested interrupted",
+                "repeated: all ok reported m 60/8 read 30 write 20",
+                "repeated: all ok reported m 120/16 read 60 write 40",
+                "same counts: all ok reported m 60/8 read 30 write 20",
+                "same counts: all ok reported m 60/8 read 30 write 20",
+                "conflicting: all ok reported m 60/8 read 30 write 20",
+                "conflicting: all ok reported m 120/16 read 60 write 40",
+                "follow-up: all ok reported m 60/8 read 30 write 20",
+                "follow-up: all ok reported m 120/16 read 60 write 40",
+                "lost: all ok reported m 60/8 read 30 write 20",
+                "lost: all ok requested ambiguous",
+                "lost: all ok reported m 180/24 read 90 write 60",
+                "unnumbered: all ok reported m 60/8 read 30 write 20",
+                "unnumbered: all ok requested ambiguous",
+                "unnumbered: all ok reported m 120/16 read 60 write 40",
+                "invalid: all ok requested ambiguous",
+                "invalid: all ok reported m 60/8 read 30 write 20",
+                "maximum: all ok requested ambiguous",
+                "maximum: all ok requested ambiguous",
+                "maximum: all ok reported m 60/8 read 30 write 20",
+                "after last: all ok requested ambiguous",
+                "after last: all ok requested ambiguous",
+                "after last: all ok requested ambiguous",
+                "no init: all ok reported m 60/8 read 30 write 20",
+                "no init: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "no init or index: all ok reported m 60/8 read 30 write 20",
+                "no init or index: all ok requested unsupported",
+                "no init or index: all ok reported m 120/16 read 60 write 40",
+                "error: all error reported m 60/8 read 30 write 20",
+                "error: all ok reported m 120/16 read 60 write 40",
+                "only error: all error requested interrupted",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_gaps_date_from_their_first_sign_across_midnight() {
+        use crate::assistant::usage;
+        use serde_json::json;
+        const BEFORE: i64 = 1_796_169_599_900;
+        const AFTER: i64 = 1_796_169_602_000;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let error = json!({"type":"error"});
+        let result = |index| claude_result(index, &json!({"m": claude_model_usage(1)}), 1, 1);
+        for (run, last) in [
+            ("error", &error),
+            ("late result", &result(0)),
+            ("unmatched result", &result(1)),
+            ("empty result", &claude_result(0, &json!({}), 0, 0)),
+        ] {
+            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let mut live = ClaudeLiveInput::new(&scope);
+            live.ensure_observation();
+            live.on_event(&init);
+            usage::TEST_TIME.sync_scope(BEFORE, || live.on_event(&error));
+            usage::TEST_TIME.sync_scope(AFTER, || {
+                live.on_event(last);
+                usage::finish(&mut live.observation, "cancelled");
+            });
+        }
+        let long = json!("x".repeat(1 << 20));
+        for (run, frames) in [
+            (
+                "summary",
+                vec![
+                    (BEFORE - 1, init),
+                    (BEFORE - 1, result(0)),
+                    (BEFORE, long),
+                    (AFTER, result(1)),
+                ],
+            ),
+            ("no init", vec![(BEFORE, result(0)), (AFTER, result(0))]),
+        ] {
+            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let mut summary = scope.cli();
+            for (time, frame) in frames {
+                let line = frame.to_string();
+                let attempt = summary.as_mut().unwrap();
+                usage::TEST_TIME.sync_scope(time, || attempt.claude_line(line.as_bytes()));
+            }
+            usage::TEST_TIME.sync_scope(AFTER, || usage::cli_finished(&mut summary, true));
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT concat_ws(' ', run_id || ':', outcome, gap, input || '/' || output), received_ms
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("error: error interrupted".to_owned(), BEFORE),
+                ("late result: error 60/8".to_owned(), AFTER),
+                ("unmatched result: error ambiguous".to_owned(), BEFORE),
+                ("empty result: error absent".to_owned(), BEFORE),
+                ("summary: ok 60/8".to_owned(), BEFORE - 1),
+                ("summary: ok ambiguous".to_owned(), BEFORE),
+                ("no init: ok unsupported".to_owned(), BEFORE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_extra_gaps_do_not_take_the_model_of_the_counts() {
+        use crate::assistant::usage;
+        use serde_json::json;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let model = claude_model_usage;
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let one = claude_result(0, &json!({"A": model(10)}), 10, 10);
+        let mixed = claude_result(0, &json!({"A": model(4), "C": model(6)}), 10, 10);
+        let other = claude_result(1, &json!({"B": model(1)}), 1, 11);
+        // A summary does not pass the "default" model on, so none is requested.
+        for (requested, first) in [("R", &one), ("default", &one), ("R", &mixed)] {
+            let mut connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
+            connection.model_id = requested.into();
+            let scope = usage::context(&pool, "s", None, "auto", &connection).await;
+            let mut summary = scope.cli();
+            for frame in [&init, first, &other] {
+                let attempt = summary.as_mut().unwrap();
+                attempt.claude_line(frame.to_string().as_bytes());
+            }
+            usage::cli_finished(&mut summary, true);
+        }
+        usage::drain(&pool).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', origin, 'requested ' || requested_model,
+                'reported ' || reported_model, gap, input || '/' || output)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "reported requested R reported A 600/80",
+                "requested requested R ambiguous",
+                "reported reported A 600/80",
+                "unknown ambiguous",
+                "mixed requested R 600/80",
+                "requested requested R ambiguous",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_results_without_usable_counts_leave_gaps() {
+        use serde_json::json;
+        let model = claude_model_usage;
+        let mut uncached = model(11);
+        uncached["cacheCreationInputTokens"] = json!(0);
+        uncached["cacheReadInputTokens"] = json!(0);
+        let mut no_cache_field = model(1);
+        no_cache_field["cacheReadInputTokens"] = Value::Null;
+        let mut negative = model(1);
+        negative["outputTokens"] = json!(-8);
+        let turns = [
+            ("uncached", json!({"m":uncached})),
+            ("mixed", json!({"m":model(1), "n":model(2), "o":model(0)})),
+            ("zeroed", json!({"m":model(0)})),
+            ("empty", json!({})),
+            ("missing", Value::Null),
+            ("partial", json!({"m":no_cache_field})),
+            ("invalid", json!({"m":negative})),
+        ]
+        .map(|(run, turn)| {
+            let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+            (run, vec![init, claude_result(0, &turn, 0, 20)])
+        });
+        assert_eq!(
+            claude_observations(&turns).await,
+            [
+                "uncached: all ok reported m 110/88",
+                "mixed: all ok mixed 180/24 read 90 write 60",
+                "zeroed: all ok requested absent",
+                "empty: all ok requested absent",
+                "missing: all ok requested absent",
+                "partial: all ok reported m partial output 8",
+                "invalid: all ok requested invalid",
             ]
         );
     }
