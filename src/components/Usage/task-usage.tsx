@@ -83,6 +83,7 @@ function Snapshot({ report, status }: SnapshotProps) {
         {writeLossPossible && <strong>Some observations could not be saved. </strong>}
         Earlier, interrupted or unsaved work may be absent.
         Claude Code counts may miss interrupted or retried requests.
+        Codex counts may omit automatic compaction and interrupted requests.
       </span>
     </span>
   );

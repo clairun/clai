@@ -99,9 +99,11 @@ function Report({ workspaces, initial }: ReportProps) {
   const taskKey = filters.task ? [workspace, ...filters.task.ids] : undefined;
   return (
     <div className={styles.page}>
-      <div>Token counts reported by providers or Claude Code. Not a bill. Direct API counts are supported only for
-        native Anthropic Messages and OpenAI Chat Completions, not compatible endpoints. CLI counts are supported only
-        for Claude Code 2.1.355, as it reports them for any endpoint.
+      <div>Token counts reported by providers, Claude Code or Codex. Not a bill. Direct API counts are supported only
+        for native Anthropic Messages and OpenAI Chat Completions, not compatible endpoints. CLI counts are supported only
+        for Claude Code 2.1.355, as it reports them for any endpoint, and for Codex 0.179.0 app-server chat with the
+        built-in openai provider and no configured endpoint override. Codex exec chat and standalone Codex summaries
+        are unsupported.
         Summaries include manual and automatic compaction.</div>
       <div className={styles.row}>
         <label>Workspace<select value={workspace} onChange={(event) => {
@@ -176,6 +178,7 @@ function Report({ workspaces, initial }: ReportProps) {
       <div>
         Earlier, interrupted or unsaved work may be absent. A + marks a lower bound when counts are missing.
         Claude Code counts may miss interrupted or retried requests.
+        Codex counts may omit automatic compaction and interrupted requests.
         Cached and written tokens are part of input. Reasoning is part of output.
         Agents can query usage metadata in workspace history and send it to their model provider.
       </div>
