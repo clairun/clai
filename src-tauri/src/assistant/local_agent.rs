@@ -8136,12 +8136,15 @@ mod tests {
         })
     }
 
-    /// The answers to `initialize`, `config/read` and the thread request of a
-    /// verified setup.
+    /// The answers to `initialize`, `config/read` and the thread request of an
+    /// unconfigured Codex 0.179.0.
     fn codex_setup() -> [Value; 3] {
         [
             serde_json::json!({ "userAgent": "clai/0.179.0 (Linux; x86_64)" }),
-            serde_json::json!({ "config": { "openai_base_url": null, "mcp_servers": {} } }),
+            serde_json::json!({ "config": {
+                "openai_base_url": null, "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+                "mcp_servers": {},
+            } }),
             serde_json::json!({ "model": "m", "modelProvider": "openai" }),
         ]
     }
@@ -8246,6 +8249,28 @@ mod tests {
         ] {
             let rows = codex_observations(&codex_setup(), true, &frames).await;
             assert_eq!(rows, [expected], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_baseline_must_name_an_earlier_turn() {
+        for id in [Some(""), None] {
+            let mut unnamed = codex_totals(id.unwrap_or_default(), [90, 0, 0, 25, 0]);
+            if id.is_none() {
+                unnamed["params"].as_object_mut().unwrap().remove("turnId");
+            }
+            for earlier in [vec![], vec![codex_totals("old", [80, 0, 0, 20, 0])]] {
+                let mut frames = earlier;
+                frames.extend([
+                    unnamed.clone(),
+                    codex_started("new"),
+                    codex_totals("new", [110, 0, 0, 32, 0]),
+                    codex_completed("completed"),
+                ]);
+                let rows = codex_observations(&codex_setup(), true, &frames).await;
+                let expected = format!("all ok reported m ambiguous at {}", frames.len());
+                assert_eq!(rows, [expected], "{id:?}");
+            }
         }
     }
 
@@ -8443,6 +8468,14 @@ mod tests {
                 json!({ "chatgpt_base_url": "https://proxy.test" }),
                 unsupported,
             ),
+            // Only the exact default is no override.
+            (
+                1,
+                "/config",
+                json!({ "chatgpt_base_url": "https://chatgpt.com/backend-api/v2" }),
+                unsupported,
+            ),
+            (1, "/config", json!({ "chatgpt_base_url": "" }), unsupported),
             (1, "/config", json!({ "openai_base_url": "" }), counted),
             (1, "/config", json!({}), counted),
             (2, "/modelProvider", json!("proxy"), unsupported),

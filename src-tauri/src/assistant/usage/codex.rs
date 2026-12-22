@@ -5,6 +5,8 @@ use serde_json::Value;
 
 /// The only Codex release whose app-server usage has been verified.
 const CODEX_VERSION: semver::Version = semver::Version::new(0, 179, 0);
+/// What `config/read` reports when no ChatGPT URL is configured.
+const DEFAULT_CHATGPT_URL: &str = "https://chatgpt.com/backend-api/";
 /// Input with its cache reads and writes, then output with its reasoning.
 type Totals = [i64; 5];
 const FIELDS: [&str; 5] = [
@@ -36,10 +38,11 @@ impl Attempt {
         let Some(row) = self.row.as_mut() else { return };
         // Codex reserves the provider id `openai` and ignores an empty base URL.
         // With a ChatGPT login, the ChatGPT URL can also redirect requests.
-        let redirected = ["openai_base_url", "chatgpt_base_url"].iter().any(|key| {
-            let url = config_read_result["config"][*key].as_str();
-            url.is_some_and(|url| !url.is_empty())
-        });
+        let config = &config_read_result["config"];
+        let base_url = &config["openai_base_url"];
+        let chatgpt_url = &config["chatgpt_base_url"];
+        let redirected = !(base_url.is_null() || base_url == "")
+            || !(chatgpt_url.is_null() || chatgpt_url == DEFAULT_CHATGPT_URL);
         if *codex.version() != CODEX_VERSION
             || thread_result["modelProvider"] != "openai"
             || redirected
@@ -74,9 +77,11 @@ impl Attempt {
         let method = message["method"].as_str();
         let Some(turn) = turn else {
             // A resumed thread repeats its totals before the new turn starts.
+            // Without the turn they belong to, they may include the new one.
             if method == Some(TOKEN_USAGE_UPDATED) {
-                thread.totals = totals(params).ok();
-                thread.baseline_turn = params["turnId"].as_str().map(str::to_owned);
+                let earlier = params["turnId"].as_str().filter(|id| valid(id));
+                thread.baseline_turn = earlier.map(str::to_owned);
+                thread.totals = earlier.and_then(|_| totals(params).ok());
             }
             return;
         };
