@@ -1,5 +1,6 @@
 import type { UsageCounts, UsageReport } from '../../assistant/usage';
 import { formatCount } from '../../utils/formatCount';
+import type { Cell } from './analytics-model';
 import styles from './usage.module.css';
 
 export function count(value: string | null, missing = '0') {
@@ -10,6 +11,10 @@ export function count(value: string | null, missing = '0') {
     : BigInt(value).toLocaleString() + (capped ? '+' : '');
   if (!capped) return text;
   return <><span aria-hidden="true">{text}</span><span className={styles.sr}>{text.slice(0, -1)} or more</span></>;
+}
+
+export function cellCount({ value, missing, reported }: Cell) {
+  return <>{count(value, missing)}{reported && <small>{reported}</small>}</>;
 }
 
 export function gaps({ gaps, partialInput, partialOutput }: UsageCounts) {

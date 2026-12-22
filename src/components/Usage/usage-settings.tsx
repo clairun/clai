@@ -171,8 +171,8 @@ function Report({ workspaces, initial }: ReportProps) {
           <UsageSummary report={report} view="settings" />
           {report.writeLossPossible && <div role="alert">Some observations could not be saved.</div>}
           {report.groups.length > 0 && (
-            <UsageTable report={report} group={groups[filters.groupBy]} caption={`${title}, ${range}`}
-              workspaceLabel={filters.groupBy === 'workspace' ? title : undefined} />
+            <UsageTable group={groups[filters.groupBy]} caption={`${title}, ${range}`}
+              rows={report.groups.map((row) => (filters.groupBy === 'workspace' && title ? { ...row, label: title } : row))} />
           )}
         </>}
       </div>
