@@ -230,14 +230,15 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
                 .bind(counts.output.filter(|_| measured))
                 .bind(counts.read.filter(|_| measured))
                 .bind(counts.write.filter(|_| measured))
+                .bind(counts.reasoning.filter(|_| measured))
         };
         let inserted = bind(
             "INSERT INTO assistant_usage (
                 attempt_id, unit_id, session_id, task_id, run_id, received_ms, purpose,
                 transport, connection_id, protocol_id, requested_model, reported_model,
                 origin, scope, outcome, gap, partial_input, partial_output,
-                input, output, cache_read, cache_write
-             ) VALUES (?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                input, output, cache_read, cache_write, reasoning
+             ) VALUES (?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(attempt_id, unit_id) DO NOTHING",
         )
         .execute(&mut *tx)
@@ -252,7 +253,7 @@ async fn save(pool: &DbPool, rows: &[Observation]) -> Result<(), sqlx::Error> {
                   connection_id, protocol_id, requested_model, reported_model,
                   origin, scope, outcome, gap, partial_input, partial_output,
                   input, output, cache_read, cache_write, reasoning)
-             IS (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+             IS (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .fetch_optional(&mut *tx)
             .await?

@@ -27,6 +27,7 @@ use super::ModelsSource;
 
 pub const OPENAI_PROVIDER_ID: &str = "openai";
 const DEFAULT_API_ROOT: &str = "https://api.openai.com/v1";
+const NATIVE_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 
 pub fn provider_descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
@@ -173,25 +174,11 @@ pub(super) async fn stream_chat_completion(
     request: CompletionRequest,
     malformed: MalformedFrames,
 ) -> Result<ProviderStream, ProviderError> {
-    let url = endpoint_url(connection, "chat/completions");
     let brand = catalog::error_code_brand(connection);
-    let body = build_request_body(&request, brand == catalog::GEMINI_ID);
-
     let client = Client::new();
-    let mut builder = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .json(&body);
-    if let Some(key) = &api_key {
-        builder = builder.header("Authorization", format!("Bearer {}", key));
-    }
-    for (name, value) in catalog_extra_headers(connection) {
-        builder = builder.header(name, value);
-    }
-    let outbound = builder
-        .build()
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-    let mut attempt = super::api_attempt(&outbound, &request.model_id, false);
+    let (outbound, native) =
+        chat_request(&client, connection, &brand, api_key.as_deref(), &request)?;
+    let mut attempt = super::api_attempt(&outbound, &request.model_id, native);
     let resp = client
         .execute(outbound)
         .await
@@ -203,16 +190,57 @@ pub(super) async fn stream_chat_completion(
         return Err(ProviderError::Failed(read_failure(&brand, resp).await));
     }
 
-    let byte_stream = resp.bytes_stream();
-    let event_stream = sse_to_provider_events_with(byte_stream, brand, malformed);
-
-    Ok(Box::pin(event_stream.inspect(move |event| match event {
-        Ok(ProviderEvent::MessageComplete) => crate::assistant::usage::finish(&mut attempt, "ok"),
-        Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
-            crate::assistant::usage::finish(&mut attempt, "error");
+    // A redirect may have moved the request to another service.
+    if resp.url().as_str() != NATIVE_CHAT_URL {
+        if let Some(a) = &mut attempt {
+            a.unsupported();
         }
-        _ => {}
-    })))
+    }
+    let byte_stream = resp.bytes_stream();
+    Ok(Box::pin(sse_to_provider_events_with(
+        byte_stream,
+        brand,
+        malformed,
+        attempt,
+    )))
+}
+
+/// Whether a chat request goes to OpenAI itself, whose usage contract CLAI
+/// relies on. Takes the URL as configured, because reqwest moves URL
+/// credentials into a header when it builds the request.
+fn is_native_chat(brand: &str, url: &str) -> bool {
+    brand == OPENAI_PROVIDER_ID
+        && reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == NATIVE_CHAT_URL)
+}
+
+/// The chat request, and whether it is native and so asks for token usage.
+fn chat_request(
+    client: &Client,
+    connection: &ProviderConnection,
+    brand: &str,
+    api_key: Option<&str>,
+    request: &CompletionRequest,
+) -> Result<(reqwest::Request, bool), ProviderError> {
+    let url = endpoint_url(connection, "chat/completions");
+    let native = is_native_chat(brand, &url);
+    let mut body = build_request_body(request, brand == catalog::GEMINI_ID);
+    if native {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    let mut builder = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .json(&body);
+    if let Some(key) = api_key {
+        builder = builder.header("Authorization", format!("Bearer {}", key));
+    }
+    for (name, value) in catalog_extra_headers(connection) {
+        builder = builder.header(name, value);
+    }
+    let outbound = builder
+        .build()
+        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+    Ok((outbound, native))
 }
 
 /// Per-provider extra headers declared on the catalog entry.
@@ -616,6 +644,7 @@ impl PendingFinish {
 
 /// Full state carried through the SSE stream unfold.
 struct SseState {
+    attempt: Option<crate::assistant::usage::Attempt>,
     events: Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>,
     is_first: bool,
     pending: PendingFinish,
@@ -630,15 +659,17 @@ pub(in crate::assistant) fn sse_to_provider_events(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
-    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip)
+    sse_to_provider_events_with(byte_stream, brand, MalformedFrames::Skip, None)
 }
 
-pub(in crate::assistant) fn sse_to_provider_events_with(
+fn sse_to_provider_events_with(
     byte_stream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     brand: String,
     malformed: MalformedFrames,
+    attempt: Option<crate::assistant::usage::Attempt>,
 ) -> impl Stream<Item = Result<ProviderEvent, ProviderError>> + Send {
     let state = SseState {
+        attempt,
         events: sse_events(byte_stream).boxed(),
         is_first: true,
         pending: PendingFinish::default(),
@@ -650,8 +681,9 @@ pub(in crate::assistant) fn sse_to_provider_events_with(
         loop {
             let events = match state.events.next().await {
                 Some(Ok(event)) => handle_malformed_frames(
-                    parse_sse_frame(
+                    parse_observed_frame(
                         &event,
+                        &mut state.attempt,
                         &state.brand,
                         &mut state.is_first,
                         &mut state.pending,
@@ -661,8 +693,22 @@ pub(in crate::assistant) fn sse_to_provider_events_with(
                 ),
                 Some(Err(error)) => vec![Err(error)],
                 None if state.pending.reason.is_some() => state.pending.complete(),
-                None => return None,
+                None => {
+                    crate::assistant::usage::finish(&mut state.attempt, "error");
+                    return None;
+                }
             };
+            for event in &events {
+                match event {
+                    Ok(ProviderEvent::MessageComplete) => {
+                        crate::assistant::usage::finish(&mut state.attempt, "ok");
+                    }
+                    Err(_) | Ok(ProviderEvent::ProviderError { .. }) => {
+                        crate::assistant::usage::finish(&mut state.attempt, "error");
+                    }
+                    _ => {}
+                }
+            }
             if !events.is_empty() {
                 return Some((events, state));
             }
@@ -673,8 +719,9 @@ pub(in crate::assistant) fn sse_to_provider_events_with(
 }
 
 /// Parse a single SSE frame into ProviderEvent values.
-fn parse_sse_frame(
+fn parse_observed_frame(
     event: &SseEvent,
+    attempt: &mut Option<crate::assistant::usage::Attempt>,
     brand: &str,
     is_first: &mut bool,
     pending: &mut PendingFinish,
@@ -703,6 +750,9 @@ fn parse_sse_frame(
     let mut events = Vec::new();
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(json) => {
+            if let Some(a) = attempt {
+                a.completion_chunk(&json);
+            }
             if *is_first {
                 *is_first = false;
                 events.push(Ok(ProviderEvent::MessageStart));
@@ -832,6 +882,16 @@ fn flush_tool_calls(
             tool_call: ToolInvocationDraft::new(tc.id, tc.name, params, tc.thought_signature),
         }));
     }
+}
+
+#[cfg(test)]
+fn parse_sse_frame(
+    event: &SseEvent,
+    brand: &str,
+    is_first: &mut bool,
+    pending: &mut PendingFinish,
+) -> Vec<Result<ProviderEvent, ProviderError>> {
+    parse_observed_frame(event, &mut None, brand, is_first, pending)
 }
 
 #[cfg(test)]
@@ -1040,6 +1100,7 @@ mod tests {
                 futures::stream::iter([Ok(Bytes::from(body))]),
                 "openai".into(),
                 malformed,
+                None,
             )
             .collect::<Vec<_>>()
         };
@@ -1072,6 +1133,7 @@ mod tests {
             ))]),
             "openai".into(),
             MalformedFrames::Fail,
+            None,
         );
         let events = stream.collect::<Vec<_>>().await;
         assert!(matches!(events.last(), Some(Err(error)) if error.is_incomplete_stream()));
@@ -1092,6 +1154,350 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn usage_is_requested_only_from_the_native_endpoint() {
+        let client = Client::new();
+        let request = CompletionRequest {
+            run_id: "r".into(),
+            session_id: "s".into(),
+            model_id: "m".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: Some(64),
+            images: HashMap::new(),
+        };
+        for (brand, base, expected) in [
+            ("openai", None, true),
+            ("openai", Some("https://API.openai.com:443/v1/"), true),
+            ("custom-openai", Some("https://api.openai.com"), true),
+            ("openrouter", None, false),
+            ("openrouter", Some("https://api.openai.com/v1"), false),
+            ("gemini", None, false),
+            ("openai", Some("https://user:pass@api.openai.com/v1"), false),
+            ("openai", Some("https://user@api.openai.com/v1"), false),
+            ("openai", Some("https://eu.api.openai.com/v1"), false),
+            ("openai", Some("https://api.openai.com:8443/v1"), false),
+            ("openai", Some("https://api.openai.com/proxy/v1"), false),
+            (
+                "openai",
+                Some("https://api.openai.com.example.org/v1"),
+                false,
+            ),
+            ("openai", Some("http://api.openai.com/v1"), false),
+        ] {
+            let mut connection = conn_with_brand(brand);
+            connection.base_url = base.map(Into::into);
+            let brand = catalog::error_code_brand(&connection);
+            let (outbound, native) =
+                chat_request(&client, &connection, &brand, None, &request).unwrap();
+            assert_eq!(native, expected, "{brand} at {base:?}");
+            let mut body = build_request_body(&request, brand == catalog::GEMINI_ID);
+            if expected {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            let sent = outbound.body().and_then(reqwest::Body::as_bytes).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(sent).unwrap(),
+                body,
+                "{brand} at {base:?}"
+            );
+            if base.is_some_and(|base| base.contains('@')) {
+                // The built request no longer shows the URL credentials.
+                assert_eq!(outbound.url().as_str(), NATIVE_CHAT_URL);
+            }
+        }
+    }
+
+    /// Token usage from the final Chat Completions chunk.
+    ///
+    /// The frames are reduced from openai/openai-python at
+    /// 2bdd5f620922cc96a54fd478bc6730db1496d8eb, .inline-snapshot/external/
+    /// 7e5ea4d12e7cc064399b6631415e65923f182256b6e6b752950a3aaa2ad2320a.bin.
+    /// The other usage objects are synthetic, after the same revision's
+    /// src/openai/types/completion_usage.py.
+    mod usage_accounting {
+        use super::*;
+        use crate::assistant::{api_turn, compaction, usage};
+        use crate::db::DbPool;
+        use futures::FutureExt;
+
+        const TEXT: &str = r#"{"model":"gpt-4o-2024-08-06","choices":[{"index":0,"delta":{"role":"assistant","content":"San Francisco"},"finish_reason":null}]}"#;
+        const STOP: &str = r#"{"model":"gpt-4o-2024-08-06","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        const USAGE: &str = r#"{"model":"gpt-4o-2024-08-06","choices":[],"usage":{"prompt_tokens":79,"completion_tokens":14,"total_tokens":93,"completion_tokens_details":{"reasoning_tokens":0}}}"#;
+        const DONE: &str = "[DONE]";
+
+        type Counts = (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
+
+        fn sse(frames: &[&str]) -> Bytes {
+            let body: String = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect();
+            Bytes::from(body)
+        }
+
+        fn final_chunk(usage: serde_json::Value) -> String {
+            json!({"model": "gpt-4o-2024-08-06", "choices": [], "usage": usage}).to_string()
+        }
+
+        async fn pool() -> (tempfile::TempDir, DbPool) {
+            let (tmp, pool) = crate::db::test_support::workspace_pool().await;
+            sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            (tmp, pool)
+        }
+
+        /// A response with these frames, which then ends or stays open.
+        async fn stream(
+            pool: &DbPool,
+            frames: &[&str],
+            (summary, native, ends): (bool, bool, bool),
+        ) -> ProviderStream {
+            let (policy, purpose) = if summary {
+                (MalformedFrames::Fail, "manual")
+            } else {
+                (MalformedFrames::Skip, "chat")
+            };
+            let scope = usage::context(pool, "s", None, purpose, &conn_with_brand("openai")).await;
+            let attempt = scope
+                .run(async { usage::Attempt::arm("api", Some("requested"), native) })
+                .await;
+            let body = futures::stream::iter([Ok(sse(frames))]);
+            let body = if ends {
+                body.boxed()
+            } else {
+                body.chain(futures::stream::pending()).boxed()
+            };
+            Box::pin(sse_to_provider_events_with(
+                body,
+                "openai".into(),
+                policy,
+                attempt,
+            ))
+        }
+
+        /// Reads the response as a chat turn and as a summary, which must
+        /// both succeed with the same text whatever the usage says.
+        async fn consume_both(pool: &DbPool, frames: &[&str], native: bool) {
+            let chat = stream(pool, frames, (false, native, true)).await;
+            let parts = api_turn::consume_chat_for_test(chat).await;
+            assert!(
+                matches!(parts.as_slice(), [ContentPart::Text { text }] if text == "San Francisco")
+            );
+            let summary = stream(pool, frames, (true, native, true)).await;
+            let (text, reason) = compaction::collect_summary(summary).await.unwrap();
+            assert_eq!(
+                (text.as_str(), reason.as_deref()),
+                ("San Francisco", Some("stop"))
+            );
+            usage::drain(pool).await;
+        }
+
+        /// Checks that chat and summary each stored one row with `expected`,
+        /// then clears them.
+        async fn assert_both(pool: &DbPool, gap: Option<&str>, expected: Counts, case: &str) {
+            let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT purpose, outcome, gap FROM assistant_usage ORDER BY purpose",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let row = |purpose: &str| (purpose.to_owned(), "ok".to_owned(), gap.map(str::to_owned));
+            assert_eq!(rows, [row("chat"), row("manual")], "{case}");
+            let counts = sqlx::query_as::<_, Counts>(
+                "SELECT input, output, cache_read, cache_write, reasoning FROM assistant_usage",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(counts, [expected, expected], "{case}");
+            clear(pool).await;
+        }
+
+        async fn clear(pool: &DbPool) {
+            sqlx::query("DELETE FROM assistant_usage")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn usage_final_chunk_counts_once_in_chat_and_summary() {
+            let (_tmp, pool) = pool().await;
+            let full = final_chunk(json!({
+                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 7},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            }));
+            let plain = final_chunk(json!({
+                "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                "prompt_tokens_details": null,
+                "completion_tokens_details": {"reasoning_tokens": null},
+            }));
+            let null_usage = TEXT.replace("}]}", r#"}],"usage":null}"#);
+            let fixture = (Some(79), Some(14), None, None, Some(0));
+            let detailed = (Some(100), Some(20), Some(40), None, Some(5));
+            for (frames, expected) in [
+                (vec![TEXT, STOP, USAGE, DONE], fixture),
+                (vec![TEXT, STOP, USAGE], fixture),
+                (vec![null_usage.as_str(), STOP, &full, DONE], detailed),
+                (vec![TEXT, STOP, &full, &full, DONE], detailed),
+                (
+                    vec![TEXT, STOP, &plain, DONE],
+                    (Some(0), Some(0), None, None, None),
+                ),
+            ] {
+                consume_both(&pool, &frames, true).await;
+                let models = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT reported_model FROM assistant_usage",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let model = Some("gpt-4o-2024-08-06".to_owned());
+                assert_eq!(models, [model.clone(), model]);
+                assert_both(&pool, None, expected, &frames.join("\n")).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_that_cannot_be_trusted_is_a_gap_and_keeps_the_text() {
+            let (_tmp, pool) = pool().await;
+            let none = (None, None, None, None, None);
+            let tokens = |input: i64, output: i64, total: i64| json!({"prompt_tokens": input, "completion_tokens": output, "total_tokens": total});
+            let mut cached = tokens(10, 2, 12);
+            cached["prompt_tokens_details"] = json!({"cached_tokens": 11});
+            let mut reasoning = tokens(10, 2, 12);
+            reasoning["completion_tokens_details"] = json!({"reasoning_tokens": 3});
+            let mut detail = tokens(10, 2, 12);
+            detail["prompt_tokens_details"] = json!("4");
+            for malformed in [
+                json!("12"),
+                json!({}),
+                tokens(-1, 2, 1),
+                tokens(10, 2, 13),
+                tokens(i64::MAX, 1, i64::MAX),
+                json!({"prompt_tokens": "10", "completion_tokens": 2}),
+                json!({"prompt_tokens": 10.5, "completion_tokens": 2}),
+                cached,
+                reasoning,
+                detail,
+            ] {
+                let chunk = final_chunk(malformed);
+                consume_both(&pool, &[TEXT, STOP, &chunk, DONE], true).await;
+                assert_both(&pool, Some("invalid"), none, &chunk).await;
+                // Neither an earlier nor a later good final rescues it.
+                consume_both(&pool, &[TEXT, STOP, USAGE, &chunk, USAGE, DONE], true).await;
+                assert_both(&pool, Some("invalid"), none, &chunk).await;
+            }
+            let other = final_chunk(tokens(79, 15, 94));
+            for (frames, native, gap) in [
+                (
+                    vec![TEXT, STOP, USAGE, &other, USAGE, DONE],
+                    true,
+                    "ambiguous",
+                ),
+                (vec![TEXT, STOP, DONE], true, "absent"),
+                (vec![TEXT, STOP], true, "absent"),
+                (vec![TEXT, STOP, USAGE, DONE], false, "unsupported"),
+            ] {
+                consume_both(&pool, &frames, native).await;
+                assert_both(&pool, Some(gap), none, &frames.join("\n")).await;
+            }
+
+            let input_only = final_chunk(json!({"prompt_tokens": 12}));
+            consume_both(&pool, &[TEXT, STOP, &input_only, DONE], true).await;
+            let partial = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+                "SELECT partial_input, partial_output FROM assistant_usage WHERE gap='partial'",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(partial, [(Some(12), None); 2]);
+        }
+
+        #[tokio::test]
+        async fn usage_survives_a_drop_or_error_only_once_the_final_chunk_arrived() {
+            const RECEIVED: i64 = 1_796_083_200_000;
+            let (_tmp, pool) = pool().await;
+            let error = r#"{"error":{"message":"overloaded","code":"server_error"}}"#;
+            for summary in [false, true] {
+                drop(stream(&pool, &[TEXT, STOP, USAGE], (summary, true, false)).await);
+                for frames in [
+                    &[TEXT][..],
+                    &[TEXT, STOP, USAGE],
+                    &[TEXT, USAGE, error],
+                    &[TEXT, STOP, error],
+                ] {
+                    let mut stream = stream(&pool, frames, (summary, true, false)).await;
+                    usage::TEST_TIME.sync_scope(RECEIVED, || {
+                        while let Some(Some(_)) = stream.next().now_or_never() {}
+                    });
+                    drop(stream);
+                }
+                usage::drain(&pool).await;
+                let rows = sqlx::query_as::<_, (String, Option<String>, Option<i64>, bool)>(
+                    "SELECT outcome, gap, input+output, received_ms=? FROM assistant_usage
+                     ORDER BY outcome, gap, received_ms",
+                )
+                .bind(RECEIVED)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let interrupted = || Some("interrupted".to_owned());
+                let mut dropped = rows[1..3].to_vec();
+                dropped.sort();
+                assert_eq!(rows.len(), 5);
+                assert_eq!(rows[0], ("cancelled".into(), None, Some(93), true));
+                assert_eq!(
+                    dropped,
+                    vec![("cancelled".into(), interrupted(), None, false); 2]
+                );
+                assert_eq!(rows[3], ("error".into(), None, Some(93), true));
+                assert_eq!(rows[4], ("error".into(), interrupted(), None, true));
+                clear(&pool).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_chunk_leaves_tool_calls_and_their_finish_unchanged() {
+            let (_tmp, pool) = pool().await;
+            let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"example_lookup","arguments":"{\"q\":1}"}}]},"finish_reason":"tool_calls"}]}"#;
+            let events = stream(&pool, &[call, USAGE, DONE], (false, true, true))
+                .await
+                .collect::<Vec<_>>()
+                .await;
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Ok(ProviderEvent::MessageStart),
+                    Ok(ProviderEvent::ToolCallReady { tool_call }),
+                    Ok(ProviderEvent::StopReason { reason }),
+                    Ok(ProviderEvent::MessageComplete),
+                ] if tool_call.tool_name == "example_lookup"
+                    && tool_call.params == json!({"q": 1})
+                    && reason == "tool_calls"
+            ));
+            usage::drain(&pool).await;
+            let total: i64 = sqlx::query_scalar(
+                "SELECT sum(input+output) FROM assistant_usage WHERE gap IS NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(total, 93);
         }
     }
 

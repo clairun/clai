@@ -123,13 +123,14 @@ pub(super) fn stopped() {
     let _ = EXIT.try_with(|exit| exit.set(("cancelled", now_ms())));
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Counts {
     base: Option<i64>,
     input: Option<i64>,
     output: Option<i64>,
     read: Option<i64>,
     write: Option<i64>,
+    reasoning: Option<i64>,
 }
 struct Observation {
     context: Arc<Context>,
@@ -195,6 +196,10 @@ impl Attempt {
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
         if let Some(mut row) = self.row.take() {
+            // The response completed without ever reporting usage.
+            if outcome == "ok" && row.gap == Some("interrupted") {
+                row.gap = Some("absent");
+            }
             let (outcome, time) = self
                 .exit
                 .as_ref()
@@ -260,6 +265,43 @@ impl Attempt {
             row.gap = Some("invalid");
         }
     }
+
+    /// A Chat Completions chunk. Only the one with no choices reports usage
+    /// for the whole request, and it is final on receipt.
+    pub(super) fn completion_chunk(&mut self, json: &Value) {
+        let Some(row) = self.row.as_mut() else { return };
+        if matches!(row.gap, Some("unsupported" | "ambiguous" | "invalid")) {
+            return;
+        }
+        if row.reported.is_none() {
+            row.reported = json["model"]
+                .as_str()
+                .filter(|id| valid(id))
+                .map(str::to_owned);
+        }
+        let usage = &json["usage"];
+        if usage.is_null() || json["choices"].as_array().is_none_or(|c| !c.is_empty()) {
+            return;
+        }
+        match Counts::completion(usage) {
+            Ok(counts) if row.received == 0 => {
+                let complete = counts.input.is_some() && counts.output.is_some();
+                row.gap = (!complete).then_some("partial");
+                row.received = now_ms();
+                row.counts = counts;
+            }
+            Ok(counts) if counts == row.counts => {}
+            other => {
+                row.gap = Some(if other.is_ok() {
+                    "ambiguous"
+                } else {
+                    "invalid"
+                });
+                // Discards the counts and dates the gap when the attempt ends.
+                row.received = 0;
+            }
+        }
+    }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
@@ -277,6 +319,13 @@ impl Drop for Attempt {
     }
 }
 
+fn token_count(value: Option<&Value>) -> Result<Option<i64>, ()> {
+    value
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
+        .transpose()
+}
+
 // platform.claude.com/docs/en/build-with-claude/{streaming,prompt-caching}
 // Start output is provisional. Delta counters are cumulative, never additive.
 impl Counts {
@@ -285,13 +334,7 @@ impl Counts {
         let source = if start { &json["message"] } else { json };
         // MessageDeltaUsage requires fresh cumulative output on every delta.
         let usage = source.get("usage").and_then(Value::as_object).ok_or(())?;
-        let count = |field: &str| {
-            usage
-                .get(field)
-                .filter(|v| !v.is_null())
-                .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
-                .transpose()
-        };
+        let count = |field: &str| token_count(usage.get(field));
         let output = count("output_tokens")?;
         let base = count("input_tokens")?;
         if start {
@@ -314,6 +357,42 @@ impl Counts {
             _ => None,
         };
         Ok(())
+    }
+
+    // openai/openai-python at 2bdd5f620922cc96a54fd478bc6730db1496d8eb,
+    // src/openai/types/completion_usage.py. Prompt and completion totals
+    // already include their details.
+    fn completion(usage: &Value) -> Result<Self, ()> {
+        let detail = |group: &str, field: &str| match &usage[group] {
+            Value::Null => Ok(None),
+            Value::Object(details) => token_count(details.get(field)),
+            _ => Err(()),
+        };
+        let counts = Self {
+            input: token_count(usage.get("prompt_tokens"))?,
+            output: token_count(usage.get("completion_tokens"))?,
+            read: detail("prompt_tokens_details", "cached_tokens")?,
+            reasoning: detail("completion_tokens_details", "reasoning_tokens")?,
+            ..Self::default()
+        };
+        let total = token_count(usage.get("total_tokens"))?;
+        let consistent = match (counts.input, counts.output) {
+            (Some(input), Some(output)) => input
+                .checked_add(output)
+                .is_some_and(|sum| total.is_none_or(|total| total == sum)),
+            (None, None) => false,
+            _ => true,
+        };
+        let exceeds = |part: Option<i64>, whole: Option<i64>| {
+            part.zip(whole).is_some_and(|(part, whole)| part > whole)
+        };
+        if !consistent
+            || exceeds(counts.read, counts.input)
+            || exceeds(counts.reasoning, counts.output)
+        {
+            return Err(());
+        }
+        Ok(counts)
     }
 }
 
