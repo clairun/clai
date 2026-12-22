@@ -7693,22 +7693,23 @@ mod tests {
             usage::cli_finished(&mut live.observation, true);
         }
         usage::drain(&pool).await;
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT run_id, outcome FROM assistant_usage ORDER BY rowid",
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', run_id, outcome, gap) FROM assistant_usage ORDER BY rowid",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
         assert_eq!(
             rows,
-            vec![
-                ("failed".into(), "error".into()),
-                ("completed".into(), "ok".into()),
-                ("completed".into(), "ok".into()),
-                ("cancelled".into(), "ok".into()),
-                ("cancelled".into(), "cancelled".into()),
-                ("deferred".into(), "ok".into()),
-                ("deferred".into(), "ok".into()),
+            [
+                "failed error unsupported",
+                // Only the second turn has an init. Neither result has an index.
+                "completed ok unsupported",
+                "completed ok ambiguous",
+                "cancelled ok unsupported",
+                "cancelled cancelled unsupported",
+                "deferred ok unsupported",
+                "deferred ok ambiguous",
             ]
         );
     }
@@ -8270,6 +8271,16 @@ mod tests {
                     end(),
                 ],
                 "all ok reported m 30/10 at 3",
+            ),
+            (
+                "a baseline with more cached than input",
+                vec![
+                    codex_totals("old", [10, 20, 0, 5, 0]),
+                    start(),
+                    new([40, 20, 0, 15, 0]),
+                    end(),
+                ],
+                "all ok reported m invalid at 4",
             ),
             (
                 "no baseline",

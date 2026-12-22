@@ -129,6 +129,8 @@ impl Thread {
             // The baseline already included part of this turn.
             return Err("ambiguous");
         }
+        // Contradictory totals can still differ by a plausible amount.
+        Counts::default().add(before).map_err(|()| "invalid")?;
         // Codex restarts from zero when a request exceeds the context window.
         if more != [0; 5] {
             for (count, before) in more.iter_mut().zip(before) {
