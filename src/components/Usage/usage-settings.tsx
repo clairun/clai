@@ -99,8 +99,9 @@ function Report({ workspaces, initial }: ReportProps) {
   const taskKey = filters.task ? [workspace, ...filters.task.ids] : undefined;
   return (
     <div className={styles.page}>
-      <div>Token counts reported by providers or Claude Code. Not a bill. Only native Anthropic Messages API and
-        Claude Code 2.1.355 counts are supported, not other CLIs or versions. Summaries include manual and automatic compaction.</div>
+      <div>Token counts reported by providers or Claude Code. Not a bill. Only native Anthropic Messages API, OpenAI Chat
+        Completions API and Claude Code 2.1.355 counts are supported, not other CLIs, versions or compatible endpoints.
+        Summaries include manual and automatic compaction.</div>
       <div className={styles.row}>
         <label>Workspace<select value={workspace} onChange={(event) => {
           update({ task: undefined, model: undefined, provider: undefined }, event.target.value);

@@ -192,6 +192,7 @@ impl Counts {
             output,
             read,
             write,
+            ..Self::default()
         })
     }
 }

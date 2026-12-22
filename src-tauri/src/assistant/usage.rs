@@ -131,6 +131,9 @@ struct Counts {
     output: Option<i64>,
     read: Option<i64>,
     write: Option<i64>,
+    reasoning: Option<i64>,
+    /// As reported, only to tell a repeated final report from a different one.
+    total: Option<i64>,
 }
 struct Observation {
     context: Arc<Context>,
@@ -144,6 +147,13 @@ struct Observation {
     received: i64,
     gap: Option<&'static str>,
     counts: Counts,
+}
+impl Observation {
+    /// Drops the counts received so far, so the gap dates from the attempt's end.
+    fn reject(&mut self, gap: &'static str) {
+        self.gap = Some(gap);
+        self.received = 0;
+    }
 }
 pub(super) struct Attempt {
     row: Option<Observation>,
@@ -214,6 +224,10 @@ impl Attempt {
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
         if let Some(mut row) = self.row.take() {
+            // The response completed without ever reporting usage.
+            if outcome == "ok" && row.gap == Some("interrupted") {
+                row.gap = Some("absent");
+            }
             let (outcome, time) = self
                 .exit
                 .as_ref()
@@ -295,6 +309,42 @@ impl Attempt {
             row.gap = Some("invalid");
         }
     }
+
+    /// A Chat Completions chunk. Only the one with no choices reports usage
+    /// for the whole request, and it is final on receipt. All chunks that name
+    /// a model must name the same one.
+    pub(super) fn completion_chunk(&mut self, json: &Value) {
+        let Some(row) = self.row.as_mut() else { return };
+        if row.gap == Some("unsupported") {
+            return;
+        }
+        let model = json["model"].as_str().filter(|id| valid(id));
+        let seen = row.reported.as_deref();
+        if seen.zip(model).is_some_and(|(seen, model)| seen != model) {
+            row.reported = None;
+            row.reject("ambiguous");
+        } else if seen.is_none() && row.gap != Some("ambiguous") {
+            row.reported = model.map(str::to_owned);
+        }
+        if matches!(row.gap, Some("ambiguous" | "invalid")) {
+            return;
+        }
+        let usage = &json["usage"];
+        if usage.is_null() || json["choices"].as_array().is_none_or(|c| !c.is_empty()) {
+            return;
+        }
+        match Counts::completion(usage) {
+            Ok(counts) if row.received == 0 => {
+                let complete = counts.input.is_some() && counts.output.is_some();
+                row.gap = (!complete).then_some("partial");
+                row.received = now_ms();
+                row.counts = counts;
+            }
+            Ok(counts) if counts == row.counts => {}
+            Ok(_) => row.reject("ambiguous"),
+            Err(()) => row.reject("invalid"),
+        }
+    }
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
@@ -312,6 +362,13 @@ impl Drop for Attempt {
     }
 }
 
+fn token_count(value: Option<&Value>) -> Result<Option<i64>, ()> {
+    value
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
+        .transpose()
+}
+
 // platform.claude.com/docs/en/build-with-claude/{streaming,prompt-caching}
 // Start output is provisional. Delta counters are cumulative, never additive.
 impl Counts {
@@ -320,13 +377,7 @@ impl Counts {
         let source = if start { &json["message"] } else { json };
         // MessageDeltaUsage requires fresh cumulative output on every delta.
         let usage = source.get("usage").and_then(Value::as_object).ok_or(())?;
-        let count = |field: &str| {
-            usage
-                .get(field)
-                .filter(|v| !v.is_null())
-                .map(|v| v.as_i64().filter(|n| *n >= 0).ok_or(()))
-                .transpose()
-        };
+        let count = |field: &str| token_count(usage.get(field));
         let output = count("output_tokens")?;
         let base = count("input_tokens")?;
         if start {
@@ -349,6 +400,44 @@ impl Counts {
             _ => None,
         };
         Ok(())
+    }
+
+    // openai/openai-python at 2bdd5f620922cc96a54fd478bc6730db1496d8eb,
+    // src/openai/types/completion_usage.py. Prompt and completion totals
+    // already include their details.
+    fn completion(usage: &Value) -> Result<Self, ()> {
+        let detail = |group: &str, field: &str| match &usage[group] {
+            Value::Null => Ok(None),
+            Value::Object(details) => token_count(details.get(field)),
+            _ => Err(()),
+        };
+        let counts = Self {
+            input: token_count(usage.get("prompt_tokens"))?,
+            output: token_count(usage.get("completion_tokens"))?,
+            read: detail("prompt_tokens_details", "cached_tokens")?,
+            reasoning: detail("completion_tokens_details", "reasoning_tokens")?,
+            total: token_count(usage.get("total_tokens"))?,
+            ..Self::default()
+        };
+        // A side without its own count is at least as large as its subset.
+        let input = counts.input.or(counts.read).unwrap_or(0);
+        let output = counts.output.or(counts.reasoning).unwrap_or(0);
+        let least = input.checked_add(output).ok_or(())?;
+        let consistent = match (counts.input, counts.output) {
+            (Some(_), Some(_)) => counts.total.is_none_or(|total| total == least),
+            (None, None) => false,
+            _ => counts.total.is_none_or(|total| total >= least),
+        };
+        let exceeds = |part: Option<i64>, whole: Option<i64>| {
+            part.zip(whole).is_some_and(|(part, whole)| part > whole)
+        };
+        if !consistent
+            || exceeds(counts.read, counts.input)
+            || exceeds(counts.reasoning, counts.output)
+        {
+            return Err(());
+        }
+        Ok(counts)
     }
 }
 
