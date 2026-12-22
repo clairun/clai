@@ -89,8 +89,9 @@ function Report({ workspaces, initial }: ReportProps) {
   const [state, dispatch] = useReducer(analyticsReducer, initial, initialState);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filtersId = useId();
-  const refresh = useRef<HTMLButtonElement>(null);
+  const statusRow = useRef<HTMLDivElement>(null);
   const results = useRef<HTMLDivElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
   const { query, selected, descendants, measure } = state;
   // A deleted workspace leaves the list, which clears its numbers and labels.
   const workspace = workspaces.find(({ id }) => id === state.workspaceId);
@@ -98,11 +99,22 @@ function Report({ workspaces, initial }: ReportProps) {
   const full = facetNames.filter((facet) => isFull(selected[facet]));
   const filterCount = Object.values(selected).flat().length;
 
+  useEffect(() => {
+    if (loading) return;
+    // Does nothing for a control that the new results do not have.
+    if (document.activeElement === statusRow.current) returnTo.current?.focus({ preventScroll: true });
+    returnTo.current = null;
+  }, [loading]);
+
   function update(change: AnalyticsChange) {
     const next = { ...change, now: Date.now() };
-    // The results turn inert during a read and would drop the focus.
+    // The results turn inert during a read and would drop the focus. The status row holds it: on Cancel,
+    // a second Enter would cancel the read.
     const reads = analyticsReducer(state, next).query !== query;
-    if (reads && results.current?.contains(document.activeElement)) refresh.current?.focus({ preventScroll: true });
+    if (reads && results.current?.contains(document.activeElement)) {
+      returnTo.current = document.activeElement as HTMLElement;
+      statusRow.current?.focus({ preventScroll: true });
+    }
     dispatch(next);
   }
   const toggle = (facet: UsageFacet, option: UsageOption) => update({ type: 'toggle', facet, option });
@@ -120,16 +132,16 @@ function Report({ workspaces, initial }: ReportProps) {
             onDaysChange={(days) => update({ type: 'read', change: { days, bucket: 'auto' } })}
             onRangeChange={(range) => update({ type: 'read', change: { ...range, days: 0, bucket: 'auto' } })} />
         </div>
-        <div className={styles.toolbar}>
+        <div ref={statusRow} className={`${styles.toolbar} ${styles.statusRow}`} role="group" aria-label="Report" tabIndex={-1}>
           <span role="status">
             {updating ? 'Updating…' : !error && `${workspace.title} · ${formatRange(query)} · ${status}`}
             {full.map((facet) => ` ${facetLabels[facet]}: ${MAX_SELECTED} selected, the most one filter takes. Remove one to add another.`)}
           </span>
           {error && <span role="alert">Couldn’t load usage for {workspace.title}. {error}</span>}
-          <button ref={refresh} type="button" className={form.quietButton}
+          <button type="button" className={form.quietButton}
             onClick={loading ? cancel : () => update({ type: 'read', change: {} })}>{action}</button>
         </div>
-        <FilterChips facets={shown?.report.facets} selected={selected} descendants={descendants} fallback={refresh}
+        <FilterChips facets={shown?.report.facets} selected={selected} descendants={descendants} fallback={statusRow}
           onRemove={toggle} onClear={() => update({ type: 'read', change: { selected: noSelection } })} />
       </>}
       <div className={styles.columns}>

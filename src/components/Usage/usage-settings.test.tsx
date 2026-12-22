@@ -476,13 +476,71 @@ describe('Limit of 100 values per filter', { timeout: 20000 }, () => {
 });
 
 describe('Usage results', () => {
-  it('filters by a breakdown bar and moves the focus out of the results it dims', async () => {
+  const statusRow = () => screen.getByRole('group', { name: 'Report' });
+  const cancels = () => invoke.mock.calls.filter(([command]) => command === 'assistant_cancel_usage_report');
+
+  it('filters by a breakdown bar, ignores a second Enter during the read, and returns the focus', async () => {
+    const user = userEvent.setup();
+    const { container } = await openLoaded();
+    const read = holdRead();
+    act(() => screen.getByTitle('Filter by haiku').focus());
+    await user.keyboard('{Enter}');
+    expect(reports.mock.lastCall?.[0].models).toEqual([['anthropic', 'reported', 'haiku']]);
+    expect(statusRow()).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(cancels()).toEqual([]);
+    expect(container).toHaveTextContent('455+');
+    await read.resolve(answer(read.query()));
+    expect(screen.getByTitle('Filter by haiku')).toHaveFocus();
+  });
+
+  it('returns the focus to a select, but not from where the user moved it', async () => {
     const user = userEvent.setup();
     await openLoaded();
-    holdRead();
-    await user.click(screen.getByTitle('Filter by haiku'));
-    expect(reports.mock.lastCall?.[0].models).toEqual([['anthropic', 'reported', 'haiku']]);
+    const split = screen.getByRole('combobox', { name: 'Split by' });
+    let read = holdRead();
+    await user.selectOptions(split, 'Provider');
+    expect(statusRow()).toHaveFocus();
+    await read.resolve(answer(read.query()));
+    expect(split).toHaveFocus();
+    read = holdRead();
+    await user.selectOptions(split, 'Purpose');
+    await user.tab();
     expect(button('Cancel')).toHaveFocus();
+    await read.resolve(answer(read.query()));
+    expect(button('Refresh')).toHaveFocus();
+  });
+
+  it('keeps the focus on the status row when the control is gone, and when the chips are cleared', async () => {
+    const user = userEvent.setup();
+    await openLoaded();
+    act(() => button('Show only these').focus());
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('button', { name: 'Show only these' })).toBeNull();
+    expect(statusRow()).toHaveFocus();
+    holdRead();
+    act(() => button('Clear all').focus());
+    await user.keyboard('{Enter}{Enter}');
+    expect(statusRow()).toHaveFocus();
+    expect(cancels()).toEqual([]);
+  });
+
+  it('adds and removes a filter by its chart segment', async () => {
+    const user = userEvent.setup();
+    reports.mockImplementation(async (query) => answer(query, 'otherWithGaps'));
+    const { container } = await openLoaded();
+    const segment = () => container.querySelector('rect[data-series]') as Element;
+    await user.click(segment());
+    expect(reports.mock.lastCall?.[0].models).toEqual([['anthropic', 'reported', 'm1']]);
+    await user.click(segment());
+    expect(reports.mock.lastCall?.[0].models).toBeUndefined();
+    expect(reports).toHaveBeenCalledTimes(3);
+  });
+
+  it('warns when observations could not be saved', async () => {
+    reports.mockImplementationOnce(async (query) => ({ ...answer(query), writeLossPossible: true }));
+    await openLoaded();
+    expect(screen.getByRole('alert')).toHaveTextContent('Some observations could not be saved.');
   });
 
   it('zooms into a day from the chart', async () => {
