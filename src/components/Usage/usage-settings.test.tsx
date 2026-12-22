@@ -3,7 +3,7 @@ import { MemoryRouter } from 'react-router';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AnalyticsQuery, TaskUsageQuery, UsageAnalytics, UsageReport } from '../../assistant/usage';
+import type { AnalyticsQuery, FacetValue, TaskUsageQuery, UsageAnalytics, UsageReport } from '../../assistant/usage';
 import { fixtures } from './fixtures';
 import UsageSettings from './usage-settings';
 import { TaskUsage } from './task-usage';
@@ -359,6 +359,41 @@ describe('Usage results during a read', () => {
     expect(checkbox(/^haiku, no matches$/)).toBeChecked();
     expect(button('Remove filter Model: haiku')).toBeInTheDocument();
     expect(reports.mock.lastCall?.[0].models).toEqual([['anthropic', 'reported', 'haiku']]);
+  });
+
+  it('names a chip as the latest report does, also while the next one loads', async () => {
+    const user = userEvent.setup();
+    await openLoaded();
+    await user.click(checkbox(/^Parent, /));
+    reports.mockImplementationOnce(async (query) => {
+      const report = answer(query);
+      const { task } = report.facets;
+      const values = task.values.map((value) => (value.label === 'Parent' ? { ...value, label: 'Parent · P' } : value));
+      return { ...report, facets: { ...report.facets, task: { ...task, values } } };
+    });
+    await user.click(button('30 days'));
+    expect(button('Remove filter Task: Parent · P')).toBeInTheDocument();
+    holdRead();
+    await user.click(button('Today'));
+    expect(button('Remove filter Task: Parent · P')).toBeInTheDocument();
+  });
+
+  it('starts another workspace without the search text of the last one', async () => {
+    const user = userEvent.setup();
+    const values = Array.from({ length: 10 }, (_, index) => ({
+      ...(fixtures.daily.report.facets.task.values[0] as FacetValue), key: ['A', `t${index}`], label: `Task ${index}`,
+    }));
+    reports.mockImplementation(async (query) => {
+      const report = answer(query);
+      return { ...report, facets: { ...report.facets, task: { values, more: 0, restValues: 0 } } };
+    });
+    await openLoaded();
+    await user.type(screen.getByRole('searchbox', { name: 'Find task' }), 'task 9');
+    expect(within(screen.getByRole('list', { name: 'Task' })).getAllByRole('checkbox')).toHaveLength(1);
+    await user.selectOptions(picker(), 'B');
+    await breakdownTable();
+    expect(screen.getByRole('searchbox', { name: 'Find task' })).toHaveValue('');
+    expect(within(screen.getByRole('list', { name: 'Task' })).getAllByRole('checkbox')).toHaveLength(6);
   });
 
   it('ignores a slow reply that arrives after the reply to a later query', async () => {

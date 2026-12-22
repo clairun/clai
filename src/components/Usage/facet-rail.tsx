@@ -45,16 +45,16 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
   const long = rows.length > TOP + 1;
   const text = search.trim().toLowerCase();
   const cut = long && !expanded && !text;
-  const shown = rows.filter(({ key, label }, index) => (
-    cut ? index < TOP || ticked.has(keyId(key)) : label.toLowerCase().includes(text)
-  ));
+  const matches = ({ label }: UsageOption) => label.toLowerCase().includes(text);
+  const shown = rows.filter((row, index) => ticked.has(keyId(row.key)) || (cut ? index < TOP : matches(row)));
   // The previous report does not know yet which subtasks a new selection covers.
   const covers = facet === 'task' && descendants && selected.length > 0 && !updating;
 
-  function handleToggle({ key, label, counts }: Row, checked: boolean) {
+  function handleToggle(row: Row, checked: boolean) {
+    const { key, label, counts } = row;
     // Unticking can take the row off the list. Keep the row, or the focus, in reach.
     if (!checked && cut) setExpanded(true);
-    if (!checked && !counts) header.current?.focus();
+    if (!checked && (!counts || !matches(row))) header.current?.focus();
     onToggle(facet, { key, label });
   }
   return (
@@ -87,7 +87,7 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
             );
           })}
         </ul>
-        {text && !shown.length && <p>No match for “{search.trim()}”.</p>}
+        {text && !rows.some(matches) && <p>No match for “{search.trim()}”.</p>}
         {values && !rows.length && <p>Nothing recorded.</p>}
         {long && !text && <button type="button" className={form.quietButton} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Show fewer' : `Show all ${rows.length.toLocaleString()}`}
@@ -120,14 +120,18 @@ export function FacetRail({ facets, selected, measure, ...props }: RailProps) {
 }
 
 type ChipsProps = {
+  facets?: UsageAnalytics['facets']; // As for the rail. Its labels can be newer than those of the selection.
   selected: Selection;
   descendants: boolean;
   fallback: RefObject<HTMLElement | null>; // Takes the focus when no chip is left.
   onRemove: (facet: UsageFacet, option: UsageOption) => void;
   onClear: () => void;
 };
-export function FilterChips({ selected, descendants, fallback, onRemove, onClear }: ChipsProps) {
-  const chips = facetNames.flatMap((facet) => selected[facet].map((option) => ({ facet, option })));
+export function FilterChips({ facets, selected, descendants, fallback, onRemove, onClear }: ChipsProps) {
+  const chips = facetNames.flatMap((facet) => {
+    const labels = new Map(facets?.[facet].values.map(({ key, label }) => [keyId(key), label]));
+    return selected[facet].map((option) => ({ facet, option, label: labels.get(keyId(option.key)) ?? option.label }));
+  });
   if (!chips.length) return null;
 
   function handleRemove(button: HTMLButtonElement, { facet, option }: (typeof chips)[number]) {
@@ -139,9 +143,9 @@ export function FilterChips({ selected, descendants, fallback, onRemove, onClear
   return (
     <div className={styles.chips} role="group" aria-label="Active filters">
       {chips.map((chip) => {
-        const { facet, option } = chip;
+        const { facet, option, label } = chip;
         const scope = facet === 'task' && descendants && option.key.length > 1 ? ' + subtasks' : '';
-        const text = `${facetLabels[facet]}: ${option.label}${scope}`;
+        const text = `${facetLabels[facet]}: ${label}${scope}`;
         return (
           <span key={facet + keyId(option.key)} className={styles.chip}>
             <span className={styles.name} title={text}>{text}</span>

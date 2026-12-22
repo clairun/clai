@@ -125,7 +125,7 @@ function Report({ workspaces, initial }: ReportProps) {
           <button ref={refresh} type="button" className={form.quietButton}
             onClick={loading ? cancel : () => update({ type: 'read', change: {} })}>{action}</button>
         </div>
-        <FilterChips selected={selected} descendants={descendants} fallback={refresh}
+        <FilterChips facets={shown?.report.facets} selected={selected} descendants={descendants} fallback={refresh}
           onRemove={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
           onClear={() => filter({ selected: noSelection })} />
       </>}
@@ -138,7 +138,7 @@ function Report({ workspaces, initial }: ReportProps) {
             <option value="">{placeholder}</option>
             {workspaces.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
           </select></label>
-          {workspace && <FacetRail facets={shown?.report.facets} selected={selected} descendants={descendants}
+          {workspace && <FacetRail key={workspace.id} facets={shown?.report.facets} selected={selected} descendants={descendants}
             measure={measure} updating={updating}
             onToggle={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
             onDescendantsChange={(next) => filter({ descendants: next })} />}

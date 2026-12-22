@@ -20,7 +20,7 @@ function Harness({ facets, initial, descendants = false, updating = false, measu
   }
   return <>
     <button ref={refresh} type="button">Refresh</button>
-    <FilterChips selected={selected} descendants={descendants} fallback={refresh}
+    <FilterChips facets={facets} selected={selected} descendants={descendants} fallback={refresh}
       onRemove={(facet, option) => change(toggle(selected, facet, option))} onClear={() => change(noSelection)} />
     <FacetRail facets={facets} selected={selected} descendants={descendants} measure={measure} updating={updating}
       onDescendantsChange={vi.fn()}
@@ -135,6 +135,16 @@ describe('FacetRail', () => {
     expect(names('Task')).toEqual([]);
     expect(screen.getByText('No match for “task 99”.')).toBeInTheDocument();
   });
+
+  it('keeps ticked values in view during a search, and the focus when one leaves', async () => {
+    const user = userEvent.setup();
+    render(<Harness facets={withTasks(10)} initial={{ task: [{ key: ['A', 't8'], label: 'Task 8' }] }} />);
+    await user.type(screen.getByRole('searchbox', { name: 'Find task' }), 'task 9');
+    expect(names('Task')).toEqual(['Task 8, 992 tokens', 'Task 9, 991 tokens']);
+    await user.click(screen.getByRole('checkbox', { name: /^Task 8/ }));
+    expect(names('Task')).toEqual(['Task 9, 991 tokens']);
+    expect(button(/Task$/)).toHaveFocus();
+  });
 });
 
 describe('FilterChips', () => {
@@ -152,6 +162,24 @@ describe('FilterChips', () => {
     await user.click(button('Remove filter Provider: c1 (API)'));
     expect(button('Refresh')).toHaveFocus();
     expect(screen.queryByRole('group', { name: 'Active filters' })).toBeNull();
+  });
+
+  it('names a value as the report does, and as it was ticked when the report lacks it', () => {
+    const task = { key: ['A', 'b1'], label: 'Build' };
+    const chip = () => screen.getByRole('button', { name: /^Remove filter/ }).getAttribute('aria-label');
+    const { facets } = fixtures.daily.report;
+    const named = (...values: { id: string; label: string }[]) => ({ ...facets, task: {
+      ...facets.task, values: values.map(({ id, label }) => ({ ...(manyTasks(1)[0] as FacetValue), key: ['A', id], label })),
+    } });
+    const { rerender } = render(<Harness facets={named({ id: 'b1', label: 'Build' })} initial={{ task: [task] }} />);
+    expect(chip()).toBe('Remove filter Task: Build');
+    rerender(<Harness facets={named({ id: 'b1', label: 'Build · b1' }, { id: 'b2', label: 'Build · b2' })} />);
+    expect(chip()).toBe('Remove filter Task: Build · b1');
+    // The report no longer lists the deleted task, or there is no report.
+    rerender(<Harness facets={named({ id: 'b2', label: 'Build' })} />);
+    expect(chip()).toBe('Remove filter Task: Build');
+    rerender(<Harness />);
+    expect(chip()).toBe('Remove filter Task: Build');
   });
 
   it('clears all five filters', async () => {
