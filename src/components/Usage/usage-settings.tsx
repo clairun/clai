@@ -1,8 +1,10 @@
 import { useEffect, useId, useReducer, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useMatch } from 'react-router';
-import { listUsageWorkspaces, type UsageWorkspace } from '../../assistant/usage';
-import { analyticsReducer, formatRange, initialState, noSelection, toggle, type AnalyticsChange } from './analytics-model';
+import { listUsageWorkspaces, type UsageFacet, type UsageOption, type UsageWorkspace } from '../../assistant/usage';
+import {
+  analyticsReducer, facetLabels, facetNames, formatRange, initialState, isFull, MAX_SELECTED, noSelection, type AnalyticsChange,
+} from './analytics-model';
 import { FacetRail, FilterChips } from './facet-rail';
 import { TimeRangePicker } from './time-range-picker';
 import { useAnalytics } from './use-analytics';
@@ -93,6 +95,7 @@ function Report({ workspaces, initial }: ReportProps) {
   // A deleted workspace leaves the list, which clears its numbers and labels.
   const workspace = workspaces.find(({ id }) => id === state.workspaceId);
   const { shown, updating, loading, status, action, error, cancel } = useAnalytics(workspace ? query : null);
+  const full = facetNames.filter((facet) => isFull(selected[facet]));
   const filterCount = Object.values(selected).flat().length;
 
   function update(change: AnalyticsChange) {
@@ -102,7 +105,7 @@ function Report({ workspaces, initial }: ReportProps) {
     if (reads && results.current?.contains(document.activeElement)) refresh.current?.focus({ preventScroll: true });
     dispatch(next);
   }
-  const filter = (change: Partial<Pick<typeof state, 'selected' | 'descendants'>>) => update({ type: 'read', change });
+  const toggle = (facet: UsageFacet, option: UsageOption) => update({ type: 'toggle', facet, option });
 
   return (
     <div className={styles.page}>
@@ -120,14 +123,14 @@ function Report({ workspaces, initial }: ReportProps) {
         <div className={styles.toolbar}>
           <span role="status">
             {updating ? 'Updating…' : !error && `${workspace.title} · ${formatRange(query)} · ${status}`}
+            {full.map((facet) => ` ${facetLabels[facet]}: ${MAX_SELECTED} selected, the most one filter takes. Remove one to add another.`)}
           </span>
           {error && <span role="alert">Couldn’t load usage for {workspace.title}. {error}</span>}
           <button ref={refresh} type="button" className={form.quietButton}
             onClick={loading ? cancel : () => update({ type: 'read', change: {} })}>{action}</button>
         </div>
         <FilterChips facets={shown?.report.facets} selected={selected} descendants={descendants} fallback={refresh}
-          onRemove={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
-          onClear={() => filter({ selected: noSelection })} />
+          onRemove={toggle} onClear={() => update({ type: 'read', change: { selected: noSelection } })} />
       </>}
       <div className={styles.columns}>
         <div id={filtersId} className={styles.filters} data-open={filtersOpen || !workspace}>
@@ -140,8 +143,7 @@ function Report({ workspaces, initial }: ReportProps) {
           </select></label>
           {workspace && <FacetRail key={workspace.id} facets={shown?.report.facets} selected={selected} descendants={descendants}
             measure={measure} updating={updating}
-            onToggle={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
-            onDescendantsChange={(next) => filter({ descendants: next })} />}
+            onToggle={toggle} onDescendantsChange={(next) => update({ type: 'read', change: { descendants: next } })} />}
         </div>
         {!workspace && <span role="status">Select a workspace.</span>}
         {workspace && <div ref={results} className={styles.results} role="region" aria-label="Usage" aria-busy={loading} inert={updating}>

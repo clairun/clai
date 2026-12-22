@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type RefObject } from 'react';
 import type { FacetValue, FacetValues, UsageAnalytics, UsageFacet, UsageOption } from '../../assistant/usage';
-import { cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, type Measure, type Selection } from './analytics-model';
+import { canAdd, cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, type Measure, type Selection } from './analytics-model';
 import { TaskScope } from './task-scope';
 import { describeCounts, noMatches, plural, shortCount } from './usage-summary';
 import form from '../Settings/SettingsForm.module.css';
@@ -77,7 +77,7 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
             return (
               <li key={keyId(key)}>
                 <label className={styles.value} title={label}>
-                  <input type="checkbox" checked={checked} aria-label={words}
+                  <input type="checkbox" checked={checked} disabled={!checked && !canAdd(selected, row)} aria-label={words}
                     onChange={(event) => handleToggle(row, event.target.checked)} />
                   <span className={styles.name}>{label}</span>
                   {covered && <small>via parent</small>}

@@ -11,7 +11,9 @@ const buckets = {
   day: { size: DAY, offset: 0 },
   week: { size: 7 * DAY, offset: 3 * DAY },
 };
+// Limits of the backend.
 const MAX_SLOTS = 400;
+export const MAX_SELECTED = 100;
 
 export const measures = {
   total: 'Total tokens', input: 'Input', output: 'Output', cacheRead: 'Cached', reasoning: 'Reasoning',
@@ -48,12 +50,17 @@ export type AnalyticsState = ReadState & ViewState & {
 export type AnalyticsChange =
   | { type: 'show'; change: Partial<ViewState> }
   | { type: 'read'; change: Partial<Omit<ReadState, 'split'>> } // Without changes, a refresh.
+  | { type: 'toggle'; facet: UsageFacet; option: UsageOption } // Ignored for a value over the limit.
   | { type: 'split'; split: Split };
 
 export function analyticsReducer(state: AnalyticsState, action: AnalyticsChange & { now: number }): AnalyticsState {
   switch (action.type) {
     case 'show': return { ...state, ...action.change };
     case 'read': return read({ ...state, ...action.change }, action.now);
+    case 'toggle': {
+      const selected = toggle(state.selected, action.facet, action.option);
+      return selected === state.selected ? state : read({ ...state, selected }, action.now);
+    }
     case 'split': {
       const next = { ...state, split: action.split };
       return splitBy(state.split) || splitBy(action.split) ? read(next, action.now) : next;
@@ -74,9 +81,16 @@ function read(state: Omit<AnalyticsState, 'query'>, now: number): AnalyticsState
   return { ...next, query: toQuery(next) };
 }
 
-export function toggle(selected: Selection, facet: UsageFacet, { key, label }: UsageOption): Selection {
-  const others = selected[facet].filter((option) => keyId(option.key) !== keyId(key));
+// Chat without a task has a key of one part. It is not a task ID and does not count.
+const limited = ({ key }: UsageOption) => key.length > 1;
+export const isFull = (options: UsageOption[]) => options.filter(limited).length >= MAX_SELECTED;
+export const canAdd = (options: UsageOption[], option: UsageOption) => !limited(option) || !isFull(options);
+
+export function toggle(selected: Selection, facet: UsageFacet, option: UsageOption): Selection {
+  const { key, label } = option;
+  const others = selected[facet].filter((item) => keyId(item.key) !== keyId(key));
   const removed = others.length < selected[facet].length;
+  if (!removed && !canAdd(others, option)) return selected;
   return { ...selected, [facet]: removed ? others : [...others, { key, label }] };
 }
 

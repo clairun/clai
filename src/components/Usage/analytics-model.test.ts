@@ -59,6 +59,28 @@ describe('view state', () => {
   });
 });
 
+describe('limit of a filter', () => {
+  const option = (index: number) => ({ key: ['A', `t${index}`], label: `Task ${index}` });
+  const full = { ...noSelection, task: Array.from({ length: 100 }, (_, index) => option(index)) };
+  const state = { ...initialState('A', now), selected: full };
+  const flip = (from: AnalyticsState, key: string[]) =>
+    analyticsReducer(from, { type: 'toggle', facet: 'task', option: { key, label: '' }, now });
+
+  it('ignores the 101st task without a read, but takes chat outside tasks', () => {
+    expect(flip(state, ['A', 't100'])).toBe(state);
+    const both = flip(state, ['A']);
+    expect(both.query.tasks).toMatchObject({ standalone: true, ids: full.task.map(({ key }) => key[1]) });
+    expect(flip(both, ['A', 't100'])).toBe(both);
+    expect(flip(both, ['A']).query.tasks?.standalone).toBe(false);
+  });
+
+  it('takes another value after one is removed', () => {
+    const { query } = flip(flip(state, ['A', 't0']), ['A', 't100']);
+    expect(query.tasks?.ids).toHaveLength(100);
+    expect(query.tasks?.ids.at(-1)).toBe('t100');
+  });
+});
+
 describe('time', () => {
   it.each([[1, 'hour'], [2, 'hour'], [3, 'day'], [62, 'day'], [63, 'week'], [400, 'week'], [3000, undefined]])(
     'chooses bars for %i days', (count, bucket) => {

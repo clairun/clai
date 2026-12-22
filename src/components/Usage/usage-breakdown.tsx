@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { FacetValues, UsageCounts, UsageFacet, UsageOption } from '../../assistant/usage';
 import {
-  addCounts, cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, valueOf, type Measure,
+  addCounts, canAdd, cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, valueOf, type Measure,
 } from './analytics-model';
 import { describeCounts, plural, shortCount } from './usage-summary';
 import { UsageTable } from './usage-table';
@@ -65,6 +65,7 @@ export function UsageBreakdown({ facet, values, selected, measure, caption, onFa
         {top.map(({ key, label, counts }) => (
           <button key={keyId(key)} type="button" className={styles.bar} title={`Filter by ${label}`}
             aria-label={`${label}, ${describeCounts(counts, measure)}`} aria-pressed={ticked.has(keyId(key))}
+            disabled={!ticked.has(keyId(key)) && !canAdd(selected, { key, label })}
             onClick={() => onToggle({ key, label })}>
             <BarContent label={label} counts={counts} measure={measure} max={max} />
           </button>

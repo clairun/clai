@@ -1,6 +1,6 @@
 import type { UsageFacet, UsageOption } from '../../assistant/usage';
 import {
-  addCounts, formatRange, isEmpty, noSelection, toggle, valueOf, type AnalyticsChange, type AnalyticsState,
+  addCounts, formatRange, isEmpty, noSelection, valueOf, type AnalyticsChange, type AnalyticsState,
 } from './analytics-model';
 import { TimeChart } from './time-chart';
 import type { ShownReport } from './use-analytics';
@@ -29,7 +29,7 @@ export function UsageResults({ shown, state, title, onChange }: ResultsProps) {
   const { counts, facets, series } = report;
   const { selected, measure, breakdown, split, bucket } = state;
   const filter = (next: typeof selected) => onChange({ type: 'read', change: { selected: next } });
-  const toggleOption = (facet: UsageFacet, option: UsageOption) => filter(toggle(selected, facet, option));
+  const toggle = (facet: UsageFacet, option: UsageOption) => onChange({ type: 'toggle', facet, option });
 
   if (isEmpty(counts)) {
     const filtered = Object.values(selected).some((options) => options.length > 0);
@@ -59,11 +59,11 @@ export function UsageResults({ shown, state, title, onChange }: ResultsProps) {
     <TimeChart report={report} range={query} measure={measure} split={split} bucket={bucket}
       onSplitChange={(next) => onChange({ type: 'split', split: next })}
       onBucketChange={(next) => onChange({ type: 'read', change: { bucket: next } })}
-      onPick={(option) => { if (series?.splitBy) toggleOption(series.splitBy, option); }}
+      onPick={(option) => { if (series?.splitBy) toggle(series.splitBy, option); }}
       onZoom={({ fromMs, toMs }) => onChange({ type: 'read', change: { days: 0, fromMs, toMs, bucket: 'auto' } })} />
     <UsageBreakdown facet={breakdown} values={facets[breakdown]} selected={selected[breakdown]} measure={measure}
       caption={`${title}, ${formatRange(query)}`}
       onFacetChange={(next) => onChange({ type: 'show', change: { breakdown: next } })}
-      onToggle={(option) => toggleOption(breakdown, option)} />
+      onToggle={(option) => toggle(breakdown, option)} />
   </>;
 }

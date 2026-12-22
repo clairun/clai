@@ -377,11 +377,11 @@
   text-align: left;
 }
 
-button.bar {
+button.bar:enabled {
   cursor: pointer;
 }
 
-button.bar:hover {
+button.bar:enabled:hover {
   background: var(--color-bg-hover);
 }
 
@@ -484,6 +484,10 @@ button.bar:hover {
 
 .value:hover {
   background: var(--color-bg-hover);
+}
+
+.value:has(:disabled) {
+  cursor: default;
 }
 
 .value input {

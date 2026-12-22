@@ -411,6 +411,70 @@ describe('Usage results during a read', () => {
   });
 });
 
+// A hundred rows take jsdom seconds, near the default limit on a busy machine.
+describe('Limit of 100 values per filter', { timeout: 20000 }, () => {
+  const counts = { input: '1', output: '0', total: '1', counted: '1', missing: '0' };
+  const model = (index: number) => ({ key: ['anthropic', 'reported', `m${index}`], label: `m${index}` });
+  // By attribute: roles are slow to resolve for this many rows.
+  const box = (index: number) => document.querySelector(`input[aria-label^="m${index},"]`) as HTMLInputElement;
+  // 99 ticked models of 103. Only the free ones have usage here, so they alone are in the breakdown and the chart.
+  async function openAlmostFull() {
+    const values = Array.from({ length: 103 }, (_, index) => ({
+      ...model(index), included: true, counts: index < 99 ? { ...counts, input: null, output: null, total: null, counted: '0' } : counts,
+    }));
+    const free = [99, 100, 101, 102].map(model);
+    reports.mockImplementation(async (query) => {
+      const report = answer(query);
+      const parts = free.map(({ key }) => ({ key, counts }));
+      return { ...report, facets: { ...report.facets, model: { values, more: 0, restValues: 0 } }, series: {
+        bucket: 'day', splitBy: 'model', keys: free, otherValues: 0,
+        buckets: [{ startMs: Date.UTC(2026, 11, 18), counts: { ...counts, total: '4' }, parts }],
+      } };
+    });
+    const view = await openLoaded();
+    await userEvent.click(button('Show all 103'));
+    // One batch, as fast as clicks can come.
+    act(() => { for (let index = 0; index < 99; index += 1) box(index).click(); });
+    await waitFor(() => expect(results()).not.toHaveAttribute('inert'));
+    expect(reports.mock.lastCall?.[0].models).toHaveLength(99);
+    return { ...view, segment: (index: number) => view.container.querySelectorAll('rect[data-series]')[index] as Element };
+  }
+  const largest = () => Math.max(...reports.mock.calls.map(([query]) => query.models?.length ?? 0));
+
+  it('says so at the limit and sends nothing for one more, from the list, the breakdown or the chart', async () => {
+    const user = userEvent.setup();
+    const { segment } = await openAlmostFull();
+    expect(screen.getByRole('status')).not.toHaveTextContent('the most one filter takes');
+    await user.click(box(99));
+    expect(screen.getByRole('status')).toHaveTextContent('Model: 100 selected, the most one filter takes. Remove one to add another.');
+    const calls = reports.mock.calls.length;
+    expect(box(100)).toBeDisabled();
+    expect(screen.getByTitle('Filter by m100')).toBeDisabled();
+    await user.click(box(100));
+    await user.click(screen.getByTitle('Filter by m100'));
+    await user.click(segment(1));
+    expect(reports).toHaveBeenCalledTimes(calls);
+    expect(results()).not.toHaveAttribute('inert');
+    // Other filters are not affected.
+    expect(checkbox(/^c1 \(API\), /)).toBeEnabled();
+    await user.click(box(0));
+    expect(screen.getByRole('status')).not.toHaveTextContent('the most one filter takes');
+    await user.click(segment(1));
+    expect(reports.mock.lastCall?.[0].models?.at(-1)).toEqual(model(100).key);
+    expect(largest()).toBe(100);
+  });
+
+  it('keeps the limit when several values are added at once', async () => {
+    await openAlmostFull();
+    act(() => { for (const index of [99, 100, 101, 102]) box(index).click(); });
+    await waitFor(() => expect(results()).not.toHaveAttribute('inert'));
+    expect(largest()).toBe(100);
+    expect(box(99)).toBeChecked();
+    expect(box(100)).not.toBeChecked();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
 describe('Usage results', () => {
   it('filters by a breakdown bar and moves the focus out of the results it dims', async () => {
     const user = userEvent.setup();
