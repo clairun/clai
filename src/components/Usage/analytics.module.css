@@ -324,6 +324,99 @@ button.bar:hover {
   color: var(--color-text-tertiary);
 }
 
+/* ── Filters ── */
+
+.rail {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.rail ul, .rail p {
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rail small {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+
+.facet {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.facetHeader {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.facetHeader small {
+  margin-left: auto;
+  font-weight: 500;
+}
+
+.value {
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.value:hover {
+  background: var(--color-bg-hover);
+}
+
+.value input {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--color-primary);
+}
+
+.value input:checked + .name {
+  font-weight: 600;
+}
+
+.valueCount {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--color-text-tertiary);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chip {
+  max-width: min(100%, 20rem);
+  display: inline-flex;
+  align-items: center;
+  padding-left: 10px;
+  border: 1px solid var(--color-border-medium);
+  border-radius: var(--radius-full);
+  background: var(--color-primary-alpha-10);
+  color: var(--color-text-primary);
+  font-size: 12px;
+}
+
 @container (max-width: 719px) {
   .headline {
     grid-template-columns: repeat(3, minmax(0, 1fr));
