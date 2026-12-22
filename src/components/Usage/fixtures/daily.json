@@ -1,0 +1,306 @@
+{
+  "query": {
+    "workspaceIds": ["A"],
+    "view": "analytics",
+    "fromMs": 1797552000000,
+    "toMs": 1797897600000,
+    "series": {"bucket": "day"}
+  },
+  "report": {
+    "requestId": "fixture",
+    "sources": [
+      {"id": "A", "status": "ok", "readMs": 1797900000000}
+    ],
+    "writeLossPossible": false,
+    "counts": {
+      "input": "380",
+      "output": "75",
+      "total": "455",
+      "counted": "5",
+      "missing": "3",
+      "cacheRead": {"value": "40", "reporters": "2"},
+      "reasoning": {"value": "15", "reporters": "2"},
+      "partialInput": {"value": "12", "reporters": "1"},
+      "gaps": {"unsupported": "1", "absent": "1", "partial": "1"}
+    },
+    "facets": {
+      "model": {
+        "values": [
+          {
+            "key": ["anthropic", "reported", "haiku"],
+            "label": "haiku",
+            "counts": {
+              "input": "200",
+              "output": "40",
+              "total": "240",
+              "counted": "2",
+              "missing": "2",
+              "reasoning": {"value": "10", "reporters": "1"},
+              "partialInput": {"value": "12", "reporters": "1"},
+              "gaps": {"absent": "1", "partial": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "opus"],
+            "label": "opus",
+            "counts": {
+              "input": "180",
+              "output": "35",
+              "total": "215",
+              "counted": "3",
+              "missing": "0",
+              "cacheRead": {"value": "40", "reporters": "2"},
+              "reasoning": {"value": "5", "reporters": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["anthropic", "unknown"],
+            "label": "Unknown model",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "gaps": {"unsupported": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0
+      },
+      "provider": {
+        "values": [
+          {
+            "key": ["c2", "cli"],
+            "label": "c2 (CLI)",
+            "counts": {
+              "input": "200",
+              "output": "40",
+              "total": "240",
+              "counted": "1",
+              "missing": "3",
+              "reasoning": {"value": "10", "reporters": "1"},
+              "partialInput": {"value": "12", "reporters": "1"},
+              "gaps": {"unsupported": "1", "absent": "1", "partial": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["c1", "api"],
+            "label": "c1 (API)",
+            "counts": {
+              "input": "180",
+              "output": "35",
+              "total": "215",
+              "counted": "4",
+              "missing": "0",
+              "cacheRead": {"value": "40", "reporters": "2"},
+              "reasoning": {"value": "5", "reporters": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0
+      },
+      "purpose": {
+        "values": [
+          {
+            "key": ["chat"],
+            "label": "Chat",
+            "counts": {
+              "input": "350",
+              "output": "70",
+              "total": "420",
+              "counted": "4",
+              "missing": "3",
+              "cacheRead": {"value": "40", "reporters": "1"},
+              "reasoning": {"value": "15", "reporters": "2"},
+              "partialInput": {"value": "12", "reporters": "1"},
+              "gaps": {"unsupported": "1", "absent": "1", "partial": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["summary"],
+            "label": "Summary",
+            "counts": {
+              "input": "30",
+              "output": "5",
+              "total": "35",
+              "counted": "1",
+              "missing": "0",
+              "cacheRead": {"value": "0", "reporters": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0
+      },
+      "task": {
+        "values": [
+          {
+            "key": ["A", "Q"],
+            "label": "Other",
+            "counts": {
+              "input": "200",
+              "output": "40",
+              "total": "240",
+              "counted": "1",
+              "missing": "2",
+              "reasoning": {"value": "10", "reporters": "1"},
+              "partialInput": {"value": "12", "reporters": "1"},
+              "gaps": {"unsupported": "1", "partial": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["A", "P"],
+            "label": "Parent",
+            "counts": {
+              "input": "100",
+              "output": "20",
+              "total": "120",
+              "counted": "2",
+              "missing": "0",
+              "cacheRead": {"value": "40", "reporters": "1"},
+              "reasoning": {"value": "5", "reporters": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["A", "C"],
+            "label": "Parent › Child",
+            "counts": {
+              "input": "50",
+              "output": "10",
+              "total": "60",
+              "counted": "1",
+              "missing": "1",
+              "gaps": {"absent": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["A"],
+            "label": "Workspace chat (no task)",
+            "counts": {
+              "input": "30",
+              "output": "5",
+              "total": "35",
+              "counted": "1",
+              "missing": "0",
+              "cacheRead": {"value": "0", "reporters": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0
+      },
+      "status": {
+        "values": [
+          {
+            "key": ["counted"],
+            "label": "With counts",
+            "counts": {
+              "input": "380",
+              "output": "75",
+              "total": "455",
+              "counted": "5",
+              "missing": "0",
+              "cacheRead": {"value": "40", "reporters": "2"},
+              "reasoning": {"value": "15", "reporters": "2"}
+            },
+            "included": true
+          },
+          {
+            "key": ["absent"],
+            "label": "Not reported",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "gaps": {"absent": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["partial"],
+            "label": "Partly reported",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "partialInput": {"value": "12", "reporters": "1"},
+              "gaps": {"partial": "1"}
+            },
+            "included": true
+          },
+          {
+            "key": ["unsupported"],
+            "label": "Unsupported",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "gaps": {"unsupported": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0
+      }
+    },
+    "series": {
+      "bucket": "day",
+      "keys": [],
+      "otherValues": 0,
+      "buckets": [
+        {
+          "startMs": 1797552000000,
+          "counts": {
+            "input": "180",
+            "output": "35",
+            "total": "215",
+            "counted": "3",
+            "missing": "1",
+            "cacheRead": {"value": "40", "reporters": "2"},
+            "reasoning": {"value": "5", "reporters": "1"},
+            "gaps": {"absent": "1"}
+          }
+        },
+        {
+          "startMs": 1797724800000,
+          "counts": {
+            "input": null,
+            "output": null,
+            "total": null,
+            "counted": "0",
+            "missing": "2",
+            "partialInput": {"value": "12", "reporters": "1"},
+            "gaps": {"unsupported": "1", "partial": "1"}
+          }
+        },
+        {
+          "startMs": 1797811200000,
+          "counts": {
+            "input": "200",
+            "output": "40",
+            "total": "240",
+            "counted": "2",
+            "missing": "0",
+            "reasoning": {"value": "10", "reporters": "1"}
+          }
+        }
+      ]
+    }
+  }
+}
