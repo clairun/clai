@@ -222,8 +222,7 @@ async fn prepare_cli_summary(
         }
     };
     Ok(Box::pin(async move {
-        let output = run_cli_json_command(runtime, command, &prompt).await?;
-        let summary = parse_summary(runtime, &output)?;
+        let summary = run_cli_summary(runtime, command, &prompt, CLI_SUMMARY_TIMEOUT).await?;
         let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
         if let Some(reason) = summary.stop_reason {
             events.push(Ok(ProviderEvent::StopReason { reason }));
@@ -416,12 +415,20 @@ fn process_env(
     Ok(env)
 }
 
-async fn run_cli_json_command(
+/// Runs a CLI summarizer and parses its answer. The outcome recorded for its
+/// usage is the one returned, as a CLI can report a failure and exit with 0.
+async fn run_cli_summary(
     runtime: CliRuntime,
     command: tokio::process::Command,
     prompt: &str,
-) -> Result<String, ProviderError> {
-    run_cli_json_command_with_timeout(runtime, command, prompt, CLI_SUMMARY_TIMEOUT).await
+    timeout: Duration,
+) -> Result<CliSummary, ProviderError> {
+    let mut observation = None;
+    let summary = run_cli_json_command(runtime, command, prompt, timeout, &mut observation)
+        .await
+        .and_then(|output| parse_summary(runtime, &output));
+    crate::assistant::usage::cli_finished(&mut observation, summary.is_ok());
+    summary
 }
 
 /// Feed `prompt` to a CLI summarizer on stdin and collect its stdout.
@@ -442,11 +449,15 @@ async fn run_cli_json_command(
 /// direct child, then bound the reap. These CLIs spawn helpers of their own
 /// (MCP servers, sandbox helpers, an OpenCode server), and orphaning them is
 /// how the pipes stay open.
-async fn run_cli_json_command_with_timeout(
+///
+/// `observation` is armed here. A failed exchange finishes it before the
+/// cleanup; after a clean one the caller does, once it has read the answer.
+async fn run_cli_json_command(
     runtime: CliRuntime,
     mut command: tokio::process::Command,
     prompt: &str,
     timeout: Duration,
+    observation: &mut Option<crate::assistant::usage::Attempt>,
 ) -> Result<String, ProviderError> {
     command
         .stdin(Stdio::piped())
@@ -474,7 +485,7 @@ async fn run_cli_json_command_with_timeout(
         .take()
         .ok_or_else(|| ProviderError::RequestFailed("CLI stderr was not captured".to_string()))?;
     let stdin = child.stdin.take();
-    let mut observation = stdin
+    *observation = stdin
         .as_ref()
         .and_then(|_| crate::assistant::usage::Attempt::arm("cli", None, false));
     // Dropping `stdin` when the write ends is the child's EOF.
@@ -506,13 +517,9 @@ async fn run_cli_json_command_with_timeout(
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
-    // A CLI can report a failure and still exit with status 0.
-    let success = matches!(
-        &exchange,
-        Ok((Ok(()), Ok(status), Ok(stdout), Ok(_))) if status.success()
-            && parse_summary(runtime, &String::from_utf8_lossy(stdout)).is_ok()
-    );
-    crate::assistant::usage::cli_finished(&mut observation, success);
+    if !matches!(&exchange, Ok((Ok(()), Ok(status), Ok(_), Ok(_))) if status.success()) {
+        crate::assistant::usage::cli_finished(observation, false);
+    }
     let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
         let _ = child.start_kill();
@@ -1408,7 +1415,13 @@ mod tests {
 
         let output = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &prompt),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &prompt,
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("writing and draining must be concurrent, not sequential")
@@ -1427,11 +1440,12 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 &oversized_prompt(),
                 Duration::from_millis(250),
+                &mut None,
             ),
         )
         .await
@@ -1464,11 +1478,12 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_millis(250),
+                &mut None,
             ),
         )
         .await
@@ -1507,11 +1522,12 @@ mod tests {
 
         let abandoned = tokio::time::timeout(
             Duration::from_millis(250),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_secs(30),
+                &mut None,
             ),
         )
         .await;
@@ -1553,11 +1569,12 @@ mod tests {
 
         let abandoned = tokio::time::timeout(
             Duration::from_millis(500),
-            run_cli_json_command_with_timeout(
+            run_cli_json_command(
                 CliRuntime::Codex,
                 command,
                 "small prompt",
                 Duration::from_secs(30),
+                &mut None,
             ),
         )
         .await;
@@ -1583,38 +1600,43 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
-        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","uuid":"u","result_index":0,"model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
         let init = &format!("{init}\n");
         let line = &format!("{result}\n");
         let rejected = &line.replace(r#""is_error":false"#, r#""is_error":true"#);
+        let conflicting = &line.replace(r#""outputTokens":80"#, r#""outputTokens":90"#);
+        let another = &line.replace(r#""result_index":0"#, r#""result_index":1"#);
         let oversized = &format!("\"{}\"\n", "x".repeat(1 << 20));
-        // Seconds until the exchange times out and until its caller drops it.
-        for (run, stdout, end, timeout, deadline) in [
-            ("finished", format!("{init}{line}"), "exit 0", 30, 60),
-            ("ended by EOF", format!("{init}{result}"), "exit 0", 30, 60),
-            ("cut off", format!("{init}{result}"), "sleep 60", 2, 60),
-            ("rejected", format!("{init}{rejected}"), "exit 0", 30, 60),
-            ("failed", format!("{init}{line}"), "exit 3", 30, 60),
-            ("timed out", format!("{init}{line}"), "sleep 60", 2, 60),
-            ("dropped", format!("{init}{line}"), "sleep 60", 30, 2),
-            ("unreported", init.clone(), "sleep 60", 2, 60),
-            ("repeated", format!("{init}{line}{line}"), "exit 0", 30, 60),
+        for (run, stdout, end) in [
+            ("finished", format!("{init}{line}"), "exit 0"),
+            ("ended by EOF", format!("{init}{result}"), "exit 0"),
+            ("cut off", format!("{init}{result}"), "sleep 60"),
+            ("rejected", format!("{init}{rejected}"), "exit 0"),
+            ("failed", format!("{init}{line}"), "exit 3"),
+            ("timed out", format!("{init}{line}"), "sleep 60"),
+            ("dropped", format!("{init}{line}"), "sleep 60"),
+            ("unreported", init.clone(), "sleep 60"),
+            ("repeated", format!("{init}{line}{line}"), "exit 0"),
             (
-                "oversized",
-                format!("{init}{oversized}{line}"),
+                "conflicting",
+                format!("{init}{line}{conflicting}"),
                 "exit 0",
-                30,
-                60,
             ),
+            ("uncorrelated", format!("{init}{line}{another}"), "exit 0"),
+            ("oversized", format!("{init}{oversized}{line}"), "exit 0"),
             (
                 "oversized first",
                 format!("{oversized}{init}{line}"),
                 "exit 0",
-                30,
-                60,
             ),
-            ("unknown version", line.clone(), "exit 0", 30, 60),
+            ("unknown version", line.clone(), "exit 0"),
         ] {
+            // Seconds until the exchange times out and until its caller drops it.
+            let (timeout, deadline) = match (run, end) {
+                ("dropped", _) => (30, 2),
+                (_, "sleep 60") => (2, 60),
+                _ => (30, 60),
+            };
             let dir = tempfile::tempdir().unwrap();
             let output = dir.path().join("output");
             std::fs::write(&output, &stdout).unwrap();
@@ -1626,7 +1648,7 @@ mod tests {
                 .arg(&output);
             let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID);
             let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
-            let summary = run_cli_json_command_with_timeout(
+            let summary = run_cli_summary(
                 CliRuntime::ClaudeCode,
                 command,
                 "prompt",
@@ -1636,8 +1658,10 @@ mod tests {
             let delivered = scope
                 .run(usage::summary_call(deadline, summary))
                 .await
-                .and_then(Result::ok);
-            assert_eq!(delivered, (end == "exit 0").then_some(stdout));
+                .and_then(Result::ok)
+                .map(|summary| summary.text);
+            let accepted = end == "exit 0" && run != "rejected";
+            assert_eq!(delivered.as_deref(), accepted.then_some("ok"));
         }
         usage::drain(&pool).await;
         let rows: Vec<String> = sqlx::query_scalar(
@@ -1658,7 +1682,9 @@ mod tests {
                 "timed out: error 600/80",
                 "dropped: error 600/80",
                 "unreported: error interrupted",
-                "repeated: ok ambiguous",
+                "repeated: ok 600/80",
+                "conflicting: ok ambiguous",
+                "uncorrelated: ok ambiguous",
                 "oversized: ok ambiguous",
                 "oversized first: ok ambiguous",
                 "unknown version: ok unsupported",
@@ -1684,7 +1710,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &oversized_prompt()),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &oversized_prompt(),
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("an early exit must not hang the write");
@@ -1711,7 +1743,13 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            run_cli_json_command(CliRuntime::Codex, command, &oversized_prompt()),
+            run_cli_json_command(
+                CliRuntime::Codex,
+                command,
+                &oversized_prompt(),
+                CLI_SUMMARY_TIMEOUT,
+                &mut None,
+            ),
         )
         .await
         .expect("a silent early exit must not hang the write");

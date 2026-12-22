@@ -124,7 +124,7 @@ pub(super) fn stopped() {
     let _ = EXIT.try_with(|exit| exit.set(("cancelled", now_ms())));
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Counts {
     base: Option<i64>,
     input: Option<i64>,
@@ -152,6 +152,10 @@ pub(super) struct Attempt {
     /// The provider reported tokens outside its final counts. They get a gap
     /// of their own beside the counted row.
     unfinished: bool,
+    /// Identity of the Claude Code result received.
+    result: Option<(String, i64)>,
+    /// The outcome the provider reported. A later Stop does not change it.
+    settled: Option<&'static str>,
 }
 impl Attempt {
     pub(super) fn unsupported(&mut self) {
@@ -200,7 +204,13 @@ impl Attempt {
             exit: EXIT.try_with(Clone::clone).ok(),
             started: false,
             unfinished: false,
+            result: None,
+            settled: None,
         })
+    }
+    /// Fixes the outcome while the row can still turn out ambiguous.
+    pub(super) fn settle(&mut self, success: bool) {
+        self.settled = Some(if success { "ok" } else { "error" });
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
         if let Some(mut row) = self.row.take() {
@@ -208,7 +218,7 @@ impl Attempt {
                 .exit
                 .as_ref()
                 .and_then(|exit| exit.get().copied())
-                .unwrap_or_else(|| (outcome, now_ms()));
+                .unwrap_or_else(|| (self.settled.unwrap_or(outcome), now_ms()));
             row.outcome = outcome;
             if row.received == 0 {
                 row.received = time;

@@ -1163,6 +1163,9 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 struct ClaudeLiveInput {
     usage: super::usage::Scope,
     observation: Option<super::usage::Attempt>,
+    /// The last turn with a result. Its row waits for the next turn or the
+    /// end of the run, because a conflicting result would invalidate it.
+    reported: Option<super::usage::Attempt>,
     phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
@@ -1310,9 +1313,32 @@ impl ClaudeLiveInput {
         }
     }
 
-    fn observe_usage(&mut self, value: &Value) {
+    fn observe_init(&mut self, value: &Value) {
+        if let Some(reported) = &mut self.reported {
+            reported.finish("ok");
+        }
         if let Some(attempt) = &mut self.observation {
             attempt.claude_frame(value);
+        }
+    }
+
+    // A repeated result belongs to the turn it ended, even when a follow-up
+    // is already written. So does one that no open turn accounts for.
+    fn observe_result(&mut self, value: &Value) {
+        let repeated = self
+            .reported
+            .as_ref()
+            .is_some_and(|reported| reported.has_claude_result(value));
+        if !repeated {
+            if let Some(mut attempt) = self.observation.take() {
+                attempt.claude_frame(value);
+                attempt.settle(value["is_error"] != true);
+                self.reported = Some(attempt);
+                return;
+            }
+        }
+        if let Some(reported) = &mut self.reported {
+            reported.claude_frame(value);
         }
     }
 
@@ -1392,8 +1418,7 @@ impl ClaudeLiveInput {
         match value.get("type").and_then(Value::as_str) {
             Some("error") => super::usage::cli_finished(&mut self.observation, false),
             Some("result") => {
-                self.observe_usage(value);
-                super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
+                self.observe_result(value);
                 self.phase = ClaudeInputPhase::BetweenTurns;
                 step.may_close = true;
             }
@@ -1402,7 +1427,7 @@ impl ClaudeLiveInput {
                 if step.rotate {
                     self.ensure_observation();
                 }
-                self.observe_usage(value);
+                self.observe_init(value);
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
             }
@@ -7682,8 +7707,8 @@ mod tests {
                 ("failed".into(), "error".into()),
                 ("completed".into(), "ok".into()),
                 ("completed".into(), "ok".into()),
-                ("cancelled".into(), "ok".into()),
                 ("cancelled".into(), "cancelled".into()),
+                ("cancelled".into(), "ok".into()),
                 ("deferred".into(), "ok".into()),
                 ("deferred".into(), "ok".into()),
             ]
@@ -7700,10 +7725,11 @@ mod tests {
     }
 
     /// A `result` with the turn's models, the units its main loop used and
-    /// the units of the whole session.
+    /// the units of the whole session, which also identify it.
     fn claude_result(turn: &Value, main: i64, session: i64) -> Value {
         serde_json::json!({
             "type": "result", "is_error": false,
+            "uuid": format!("result-{session}"), "result_index": 0,
             "model_usage_since_last_result": turn,
             "usage": {
                 "input_tokens": 10 * main, "cache_creation_input_tokens": 20 * main,
@@ -7714,7 +7740,8 @@ mod tests {
     }
 
     /// Runs each turn's frames through the live input state and returns the
-    /// observations as text, absent columns left out.
+    /// observations as text, absent columns left out. A string is a follow-up
+    /// written to the CLI.
     async fn claude_observations(turns: &[(&str, Vec<Value>)]) -> Vec<String> {
         use crate::assistant::usage;
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
@@ -7731,7 +7758,15 @@ mod tests {
                 Ok(true)
             ));
             for frame in frames {
-                live.on_event(frame);
+                if let Some(text) = frame.as_str() {
+                    let cancel = CancellationToken::new();
+                    assert!(live
+                        .write_queued(&mut tokio::io::sink(), text, &cancel)
+                        .await
+                        .unwrap());
+                } else {
+                    live.on_event(frame);
+                }
             }
             usage::finish(&mut live.observation, "cancelled");
         }
@@ -7807,6 +7842,46 @@ mod tests {
                 "fallback: unfinished ok reported m interrupted",
                 "old: all ok requested unsupported",
                 "no init: all ok requested unsupported",
+                "stopped: all cancelled requested interrupted",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_claude_repeated_results_count_once_and_conflicts_leave_a_gap() {
+        use serde_json::json;
+        let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
+        let result = |turn: i64, session: i64| {
+            claude_result(&json!({"m": claude_model_usage(turn)}), turn, session)
+        };
+        let (one, two) = (result(1, 1), result(2, 3));
+        let turn = |frames: &[&Value]| frames.iter().copied().cloned().collect::<Vec<_>>();
+        let rows = claude_observations(&[
+            ("repeated", turn(&[&init, &one, &one])),
+            ("conflicting", turn(&[&init, &one, &result(2, 1), &one])),
+            ("uncorrelated", turn(&[&init, &one, &two])),
+            (
+                "notification",
+                turn(&[&init, &one, &one, &init, &one, &two, &two]),
+            ),
+            (
+                "follow-up",
+                turn(&[&init, &one, &json!("next"), &one, &init, &two]),
+            ),
+            ("stopped", turn(&[&init, &one, &one, &init, &one])),
+        ])
+        .await;
+        assert_eq!(
+            rows,
+            [
+                "repeated: all ok reported m 60/8 read 30 write 20",
+                "conflicting: all ok reported m ambiguous",
+                "uncorrelated: all ok reported m ambiguous",
+                "notification: all ok reported m 60/8 read 30 write 20",
+                "notification: all ok reported m 120/16 read 60 write 40",
+                "follow-up: all ok reported m 60/8 read 30 write 20",
+                "follow-up: all ok reported m 120/16 read 60 write 40",
+                "stopped: all ok reported m 60/8 read 30 write 20",
                 "stopped: all cancelled requested interrupted",
             ]
         );

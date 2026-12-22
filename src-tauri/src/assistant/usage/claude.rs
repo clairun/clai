@@ -19,11 +19,74 @@ const CLAUDE_MAIN_LOOP_FIELDS: [&str; 4] = [
     "output_tokens",
 ];
 
+/// What one `result` says about its turn.
+struct Report {
+    gap: Option<&'static str>,
+    counts: Counts,
+    reported: Option<String>,
+    mixed: bool,
+    unfinished: bool,
+}
+
+impl Report {
+    /// Of the usage in a `result`, `model_usage_since_last_result` alone
+    /// covers just this turn and also the CLI's own compaction: `modelUsage`
+    /// includes earlier turns of a resumed session, `usage` only the main loop.
+    fn new(json: &Value) -> Self {
+        let usage = &json["model_usage_since_last_result"];
+        let Ok(counts) = Counts::claude(usage) else {
+            return Self {
+                gap: Some("invalid"),
+                counts: Counts::default(),
+                reported: None,
+                mixed: false,
+                unfinished: false,
+            };
+        };
+        // A result without tokens says nothing about what failed requests used.
+        let gap = match (counts.input, counts.output) {
+            (Some(0), Some(0)) | (None, None) => Some("absent"),
+            (Some(input), Some(output)) => input.checked_add(output).is_none().then_some("invalid"),
+            _ => Some("partial"),
+        };
+        // The main loop is part of the per-model usage. It exceeds it when a
+        // stream broke and its retry alone was counted.
+        let unfinished = CLAUDE_MAIN_LOOP_FIELDS
+            .into_iter()
+            .zip([counts.base, counts.write, counts.read, counts.output])
+            .any(|(field, counted)| json["usage"][field].as_i64() > counted);
+        let mut used = usage
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, usage)| CLAUDE_MODEL_FIELDS.iter().any(|field| usage[*field] != 0))
+            .map(|(model, _)| model);
+        let (reported, mixed) = match (used.next(), used.next()) {
+            (Some(model), None) => (valid(model).then(|| model.clone()), false),
+            (first, _) => (None, first.is_some()),
+        };
+        Self {
+            gap,
+            // The CLI also writes 0 for a cache count the provider left out.
+            counts: Counts {
+                read: counts.read.filter(|count| *count > 0),
+                write: counts.write.filter(|count| *count > 0),
+                ..counts
+            },
+            reported,
+            mixed,
+            unfinished,
+        }
+    }
+}
+
+/// Tells a repeated `result` from another one.
+fn result_id(json: &Value) -> Option<(String, i64)> {
+    let uuid = json["uuid"].as_str().filter(|id| valid(id))?;
+    Some((uuid.to_owned(), json["result_index"].as_i64()?))
+}
+
 impl Attempt {
-    /// Claude Code reports a turn in its `result`. Of the usage there,
-    /// `model_usage_since_last_result` alone covers just this turn and also
-    /// the CLI's own compaction: `modelUsage` includes earlier turns of a
-    /// resumed session, `usage` only the main loop.
     pub(in crate::assistant) fn claude_frame(&mut self, json: &Value) {
         let Some(row) = self.row.as_mut() else { return };
         if json["type"] == "system" && json["subtype"] == "init" {
@@ -37,48 +100,43 @@ impl Attempt {
             }
             return;
         }
-        if json["type"] != "result" || row.gap == Some("unsupported") {
+        if json["type"] != "result" {
             return;
         }
-        if row.received != 0 {
+        let id = result_id(json);
+        let first = row.received == 0;
+        if first {
+            row.received = now_ms();
+        }
+        if row.gap == Some("unsupported") {
+            self.result = self.result.take().or(id);
+            return;
+        }
+        let report = Report::new(json);
+        if first {
+            self.result = id;
+            self.unfinished = report.unfinished;
+            row.gap = report.gap;
+            row.counts = report.counts;
+            row.reported = report.reported;
+            row.mixed = report.mixed;
+            return;
+        }
+        let repeated = id.is_some()
+            && id == self.result
+            && self.unfinished == report.unfinished
+            && row.gap == report.gap
+            && row.counts == report.counts
+            && row.reported == report.reported
+            && row.mixed == report.mixed;
+        if !repeated {
             row.gap = Some("ambiguous");
-            return;
         }
-        row.received = now_ms();
-        let usage = &json["model_usage_since_last_result"];
-        let Ok(counts) = Counts::claude(usage) else {
-            row.gap = Some("invalid");
-            return;
-        };
-        // A result without tokens says nothing about what failed requests used.
-        row.gap = match (counts.input, counts.output) {
-            (Some(0), Some(0)) | (None, None) => Some("absent"),
-            (Some(input), Some(output)) => input.checked_add(output).is_none().then_some("invalid"),
-            _ => Some("partial"),
-        };
-        // The main loop is part of the per-model usage. It exceeds it when a
-        // stream broke and its retry alone was counted.
-        self.unfinished = CLAUDE_MAIN_LOOP_FIELDS
-            .into_iter()
-            .zip([counts.base, counts.write, counts.read, counts.output])
-            .any(|(field, counted)| json["usage"][field].as_i64() > counted);
-        let mut used = usage
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(_, usage)| CLAUDE_MODEL_FIELDS.iter().any(|field| usage[*field] != 0))
-            .map(|(model, _)| model);
-        match (used.next(), used.next()) {
-            (Some(model), None) => row.reported = valid(model).then(|| model.clone()),
-            (Some(_), Some(_)) => row.mixed = true,
-            _ => {}
-        }
-        // The CLI also writes 0 for a cache count the provider left out.
-        row.counts = Counts {
-            read: counts.read.filter(|count| *count > 0),
-            write: counts.write.filter(|count| *count > 0),
-            ..counts
-        };
+    }
+
+    /// Whether `json` repeats the result that ended this attempt's turn.
+    pub(in crate::assistant) fn has_claude_result(&self, json: &Value) -> bool {
+        self.result.is_some() && self.result == result_id(json)
     }
 
     /// One stdout line of a Claude Code summary.
