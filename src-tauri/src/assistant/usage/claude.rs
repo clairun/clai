@@ -18,6 +18,8 @@ const CLAUDE_MAIN_LOOP_FIELDS: [&str; 4] = [
     "cache_read_input_tokens",
     "output_tokens",
 ];
+/// The longest summary line inspected for usage, without its newline.
+const MAX_LINE: usize = 1 << 20;
 
 impl Attempt {
     pub(in crate::assistant) fn claude_init(&mut self, json: &Value) {
@@ -94,20 +96,23 @@ impl Attempt {
         let Some(row) = self.row.as_mut() else { return };
         if row.received == 0 {
             row.gap = Some("ambiguous");
+            row.received = now_ms();
         } else {
             self.unfinished.get_or_insert(("ambiguous", now_ms()));
         }
     }
 
+    /// The length so far of a summary line still being read.
+    pub(in crate::assistant) fn claude_partial_line(&mut self, length: usize) {
+        if length > MAX_LINE {
+            // It may be a result.
+            self.claude_doubt();
+        }
+    }
+
     /// One stdout line of a Claude Code summary, whose only turn has result 0.
     pub(in crate::assistant) fn claude_line(&mut self, line: &[u8]) {
-        const MAX_LINE: usize = 1 << 20;
-        let Some(row) = self.row.as_mut() else { return };
-        if row.gap == Some("ambiguous") {
-            return;
-        }
         if line.len() > MAX_LINE {
-            // It may have been a result.
             self.claude_doubt();
             return;
         }
