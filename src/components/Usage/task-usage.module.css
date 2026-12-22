@@ -1,0 +1,117 @@
+.task {
+  position: relative;
+  container-type: inline-size;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 14px 8px calc(42px + var(--back-offset, 0px));
+  background: var(--color-bg-secondary);
+  border-bottom: 1px solid var(--color-border-light);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.result {
+  min-width: 0;
+  flex: 1;
+}
+
+.snapshot {
+  display: block;
+  cursor: help;
+  padding-block: 4px;
+  margin-block: -4px;
+}
+
+.metrics, .controls, .controls [role='radiogroup'] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.metrics {
+  gap: 2px 8px;
+}
+
+.metrics strong {
+  color: var(--color-text-primary);
+}
+
+@container (width < 32em) {
+  .cacheRead { display: none; }
+}
+
+@container (width < 40em) {
+  .cacheWrite { display: none; }
+}
+
+@container (width < 49em) {
+  .reasoning { display: none; }
+}
+
+.controls {
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 65%;
+}
+
+.controls [role='radiogroup'] {
+  background: var(--color-overlay-06);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+
+.controls label, .controls button {
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.controls input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+
+.controls label:has(:checked), .controls button:hover {
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+}
+
+.controls label:has(:focus-visible), .controls button:focus-visible, .snapshot:focus-visible {
+  outline: 2px solid var(--color-primary);
+}
+
+.controls button {
+  display: grid;
+  place-items: center;
+  min-height: 24px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.tooltip {
+  position: absolute;
+  inset-inline: 12px;
+  z-index: 1;
+  top: calc(100% - 8px);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-card);
+  padding: 8px;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+.snapshot:is(:hover, :focus) .tooltip[data-dismissed='false'] {
+  clip-path: none;
+  pointer-events: auto;
+}
