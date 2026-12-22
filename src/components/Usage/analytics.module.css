@@ -23,16 +23,14 @@
 /* Keeps Cancel in reach from anywhere on the page. It sticks because the page is not a grid. */
 .statusRow {
   position: sticky;
-  top: 0;
+  top: -20px; /* Over the padding of the pane, which the page would show through. */
   z-index: 2;
   padding: 8px 0;
   background: var(--color-bg-primary);
-  /* Covers the padding of the pane, which the page would scroll through. */
-  box-shadow: 0 -20px var(--color-bg-primary);
 }
 
 /* A control that takes the focus does not scroll under the status row, which wraps on a narrow page. */
-.columns :is(button, input, select, [tabindex]) {
+.chips button, .columns :is(button, input, select, [tabindex]) {
   scroll-margin-top: 120px;
 }
 
