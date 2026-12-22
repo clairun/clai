@@ -111,7 +111,7 @@
   pointer-events: none;
 }
 
-.snapshot:is(:hover, :focus) .tooltip[data-dismissed='false'] {
+.tooltip[data-visible='true'] {
   clip-path: none;
   pointer-events: auto;
 }

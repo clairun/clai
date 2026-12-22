@@ -1,4 +1,4 @@
-import { memo, useId, useState } from 'react';
+import { memo, useEffect, useId, useState } from 'react';
 import type { UsageQuery, UsageReport } from '../../assistant/usage';
 import { TaskScope } from './task-scope';
 import { count, UsageSummary } from './usage-summary';
@@ -21,17 +21,30 @@ function Snapshot({ report, status }: SnapshotProps) {
   const { counts, writeLossPossible } = report;
   const { input, output, missing, counted } = counts;
   const id = useId();
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
+  const visible = (hovered || focused) && !dismissed;
+  useEffect(() => {
+    if (!visible) return;
+    // Hover leaves focus elsewhere. Consume Escape before it reaches that control.
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setDismissed(true);
+    }
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [visible]);
   const measured = input !== null && output !== null;
   return (
     <span className={styles.snapshot} tabIndex={0} role="group" aria-label="Token counts"
-      aria-describedby={id} onFocus={() => setDismissed(false)} onMouseEnter={() => setDismissed(false)}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && !dismissed) {
-          event.stopPropagation();
-          setDismissed(true);
-        }
-      }}>
+      aria-describedby={id}
+      onFocus={() => { setFocused(true); setDismissed(false); }}
+      onBlur={() => setFocused(false)}
+      onMouseEnter={() => { setHovered(true); setDismissed(false); }}
+      onMouseLeave={() => setHovered(false)}>
       <span className={styles.metrics} aria-hidden="true">
         {measured ? <>
           <span>↑ {tokens(input)}</span><span>↓ {tokens(output)}</span>
@@ -45,7 +58,7 @@ function Snapshot({ report, status }: SnapshotProps) {
         {missing !== '0' && <strong>Gaps</strong>}
         {writeLossPossible && <strong>Unsaved</strong>}
       </span>
-      <span id={id} role="tooltip" className={styles.tooltip} data-dismissed={dismissed}>
+      <span id={id} role="tooltip" className={styles.tooltip} data-visible={visible}>
         All recorded history · {status}<br />
         <UsageSummary report={report} view="task" /><br />
         ↑ Input sent {count(input)} · ↓ Output received {count(output)}<br />

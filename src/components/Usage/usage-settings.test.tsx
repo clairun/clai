@@ -250,8 +250,37 @@ describe('Usage', () => {
     expect(snapshot).toHaveAccessibleDescription(/Input sent 8.?345/);
     expect(snapshot).toHaveAccessibleDescription(/Input read from cache 40 \(1 of 2\)/);
     await user.keyboard('{Escape}');
-    expect(screen.getByRole('tooltip')).toHaveAttribute('data-dismissed', 'true');
+    expect(screen.getByRole('tooltip')).toHaveAttribute('data-visible', 'false');
     expect(reports).toHaveBeenCalledTimes(1);
+  });
+
+  it('consumes Escape only while the hovered tooltip is visible and leaves focus in place', async () => {
+    const user = userEvent.setup();
+    const close = vi.fn();
+    render(
+      <div onKeyDown={(event) => { if (event.key === 'Escape') close(); }}>
+        <input aria-label="Message" />
+        <TaskUsage workspaceId="A" taskId="p" />
+      </div>
+    );
+    const snapshot = await screen.findByRole('group', { name: 'Token counts' });
+    const tooltip = screen.getByRole('tooltip');
+    const message = screen.getByRole('textbox');
+    await user.click(message);
+    await user.hover(snapshot);
+    expect(tooltip).toHaveAttribute('data-visible', 'true');
+    await user.keyboard('{Escape}');
+    expect(tooltip).toHaveAttribute('data-visible', 'false');
+    expect(message).toHaveFocus();
+    expect(close).not.toHaveBeenCalled();
+    await user.keyboard('{Escape}');
+    expect(close).toHaveBeenCalledTimes(1);
+    await user.unhover(snapshot);
+    await user.hover(snapshot);
+    expect(tooltip).toHaveAttribute('data-visible', 'true');
+    await user.unhover(snapshot);
+    await user.keyboard('{Escape}');
+    expect(close).toHaveBeenCalledTimes(2);
   });
 
   it('loads retained task history once, then distinguishes missing usage from measured zero on refresh', async () => {
