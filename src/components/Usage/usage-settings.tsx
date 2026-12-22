@@ -102,9 +102,9 @@ function Report({ workspaces, initial }: ReportProps) {
       <div>Token counts reported by providers, Claude Code or Codex. Not a bill. Direct API counts are supported only
         for native Anthropic Messages and OpenAI Chat Completions, and for OpenRouter at openrouter.ai, not its regional
         endpoints or other compatible endpoints. Counts reported by OpenRouter may include estimates. CLI
-        counts are supported only for Claude Code 2.1.355, as it reports them for any endpoint, and for Codex 0.179.0
-        app-server chat with the built-in openai provider and no configured endpoint override. Codex exec chat and
-        standalone Codex summaries are unsupported.
+        counts are supported only for Claude Code, as it reports them for any endpoint, and for Codex app-server
+        chat with the built-in openai provider and no configured endpoint override. Codex exec chat and standalone Codex
+        summaries are unsupported.
         Summaries include manual and automatic compaction.</div>
       <div className={styles.row}>
         <label>Workspace<select value={workspace} onChange={(event) => {

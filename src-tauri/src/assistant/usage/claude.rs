@@ -1,9 +1,8 @@
-//! Token usage reported by the Claude Code CLI.
+//! Token usage reported by the Claude Code CLI. Its format was verified with
+//! 2.1.355; every version is read the same way.
 use super::{now_ms, token_count, valid, Attempt, Counts};
 use serde_json::Value;
 
-/// The only Claude Code release whose per-turn usage has been verified.
-const CLAUDE_CODE_VERSION: &str = "2.1.355";
 /// Base input, cache writes, cache reads and output, in that order: the
 /// fields of a `result`'s per-model usage and of its main-loop `usage`.
 const CLAUDE_MODEL_FIELDS: [&str; 4] = [
@@ -22,15 +21,11 @@ const CLAUDE_MAIN_LOOP_FIELDS: [&str; 4] = [
 const MAX_LINE: usize = 1 << 20;
 
 impl Attempt {
-    pub(in crate::assistant) fn claude_init(&mut self, json: &Value) {
-        // An init that follows the result does not verify it.
+    /// The `init` that starts a turn. Only a turn that has one is counted.
+    pub(in crate::assistant) fn claude_init(&mut self) {
+        // An init that follows the result does not belong to its turn.
         if let Some(row) = self.row.as_mut().filter(|row| row.received == 0) {
-            let verified = json["claude_code_version"] == CLAUDE_CODE_VERSION;
-            row.gap = Some(if verified {
-                "interrupted"
-            } else {
-                "unsupported"
-            });
+            row.gap = Some("interrupted");
         }
     }
 
@@ -127,7 +122,7 @@ impl Attempt {
         if json["type"] == "result" {
             self.claude_result(&json, json["result_index"] == 0);
         } else if json["type"] == "system" && json["subtype"] == "init" {
-            self.claude_init(&json);
+            self.claude_init();
         }
     }
 }
