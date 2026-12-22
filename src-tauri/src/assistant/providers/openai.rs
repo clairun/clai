@@ -184,18 +184,26 @@ pub(super) async fn stream_chat_completion(
         .await
         .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
         .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+    read_chat_response(resp, brand, malformed, attempt).await
+}
 
-    if !resp.status().is_success() {
-        crate::assistant::usage::finish(&mut attempt, "error");
-        return Err(ProviderError::Failed(read_failure(&brand, resp).await));
-    }
-
+async fn read_chat_response(
+    resp: reqwest::Response,
+    brand: String,
+    malformed: MalformedFrames,
+    mut attempt: Option<crate::assistant::usage::Attempt>,
+) -> Result<ProviderStream, ProviderError> {
     // A redirect may have moved the request to another service.
     if resp.url().as_str() != NATIVE_CHAT_URL {
         if let Some(a) = &mut attempt {
             a.unsupported();
         }
     }
+    if !resp.status().is_success() {
+        crate::assistant::usage::finish(&mut attempt, "error");
+        return Err(ProviderError::Failed(read_failure(&brand, resp).await));
+    }
+
     let byte_stream = resp.bytes_stream();
     Ok(Box::pin(sse_to_provider_events_with(
         byte_stream,
@@ -1259,21 +1267,27 @@ mod tests {
             (tmp, pool)
         }
 
+        async fn arm(pool: &DbPool, summary: bool, native: bool) -> Option<usage::Attempt> {
+            let purpose = if summary { "manual" } else { "chat" };
+            let connection = conn_with_brand("openai");
+            let scope = usage::context(pool, "s", None, purpose, &connection).await;
+            scope
+                .run(async move { usage::Attempt::arm("api", Some("requested"), native) })
+                .await
+        }
+
         /// A response with these frames, which then ends or stays open.
         async fn stream(
             pool: &DbPool,
             frames: &[&str],
             (summary, native, ends): (bool, bool, bool),
         ) -> ProviderStream {
-            let (policy, purpose) = if summary {
-                (MalformedFrames::Fail, "manual")
+            let policy = if summary {
+                MalformedFrames::Fail
             } else {
-                (MalformedFrames::Skip, "chat")
+                MalformedFrames::Skip
             };
-            let scope = usage::context(pool, "s", None, purpose, &conn_with_brand("openai")).await;
-            let attempt = scope
-                .run(async { usage::Attempt::arm("api", Some("requested"), native) })
-                .await;
+            let attempt = arm(pool, summary, native).await;
             let body = futures::stream::iter([Ok(sse(frames))]);
             let body = if ends {
                 body.boxed()
@@ -1467,6 +1481,139 @@ mod tests {
                 .unwrap();
                 assert_eq!(partial, [expected; 2], "{chunk}");
                 assert_both(&pool, Some("partial"), none, &chunk).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_names_a_model_only_when_every_chunk_agrees() {
+            let (_tmp, pool) = pool().await;
+            let named = r#""model":"gpt-4o-2024-08-06""#;
+            let other = |frame: &str| frame.replace(named, r#""model":"other""#);
+            let unnamed = |frame: &str| frame.replace(&format!("{named},"), "");
+            let (text, stop, usage) = (unnamed(TEXT), unnamed(STOP), unnamed(USAGE));
+            let other_usage = other(USAGE);
+            let invalid = final_chunk(json!({}));
+            let conflict = final_chunk(json!({"prompt_tokens": 1, "completion_tokens": 1}));
+            let known = Some("gpt-4o-2024-08-06");
+            let counted = (Some(79), Some(14), None, None, Some(0));
+            let none = (None, None, None, None, None);
+            for (frames, gap, model, counts) in [
+                (vec![TEXT, STOP, &usage, DONE], None, known, counted),
+                (vec![&*text, &stop, USAGE, DONE], None, known, counted),
+                (vec![TEXT, STOP, USAGE, &usage, DONE], None, known, counted),
+                (vec![&*text, &stop, &usage, DONE], None, None, counted),
+                // The same usage under another model, or content from another.
+                (
+                    vec![&*text, &stop, USAGE, &other_usage, DONE],
+                    Some("ambiguous"),
+                    None,
+                    none,
+                ),
+                (
+                    vec![TEXT, STOP, &other_usage, DONE],
+                    Some("ambiguous"),
+                    None,
+                    none,
+                ),
+                // A later chunk does not restore either label.
+                (
+                    vec![TEXT, STOP, &other_usage, USAGE, USAGE, DONE],
+                    Some("ambiguous"),
+                    None,
+                    none,
+                ),
+                // Counts already rejected do not hide the model conflict.
+                (
+                    vec![TEXT, STOP, &invalid, &other_usage, DONE],
+                    Some("ambiguous"),
+                    None,
+                    none,
+                ),
+                (
+                    vec![TEXT, STOP, USAGE, &conflict, &other_usage, DONE],
+                    Some("ambiguous"),
+                    None,
+                    none,
+                ),
+            ] {
+                let case = frames.join("\n");
+                consume_both(&pool, &frames, true).await;
+                let labels = sqlx::query_as::<_, (String, Option<String>, String)>(
+                    "SELECT requested_model, reported_model, origin FROM assistant_usage",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let origin = if model.is_some() {
+                    "reported"
+                } else {
+                    "requested"
+                };
+                let label = (
+                    "requested".to_owned(),
+                    model.map(str::to_owned),
+                    origin.to_owned(),
+                );
+                assert_eq!(labels, [label.clone(), label], "{case}");
+                assert_both(&pool, gap, counts, &case).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn usage_after_a_redirect_is_unsupported_whatever_the_status() {
+            use reqwest::ResponseBuilderExt;
+            let (_tmp, pool) = pool().await;
+            for (url, status, outcome, gap) in [
+                (NATIVE_CHAT_URL, 200_u16, "ok", None),
+                (NATIVE_CHAT_URL, 503, "error", Some("interrupted")),
+                (
+                    "https://example.org/v1/chat",
+                    200,
+                    "ok",
+                    Some("unsupported"),
+                ),
+                (
+                    "https://example.org/v1/chat",
+                    503,
+                    "error",
+                    Some("unsupported"),
+                ),
+            ] {
+                for (summary, policy) in [
+                    (false, MalformedFrames::Skip),
+                    (true, MalformedFrames::Fail),
+                ] {
+                    let response = http::Response::builder()
+                        .status(status)
+                        .url(reqwest::Url::parse(url).unwrap())
+                        .body(sse(&[TEXT, STOP, USAGE, DONE]))
+                        .unwrap();
+                    let attempt = arm(&pool, summary, true).await;
+                    let result =
+                        read_chat_response(response.into(), "openai".into(), policy, attempt).await;
+                    match result {
+                        Ok(stream) => {
+                            assert_eq!(status, 200);
+                            let (text, _) = compaction::collect_summary(stream).await.unwrap();
+                            assert_eq!(text, "San Francisco");
+                        }
+                        Err(ProviderError::Failed(failure)) => {
+                            assert_eq!(failure.status, Some(503));
+                            assert_eq!(status, 503);
+                        }
+                        Err(error) => panic!("unexpected error: {error}"),
+                    }
+                }
+                usage::drain(&pool).await;
+                let rows = sqlx::query_as::<_, (String, Option<String>)>(
+                    "SELECT outcome, gap FROM assistant_usage",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let row = (outcome.to_owned(), gap.map(str::to_owned));
+                assert_eq!(rows, [row.clone(), row], "{status} from {url}");
+                clear(&pool).await;
             }
         }
 

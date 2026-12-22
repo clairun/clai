@@ -145,6 +145,13 @@ struct Observation {
     gap: Option<&'static str>,
     counts: Counts,
 }
+impl Observation {
+    /// Drops the counts received so far, so the gap dates from the attempt's end.
+    fn reject(&mut self, gap: &'static str) {
+        self.gap = Some(gap);
+        self.received = 0;
+    }
+}
 pub(super) struct Attempt {
     row: Option<Observation>,
     exit: Option<Exit>,
@@ -269,17 +276,23 @@ impl Attempt {
     }
 
     /// A Chat Completions chunk. Only the one with no choices reports usage
-    /// for the whole request, and it is final on receipt.
+    /// for the whole request, and it is final on receipt. All chunks that name
+    /// a model must name the same one.
     pub(super) fn completion_chunk(&mut self, json: &Value) {
         let Some(row) = self.row.as_mut() else { return };
-        if matches!(row.gap, Some("unsupported" | "ambiguous" | "invalid")) {
+        if row.gap == Some("unsupported") {
             return;
         }
-        if row.reported.is_none() {
-            row.reported = json["model"]
-                .as_str()
-                .filter(|id| valid(id))
-                .map(str::to_owned);
+        let model = json["model"].as_str().filter(|id| valid(id));
+        let seen = row.reported.as_deref();
+        if seen.zip(model).is_some_and(|(seen, model)| seen != model) {
+            row.reported = None;
+            row.reject("ambiguous");
+        } else if seen.is_none() && row.gap != Some("ambiguous") {
+            row.reported = model.map(str::to_owned);
+        }
+        if matches!(row.gap, Some("ambiguous" | "invalid")) {
+            return;
         }
         let usage = &json["usage"];
         if usage.is_null() || json["choices"].as_array().is_none_or(|c| !c.is_empty()) {
@@ -293,15 +306,8 @@ impl Attempt {
                 row.counts = counts;
             }
             Ok(counts) if counts == row.counts => {}
-            other => {
-                row.gap = Some(if other.is_ok() {
-                    "ambiguous"
-                } else {
-                    "invalid"
-                });
-                // Discards the counts and dates the gap when the attempt ends.
-                row.received = 0;
-            }
+            Ok(_) => row.reject("ambiguous"),
+            Err(()) => row.reject("invalid"),
         }
     }
 }
