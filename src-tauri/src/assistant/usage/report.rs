@@ -139,7 +139,9 @@ impl Query {
     }
 }
 
-const REPORT_BUDGET: Duration = Duration::from_secs(5);
+// Long, because users prefer waiting to losing a large report. Nothing else may
+// wait for it: cancelling a read stops it at its next progress callback.
+const REPORT_BUDGET: Duration = Duration::from_secs(30);
 type Request = (String, String);
 struct Read {
     path: PathBuf,
