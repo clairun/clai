@@ -1317,13 +1317,11 @@ impl ClaudeLiveInput {
     // one means a result was lost.
     fn observe_result(&mut self, value: &Value) {
         let index = value["result_index"].as_u64();
-        if let Some(index) = index {
-            if index < self.next_result {
-                return;
-            }
-            // Without an init of its own the turn still leaves a gap.
-            self.ensure_observation();
+        if index.is_some_and(|index| index < self.next_result) {
+            return;
         }
+        // Without an init of its own the turn still leaves a gap.
+        self.ensure_observation();
         if let Some(attempt) = &mut self.observation {
             attempt.claude_result(value, self.next_result);
         }
@@ -1408,9 +1406,9 @@ impl ClaudeLiveInput {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
             Some("error") => {
-                // Keep the spent attempt so the turn's result adds no other row.
+                // The turn's result can still follow with its counts.
                 if let Some(attempt) = &mut self.observation {
-                    attempt.finish("error");
+                    attempt.fail();
                 }
             }
             Some("result") => {
@@ -7514,7 +7512,7 @@ mod tests {
                         Ok(false)
                     )),
                     "queued" => {
-                        live.on_event(&serde_json::json!({"type":"result", "is_error":false}));
+                        live.phase = ClaudeInputPhase::BetweenTurns;
                         assert!(!live
                             .write_queued(&mut stdin, payload, &cancel)
                             .await
@@ -7570,7 +7568,7 @@ mod tests {
         let scope = usage::context(&pool, "s", Some("queued"), "chat", &connection).await;
         let mut live = ClaudeLiveInput::new(&scope);
         let result = serde_json::json!({"type":"result", "is_error":false});
-        live.on_event(&result);
+        live.phase = ClaudeInputPhase::BetweenTurns;
         let cancel = CancellationToken::new();
         let mut sent = false;
         let send = async {
@@ -7884,7 +7882,12 @@ mod tests {
                 "old",
                 turn(&[&old, &one, &old, &result(2, 2), &old, &unnumbered]),
             ),
-            ("error", turn(&[&init, &error, &one])),
+            (
+                "no init or index",
+                turn(&[&init, &one, &unnumbered, &init, &two]),
+            ),
+            ("error", turn(&[&init, &error, &one, &init, &two])),
+            ("only error", turn(&[&init, &error])),
         ])
         .await;
         assert_eq!(
@@ -7914,7 +7917,12 @@ mod tests {
                 "old: all ok requested unsupported",
                 "old: all ok requested unsupported",
                 "old: all ok requested unsupported",
-                "error: all error requested interrupted",
+                "no init or index: all ok reported m 60/8 read 30 write 20",
+                "no init or index: all ok requested unsupported",
+                "no init or index: all ok reported m 120/16 read 60 write 40",
+                "error: all error reported m 60/8 read 30 write 20",
+                "error: all ok reported m 120/16 read 60 write 40",
+                "only error: all error requested interrupted",
             ]
         );
     }

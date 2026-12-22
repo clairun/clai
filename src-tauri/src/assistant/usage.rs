@@ -162,8 +162,13 @@ pub(super) struct Attempt {
     /// The provider reported tokens outside its final counts. They get a gap
     /// of their own beside the counted row.
     unfinished: bool,
+    /// An error was reported before the end. It outweighs any later outcome.
+    failed: bool,
 }
 impl Attempt {
+    pub(super) fn fail(&mut self) {
+        self.failed = true;
+    }
     pub(super) fn unsupported(&mut self) {
         if let Some(row) = &mut self.row {
             row.gap = Some("unsupported");
@@ -210,10 +215,12 @@ impl Attempt {
             exit: EXIT.try_with(Clone::clone).ok(),
             started: false,
             unfinished: false,
+            failed: false,
         })
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
         if let Some(mut row) = self.row.take() {
+            let outcome = if self.failed { "error" } else { outcome };
             // The response completed without ever reporting usage.
             if outcome == "ok" && row.gap == Some("interrupted") {
                 row.gap = Some("absent");
