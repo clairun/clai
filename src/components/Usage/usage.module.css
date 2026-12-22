@@ -1,50 +1,4 @@
-.page {
-  font-size: 13px;
-  line-height: 1.5;
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-secondary);
-  overflow-wrap: anywhere;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-}
-
-.row, .row [role='radiogroup'] {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  color: var(--color-text-primary);
-}
-
-.row > *, .row label {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.row label {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.row select, .row input[type='date'], .row button {
-  max-width: min(100%, 16rem);
-  min-width: 0;
-  padding: 4px 8px;
-  font: inherit;
-  color: inherit;
-  background: var(--color-bg-secondary);
-  border: 1px solid var(--color-border-light);
-  border-radius: var(--radius-sm);
-}
-
-.row button:hover {
-  background: var(--color-bg-hover);
-}
-
-.row :focus-visible, .scroll:focus-visible {
+.scroll:focus-visible {
   outline: 2px solid var(--color-primary);
 }
 
@@ -101,9 +55,4 @@
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}
-
-.skeleton {
-  height: 12rem;
-  background: repeating-linear-gradient(var(--color-bg-secondary) 0 2rem, transparent 2rem 3rem);
 }

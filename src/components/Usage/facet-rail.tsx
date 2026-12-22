@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type RefObject } from 'react';
 import type { FacetValue, FacetValues, UsageAnalytics, UsageFacet, UsageOption } from '../../assistant/usage';
-import { cellOf, compareCounts, facetLabels, facetNames, keyId, type Measure, type Selection } from './analytics-model';
+import { cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, type Measure, type Selection } from './analytics-model';
 import { TaskScope } from './task-scope';
 import { describeCounts, noMatches, plural, shortCount } from './usage-summary';
 import form from '../Settings/SettingsForm.module.css';
@@ -12,7 +12,7 @@ const TOP = 6;
 type Row = UsageOption & Partial<FacetValue>;
 
 function RowCount({ counts, measure }: Pick<Row, 'counts'> & { measure: Measure }) {
-  if (!counts || (counts.counted === '0' && counts.missing === '0')) return noMatches;
+  if (!counts || isEmpty(counts)) return noMatches;
   const { value, missing } = cellOf(counts, measure);
   return <>{shortCount(value, missing)}{value === null && missing !== '0' && <small> {plural(missing, 'gap')}</small>}</>;
 }

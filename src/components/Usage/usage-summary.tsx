@@ -1,6 +1,6 @@
 import type { UsageCounts, UsageReport } from '../../assistant/usage';
 import { formatCount } from '../../utils/formatCount';
-import { cellOf, compactCount, type Cell, type Measure } from './analytics-model';
+import { cellOf, compactCount, isEmpty, type Cell, type Measure } from './analytics-model';
 import styles from './usage.module.css';
 
 function exactCount(value: string, capped: boolean) {
@@ -40,7 +40,7 @@ export function plural(value: string, noun: string) {
 
 // What stands beside a filter value, in words.
 export function describeCounts(counts: UsageCounts, measure: Measure) {
-  if (counts.counted === '0' && counts.missing === '0') return 'no matches';
+  if (isEmpty(counts)) return 'no matches';
   const cell = cellOf(counts, measure);
   if (cell.value === null) return counts.missing === '0' ? 'not reported' : `not reported, ${plural(counts.missing, 'gap')}`;
   return measure === 'observations' ? plural(cell.value, 'observation') : `${countWords({ ...cell, reported: undefined })} tokens`;
@@ -56,18 +56,13 @@ export function gaps({ gaps, partialInput, partialOutput }: UsageCounts) {
   }).join(' · ');
 }
 
-type SummaryProps = { report: UsageReport; view: 'task' | 'settings' };
-export function UsageSummary({ report, view }: SummaryProps) {
+export function UsageSummary({ report }: { report: UsageReport }) {
   const { counts, chat, chatMissing, summaries, summaryMissing } = report;
-  const observations = BigInt(counts.counted) + BigInt(counts.missing);
-  const settings = view === 'settings';
-  if (!observations) return <span>No usage recorded for {settings ? 'these filters' : 'this task'}.</span>;
+  if (isEmpty(counts)) return <span>No usage recorded for this task.</span>;
   return (
     <span>
-      <strong>{settings && 'Total '}{count(counts.total, counts.missing)} tokens</strong>
-      {settings && <> · Input {count(counts.input)} · Output {count(counts.output)}</>}
-      {' · '}Chat {count(chat, chatMissing)} · {settings ? 'Summaries' : 'Compaction'} {count(summaries, summaryMissing)}
-      {settings && <> · {observations.toLocaleString()} {observations === 1n ? 'observation' : 'observations'}</>}
+      <strong>{count(counts.total, counts.missing)} tokens</strong>
+      {' · '}Chat {count(chat, chatMissing)} · Compaction {count(summaries, summaryMissing)}
       {counts.missing !== '0' && <> · {counts.missing} missing ({gaps(counts)})</>}
     </span>
   );

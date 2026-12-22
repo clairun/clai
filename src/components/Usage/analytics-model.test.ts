@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { UsageCounts } from '../../assistant/usage';
 import {
-  addCounts, assignColors, bucketSize, changeSplit, chartSeries, compactCount, compareCounts, fillSlots, initialState,
-  noSelection, offeredBuckets, read, toggle, type Measure, type Split,
+  addCounts, analyticsReducer, assignColors, bucketSize, chartSeries, compactCount, compareCounts, fillSlots, initialState,
+  noSelection, offeredBuckets, toggle, type AnalyticsState, type Measure, type Split,
 } from './analytics-model';
 import { fixtures } from './fixtures';
 
@@ -17,25 +17,31 @@ function chart(name: keyof typeof fixtures, measure: Measure = 'total', split: S
 }
 
 describe('view state', () => {
+  const read = (state: AnalyticsState, change: Partial<AnalyticsState> = {}, at = now) =>
+    analyticsReducer(state, { type: 'read', change, now: at });
+  const split = (state: AnalyticsState, value: Split) => analyticsReducer(state, { type: 'split', split: value, now });
+
   it('keeps the query object when only the presentation changes, and replaces it for a refresh', () => {
     const state = initialState('A', now);
     expect(state.query).toEqual(expect.objectContaining({
       workspaceIds: ['A'], view: 'analytics', fromMs: Date.UTC(2026, 11, 16), toMs: Date.UTC(2026, 11, 23),
       series: { bucket: 'day', splitBy: 'model' },
     }));
-    expect({ ...state, measure: 'input' as const, breakdown: 'task' as const }.query).toBe(state.query);
-    const plain = changeSplit(state, 'none', now);
+    const shown = analyticsReducer(state, { type: 'show', change: { measure: 'input', breakdown: 'task' }, now: now + DAY });
+    expect(shown).toEqual({ ...state, measure: 'input', breakdown: 'task' });
+    expect(shown.query).toBe(state.query);
+    const plain = split(state, 'none');
     expect(plain.query).not.toBe(state.query);
-    expect(changeSplit(plain, 'tokenType', now).query).toBe(plain.query);
-    const refreshed = read(state, now);
+    expect(split(plain, 'tokenType').query).toBe(plain.query);
+    const refreshed = read(state);
     expect(refreshed.query).not.toBe(state.query);
     expect(refreshed.query).toEqual(state.query);
   });
 
   it('moves a preset range to the current day but leaves a custom range alone', () => {
     const state = initialState('A', now);
-    expect(read(state, now + DAY).toMs).toBe(state.toMs + DAY);
-    expect(read({ ...state, days: 0 }, now + DAY).toMs).toBe(state.toMs);
+    expect(read(state, {}, now + DAY).toMs).toBe(state.toMs + DAY);
+    expect(read(state, { days: 0 }, now + DAY).toMs).toBe(state.toMs);
   });
 
   it('builds the filters of the subtask example, and combines tasks with chat outside tasks', () => {
@@ -48,7 +54,7 @@ describe('view state', () => {
     };
     expect(JSON.parse(JSON.stringify(read(state).query))).toEqual(query);
     const both = toggle(state.selected, 'task', { key: ['A'], label: 'Workspace chat (no task)' });
-    expect(read({ ...state, selected: both }).query.tasks).toEqual({ ids: ['P'], standalone: true, descendants: true });
+    expect(read(state, { selected: both }).query.tasks).toEqual({ ids: ['P'], standalone: true, descendants: true });
     expect(toggle(both, 'task', { ...parent, label: 'Renamed' }).task.map(({ key }) => key)).toEqual([['A']]);
   });
 });

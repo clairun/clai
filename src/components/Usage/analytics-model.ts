@@ -4,7 +4,7 @@ import type {
 } from '../../assistant/usage';
 
 const HOUR = 3600000;
-const DAY = 24 * HOUR;
+export const DAY = 24 * HOUR;
 // 1 January 1970 was a Thursday. The offset starts weeks on Monday.
 const buckets = {
   hour: { size: HOUR, offset: 0 },
@@ -41,11 +41,25 @@ type ReadState = TimeRange & {
   bucket: 'auto' | UsageBucket;
   split: Split;
 };
-export type AnalyticsState = ReadState & {
+type ViewState = { measure: Measure; breakdown: UsageFacet };
+export type AnalyticsState = ReadState & ViewState & {
   query: AnalyticsQuery; // Each new object is one read, as in useUsage. Only `read` replaces it.
-  measure: Measure;
-  breakdown: UsageFacet;
 };
+export type AnalyticsChange =
+  | { type: 'show'; change: Partial<ViewState> }
+  | { type: 'read'; change: Partial<Omit<ReadState, 'split'>> } // Without changes, a refresh.
+  | { type: 'split'; split: Split };
+
+export function analyticsReducer(state: AnalyticsState, action: AnalyticsChange & { now: number }): AnalyticsState {
+  switch (action.type) {
+    case 'show': return { ...state, ...action.change };
+    case 'read': return read({ ...state, ...action.change }, action.now);
+    case 'split': {
+      const next = { ...state, split: action.split };
+      return splitBy(state.split) || splitBy(action.split) ? read(next, action.now) : next;
+    }
+  }
+}
 
 export function initialState(workspaceId: string, now = Date.now()): AnalyticsState {
   return read({
@@ -54,16 +68,10 @@ export function initialState(workspaceId: string, now = Date.now()): AnalyticsSt
   }, now);
 }
 
-// Apply a change that needs a read. Other changes are plain copies, which keep the query.
-export function read(state: Omit<AnalyticsState, 'query'>, now = Date.now()): AnalyticsState {
+function read(state: Omit<AnalyticsState, 'query'>, now: number): AnalyticsState {
   const today = (Math.floor(now / DAY) + 1) * DAY;
   const next = state.days ? { ...state, fromMs: today - state.days * DAY, toMs: today } : state;
   return { ...next, query: toQuery(next) };
-}
-
-export function changeSplit(state: AnalyticsState, split: Split, now = Date.now()) {
-  const next = { ...state, split };
-  return splitBy(state.split) || splitBy(split) ? read(next, now) : next;
 }
 
 export function toggle(selected: Selection, facet: UsageFacet, { key, label }: UsageOption): Selection {
@@ -76,7 +84,7 @@ function splitBy(split: Split) {
   return split === 'none' || split === 'tokenType' ? undefined : split;
 }
 
-export function toQuery(state: ReadState): AnalyticsQuery {
+function toQuery(state: ReadState): AnalyticsQuery {
   const { workspaceId, fromMs, toMs, selected, descendants, split } = state;
   const bucket = bucketSize(state, state.bucket);
   const keys = (facet: UsageFacet) => (selected[facet].length ? selected[facet].map(({ key }) => key) : undefined);
@@ -131,6 +139,8 @@ const monthYear = format({ month: 'short', year: 'numeric' });
 const fullDate = format({ month: 'short', day: 'numeric', year: 'numeric' });
 const weekday = format({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 
+export const formatRange = ({ fromMs, toMs }: TimeRange) => `${fullDate.formatRange(fromMs, toMs - DAY)} (UTC)`;
+
 function slotTitle(startMs: number, bucket: UsageBucket) {
   if (bucket === 'week') return `Week of ${fullDate.format(startMs)}`;
   return bucket === 'hour' ? `${weekday.format(startMs)}, ${time.format(startMs)}` : weekday.format(startMs);
@@ -179,6 +189,8 @@ export function cellOf(counts: UsageCounts, field: Field): Cell {
     reported: detail && detail.reporters !== counts.counted ? `${detail.reporters} of ${counts.counted}` : undefined,
   };
 }
+
+export const isEmpty = ({ counted, missing }: UsageCounts) => counted === '0' && missing === '0';
 
 // Unknown values sort last in both directions.
 export function compareCounts(a: UsageCounts, b: UsageCounts, field: Field, descending = true) {

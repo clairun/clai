@@ -1,22 +1,14 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useReducer, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useMatch } from 'react-router';
-import { listUsageWorkspaces, type ReportFilters, type UsageWorkspace } from '../../assistant/usage';
-import { TaskScope } from './task-scope';
-import { UsageFilter } from './usage-filter';
-import { UsageSummary } from './usage-summary';
-import { UsageTable } from './usage-table';
-import { useUsage } from './use-usage';
-import styles from './usage.module.css';
-
-const DAY = 86400000;
-const date = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', dateStyle: 'medium' });
-const groups = { task: 'Task', model: 'Model', provider: 'Provider', purpose: 'Purpose', day: 'Day', workspace: 'Workspace' };
-const iso = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-function preset(days: number) {
-  const toMs = (Math.floor(Date.now() / DAY) + 1) * DAY;
-  return { fromMs: toMs - days * DAY, toMs };
-}
+import { listUsageWorkspaces, type UsageWorkspace } from '../../assistant/usage';
+import { analyticsReducer, formatRange, initialState, noSelection, toggle, type AnalyticsChange } from './analytics-model';
+import { FacetRail, FilterChips } from './facet-rail';
+import { TimeRangePicker } from './time-range-picker';
+import { useAnalytics } from './use-analytics';
+import { UsageResults } from './usage-results';
+import form from '../Settings/SettingsForm.module.css';
+import styles from './analytics.module.css';
 
 const placeholder = 'Select workspace';
 
@@ -72,117 +64,93 @@ export default function UsageSettings() {
   return <Report workspaces={workspaces} initial={workspaces.find((item) => item.id === current)?.id ?? ''} />;
 }
 
+const coverage = (
+  <details className={styles.coverage}>
+    <summary>What these numbers cover</summary>
+    <p>Direct API counts are whatever
+      the provider reports, at any endpoint. A provider that reports none shows a gap.
+      Counts reported by OpenRouter may include estimates. CLI
+      counts are supported only for Claude Code, as it reports them for any endpoint, and for Codex app-server
+      chat with the built-in openai provider and no configured endpoint override. Codex exec chat and standalone Codex
+      summaries are unsupported.
+      Summaries include manual and automatic compaction.</p>
+    <p>Earlier, interrupted or unsaved work may be absent. A + marks a lower bound when counts are missing.
+      Claude Code counts may miss interrupted or retried requests.
+      Codex counts may omit automatic compaction and interrupted requests.
+      Cached and written tokens are part of input. Reasoning is part of output.
+      Agents can query usage metadata in workspace history and send it to their model provider.</p>
+  </details>
+);
+
 type ReportProps = { workspaces: UsageWorkspace[]; initial: string };
 function Report({ workspaces, initial }: ReportProps) {
-  const [days, setDays] = useState(7);
-  const [filters, setFilters] = useState<ReportFilters & { workspaceIds: [string] }>(() => ({
-    ...preset(7), groupBy: 'task', workspaceIds: [initial],
-  }));
-  const selected = workspaces.find((item) => item.id === filters.workspaceIds[0]);
-  const [workspace] = filters.workspaceIds;
-  if (workspace && !selected) {
-    setFilters({ ...filters, workspaceIds: [''], task: undefined, model: undefined, provider: undefined });
-  }
-  const [draft, setDraft] = useState<{ from: string; to: string }>();
-  const dates = draft ?? { from: iso(filters.fromMs), to: iso(filters.toMs - DAY) };
-  const invalid = dates.to < dates.from && !!dates.to;
-  const errorId = useId();
-  const query = selected && !draft ? filters : null;
-  const { report, loading, status, action, error, cancel, options } = useUsage(query);
-  const title = selected?.title;
-  const range = `${date.formatRange(filters.fromMs, filters.toMs - DAY)} (UTC)`;
+  const [state, dispatch] = useReducer(analyticsReducer, initial, initialState);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersId = useId();
+  const refresh = useRef<HTMLButtonElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const { query, selected, descendants, measure } = state;
+  // A deleted workspace leaves the list, which clears its numbers and labels.
+  const workspace = workspaces.find(({ id }) => id === state.workspaceId);
+  const { shown, updating, loading, status, action, error, cancel } = useAnalytics(workspace ? query : null);
+  const filterCount = Object.values(selected).flat().length;
 
-  function update(change: Partial<ReportFilters>, id = workspace) {
-    setFilters({ ...filters, ...change, ...(days ? preset(days) : {}), workspaceIds: [id] });
+  function update(change: AnalyticsChange) {
+    const next = { ...change, now: Date.now() };
+    // The results turn inert during a read and would drop the focus.
+    const reads = analyticsReducer(state, next).query !== query;
+    if (reads && results.current?.contains(document.activeElement)) refresh.current?.focus({ preventScroll: true });
+    dispatch(next);
   }
-  const tasks = options?.tasks ?? [];
-  const taskKey = filters.task ? [workspace, ...filters.task.ids] : undefined;
+  const filter = (change: Partial<Pick<typeof state, 'selected' | 'descendants'>>) => update({ type: 'read', change });
+
   return (
     <div className={styles.page}>
-      <div>Token counts reported by providers, Claude Code or Codex. Not a bill. Direct API counts are whatever
-        the provider reports, at any endpoint. A provider that reports none shows a gap.
-        Counts reported by OpenRouter may include estimates. CLI
-        counts are supported only for Claude Code, as it reports them for any endpoint, and for Codex app-server
-        chat with the built-in openai provider and no configured endpoint override. Codex exec chat and standalone Codex
-        summaries are unsupported.
-        Summaries include manual and automatic compaction.</div>
-      <div className={styles.row}>
-        <label>Workspace<select value={workspace} onChange={(event) => {
-          update({ task: undefined, model: undefined, provider: undefined }, event.target.value);
-        }}>
-          <option value="">{placeholder}</option>
-          {workspaces.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
-        </select></label>
-        <label>Time<select value={days} onChange={(event) => {
-          const period = Number(event.target.value);
-          setDays(period);
-          if (!period) return setDraft(dates);
-          setDraft(undefined);
-          setFilters({ ...filters, ...preset(period) });
-        }}>
-          <option value={1}>Today</option><option value={7}>Last 7 days</option>
-          <option value={30}>Last 30 days</option><option value={0}>Custom</option>
-        </select></label>
-        {!days && <form className={styles.row} onSubmit={(event) => {
-          event.preventDefault();
-          if (invalid) return;
-          setDraft(undefined);
-          setFilters({ ...filters, fromMs: Date.parse(dates.from), toMs: Date.parse(dates.to) + DAY });
-        }}>
-          <label>From (UTC)<input type="date" required min="1970-01-01" max="9999-12-31" value={dates.from}
-            onChange={(event) => setDraft({ ...dates, from: event.target.value })} /></label>
-          <label>To (UTC, inclusive)<input type="date" required min="1970-01-01" max="9999-12-31" value={dates.to}
-            aria-invalid={invalid} aria-describedby={invalid ? errorId : undefined}
-            onChange={(event) => setDraft({ ...dates, to: event.target.value })} /></label>
-          {invalid && <span role="alert" id={errorId}>End date is before start date.</span>}
-          <button type="submit" disabled={invalid}>Apply</button>
-        </form>}
-        {workspace && <>
-          <UsageFilter label="Task" options={[{ key: [workspace], label: 'Workspace chat (no task)' }, ...tasks]}
-            value={filters.task === null ? [workspace] : taskKey} onChange={(key) => {
-              if (!key) return update({ task: undefined });
-              update({ task: key.length === 1 ? null : { ids: key.slice(1), descendants: false } });
-            }} />
-          {filters.task && <TaskScope descendants={filters.task.descendants} onChange={(descendants) => {
-            if (filters.task) update({ task: { ...filters.task, descendants } });
-          }} />}
-          <UsageFilter label="Model" value={filters.model} options={options?.models} onChange={(model) => update({ model })} />
-          <UsageFilter label="Provider" value={filters.provider} options={options?.providers} onChange={(provider) => update({ provider })} />
-          <label>Purpose<select value={filters.purpose ?? ''}
-            onChange={(event) => update({ purpose: (event.target.value || undefined) as ReportFilters['purpose'] })}>
-            <option value="">All</option><option value="chat">Chat</option><option value="summary">Summary</option>
+      <div>Token counts as reported by providers, Claude Code or Codex. <strong>Not a bill.</strong></div>
+      {workspace && <>
+        <div className={styles.toolbar}>
+          <button type="button" className={`${form.secondaryButton} ${styles.filtersButton}`} aria-expanded={filtersOpen}
+            aria-controls={filtersId} onClick={() => setFiltersOpen(!filtersOpen)}>
+            Filters{filterCount > 0 && ` (${filterCount})`}
+          </button>
+          <TimeRangePicker days={state.days} range={query}
+            onDaysChange={(days) => update({ type: 'read', change: { days, bucket: 'auto' } })}
+            onRangeChange={(range) => update({ type: 'read', change: { ...range, days: 0, bucket: 'auto' } })} />
+        </div>
+        <div className={styles.toolbar}>
+          <span role="status">
+            {updating ? 'Updating…' : !error && `${workspace.title} · ${formatRange(query)} · ${status}`}
+          </span>
+          {error && <span role="alert">Couldn’t load usage for {workspace.title}. {error}</span>}
+          <button ref={refresh} type="button" className={form.quietButton}
+            onClick={loading ? cancel : () => update({ type: 'read', change: {} })}>{action}</button>
+        </div>
+        <FilterChips selected={selected} descendants={descendants} fallback={refresh}
+          onRemove={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
+          onClear={() => filter({ selected: noSelection })} />
+      </>}
+      <div className={styles.columns}>
+        <div id={filtersId} className={styles.filters} data-open={filtersOpen || !workspace}>
+          <label className={styles.workspace}>Workspace<select className={form.select} value={workspace?.id ?? ''}
+            onChange={(event) => update({ type: 'read', change: {
+              workspaceId: event.target.value, selected: { ...selected, provider: [], model: [], task: [] }, descendants: false,
+            } })}>
+            <option value="">{placeholder}</option>
+            {workspaces.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
           </select></label>
-          <label>Group by<select value={filters.groupBy}
-            onChange={(event) => update({ groupBy: event.target.value as ReportFilters['groupBy'] })}>
-            {Object.entries(groups).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-          </select></label>
-        </>}
+          {workspace && <FacetRail facets={shown?.report.facets} selected={selected} descendants={descendants}
+            measure={measure} updating={updating}
+            onToggle={(facet, option) => filter({ selected: toggle(selected, facet, option) })}
+            onDescendantsChange={(next) => filter({ descendants: next })} />}
+        </div>
+        {!workspace && <span role="status">Select a workspace.</span>}
+        {workspace && <div ref={results} className={styles.results} role="region" aria-label="Usage" aria-busy={loading} inert={updating}>
+          {loading && !shown && <div className={styles.skeleton} />}
+          {shown?.report.writeLossPossible && <div role="alert">Some observations could not be saved.</div>}
+          {shown && <UsageResults shown={shown} state={state} title={workspace.title} onChange={update} />}
+        </div>}
       </div>
-      {!workspace && <span role="status">Select a workspace.</span>}
-      {filters.model && <span>Only matching labels included. Unknown and requested models are separate.</span>}
-      {query && <div className={styles.row}>
-        <span role="status">{!error && `${title} · ${range} · ${status}`}</span>
-        {error && <span role="alert">Couldn’t load usage for {title}. {error}</span>}
-        <button type="button" onClick={loading ? cancel : () => update({})}>{action}</button>
-      </div>}
-      <div aria-busy={loading}>
-        {loading && <div className={styles.skeleton} />}
-        {report && <>
-          <UsageSummary report={report} view="settings" />
-          {report.writeLossPossible && <div role="alert">Some observations could not be saved.</div>}
-          {report.groups.length > 0 && (
-            <UsageTable group={groups[filters.groupBy]} caption={`${title}, ${range}`}
-              rows={report.groups.map((row) => (filters.groupBy === 'workspace' && title ? { ...row, label: title } : row))} />
-          )}
-        </>}
-      </div>
-      <div>
-        Earlier, interrupted or unsaved work may be absent. A + marks a lower bound when counts are missing.
-        Claude Code counts may miss interrupted or retried requests.
-        Codex counts may omit automatic compaction and interrupted requests.
-        Cached and written tokens are part of input. Reasoning is part of output.
-        Agents can query usage metadata in workspace history and send it to their model provider.
-      </div>
+      {coverage}
     </div>
   );
 }

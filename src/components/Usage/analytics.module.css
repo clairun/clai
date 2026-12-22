@@ -1,4 +1,108 @@
-/* Usage charts and filters. Widths follow the nearest container, not the window. */
+/* The usage page. Widths follow the page, not the window. */
+
+.page {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.toolbar {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.toolbar input {
+  width: auto;
+  max-width: 100%;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+
+.filters {
+  min-width: 0;
+}
+
+.toolbar .filtersButton {
+  display: none;
+}
+
+.workspace {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-light);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.workspace select {
+  width: 100%;
+}
+
+.results {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  transition: opacity var(--transition-fast);
+}
+
+/* Results of an earlier selection, while the next ones load. */
+.results[inert] {
+  opacity: 0.45;
+}
+
+.skeleton {
+  height: 12rem;
+  background: repeating-linear-gradient(var(--color-bg-secondary) 0 2rem, transparent 2rem 3rem);
+}
+
+.notice {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.empty {
+  align-items: center;
+  padding: 32px 16px;
+  text-align: center;
+}
+
+.empty p {
+  margin: 0 0 12px;
+}
+
+.coverage {
+  font-size: 12px;
+}
+
+.coverage summary {
+  color: var(--color-text-primary);
+  font-weight: 500;
+  cursor: pointer;
+}
 
 .headline {
   display: grid;
@@ -398,6 +502,12 @@ button.bar:hover {
   color: var(--color-text-tertiary);
 }
 
+.rail [role='radiogroup'] {
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -417,9 +527,31 @@ button.bar:hover {
   font-size: 12px;
 }
 
-@container (max-width: 719px) {
+/* Six tiles beside the filters need this much for a number like 888.8B+. */
+@container (max-width: 859px) {
   .headline {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 719px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .toolbar .filtersButton {
+    display: inline-flex;
+  }
+
+  .filters {
+    padding: 12px;
+    border: 1px solid var(--color-border-light);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-secondary);
+  }
+
+  .filters[data-open='false'] {
+    display: none;
   }
 
   .controls, .panelHeader > .tabs {

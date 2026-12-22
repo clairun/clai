@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { FacetValues, UsageCounts, UsageFacet, UsageOption } from '../../assistant/usage';
 import {
-  addCounts, cellOf, compareCounts, facetLabels, facetNames, keyId, valueOf, type Measure,
+  addCounts, cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, valueOf, type Measure,
 } from './analytics-model';
 import { describeCounts, plural, shortCount } from './usage-summary';
 import { UsageTable } from './usage-table';
@@ -38,7 +38,7 @@ type BreakdownProps = {
 };
 export function UsageBreakdown({ facet, values, selected, measure, caption, onFacetChange, onToggle }: BreakdownProps) {
   const { more, rest } = values;
-  const rows = values.values.filter(({ included, counts }) => included && valueOf(counts, 'observations') !== '0')
+  const rows = values.values.filter(({ included, counts }) => included && !isEmpty(counts))
     .sort((a, b) => compareCounts(a.counts, b.counts, measure));
   // One more bar takes no more room than an Other that holds one value.
   const top = rows.length === TOP + 1 && !rest ? rows : rows.slice(0, TOP);

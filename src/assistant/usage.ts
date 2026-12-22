@@ -7,20 +7,11 @@ export function listUsageWorkspaces() {
   return invoke<UsageWorkspace[]>('assistant_usage_workspaces');
 }
 
-type TaskFilter = { ids: string[]; descendants: boolean };
-export type ReportFilters = {
-  fromMs: number;
-  toMs: number;
-  task?: TaskFilter | null;
-  model?: string[];
-  provider?: string[];
-  purpose?: 'chat' | 'summary';
-  groupBy: 'task' | 'model' | 'workspace' | 'day' | 'purpose' | 'provider';
+export type TaskUsageQuery = {
+  workspaceIds: [string];
+  view: 'taskLifetime';
+  task: { ids: [string]; descendants: boolean };
 };
-export type UsageQuery = { workspaceIds: [string] } & (
-  | ReportFilters
-  | { view: 'taskLifetime'; task: TaskFilter }
-);
 export type GapKind = 'unsupported' | 'absent' | 'invalid' | 'interrupted' | 'ambiguous' | 'partial';
 export type UsageOption = { key: string[]; label: string };
 export type Detail = { value: string; reporters: string };
@@ -41,14 +32,12 @@ type SourceFailure = 'unavailable' | 'upgradeRequired' | 'timeout';
 export type UsageReport = {
   requestId: string;
   counts: UsageCounts;
-  groups: (UsageOption & { counts: UsageCounts })[];
   sources: { id: string; status: 'ok' | SourceFailure; readMs: number | null }[];
   writeLossPossible: boolean;
   chat: string | null;
   summaries: string | null;
   chatMissing: string;
   summaryMissing: string;
-  options: { tasks: UsageOption[]; models: UsageOption[]; providers: UsageOption[] };
 };
 
 type Key = string[];
@@ -105,10 +94,11 @@ export type UsageFailure = {
   code: 'invalidQuery' | 'cancelled' | 'tooManyGroups' | 'overflow' | SourceFailure;
 };
 
-export function readUsage(query: UsageQuery, requestId: string): Promise<UsageReport>;
-export function readUsage(query: AnalyticsQuery, requestId: string): Promise<UsageAnalytics>;
-export async function readUsage(query: UsageQuery | AnalyticsQuery, requestId: string) {
-  const report = await invoke<UsageReport | UsageAnalytics>('assistant_usage_report', { query: { ...query, requestId } });
+export type UsageQuery = TaskUsageQuery | AnalyticsQuery;
+export type ReportOf<Query extends UsageQuery> = Query extends AnalyticsQuery ? UsageAnalytics : UsageReport;
+
+export async function readUsage<Query extends UsageQuery>(query: Query, requestId: string) {
+  const report = await invoke<ReportOf<Query>>('assistant_usage_report', { query: { ...query, requestId } });
   const source = report?.sources?.[0];
   if (report?.requestId !== requestId || source?.id !== query.workspaceIds[0] || source.status !== 'ok') {
     throw { code: source?.status ?? 'unavailable' };
