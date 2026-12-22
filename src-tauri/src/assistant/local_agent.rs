@@ -7940,7 +7940,12 @@ mod tests {
         let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
         let error = json!({"type":"error"});
         let result = |index| claude_result(index, &json!({"m": claude_model_usage(1)}), 1, 1);
-        for (run, last) in [("error", &error), ("late result", &result(0))] {
+        for (run, last) in [
+            ("error", &error),
+            ("late result", &result(0)),
+            ("unmatched result", &result(1)),
+            ("empty result", &claude_result(0, &json!({}), 0, 0)),
+        ] {
             let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
             let mut live = ClaudeLiveInput::new(&scope);
             live.ensure_observation();
@@ -7951,19 +7956,28 @@ mod tests {
                 usage::finish(&mut live.observation, "cancelled");
             });
         }
-        let scope = usage::context(&pool, "s", Some("summary"), "auto", &connection).await;
-        let mut summary = scope.cli();
-        for (time, frame) in [
-            (BEFORE - 1, &init),
-            (BEFORE - 1, &result(0)),
-            (BEFORE, &json!("x".repeat(1 << 20))),
-            (AFTER, &result(1)),
+        let long = json!("x".repeat(1 << 20));
+        for (run, frames) in [
+            (
+                "summary",
+                vec![
+                    (BEFORE - 1, init),
+                    (BEFORE - 1, result(0)),
+                    (BEFORE, long),
+                    (AFTER, result(1)),
+                ],
+            ),
+            ("no init", vec![(BEFORE, result(0)), (AFTER, result(0))]),
         ] {
-            let line = frame.to_string();
-            let attempt = summary.as_mut().unwrap();
-            usage::TEST_TIME.sync_scope(time, || attempt.claude_line(line.as_bytes()));
+            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let mut summary = scope.cli();
+            for (time, frame) in frames {
+                let line = frame.to_string();
+                let attempt = summary.as_mut().unwrap();
+                usage::TEST_TIME.sync_scope(time, || attempt.claude_line(line.as_bytes()));
+            }
+            usage::TEST_TIME.sync_scope(AFTER, || usage::cli_finished(&mut summary, true));
         }
-        usage::TEST_TIME.sync_scope(AFTER, || usage::cli_finished(&mut summary, true));
         usage::drain(&pool).await;
         let rows = sqlx::query_as::<_, (String, i64)>(
             "SELECT concat_ws(' ', run_id || ':', outcome, gap, input || '/' || output), received_ms
@@ -7977,8 +7991,11 @@ mod tests {
             [
                 ("error: error interrupted".to_owned(), BEFORE),
                 ("late result: error 60/8".to_owned(), AFTER),
+                ("unmatched result: error ambiguous".to_owned(), BEFORE),
+                ("empty result: error absent".to_owned(), BEFORE),
                 ("summary: ok 60/8".to_owned(), BEFORE - 1),
                 ("summary: ok ambiguous".to_owned(), BEFORE),
+                ("no init: ok unsupported".to_owned(), BEFORE),
             ]
         );
     }

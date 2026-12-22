@@ -40,23 +40,22 @@ impl Attempt {
     pub(in crate::assistant) fn claude_result(&mut self, json: &Value, index: u64) {
         let Some(row) = self.row.as_mut() else { return };
         if row.gap == Some("unsupported") {
-            row.received = now_ms();
+            self.claude_gap("unsupported");
             return;
         }
         if json["result_index"].as_u64() != Some(index) {
-            self.claude_doubt();
+            self.claude_gap("ambiguous");
             return;
         }
         if row.received != 0 {
             return;
         }
-        row.received = now_ms();
         // This field alone covers just this turn and also the CLI's own
         // compaction: `modelUsage` includes earlier turns of a resumed
         // session, `usage` only the main loop.
         let usage = &json["model_usage_since_last_result"];
         let Ok(counts) = Counts::claude(usage) else {
-            row.gap = Some("invalid");
+            self.claude_gap("invalid");
             return;
         };
         // A result without tokens says nothing about what failed requests used.
@@ -64,6 +63,11 @@ impl Attempt {
             (Some(0), Some(0)) | (None, None) => Some("absent"),
             (Some(input), Some(output)) => input.checked_add(output).is_none().then_some("invalid"),
             _ => Some("partial"),
+        };
+        // Counts date from their receipt, a turn without any from its error.
+        row.received = match (row.gap, self.failed) {
+            (Some("absent" | "invalid"), Some(time)) => time,
+            _ => now_ms(),
         };
         // The main loop is part of the per-model usage. It exceeds it when a
         // stream broke and its retry alone was counted.
@@ -90,15 +94,16 @@ impl Attempt {
         };
     }
 
-    /// Notes output that cannot be matched to the turn. An accepted result
-    /// keeps its counts; without one, none that follows can be trusted.
-    fn claude_doubt(&mut self) {
+    /// Notes output whose tokens cannot be counted. An accepted result keeps
+    /// its counts; without one, none that follows can be trusted. The gap then
+    /// dates from the turn's first sign of trouble, an error included.
+    fn claude_gap(&mut self, gap: &'static str) {
         let Some(row) = self.row.as_mut() else { return };
         if row.received == 0 {
-            row.gap = Some("ambiguous");
-            row.received = now_ms();
+            row.gap = Some(gap);
+            row.received = self.failed.unwrap_or_else(now_ms);
         } else {
-            self.unfinished.get_or_insert(("ambiguous", now_ms()));
+            self.unfinished.get_or_insert((gap, now_ms()));
         }
     }
 
@@ -106,14 +111,14 @@ impl Attempt {
     pub(in crate::assistant) fn claude_partial_line(&mut self, length: usize) {
         if length > MAX_LINE {
             // It may be a result.
-            self.claude_doubt();
+            self.claude_gap("ambiguous");
         }
     }
 
     /// One stdout line of a Claude Code summary, whose only turn has result 0.
     pub(in crate::assistant) fn claude_line(&mut self, line: &[u8]) {
         if line.len() > MAX_LINE {
-            self.claude_doubt();
+            self.claude_gap("ambiguous");
             return;
         }
         let Ok(json) = serde_json::from_slice::<Value>(line) else {
