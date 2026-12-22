@@ -208,9 +208,13 @@ async fn read_chat_response(
 
 /// Whether to ask for token usage: only servers known to need it and accept
 /// the option, because a server that rejects it would fail every message.
-fn asks_for_usage(brand: &str, url: &str) -> bool {
-    brand == OPENAI_PROVIDER_ID
-        && reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == NATIVE_CHAT_URL)
+///
+/// LiteLLM goes by the stored brand. `brand` also names whatever server runs
+/// at LiteLLM's default local address.
+fn asks_for_usage(connection: &ProviderConnection, brand: &str, url: &str) -> bool {
+    connection.provider_id == "litellm"
+        || (brand == OPENAI_PROVIDER_ID
+            && reqwest::Url::parse(url).is_ok_and(|url| url.as_str() == NATIVE_CHAT_URL))
 }
 
 fn chat_request(
@@ -222,7 +226,7 @@ fn chat_request(
 ) -> Result<reqwest::Request, ProviderError> {
     let url = endpoint_url(connection, "chat/completions");
     let mut body = build_request_body(request, brand == catalog::GEMINI_ID);
-    if asks_for_usage(brand, &url) {
+    if asks_for_usage(connection, brand, &url) {
         body["stream_options"] = json!({ "include_usage": true });
     }
     let mut builder = client
@@ -1155,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_requested_only_from_native_openai() {
+    fn usage_is_requested_only_from_native_openai_and_litellm() {
         let client = Client::new();
         let request = CompletionRequest {
             run_id: "r".into(),
@@ -1171,6 +1175,9 @@ mod tests {
             ("openai", None, true),
             ("openai", Some("https://API.openai.com:443/v1/"), true),
             ("custom-openai", Some("https://api.openai.com"), true),
+            ("litellm", None, true),
+            ("litellm", Some("https://llm.example.com"), true),
+            // Any server may listen at LiteLLM's default local address.
             ("custom-openai", Some("http://localhost:4000"), false),
             ("openai", Some("http://localhost:4000"), false),
             ("openai", Some("https://llm.example.com/v1"), false),
