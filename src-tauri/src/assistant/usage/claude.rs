@@ -89,11 +89,10 @@ impl Attempt {
                 self.claude_frame(&json);
             }
         } else if let Some(row) = &mut self.row {
-            // It may have been the result, so no other one can be trusted.
-            if row.gap != Some("unsupported") {
-                row.gap = Some("ambiguous");
-                row.received = now_ms();
-            }
+            // It may have been the result, so no other one can be trusted. The
+            // receipt time keeps a later init from accepting one.
+            row.gap = Some("ambiguous");
+            row.received = now_ms();
         }
     }
 }

@@ -223,11 +223,7 @@ async fn prepare_cli_summary(
     };
     Ok(Box::pin(async move {
         let output = run_cli_json_command(runtime, command, &prompt).await?;
-        let summary = match runtime {
-            CliRuntime::ClaudeCode => parse_claude_summary(&output)?,
-            CliRuntime::Codex => parse_codex_summary(&output)?,
-            CliRuntime::OpenCode => parse_opencode_summary(&output)?,
-        };
+        let summary = parse_summary(runtime, &output)?;
         let mut events = vec![Ok(ProviderEvent::TextDelta { text: summary.text })];
         if let Some(reason) = summary.stop_reason {
             events.push(Ok(ProviderEvent::StopReason { reason }));
@@ -510,7 +506,12 @@ async fn run_cli_json_command_with_timeout(
     // Finished or timed out: no longer abandoned. The timeout path below
     // kills the group itself.
     abandoned.0 = None;
-    let success = matches!(&exchange,Ok((Ok(()),Ok(status),Ok(_),Ok(_))) if status.success());
+    // A CLI can report a failure and still exit with status 0.
+    let success = matches!(
+        &exchange,
+        Ok((Ok(()), Ok(status), Ok(stdout), Ok(_))) if status.success()
+            && parse_summary(runtime, &String::from_utf8_lossy(stdout)).is_ok()
+    );
     crate::assistant::usage::cli_finished(&mut observation, success);
     let Ok((write_result, status, stdout, stderr)) = exchange else {
         crate::assistant::sandbox::runner::kill_process_tree(child_pid);
@@ -670,6 +671,14 @@ fn role_label(role: &MessageRole) -> &'static str {
 struct CliSummary {
     text: String,
     stop_reason: Option<String>,
+}
+
+fn parse_summary(runtime: CliRuntime, stdout: &str) -> Result<CliSummary, ProviderError> {
+    match runtime {
+        CliRuntime::ClaudeCode => parse_claude_summary(stdout),
+        CliRuntime::Codex => parse_codex_summary(stdout),
+        CliRuntime::OpenCode => parse_opencode_summary(stdout),
+    }
 }
 
 /// Claude Code finishes with a `result` event: `subtype` `success` and not
@@ -1564,7 +1573,8 @@ mod tests {
         );
     }
 
-    /// Counts are kept from the `result` line on, however the process ends.
+    /// Counts are kept once the `result` line is complete, however the
+    /// process ends. A newline completes it, or the end of the output.
     #[cfg(unix)]
     #[tokio::test]
     async fn usage_claude_summary_keeps_reported_counts_when_the_process_fails() {
@@ -1574,27 +1584,40 @@ mod tests {
             .execute(&pool).await.unwrap();
         let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
         let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
-        let oversized = "x".repeat((1 << 20) + 1);
+        let init = &format!("{init}\n");
+        let line = &format!("{result}\n");
+        let rejected = &line.replace(r#""is_error":false"#, r#""is_error":true"#);
+        let oversized = &format!("\"{}\"\n", "x".repeat(1 << 20));
         // Seconds until the exchange times out and until its caller drops it.
-        for (run, lines, end, timeout, deadline) in [
-            ("finished", vec![init, result], "exit 0", 30, 60),
-            ("failed", vec![init, result], "exit 3", 30, 60),
-            ("timed out", vec![init, result], "sleep 60", 2, 60),
-            ("dropped", vec![init, result], "sleep 60", 30, 2),
-            ("unreported", vec![init], "sleep 60", 2, 60),
-            ("repeated", vec![init, result, result], "exit 0", 30, 60),
+        for (run, stdout, end, timeout, deadline) in [
+            ("finished", format!("{init}{line}"), "exit 0", 30, 60),
+            ("ended by EOF", format!("{init}{result}"), "exit 0", 30, 60),
+            ("cut off", format!("{init}{result}"), "sleep 60", 2, 60),
+            ("rejected", format!("{init}{rejected}"), "exit 0", 30, 60),
+            ("failed", format!("{init}{line}"), "exit 3", 30, 60),
+            ("timed out", format!("{init}{line}"), "sleep 60", 2, 60),
+            ("dropped", format!("{init}{line}"), "sleep 60", 30, 2),
+            ("unreported", init.clone(), "sleep 60", 2, 60),
+            ("repeated", format!("{init}{line}{line}"), "exit 0", 30, 60),
             (
                 "oversized",
-                vec![init, oversized.as_str(), result],
+                format!("{init}{oversized}{line}"),
                 "exit 0",
                 30,
                 60,
             ),
-            ("unknown version", vec![result], "exit 0", 30, 60),
+            (
+                "oversized first",
+                format!("{oversized}{init}{line}"),
+                "exit 0",
+                30,
+                60,
+            ),
+            ("unknown version", line.clone(), "exit 0", 30, 60),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let output = dir.path().join("output");
-            std::fs::write(&output, lines.join("\n")).unwrap();
+            std::fs::write(&output, &stdout).unwrap();
             let mut command = tokio::process::Command::new("sh");
             command
                 .arg("-c")
@@ -1610,11 +1633,11 @@ mod tests {
                 Duration::from_secs(timeout),
             );
             let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline);
-            let stdout = scope
+            let delivered = scope
                 .run(usage::summary_call(deadline, summary))
                 .await
                 .and_then(Result::ok);
-            assert_eq!(stdout, (end == "exit 0").then(|| lines.join("\n")));
+            assert_eq!(delivered, (end == "exit 0").then_some(stdout));
         }
         usage::drain(&pool).await;
         let rows: Vec<String> = sqlx::query_scalar(
@@ -1628,12 +1651,16 @@ mod tests {
             rows,
             [
                 "finished: ok 600/80",
+                "ended by EOF: ok 600/80",
+                "cut off: error interrupted",
+                "rejected: error 600/80",
                 "failed: error 600/80",
                 "timed out: error 600/80",
                 "dropped: error 600/80",
                 "unreported: error interrupted",
                 "repeated: ok ambiguous",
                 "oversized: ok ambiguous",
+                "oversized first: ok ambiguous",
                 "unknown version: ok unsupported",
             ]
         );
