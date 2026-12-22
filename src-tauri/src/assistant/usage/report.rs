@@ -906,6 +906,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_cancellation_interrupts_a_running_statement() {
+        let (root, state) = report_state().await;
+        let options = SqliteConnectOptions::new()
+            .filename(data_path(root.path()))
+            .foreign_keys(false);
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        // Searching this endless view for a task never finishes by itself.
+        sqlx::raw_sql(
+            "INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('S','{}',0,0);
+             INSERT INTO assistant_usage(attempt_id,unit_id,session_id,task_id,received_ms,purpose,
+                transport,connection_id,protocol_id,origin,scope,outcome,input,output)
+             VALUES('1','all','S','Parent',10,'chat','api','c','p','unknown','request','ok',1,0);
+             DROP TABLE workspace_tasks;
+             CREATE VIEW workspace_tasks(id,parent_task_id) AS
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+                SELECT 't'||i,NULL FROM n;",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let window = "usage-interrupt";
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel(window, "q".into());
+        };
+        let (result, ()) = tokio::join!(load(&state, window, lifetime(true)), stop);
+        assert_eq!(result, Err(Failure::Cancelled));
+        // Fails after five seconds if the connection is still busy.
+        drop(before_delete(root.path()).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn usage_picker_and_report_leave_unselected_workspace_cold() {
         let (root, state) = report_state().await;
         let missing = root.path().join("unavailable");
