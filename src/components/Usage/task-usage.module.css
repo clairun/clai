@@ -1,5 +1,6 @@
 .task {
   position: relative;
+  z-index: 1;
   container-type: inline-size;
   flex: none;
   display: flex;
@@ -16,15 +17,19 @@
 }
 
 .result {
+  align-self: stretch;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   flex: 1;
 }
 
 .snapshot {
-  display: block;
+  align-self: stretch;
+  display: grid;
+  align-items: center;
   cursor: help;
-  padding-block: 4px;
-  margin-block: -4px;
 }
 
 .metrics, .controls, .controls [role='radiogroup'] {
@@ -100,8 +105,12 @@
 .tooltip {
   position: absolute;
   inset-inline: 12px;
-  z-index: 1;
+  /* 100cqh spans the panel below the title. 100% is the usage row. */
   top: calc(100% - 8px);
+  max-height: calc(100cqh - 100%);
+  box-sizing: border-box;
+  overscroll-behavior: contain;
+  cursor: auto;
   background: var(--color-bg-elevated);
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-sm);
@@ -112,6 +121,7 @@
 }
 
 .tooltip[data-visible='true'] {
+  overflow-y: auto;
   clip-path: none;
   pointer-events: auto;
 }

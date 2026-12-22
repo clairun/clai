@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import type { UsageQuery, UsageReport } from '../../assistant/usage';
 import { TaskScope } from './task-scope';
 import { count, UsageSummary } from './usage-summary';
@@ -21,6 +21,7 @@ function Snapshot({ report, status }: SnapshotProps) {
   const { counts, writeLossPossible } = report;
   const { input, output, missing, counted } = counts;
   const id = useId();
+  const tooltip = useRef<HTMLSpanElement>(null);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -41,6 +42,19 @@ function Snapshot({ report, status }: SnapshotProps) {
   return (
     <span className={styles.snapshot} tabIndex={0} role="group" aria-label="Token counts"
       aria-describedby={id}
+      onKeyDown={(event) => {
+        const node = tooltip.current;
+        if (!visible || !node || node.scrollHeight <= node.clientHeight) return;
+        switch (event.key) {
+          case 'ArrowDown': node.scrollTop += 32; break;
+          case 'ArrowUp': node.scrollTop -= 32; break;
+          case 'Home': node.scrollTop = 0; break;
+          case 'End': node.scrollTop = node.scrollHeight; break;
+          default: return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       onFocus={() => { setFocused(true); setDismissed(false); }}
       onBlur={() => setFocused(false)}
       onMouseEnter={() => { setHovered(true); setDismissed(false); }}
@@ -58,7 +72,7 @@ function Snapshot({ report, status }: SnapshotProps) {
         {missing !== '0' && <strong>Gaps</strong>}
         {writeLossPossible && <strong>Unsaved</strong>}
       </span>
-      <span id={id} role="tooltip" className={styles.tooltip} data-visible={visible}>
+      <span ref={tooltip} id={id} role="tooltip" className={styles.tooltip} data-visible={visible}>
         All recorded history · {status}<br />
         <UsageSummary report={report} view="task" /><br />
         ↑ Input sent {count(input)} · ↓ Output received {count(output)}<br />

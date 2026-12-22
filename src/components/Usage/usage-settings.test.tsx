@@ -254,6 +254,26 @@ describe('Usage', () => {
     expect(reports).toHaveBeenCalledTimes(1);
   });
 
+  it('scrolls overflowing details from the focused counts until dismissed', async () => {
+    const user = userEvent.setup();
+    render(<TaskUsage workspaceId="A" taskId="p" />);
+    const tooltip = await screen.findByRole('tooltip');
+    // jsdom has no layout. Simulate a short transcript with overflowing details.
+    Object.defineProperties(tooltip, { clientHeight: { value: 80 }, scrollHeight: { value: 240 } });
+    await user.tab();
+    await user.keyboard('{ArrowDown}');
+    expect(tooltip.scrollTop).toBeGreaterThan(0);
+    await user.keyboard('{Home}');
+    expect(tooltip.scrollTop).toBe(0);
+    await user.keyboard('{End}');
+    expect(tooltip.scrollTop).toBeGreaterThanOrEqual(160);
+    const position = tooltip.scrollTop;
+    await user.keyboard('{Escape}{ArrowUp}');
+    expect(tooltip.scrollTop).toBe(position);
+    expect(screen.getByRole('group', { name: 'Token counts' })).toHaveFocus();
+    expect(reports).toHaveBeenCalledTimes(1);
+  });
+
   it('consumes Escape only while the hovered tooltip is visible and leaves focus in place', async () => {
     const user = userEvent.setup();
     const close = vi.fn();

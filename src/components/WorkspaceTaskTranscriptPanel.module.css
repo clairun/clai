@@ -56,7 +56,15 @@
   box-sizing: border-box;
 }
 
-.header:has(.headerLeft > button) + section {
+.content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  container-type: size;
+}
+
+.header:has(.headerLeft > button) + .content {
   --back-offset: 44px;
 }
 

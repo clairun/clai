@@ -249,68 +249,70 @@ export default function WorkspaceTaskTranscriptPanel({
         </button>
       </div>
 
-      <TaskUsage key={JSON.stringify([workspaceId, taskId])} workspaceId={workspaceId} taskId={taskId} />
-      <div className={styles.body}>
-        {task.parentTaskId && onOpenTask && (
-          <div className={styles.bodyMeta}>
-            <TaskBreadcrumb task={task} onOpenTask={onOpenTask} />
+      <div className={styles.content}>
+        <TaskUsage key={JSON.stringify([workspaceId, taskId])} workspaceId={workspaceId} taskId={taskId} />
+        <div className={styles.body}>
+          {task.parentTaskId && onOpenTask && (
+            <div className={styles.bodyMeta}>
+              <TaskBreadcrumb task={task} onOpenTask={onOpenTask} />
+            </div>
+          )}
+          {!sessionId && (
+            <div className={styles.empty}>
+              This task has no session transcript — it has not run yet, or its
+              session was discarded.
+            </div>
+          )}
+          {sessionId && bootstrapping && messages.length === 0 && (
+            <div className={styles.empty}>Loading transcript…</div>
+          )}
+          {sessionId && bootstrapError && messages.length === 0 && (
+            <div className={styles.error}>{bootstrapError}</div>
+          )}
+          {sessionId && !bootstrapping && !bootstrapError && messages.length === 0 && (
+            <div className={styles.empty}>No messages recorded for this session.</div>
+          )}
+          {sessionId && messages.length > 0 && (
+            <div className={styles.transcript}>
+              {/* Keyed by session so switching between task transcripts resets
+                  the scroll to the bottom instead of inheriting the previous
+                  transcript's position. */}
+              <ChatMessageList
+                key={sessionId}
+                messages={messages}
+                workspaceId={workspaceId}
+                toolCalls={toolCalls}
+                streamingText={streamingText}
+                isStreaming={isStreaming}
+                // No running footer here: the header face above already shows
+                // this agent running, and the store only knows `isStreaming` /
+                // `runStartedAt` for runs it saw start live — a transcript
+                // opened mid-run showed nothing at all, which read as a bug.
+                hasOlderMessages={hasOlderMessages}
+                isLoadingOlderMessages={isLoadingOlderMessages}
+                onLoadOlderMessages={handleLoadOlderMessages}
+                // A sub-agent can delegate further; its task cards get faces
+                // from the same crew and open the child's log, with Back.
+                taskRoster={roster}
+                onOpenTask={onOpenTask}
+                owner={owner}
+                queuedMessageIds={queuedMessageIds}
+              />
+            </div>
+          )}
+          <div className={styles.chips}>
+            <StopChip status={task.status} />
           </div>
-        )}
-        {!sessionId && (
-          <div className={styles.empty}>
-            This task has no session transcript — it has not run yet, or its
-            session was discarded.
-          </div>
-        )}
-        {sessionId && bootstrapping && messages.length === 0 && (
-          <div className={styles.empty}>Loading transcript…</div>
-        )}
-        {sessionId && bootstrapError && messages.length === 0 && (
-          <div className={styles.error}>{bootstrapError}</div>
-        )}
-        {sessionId && !bootstrapping && !bootstrapError && messages.length === 0 && (
-          <div className={styles.empty}>No messages recorded for this session.</div>
-        )}
-        {sessionId && messages.length > 0 && (
-          <div className={styles.transcript}>
-            {/* Keyed by session so switching between task transcripts resets
-                the scroll to the bottom instead of inheriting the previous
-                transcript's position. */}
-            <ChatMessageList
-              key={sessionId}
-              messages={messages}
-              workspaceId={workspaceId}
-              toolCalls={toolCalls}
-              streamingText={streamingText}
-              isStreaming={isStreaming}
-              // No running footer here: the header face above already shows
-              // this agent running, and the store only knows `isStreaming` /
-              // `runStartedAt` for runs it saw start live — a transcript
-              // opened mid-run showed nothing at all, which read as a bug.
-              hasOlderMessages={hasOlderMessages}
-              isLoadingOlderMessages={isLoadingOlderMessages}
-              onLoadOlderMessages={handleLoadOlderMessages}
-              // A sub-agent can delegate further; its task cards get faces
-              // from the same crew and open the child's log, with Back.
-              taskRoster={roster}
-              onOpenTask={onOpenTask}
-              owner={owner}
-              queuedMessageIds={queuedMessageIds}
-            />
-          </div>
-        )}
-        <div className={styles.chips}>
-          <StopChip status={task.status} />
         </div>
+        <ChatComposer
+          // Remount per task so a draft never carries over to another task.
+          key={task.id}
+          placeholder={`Message ${agentName}…`}
+          disabled={!sessionId}
+          ariaLabel={`Message ${agentName} about ${task.title}`}
+          onSend={handleSend}
+        />
       </div>
-      <ChatComposer
-        // Remount per task so a draft never carries over to another task.
-        key={task.id}
-        placeholder={`Message ${agentName}…`}
-        disabled={!sessionId}
-        ariaLabel={`Message ${agentName} about ${task.title}`}
-        onSend={handleSend}
-      />
     </aside>
   );
 }
