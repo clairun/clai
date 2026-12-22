@@ -576,6 +576,38 @@ describe('Usage results', () => {
     expect(cancels()).toEqual([]);
   });
 
+  it('does not send the focus back to the control of an earlier read', async () => {
+    const user = userEvent.setup();
+    await openLoaded();
+    const read = holdRead();
+    act(() => screen.getByTitle('Filter by haiku').focus());
+    await user.keyboard('{Enter}');
+    await user.tab();
+    await read.resolve(answer(read.query()));
+    expect(button('Refresh')).toHaveFocus();
+    await user.tab();
+    await user.tab();
+    expect(button('Clear all')).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(reports).toHaveBeenCalledTimes(3);
+    expect(results()).not.toHaveAttribute('inert');
+    expect(statusRow()).toHaveFocus();
+  });
+
+  it('leaves no tooltip behind after a mouse click on a segment', async () => {
+    const user = userEvent.setup();
+    reports.mockImplementation(async (query) => answer(query, 'otherWithGaps'));
+    const { container } = await openLoaded();
+    const tip = () => container.querySelector('[class*="tip_"]');
+    const segment = container.querySelector('rect[data-series]') as Element;
+    const read = holdRead();
+    await user.click(segment);
+    expect(tip()).not.toBeNull();
+    await user.unhover(segment);
+    await read.resolve(answer(read.query(), 'otherWithGaps'));
+    expect(tip()).toBeNull();
+  });
+
   it('adds and removes a filter by its chart segment', async () => {
     const user = userEvent.setup();
     reports.mockImplementation(async (query) => answer(query, 'otherWithGaps'));

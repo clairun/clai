@@ -69,10 +69,17 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
   }, []);
 
   const { bars, step, baseline, ticks, labelEvery } = layoutChart(slots, series, measure, width);
+  const pickable = series.some(({ option }) => option);
   const last = slots.length - 1;
   const stop = Math.min(current, last);
   const lane = measure === 'observations' ? 0 : plot.lane;
   const shown = active === undefined ? undefined : slots[active];
+  // Beside its bar, but never past the edge of the plot.
+  const tipWidth = Math.min(250, width * 0.6);
+  function tipLeft(index: number) {
+    const left = plot.left + index * step;
+    return Math.max(0, Math.min(index < slots.length / 2 ? left + step + 8 : left - 8 - tipWidth, width - tipWidth));
+  }
 
   function handleKeyDown(event: KeyboardEvent<SVGGElement>, index: number) {
     const targets: Record<string, number> = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: last };
@@ -122,6 +129,8 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
                 aria-label={slotWords(slot, series, measure)} tabIndex={index === stop ? 0 : -1}
                 onFocus={() => { setCurrent(index); setActive(index); }} onBlur={() => setActive(undefined)}
                 onMouseEnter={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
+                // A click that starts a read takes no focus. Returning it later would open the tooltip again.
+                onMouseDown={(event) => { if (slot.counts && (onZoom || pickable)) event.preventDefault(); }}
                 onKeyDown={(event) => handleKeyDown(event, index)} onClick={() => zoom(index)}>
                 <rect className={styles.column} x={left} y={plot.top - 20} width={step} height={plot.height + 20 + lane} />
                 {segments.map(({ id, y, height }) => {
@@ -151,8 +160,7 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
         </g>
       </svg>
       {shown && active !== undefined && (
-        <div className={styles.tip} aria-hidden="true" style={active < slots.length / 2
-          ? { left: plot.left + (active + 1) * step + 8 } : { right: width - plot.left - active * step + 8 }}>
+        <div className={styles.tip} aria-hidden="true" style={{ left: tipLeft(active), width: tipWidth }}>
           <Tip slot={shown} series={series} measure={measure} color={color} />
         </div>
       )}
