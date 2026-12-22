@@ -39,11 +39,12 @@ type BreakdownProps = {
 };
 export function UsageBreakdown({ facet, values, selected, measure, caption, onFacetChange, onToggle }: BreakdownProps) {
   const { rest, restValues } = values;
-  const rows = values.values.filter(({ included, counts }) => included && !isEmpty(counts))
-    .sort((a, b) => compareCounts(a.counts, b.counts, measure));
+  // The table gets the order of the report, so that its ties do not depend on the measure.
+  const rows = values.values.filter(({ included, counts }) => included && !isEmpty(counts));
+  const ranked = [...rows].sort((a, b) => compareCounts(a.counts, b.counts, measure));
   // One more bar takes no more room than an Other that holds one value.
-  const top = rows.length === TOP + 1 && !rest ? rows : rows.slice(0, TOP);
-  const folded = rows.slice(top.length).map(({ counts }) => counts);
+  const top = rows.length === TOP + 1 && !rest ? ranked : ranked.slice(0, TOP);
+  const folded = ranked.slice(top.length).map(({ counts }) => counts);
   if (rest) folded.push(rest);
   const other = folded.length > 0 && {
     label: `Other (${(rows.length - top.length + restValues).toLocaleString()})`, counts: addCounts(folded),

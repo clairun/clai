@@ -236,6 +236,22 @@ describe('UsageBreakdown', () => {
     expect(table.getByRole('columnheader', { name: /^Observations/ })).toHaveAttribute('aria-sort', 'descending');
   });
 
+  it('keeps tied table rows in the order of the report for every measure', () => {
+    const { model } = fixtures.daily.report.facets;
+    const tied = (label: string, input: string, counted: string) => ({
+      key: ['anthropic', 'reported', label], label, included: true,
+      counts: { input, output: String(100 - Number(input)), total: '100', counted, missing: '0' },
+    });
+    const values = { ...model, values: [tied('A', '10', '2'), tied('B', '90', '1')] };
+    const names = () => screen.getAllByRole('rowheader').map(({ textContent }) => textContent);
+    const { unmount } = breakdown('daily', { values });
+    expect(names()).toEqual(['A', 'B']);
+    unmount();
+    breakdown('daily', { values, measure: 'input' });
+    expect(bars()[0]).toMatch(/^B, 90/);
+    expect(names()).toEqual(['A', 'B']);
+  });
+
   it('never calls an observation a request', () => {
     const { container } = breakdown('daily', { measure: 'observations' });
     expect(screen.getByRole('button', { name: 'haiku, 4 observations' })).toBeInTheDocument();
