@@ -1163,9 +1163,8 @@ const CLAUDE_LIVE_INPUT_ARGS: [&str; 3] =
 struct ClaudeLiveInput {
     usage: super::usage::Scope,
     observation: Option<super::usage::Attempt>,
-    /// The last turn with a result. Its row waits for the next turn or the
-    /// end of the run, because a conflicting result would invalidate it.
-    reported: Option<super::usage::Attempt>,
+    /// The `result_index` that ends the current turn.
+    next_result: u64,
     phase: ClaudeInputPhase,
     /// The dispatcher signalled pending input that is not written yet.
     wake_pending: bool,
@@ -1313,32 +1312,24 @@ impl ClaudeLiveInput {
         }
     }
 
-    fn observe_init(&mut self, value: &Value) {
-        if let Some(reported) = &mut self.reported {
-            reported.finish("ok");
-        }
-        if let Some(attempt) = &mut self.observation {
-            attempt.claude_frame(value);
-        }
-    }
-
-    // A repeated result belongs to the turn it ended, even when a follow-up
-    // is already written. So does one that no open turn accounts for.
+    // The CLI numbers the results of a process in the order it writes them. A
+    // lower index than expected repeats a turn that is already saved; a higher
+    // one means a result was lost.
     fn observe_result(&mut self, value: &Value) {
-        let repeated = self
-            .reported
-            .as_ref()
-            .is_some_and(|reported| reported.has_claude_result(value));
-        if !repeated {
-            if let Some(mut attempt) = self.observation.take() {
-                attempt.claude_frame(value);
-                attempt.settle(value["is_error"] != true);
-                self.reported = Some(attempt);
+        let index = value["result_index"].as_u64();
+        if let Some(index) = index {
+            if index < self.next_result {
                 return;
             }
+            // Without an init of its own the turn still leaves a gap.
+            self.ensure_observation();
         }
-        if let Some(reported) = &mut self.reported {
-            reported.claude_frame(value);
+        if let Some(attempt) = &mut self.observation {
+            attempt.claude_result(value, self.next_result);
+        }
+        super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
+        if let Some(index) = index {
+            self.next_result = index.saturating_add(1);
         }
     }
 
@@ -1416,7 +1407,12 @@ impl ClaudeLiveInput {
     fn on_event(&mut self, value: &Value) -> StreamStep {
         let mut step = StreamStep::default();
         match value.get("type").and_then(Value::as_str) {
-            Some("error") => super::usage::cli_finished(&mut self.observation, false),
+            Some("error") => {
+                // Keep the spent attempt so the turn's result adds no other row.
+                if let Some(attempt) = &mut self.observation {
+                    attempt.finish("error");
+                }
+            }
             Some("result") => {
                 self.observe_result(value);
                 self.phase = ClaudeInputPhase::BetweenTurns;
@@ -1427,7 +1423,9 @@ impl ClaudeLiveInput {
                 if step.rotate {
                     self.ensure_observation();
                 }
-                self.observe_init(value);
+                if let Some(attempt) = &mut self.observation {
+                    attempt.claude_init(value);
+                }
                 self.phase = ClaudeInputPhase::Starting;
                 self.unechoed = false;
             }
@@ -7707,8 +7705,8 @@ mod tests {
                 ("failed".into(), "error".into()),
                 ("completed".into(), "ok".into()),
                 ("completed".into(), "ok".into()),
-                ("cancelled".into(), "cancelled".into()),
                 ("cancelled".into(), "ok".into()),
+                ("cancelled".into(), "cancelled".into()),
                 ("deferred".into(), "ok".into()),
                 ("deferred".into(), "ok".into()),
             ]
@@ -7724,12 +7722,11 @@ mod tests {
         })
     }
 
-    /// A `result` with the turn's models, the units its main loop used and
-    /// the units of the whole session, which also identify it.
-    fn claude_result(turn: &Value, main: i64, session: i64) -> Value {
+    /// The `result` numbered `index`, with the turn's models, the units its
+    /// main loop used and the units of the whole session.
+    fn claude_result(index: i64, turn: &Value, main: i64, session: i64) -> Value {
         serde_json::json!({
-            "type": "result", "is_error": false,
-            "uuid": format!("result-{session}"), "result_index": 0,
+            "type": "result", "is_error": false, "result_index": index,
             "model_usage_since_last_result": turn,
             "usage": {
                 "input_tokens": 10 * main, "cache_creation_input_tokens": 20 * main,
@@ -7790,10 +7787,12 @@ mod tests {
         let answer = json!({"type":"assistant"});
         let steered = json!({"type":"user", "isReplay":true, "isSynthetic":true});
         let result = |turn: i64, main: i64, session: i64| {
-            claude_result(&json!({"m": claude_model_usage(turn)}), main, session)
+            claude_result(0, &json!({"m": claude_model_usage(turn)}), main, session)
         };
         let mut failed = result(9, 9, 9);
         failed["is_error"] = json!(true);
+        let mut second = result(2, 2, 3);
+        second["result_index"] = json!(1);
         // Request 8 broke off mid-stream and 9 replaced it.
         let mut fallback = result(9, 17, 9);
         fallback["usage"]["output_tokens"] = json!(73);
@@ -7809,7 +7808,7 @@ mod tests {
                     result(1, 1, 1),
                     init.clone(),
                     answer.clone(),
-                    result(2, 2, 3),
+                    second,
                 ],
             ),
             (
@@ -7848,41 +7847,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_claude_repeated_results_count_once_and_conflicts_leave_a_gap() {
+    async fn usage_claude_first_result_of_each_index_is_final() {
         use serde_json::json;
         let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
-        let result = |turn: i64, session: i64| {
-            claude_result(&json!({"m": claude_model_usage(turn)}), turn, session)
-        };
-        let (one, two) = (result(1, 1), result(2, 3));
+        let old = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.354"});
+        let error = json!({"type":"error"});
+        let next = json!("next");
+        let result =
+            |index: i64, n: i64| claude_result(index, &json!({"m": claude_model_usage(n)}), n, n);
+        let (one, two) = (result(0, 1), result(1, 2));
+        let other_model = claude_result(0, &json!({"n": claude_model_usage(2)}), 2, 2);
+        let mut unnumbered = result(1, 2);
+        unnumbered["result_index"] = Value::Null;
         let turn = |frames: &[&Value]| frames.iter().copied().cloned().collect::<Vec<_>>();
         let rows = claude_observations(&[
-            ("repeated", turn(&[&init, &one, &one])),
-            ("conflicting", turn(&[&init, &one, &result(2, 1), &one])),
-            ("uncorrelated", turn(&[&init, &one, &two])),
+            // Each run ends with a Stop, which only an open turn records.
+            ("stale", turn(&[&init, &one, &init, &two, &init, &one])),
+            ("repeated", turn(&[&init, &one, &one, &init, &two, &two])),
+            ("same counts", turn(&[&init, &one, &init, &result(1, 1)])),
             (
-                "notification",
-                turn(&[&init, &one, &one, &init, &one, &two, &two]),
+                "conflicting",
+                turn(&[&init, &one, &other_model, &init, &two]),
+            ),
+            ("follow-up", turn(&[&init, &one, &next, &one, &init, &two])),
+            (
+                "lost",
+                turn(&[&init, &one, &init, &result(2, 2), &init, &result(3, 3)]),
             ),
             (
-                "follow-up",
-                turn(&[&init, &one, &json!("next"), &one, &init, &two]),
+                "unnumbered",
+                turn(&[&init, &one, &init, &unnumbered, &init, &two]),
             ),
-            ("stopped", turn(&[&init, &one, &one, &init, &one])),
+            ("invalid", turn(&[&init, &result(-1, 2), &init, &one])),
+            ("no init", turn(&[&init, &one, &two])),
+            (
+                "old",
+                turn(&[&old, &one, &old, &result(2, 2), &old, &unnumbered]),
+            ),
+            ("error", turn(&[&init, &error, &one])),
         ])
         .await;
         assert_eq!(
             rows,
             [
+                "stale: all ok reported m 60/8 read 30 write 20",
+                "stale: all ok reported m 120/16 read 60 write 40",
+                "stale: all cancelled requested interrupted",
                 "repeated: all ok reported m 60/8 read 30 write 20",
-                "conflicting: all ok reported m ambiguous",
-                "uncorrelated: all ok reported m ambiguous",
-                "notification: all ok reported m 60/8 read 30 write 20",
-                "notification: all ok reported m 120/16 read 60 write 40",
+                "repeated: all ok reported m 120/16 read 60 write 40",
+                "same counts: all ok reported m 60/8 read 30 write 20",
+                "same counts: all ok reported m 60/8 read 30 write 20",
+                "conflicting: all ok reported m 60/8 read 30 write 20",
+                "conflicting: all ok reported m 120/16 read 60 write 40",
                 "follow-up: all ok reported m 60/8 read 30 write 20",
                 "follow-up: all ok reported m 120/16 read 60 write 40",
-                "stopped: all ok reported m 60/8 read 30 write 20",
-                "stopped: all cancelled requested interrupted",
+                "lost: all ok reported m 60/8 read 30 write 20",
+                "lost: all ok requested ambiguous",
+                "lost: all ok reported m 180/24 read 90 write 60",
+                "unnumbered: all ok reported m 60/8 read 30 write 20",
+                "unnumbered: all ok requested ambiguous",
+                "unnumbered: all ok reported m 120/16 read 60 write 40",
+                "invalid: all ok requested ambiguous",
+                "invalid: all ok reported m 60/8 read 30 write 20",
+                "no init: all ok reported m 60/8 read 30 write 20",
+                "no init: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "old: all ok requested unsupported",
+                "error: all error requested interrupted",
             ]
         );
     }
@@ -7909,7 +7941,7 @@ mod tests {
         ]
         .map(|(run, turn)| {
             let init = json!({"type":"system", "subtype":"init", "claude_code_version":"2.1.355"});
-            (run, vec![init, claude_result(&turn, 0, 20)])
+            (run, vec![init, claude_result(0, &turn, 0, 20)])
         });
         assert_eq!(
             claude_observations(&turns).await,

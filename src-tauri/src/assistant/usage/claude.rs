@@ -1,5 +1,5 @@
 //! Token usage reported by the Claude Code CLI.
-use super::{now_ms, valid, Attempt, Counts};
+use super::{now_ms, token_count, valid, Attempt, Counts, Observation};
 use serde_json::Value;
 
 /// The only Claude Code release whose per-turn usage has been verified.
@@ -19,39 +19,53 @@ const CLAUDE_MAIN_LOOP_FIELDS: [&str; 4] = [
     "output_tokens",
 ];
 
-/// What one `result` says about its turn.
-struct Report {
-    gap: Option<&'static str>,
-    counts: Counts,
-    reported: Option<String>,
-    mixed: bool,
-    unfinished: bool,
-}
+impl Attempt {
+    pub(in crate::assistant) fn claude_init(&mut self, json: &Value) {
+        // An init that follows the result does not verify it.
+        if let Some(row) = self.row.as_mut().filter(|row| row.received == 0) {
+            let verified = json["claude_code_version"] == CLAUDE_CODE_VERSION;
+            row.gap = Some(if verified {
+                "interrupted"
+            } else {
+                "unsupported"
+            });
+        }
+    }
 
-impl Report {
-    /// Of the usage in a `result`, `model_usage_since_last_result` alone
-    /// covers just this turn and also the CLI's own compaction: `modelUsage`
-    /// includes earlier turns of a resumed session, `usage` only the main loop.
-    fn new(json: &Value) -> Self {
+    /// The `result` that ends this attempt's turn. `index` is the one it must
+    /// carry: the CLI numbers the results of a process from 0, and the first
+    /// one with an index is final.
+    pub(in crate::assistant) fn claude_result(&mut self, json: &Value, index: u64) {
+        let Some(row) = self.row.as_mut() else { return };
+        if row.gap == Some("unsupported") {
+            row.received = now_ms();
+            return;
+        }
+        if json["result_index"].as_u64() != Some(index) {
+            row.distrust();
+            return;
+        }
+        if row.received != 0 {
+            return;
+        }
+        row.received = now_ms();
+        // This field alone covers just this turn and also the CLI's own
+        // compaction: `modelUsage` includes earlier turns of a resumed
+        // session, `usage` only the main loop.
         let usage = &json["model_usage_since_last_result"];
         let Ok(counts) = Counts::claude(usage) else {
-            return Self {
-                gap: Some("invalid"),
-                counts: Counts::default(),
-                reported: None,
-                mixed: false,
-                unfinished: false,
-            };
+            row.gap = Some("invalid");
+            return;
         };
         // A result without tokens says nothing about what failed requests used.
-        let gap = match (counts.input, counts.output) {
+        row.gap = match (counts.input, counts.output) {
             (Some(0), Some(0)) | (None, None) => Some("absent"),
             (Some(input), Some(output)) => input.checked_add(output).is_none().then_some("invalid"),
             _ => Some("partial"),
         };
         // The main loop is part of the per-model usage. It exceeds it when a
         // stream broke and its retry alone was counted.
-        let unfinished = CLAUDE_MAIN_LOOP_FIELDS
+        self.unfinished = CLAUDE_MAIN_LOOP_FIELDS
             .into_iter()
             .zip([counts.base, counts.write, counts.read, counts.output])
             .any(|(field, counted)| json["usage"][field].as_i64() > counted);
@@ -61,97 +75,47 @@ impl Report {
             .flatten()
             .filter(|(_, usage)| CLAUDE_MODEL_FIELDS.iter().any(|field| usage[*field] != 0))
             .map(|(model, _)| model);
-        let (reported, mixed) = match (used.next(), used.next()) {
+        (row.reported, row.mixed) = match (used.next(), used.next()) {
             (Some(model), None) => (valid(model).then(|| model.clone()), false),
             (first, _) => (None, first.is_some()),
         };
-        Self {
-            gap,
-            // The CLI also writes 0 for a cache count the provider left out.
-            counts: Counts {
-                read: counts.read.filter(|count| *count > 0),
-                write: counts.write.filter(|count| *count > 0),
-                ..counts
-            },
-            reported,
-            mixed,
-            unfinished,
-        }
-    }
-}
-
-/// Tells a repeated `result` from another one.
-fn result_id(json: &Value) -> Option<(String, i64)> {
-    let uuid = json["uuid"].as_str().filter(|id| valid(id))?;
-    Some((uuid.to_owned(), json["result_index"].as_i64()?))
-}
-
-impl Attempt {
-    pub(in crate::assistant) fn claude_frame(&mut self, json: &Value) {
-        let Some(row) = self.row.as_mut() else { return };
-        if json["type"] == "system" && json["subtype"] == "init" {
-            if row.received == 0 {
-                let verified = json["claude_code_version"] == CLAUDE_CODE_VERSION;
-                row.gap = Some(if verified {
-                    "interrupted"
-                } else {
-                    "unsupported"
-                });
-            }
-            return;
-        }
-        if json["type"] != "result" {
-            return;
-        }
-        let id = result_id(json);
-        let first = row.received == 0;
-        if first {
-            row.received = now_ms();
-        }
-        if row.gap == Some("unsupported") {
-            self.result = self.result.take().or(id);
-            return;
-        }
-        let report = Report::new(json);
-        if first {
-            self.result = id;
-            self.unfinished = report.unfinished;
-            row.gap = report.gap;
-            row.counts = report.counts;
-            row.reported = report.reported;
-            row.mixed = report.mixed;
-            return;
-        }
-        let repeated = id.is_some()
-            && id == self.result
-            && self.unfinished == report.unfinished
-            && row.gap == report.gap
-            && row.counts == report.counts
-            && row.reported == report.reported
-            && row.mixed == report.mixed;
-        if !repeated {
-            row.gap = Some("ambiguous");
-        }
+        // The CLI also writes 0 for a cache count the provider left out.
+        row.counts = Counts {
+            read: counts.read.filter(|count| *count > 0),
+            write: counts.write.filter(|count| *count > 0),
+            ..counts
+        };
     }
 
-    /// Whether `json` repeats the result that ended this attempt's turn.
-    pub(in crate::assistant) fn has_claude_result(&self, json: &Value) -> bool {
-        self.result.is_some() && self.result == result_id(json)
-    }
-
-    /// One stdout line of a Claude Code summary.
+    /// One stdout line of a Claude Code summary, whose only turn has result 0.
     pub(in crate::assistant) fn claude_line(&mut self, line: &[u8]) {
         const MAX_LINE: usize = 1 << 20;
-        if line.len() <= MAX_LINE {
-            if let Ok(json) = serde_json::from_slice::<Value>(line) {
-                self.claude_frame(&json);
-            }
-        } else if let Some(row) = &mut self.row {
-            // It may have been the result, so no other one can be trusted. The
-            // receipt time keeps a later init from accepting one.
-            row.gap = Some("ambiguous");
-            row.received = now_ms();
+        let Some(row) = self.row.as_mut() else { return };
+        if row.gap == Some("ambiguous") {
+            return;
         }
+        if line.len() > MAX_LINE {
+            // It may have been the result, so no other one can be trusted.
+            row.distrust();
+            return;
+        }
+        let Ok(json) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if json["type"] == "result" {
+            self.claude_result(&json, 0);
+        } else if json["type"] == "system" && json["subtype"] == "init" {
+            self.claude_init(&json);
+        }
+    }
+}
+
+impl Observation {
+    /// Drops counts and model: which result they belong to is in doubt.
+    fn distrust(&mut self) {
+        self.reported = None;
+        self.mixed = false;
+        self.reject("ambiguous");
     }
 }
 
@@ -167,11 +131,7 @@ impl Counts {
         let mut totals = [Some(0_i64); 4];
         for model in models.values() {
             for (total, field) in totals.iter_mut().zip(CLAUDE_MODEL_FIELDS) {
-                let count = match &model[field] {
-                    Value::Null => None,
-                    count => Some(count.as_i64().filter(|n| *n >= 0).ok_or(())?),
-                };
-                *total = match (*total, count) {
+                *total = match (*total, token_count(model.get(field))?) {
                     (Some(total), Some(count)) => Some(total.checked_add(count).ok_or(())?),
                     _ => None,
                 };

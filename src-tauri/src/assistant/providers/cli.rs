@@ -1600,12 +1600,13 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let init = r#"{"type":"system","subtype":"init","claude_code_version":"2.1.355"}"#;
-        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","uuid":"u","result_index":0,"model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","result_index":0,"model_usage_since_last_result":{"m":{"inputTokens":100,"cacheCreationInputTokens":200,"cacheReadInputTokens":300,"outputTokens":80}},"usage":{"input_tokens":100,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":80}}"#;
         let init = &format!("{init}\n");
         let line = &format!("{result}\n");
         let rejected = &line.replace(r#""is_error":false"#, r#""is_error":true"#);
-        let conflicting = &line.replace(r#""outputTokens":80"#, r#""outputTokens":90"#);
+        let conflicting = &line.replace(r#"{"m":"#, r#"{"n":"#);
         let another = &line.replace(r#""result_index":0"#, r#""result_index":1"#);
+        let unnumbered = &line.replace(r#""result_index":0,"#, "");
         let oversized = &format!("\"{}\"\n", "x".repeat(1 << 20));
         for (run, stdout, end) in [
             ("finished", format!("{init}{line}"), "exit 0"),
@@ -1616,19 +1617,11 @@ mod tests {
             ("timed out", format!("{init}{line}"), "sleep 60"),
             ("dropped", format!("{init}{line}"), "sleep 60"),
             ("unreported", init.clone(), "sleep 60"),
-            ("repeated", format!("{init}{line}{line}"), "exit 0"),
-            (
-                "conflicting",
-                format!("{init}{line}{conflicting}"),
-                "exit 0",
-            ),
-            ("uncorrelated", format!("{init}{line}{another}"), "exit 0"),
-            ("oversized", format!("{init}{oversized}{line}"), "exit 0"),
-            (
-                "oversized first",
-                format!("{oversized}{init}{line}"),
-                "exit 0",
-            ),
+            ("conflict", format!("{init}{line}{conflicting}"), "exit 0"),
+            ("another", format!("{init}{line}{another}"), "exit 0"),
+            ("unnumbered", format!("{init}{unnumbered}{line}"), "exit 0"),
+            ("long first", format!("{oversized}{init}{line}"), "exit 0"),
+            ("long last", format!("{init}{line}{oversized}"), "exit 0"),
             ("unknown version", line.clone(), "exit 0"),
         ] {
             // Seconds until the exchange times out and until its caller drops it.
@@ -1665,7 +1658,7 @@ mod tests {
         }
         usage::drain(&pool).await;
         let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT concat_ws(' ', run_id || ':', outcome, gap, input || '/' || output)
+            "SELECT concat_ws(' ', run_id || ':', outcome, reported_model, gap, input || '/' || output)
              FROM assistant_usage ORDER BY rowid",
         )
         .fetch_all(&pool)
@@ -1674,19 +1667,19 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "finished: ok 600/80",
-                "ended by EOF: ok 600/80",
+                "finished: ok m 600/80",
+                "ended by EOF: ok m 600/80",
                 "cut off: error interrupted",
-                "rejected: error 600/80",
-                "failed: error 600/80",
-                "timed out: error 600/80",
-                "dropped: error 600/80",
+                "rejected: error m 600/80",
+                "failed: error m 600/80",
+                "timed out: error m 600/80",
+                "dropped: error m 600/80",
                 "unreported: error interrupted",
-                "repeated: ok 600/80",
-                "conflicting: ok ambiguous",
-                "uncorrelated: ok ambiguous",
-                "oversized: ok ambiguous",
-                "oversized first: ok ambiguous",
+                "conflict: ok m 600/80",
+                "another: ok ambiguous",
+                "unnumbered: ok ambiguous",
+                "long first: ok ambiguous",
+                "long last: ok ambiguous",
                 "unknown version: ok unsupported",
             ]
         );
