@@ -57,7 +57,7 @@ enum Selection {
 fn selection<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Selection, D::Error> {
     Ok(Option::<Tasks>::deserialize(d)?.map_or(Selection::Standalone, Selection::Tasks))
 }
-#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Group {
     Task,
@@ -95,6 +95,7 @@ struct Query {
     purposes: Option<Key>,
     statuses: Option<Key>,
     tasks: Option<analytics::TaskFilter>,
+    series: Option<analytics::Series>,
 }
 fn distinct<T: Eq + std::hash::Hash>(items: &[T]) -> bool {
     (1..=100).contains(&items.len()) && items.iter().collect::<HashSet<_>>().len() == items.len()
@@ -127,8 +128,10 @@ impl Query {
                 return Err(InvalidQuery);
             }
         }
-        let range =
-            matches!((q.from_ms,q.to_ms),(Some(a),Some(b)) if a>=0 && a<b && b<=253402300800000);
+        let range = match (q.from_ms, q.to_ms) {
+            (Some(a), Some(b)) if a >= 0 && a < b && b <= 253402300800000 => Some((a, b)),
+            _ => None,
+        };
         let grouped = q.model.is_some()
             || q.provider.is_some()
             || q.purpose.is_some()
@@ -137,7 +140,8 @@ impl Query {
             || q.providers.is_some()
             || q.purposes.is_some()
             || q.statuses.is_some()
-            || q.tasks.is_some();
+            || q.tasks.is_some()
+            || q.series.is_some();
         let accepted = match q.view {
             Some(View::TaskLifetime) => {
                 matches!(&q.task, Selection::Tasks(t) if t.ids.len() == 1)
@@ -147,12 +151,11 @@ impl Query {
                     && !analytics
             }
             Some(View::Analytics) => {
-                range
-                    && matches!(q.task, Selection::All)
+                matches!(q.task, Selection::All)
                     && !grouped
-                    && analytics::valid_filters(&q)
+                    && range.is_some_and(|(from, to)| analytics::valid(&q, from, to))
             }
-            None => range && q.group_by.is_some() && !analytics,
+            None => range.is_some() && q.group_by.is_some() && !analytics,
         };
         if !accepted
             || !q.model.as_ref().is_none_or(|key| valid_model(key))

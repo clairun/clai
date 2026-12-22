@@ -1,13 +1,13 @@
-//! The analytics view: the headline and five facets with counts, all from one
-//! snapshot. Each filter is one SQL fragment, so the parts of a reply cannot
-//! disagree about what a filter means.
+//! The analytics view: the headline, five facets with counts and a time series,
+//! all from one snapshot. Each filter is one SQL fragment, so the parts of a
+//! reply cannot disagree about what a filter means.
 use super::{
-    distinct, distinguish_final_labels, expression, valid, valid_model, valid_provider, Counts,
-    Failure, Group, Key, Labels, Names, Query, Unavailable, COUNTS, GAPS, MODEL, PROVIDER, PURPOSE,
-    RANGE, STATUS, SUBTASKS,
+    distinct, distinguish_final_labels, expression, valid_model, valid_provider, Counts, Failure,
+    Group, Key, Labels, Names, Query, Unavailable, COUNTS, GAPS, MODEL, PROVIDER, PURPOSE, RANGE,
+    STATUS, SUBTASKS,
 };
 use futures::TryStreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{
     sqlite::{Sqlite, SqliteArguments},
@@ -27,6 +27,10 @@ const FACETS: [(Group, &str); 5] = [
 ];
 const LISTED: usize = 500;
 const MAX_COMBINATIONS: usize = 50_000;
+const MAX_BUCKETS: i64 = 400;
+/// Split values with a series of their own. More than this become the first six
+/// and Other.
+const MAX_PARTS: usize = 7;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +40,43 @@ pub(super) struct TaskFilter {
     descendants: bool,
 }
 
-pub(super) fn valid_filters(q: &Query) -> bool {
+#[derive(Deserialize, Serialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Bucket {
+    Hour,
+    Day,
+    Week,
+}
+impl Bucket {
+    /// The length, and how far a boundary lies before the epoch, in
+    /// milliseconds. Weeks start on Monday and 1 January 1970 was a Thursday.
+    fn size_and_offset(self) -> (i64, i64) {
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 24 * HOUR;
+        match self {
+            Self::Hour => (HOUR, 0),
+            Self::Day => (DAY, 0),
+            Self::Week => (7 * DAY, 3 * DAY),
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Series {
+    bucket: Bucket,
+    split_by: Option<Group>,
+}
+fn valid_series(series: &Series, from_ms: i64, to_ms: i64) -> bool {
+    let (size, offset) = series.bucket.size_and_offset();
+    let bucket = |ms: i64| (ms + offset) / size;
+    bucket(to_ms - 1) - bucket(from_ms) < MAX_BUCKETS
+        && matches!(
+            series.split_by,
+            None | Some(Group::Model | Group::Provider | Group::Purpose | Group::Task)
+        )
+}
+
+pub(super) fn valid(q: &Query, from_ms: i64, to_ms: i64) -> bool {
     let keys = |keys: &Option<Vec<Key>>, valid: fn(&[String]) -> bool| {
         keys.as_ref()
             .is_none_or(|keys| distinct(keys) && keys.iter().all(|key| valid(key)))
@@ -56,9 +96,12 @@ pub(super) fn valid_filters(q: &Query) -> bool {
             if t.ids.is_empty() {
                 t.standalone
             } else {
-                distinct(&t.ids) && t.ids.iter().all(|id| valid(id))
+                distinct(&t.ids) && t.ids.iter().all(|id| super::valid(id))
             }
         })
+        && q.series
+            .as_ref()
+            .is_none_or(|series| valid_series(series, from_ms, to_ms))
 }
 
 /// One condition per facet, in the order of `FACETS`, and the parameters they
@@ -262,6 +305,8 @@ async fn add_ancestors(
 
 struct Facet {
     values: Vec<FacetValue>,
+    /// How many values, from the first, have rows that pass every filter.
+    matching: usize,
     more: usize,
     rest: Option<Counts>,
 }
@@ -271,6 +316,10 @@ impl Facet {
     fn new(values: Values) -> Result<Self, Failure> {
         let mut values: Vec<_> = values.into_values().collect();
         values.sort_by_key(|v| Reverse((v.included, v.counts.total(), v.counts.observations())));
+        let matching = values
+            .iter()
+            .take_while(|v| v.included && v.counts.observations() > 0)
+            .count();
         let mut free = LISTED - values.iter().filter(|v| v.selected).count();
         let (values, unlisted): (Vec<_>, Vec<_>) = values.into_iter().partition(|v| {
             let fits = !v.selected && free > 0;
@@ -284,6 +333,7 @@ impl Facet {
         }
         Ok(Self {
             values,
+            matching,
             more: unlisted.len(),
             rest,
         })
@@ -329,6 +379,79 @@ fn add_labels(facets: &mut [Facet; 5], mut labels: Labels, providers: &Names) {
     }
 }
 
+/// Counts per bucket, split by the values of `facet` when there is one. Rows
+/// beyond the first values are added up as Other inside SQL.
+async fn time_series(
+    db: &mut SqliteConnection,
+    q: &Query,
+    filters: &Filters,
+    series: &Series,
+    facet: Option<&Facet>,
+) -> Result<Value, Failure> {
+    let matching = facet.map_or(0, |facet| facet.matching);
+    let own = if matching > MAX_PARTS {
+        MAX_PARTS - 1
+    } else {
+        matching
+    };
+    let top = facet.map(|facet| &facet.values[..own]).unwrap_or_default();
+    let keys: Vec<_> = top.iter().map(|v| &v.key).collect();
+    let part = series.split_by.map_or("NULL".to_owned(), |group| {
+        let key = expression(Some(group));
+        let slot = filters.extra_slot();
+        format!("CASE WHEN {key} IN (SELECT value FROM json_each(?{slot})) THEN {key} END")
+    });
+    let (size, offset) = series.bucket.size_and_offset();
+    let sql = format!(
+        "SELECT (received_ms+{offset})/{size}*{size}-{offset}, {part}, {COUNTS}
+         FROM assistant_usage WHERE {RANGE} AND {} GROUP BY 1, 2",
+        filters.sql.join(" AND ")
+    );
+    let mut buckets = BTreeMap::<i64, (Counts, Vec<(usize, Counts)>)>::new();
+    let extra = Some(json!(keys).to_string());
+    for row in filters.bind(&sql, q, extra).fetch_all(db).await? {
+        let key = row
+            .try_get::<Option<&str>, _>(1)?
+            .map(serde_json::from_str::<Key>)
+            .transpose()
+            .map_err(|_| Unavailable)?;
+        // Other has no key and comes after every key.
+        let position = keys.iter().position(|k| Some(*k) == key.as_ref());
+        let counts = Counts::read(&row, 2)?;
+        let (all, parts) = buckets.entry(row.try_get(0)?).or_default();
+        all.add(&counts)?;
+        parts.push((position.unwrap_or(own), counts));
+    }
+    let buckets: Vec<_> = buckets
+        .into_iter()
+        .map(|(start_ms, (all, mut parts))| {
+            let mut bucket = json!({"startMs": start_ms, "counts": all.value()});
+            if facet.is_some() {
+                parts.sort_by_key(|(position, _)| *position);
+                bucket["parts"] = parts
+                    .iter()
+                    .map(|(position, counts)| {
+                        json!({"key": keys.get(*position), "counts": counts.value()})
+                    })
+                    .collect();
+            }
+            bucket
+        })
+        .collect();
+    let options: Vec<_> = top
+        .iter()
+        .map(|v| json!({"key": v.key, "label": v.label}))
+        .collect();
+    let mut result = json!({
+        "bucket": series.bucket, "keys": options, "otherValues": matching - own,
+        "buckets": buckets
+    });
+    if let Some(group) = series.split_by {
+        result["splitBy"] = json!(group);
+    }
+    Ok(result)
+}
+
 pub(super) async fn snapshot(
     db: &mut SqliteConnection,
     q: &Query,
@@ -358,14 +481,33 @@ pub(super) async fn snapshot(
     for ((_, name), facet) in FACETS.into_iter().zip(&facets) {
         report["facets"][name] = facet.json();
     }
+    if let Some(series) = &q.series {
+        let split = FACETS
+            .iter()
+            .position(|(group, _)| Some(*group) == series.split_by);
+        let facet = split.map(|index| &facets[index]);
+        report["series"] = time_series(db, q, &filters, series, facet).await?;
+    }
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{super::snapshot, *};
-    use crate::db::test_support::workspace_pool;
-    use sqlx::pool::PoolConnection;
+    use super::{
+        super::{check_read, snapshot},
+        *,
+    };
+    use crate::{config::workspace_config::data_path, db::test_support::workspace_pool};
+    use sqlx::{pool::PoolConnection, sqlite::SqliteConnectOptions, Connection};
+    use std::{
+        path::Path,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    use tokio_util::sync::CancellationToken;
 
     const DAY: i64 = 86_400_000;
     const START: i64 = 1_797_552_000_000; // Friday 18 December 2026, UTC.
@@ -493,6 +635,24 @@ mod tests {
                 "{name}"
             );
         }
+        let Some(series) = report.get("series") else {
+            return;
+        };
+        let buckets = series["buckets"].as_array().unwrap();
+        assert_eq!(
+            sum(buckets.iter().map(|bucket| &bucket["counts"])),
+            sum([&report["counts"]])
+        );
+        for bucket in buckets {
+            let parts = bucket.get("parts").and_then(Value::as_array);
+            assert_eq!(parts.is_some(), series.get("splitBy").is_some());
+            if let Some(parts) = parts {
+                assert_eq!(
+                    sum(parts.iter().map(|part| &part["counts"])),
+                    sum([&bucket["counts"]])
+                );
+            }
+        }
     }
 
     /// `240+ 4` is a total with gaps over four observations, `— 1` an unknown
@@ -518,6 +678,27 @@ mod tests {
         values.collect::<Vec<_>>().join(" | ")
     }
 
+    /// Each bucket as its UTC day in December and hour, its counts and its parts.
+    fn charted(report: &Value) -> Vec<String> {
+        let series = &report["series"];
+        let keys = series["keys"].as_array().unwrap();
+        let bucket = |bucket: &Value| {
+            let hours = (bucket["startMs"].as_i64().unwrap() - START) / (DAY / 24);
+            let (day, hour) = (18 + hours.div_euclid(24), hours.rem_euclid(24));
+            let mut text = format!("{day} {hour:02}h {}", shown(&bucket["counts"]));
+            for part in bucket["parts"].as_array().into_iter().flatten() {
+                let label = match keys.iter().find(|option| option["key"] == part["key"]) {
+                    Some(option) => option["label"].as_str().unwrap().to_owned(),
+                    None => format!("Other ({})", series["otherValues"]),
+                };
+                text += &format!(" | {label} {}", shown(&part["counts"]));
+            }
+            text
+        };
+        let buckets = series["buckets"].as_array().unwrap();
+        buckets.iter().map(bucket).collect()
+    }
+
     /// Expected: headline, model, provider, purpose, task and status.
     async fn expect(db: &mut SqliteConnection, filters: Value, expected: [&str; 6]) {
         let report = report(db, filters.clone()).await;
@@ -525,6 +706,12 @@ mod tests {
         assert_eq!(shown(&report["counts"]), headline, "{filters}");
         for ((_, name), expected) in FACETS.into_iter().zip(facets) {
             assert_eq!(listed(&report, name), expected, "{filters} {name}");
+        }
+        // `report` checks that every split adds up under these filters.
+        for split in ["model", "provider", "purpose", "task"] {
+            let mut query = filters.clone();
+            query["series"] = json!({"bucket": "day", "splitBy": split});
+            self::report(db, query).await;
         }
     }
 
@@ -674,6 +861,9 @@ mod tests {
             json!({"models": [["p", "reported", "m"], ["p", "requested", "m"], ["p", "mixed"]]}),
             tasks(ids(100), false),
             tasks(ids(0), true),
+            json!({"series": {"bucket": "hour"}, "toMs": START + 400 * DAY / 24}),
+            json!({"series": {"bucket": "day"}, "toMs": START + 400 * DAY}),
+            json!({"series": {"bucket": "week"}, "toMs": START + 399 * 7 * DAY}),
         ] {
             assert!(Query::parse(query(valid.clone())).is_ok(), "{valid}");
         }
@@ -696,6 +886,14 @@ mod tests {
             json!({"groupBy": "task"}),
             json!({"task": null}),
             json!({"model": ["p", "mixed"]}),
+            json!({"series": {"bucket": "month"}}),
+            json!({"series": {"bucket": "day", "splitBy": "status"}}),
+            json!({"series": {"bucket": "day", "splitBy": "day"}}),
+            json!({"series": {"bucket": "day"}, "toMs": START + 401 * DAY}),
+            // 400 days long, but it touches 401 of them.
+            json!({"series": {"bucket": "day"}, "fromMs": START + 1, "toMs": START + 400 * DAY + 1}),
+            // The range starts on a Friday.
+            json!({"series": {"bucket": "week"}, "toMs": START + 400 * 7 * DAY}),
         ] {
             let parsed = Query::parse(query(invalid.clone()));
             assert!(matches!(parsed, Err(Failure::InvalidQuery)), "{invalid}");
@@ -720,11 +918,13 @@ mod tests {
                 .await
                 .unwrap();
             let key = json!(["anthropic", "reported", name]);
-            let report = report(&mut db, json!({"models": [key]})).await;
+            let series = json!({"bucket": "day", "splitBy": "model"});
+            let report = report(&mut db, json!({"models": [key], "series": series})).await;
             assert_eq!(shown(&report["counts"]), "1 1", "{name:?}");
             let models = report["facets"]["model"]["values"].as_array().unwrap();
             assert_eq!(models.len(), 9, "{name:?}");
             assert_eq!(models[0]["key"], key);
+            assert_eq!(report["series"]["buckets"][0]["parts"][0]["key"], key);
         }
     }
 
@@ -817,5 +1017,169 @@ mod tests {
         let report = report(&mut db, json!({})).await;
         assert_eq!(report["counts"]["total"], "50000");
         assert_eq!(report["facets"]["task"]["more"], 49_500);
+    }
+
+    #[tokio::test]
+    async fn usage_analytics_charts_utc_buckets_with_gaps_and_parts() {
+        let (_root, mut db) = four_days().await;
+        let haiku = json!([["anthropic", "reported", "haiku"]]);
+        let cases: [(Value, &[&str]); 7] = [
+            // Nothing was recorded on the 19th, so it has no bucket.
+            (
+                json!({"series": {"bucket": "day"}}),
+                &["18 00h 215+ 4", "20 00h — 2", "21 00h 240 2"],
+            ),
+            (
+                json!({"series": {"bucket": "week"}}),
+                &["14 00h 215+ 6", "21 00h 240 2"],
+            ),
+            (
+                json!({"series": {"bucket": "hour"}, "toMs": START + DAY}),
+                &["18 10h 180 2", "18 11h — 1", "18 23h 35 1"],
+            ),
+            (
+                json!({"series": {"bucket": "day", "splitBy": "model"}}),
+                &[
+                    "18 00h 215+ 4 | haiku — 1 | opus 215 3",
+                    "20 00h — 2 | haiku — 1 | Unknown model — 1",
+                    "21 00h 240 2 | haiku 240 2",
+                ],
+            ),
+            (
+                json!({"series": {"bucket": "day", "splitBy": "task"}}),
+                &[
+                    "18 00h 215+ 4 | Parent 120 1 | Parent › Child 60+ 2 | \
+                     Workspace chat (no task) 35 1",
+                    "20 00h — 2 | Other — 2",
+                    "21 00h 240 2 | Other 240 1 | Parent 0 1",
+                ],
+            ),
+            // A measured zero is a bucket.
+            (
+                json!({"series": {"bucket": "day"}, "models": haiku,
+                    "tasks": task("P", false, false)}),
+                &["21 00h 0 1"],
+            ),
+            (
+                json!({"series": {"bucket": "day", "splitBy": "task"}, "models": haiku,
+                    "purposes": ["summary"]}),
+                &[],
+            ),
+        ];
+        for (fields, expected) in cases {
+            let report = report(&mut db, fields.clone()).await;
+            assert_eq!(charted(&report), expected, "{fields}");
+        }
+        let report = report(&mut db, json!({"series": {"bucket": "day"}})).await;
+        let friday = &report["series"]["buckets"][0]["counts"];
+        assert_eq!(friday["counted"], "3");
+        assert_eq!(
+            friday["cacheRead"],
+            json!({"value": "40", "reporters": "2"})
+        );
+        assert_eq!(friday["reasoning"], json!({"value": "5", "reporters": "1"}));
+        assert!(friday.get("cacheWrite").is_none());
+    }
+
+    #[tokio::test]
+    async fn usage_analytics_gives_other_a_series_only_above_seven_values() {
+        let (_root, mut db) = nine_models().await;
+        let fields = json!({"series": {"bucket": "day", "splitBy": "model"}});
+        assert_eq!(
+            charted(&report(&mut db, fields.clone()).await),
+            [
+                "18 00h 351+ 9 | m1 80 1 | m2 70 1 | m3 60 1 | m4 50 1 | m5 40 1 | m6 30 1 \
+              | Other (3) 21+ 3"
+            ]
+        );
+        sqlx::query("DELETE FROM assistant_usage WHERE attempt_id IN ('r8','r9')")
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        let seven = report(&mut db, fields).await;
+        assert_eq!(seven["series"]["keys"].as_array().unwrap().len(), 7);
+        assert_eq!(seven["series"]["otherValues"], 0);
+    }
+
+    /// Runs a report as `load` does, but cancelled or past its deadline from
+    /// progress callback `stop_at` on. Also returns the number of callbacks.
+    async fn stopped(
+        root: &Path,
+        query: &Value,
+        stop_at: usize,
+        cancel: bool,
+    ) -> (Result<Value, Failure>, usize) {
+        let options = SqliteConnectOptions::new().filename(data_path(root));
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let token = CancellationToken::new();
+        let later = Instant::now() + Duration::from_secs(3600);
+        db.lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(100, move || {
+                let stop = seen.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at;
+                if stop && cancel {
+                    token.cancel();
+                }
+                let deadline = if stop { Instant::now() } else { later };
+                check_read(&token, deadline).is_ok()
+            });
+        let result = try_report(&mut db, query.clone()).await;
+        db.close().await.unwrap();
+        (result, calls.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn usage_analytics_stops_inside_either_statement() {
+        let (root, mut db) = database(TASKS).await;
+        insert(
+            &mut db,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
+             SELECT i,1797588000000+i,'P','chat','c1','m',NULL,NULL,1,0,NULL,NULL FROM n",
+        )
+        .await;
+        let facets = query(json!({}));
+        let series = query(json!({"series": {"bucket": "day", "splitBy": "model"}}));
+        let (result, facets_end) = stopped(root.path(), &facets, usize::MAX, false).await;
+        assert!(result.is_ok());
+        let (result, series_end) = stopped(root.path(), &series, usize::MAX, false).await;
+        assert!(result.is_ok());
+        // The series runs last, so these fall halfway into each statement.
+        for stop_at in [facets_end / 2, facets_end.midpoint(series_end)] {
+            for cancel in [true, false] {
+                let (result, calls) = stopped(root.path(), &series, stop_at, cancel).await;
+                assert_eq!(result, Err(Failure::Unavailable));
+                assert_eq!(calls, stop_at, "SQLite kept running");
+            }
+        }
+    }
+
+    /// The frontend tests render the same files.
+    async fn assert_fixture(db: &mut SqliteConnection, fixture: &str) {
+        let mut fixture: Value = serde_json::from_str(fixture).unwrap();
+        fixture["query"]["requestId"] = fixture["report"]["requestId"].clone();
+        let mut report = try_report(db, fixture["query"].clone()).await.unwrap();
+        report["sources"][0]["readMs"] = fixture["report"]["sources"][0]["readMs"].clone();
+        assert_eq!(report, fixture["report"], "{}", fixture["query"]);
+    }
+
+    #[tokio::test]
+    async fn usage_analytics_matches_the_frontend_fixtures() {
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../../../src/components/Usage/fixtures/",
+                    $name
+                ))
+            };
+        }
+        let (_root, mut db) = four_days().await;
+        assert_fixture(&mut db, fixture!("daily.json")).await;
+        assert_fixture(&mut db, fixture!("provider-by-model.json")).await;
+        assert_fixture(&mut db, fixture!("task-with-subtasks.json")).await;
+        let (_root, mut db) = nine_models().await;
+        assert_fixture(&mut db, fixture!("other-with-gaps.json")).await;
     }
 }
