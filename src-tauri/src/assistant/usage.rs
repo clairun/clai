@@ -131,6 +131,8 @@ struct Counts {
     read: Option<i64>,
     write: Option<i64>,
     reasoning: Option<i64>,
+    /// As reported, only to tell a repeated final report from a different one.
+    total: Option<i64>,
 }
 struct Observation {
     context: Arc<Context>,
@@ -373,17 +375,17 @@ impl Counts {
             output: token_count(usage.get("completion_tokens"))?,
             read: detail("prompt_tokens_details", "cached_tokens")?,
             reasoning: detail("completion_tokens_details", "reasoning_tokens")?,
+            total: token_count(usage.get("total_tokens"))?,
             ..Self::default()
         };
-        let total = token_count(usage.get("total_tokens"))?;
         // A side without its own count is at least as large as its subset.
         let input = counts.input.or(counts.read).unwrap_or(0);
         let output = counts.output.or(counts.reasoning).unwrap_or(0);
         let least = input.checked_add(output).ok_or(())?;
         let consistent = match (counts.input, counts.output) {
-            (Some(_), Some(_)) => total.is_none_or(|total| total == least),
+            (Some(_), Some(_)) => counts.total.is_none_or(|total| total == least),
             (None, None) => false,
-            _ => total.is_none_or(|total| total >= least),
+            _ => counts.total.is_none_or(|total| total >= least),
         };
         let exceeds = |part: Option<i64>, whole: Option<i64>| {
             part.zip(whole).is_some_and(|(part, whole)| part > whole)

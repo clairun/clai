@@ -1424,6 +1424,27 @@ mod tests {
                 assert_both(&pool, Some(gap), none, &frames.join("\n")).await;
             }
 
+            // Two finals that differ in any one field, in either order.
+            let report = |prompt: i64, total: i64, cached: i64, reasoning: i64| {
+                final_chunk(json!({
+                    "prompt_tokens": prompt, "total_tokens": total,
+                    "prompt_tokens_details": {"cached_tokens": cached},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning},
+                }))
+            };
+            let first = report(12, 15, 4, 2);
+            for second in [
+                report(11, 15, 4, 2),
+                report(12, 16, 4, 2),
+                report(12, 15, 5, 2),
+                report(12, 15, 4, 3),
+            ] {
+                for (a, b) in [(&first, &second), (&second, &first)] {
+                    consume_both(&pool, &[TEXT, STOP, a, b, DONE], true).await;
+                    assert_both(&pool, Some("ambiguous"), none, &format!("{a}\n{b}")).await;
+                }
+            }
+
             for (usage, expected) in [
                 (json!({"prompt_tokens": 12}), (Some(12), None)),
                 (
@@ -1436,7 +1457,8 @@ mod tests {
                 ),
             ] {
                 let chunk = final_chunk(usage);
-                consume_both(&pool, &[TEXT, STOP, &chunk, DONE], true).await;
+                // An identical repeat changes nothing.
+                consume_both(&pool, &[TEXT, STOP, &chunk, &chunk, DONE], true).await;
                 let partial = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
                     "SELECT partial_input, partial_output FROM assistant_usage WHERE gap='partial'",
                 )
