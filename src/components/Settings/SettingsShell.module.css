@@ -22,8 +22,8 @@
 }
 
 .window {
-  width: min(1200px, 100%);
-  height: min(800px, 100%);
+  width: min(1600px, 100%);
+  height: min(1000px, 100%);
   display: grid;
   grid-template-columns: 232px minmax(0, 1fr);
   overflow: hidden;
