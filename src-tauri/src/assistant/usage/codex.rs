@@ -1,10 +1,9 @@
-//! Token usage reported by the Codex app server.
+//! Token usage reported by the Codex app server. Its format was verified with
+//! 0.179.0; every version is read the same way.
 use super::{now_ms, token_count, valid, Attempt, Counts, Scope};
-use crate::assistant::codex_app_server::{IsolatingCodex, TOKEN_USAGE_UPDATED};
+use crate::assistant::codex_app_server::TOKEN_USAGE_UPDATED;
 use serde_json::Value;
 
-/// The only Codex release whose app-server usage has been verified.
-const CODEX_VERSION: semver::Version = semver::Version::new(0, 179, 0);
 /// What `config/read` reports when no ChatGPT URL is configured.
 const DEFAULT_CHATGPT_URL: &str = "https://chatgpt.com/backend-api/";
 /// Input with its cache reads and writes, then output with its reasoning.
@@ -26,30 +25,22 @@ pub(super) struct Thread {
 }
 
 impl Scope {
-    /// Arms an app-server turn. It counts only if the answers to `initialize`,
-    /// `config/read` and `thread/start` or `thread/resume` show a verified
-    /// setup.
+    /// Arms an app-server turn. It counts only if the answers to `config/read`
+    /// and `thread/start` or `thread/resume` show a supported setup.
     pub(in crate::assistant) fn codex_turn(
         &self,
-        codex: &IsolatingCodex,
         config_read_result: &Value,
         thread_result: &Value,
         resumed: bool,
     ) -> Option<Attempt> {
         let mut attempt = self.cli()?;
-        attempt.codex_thread(codex, config_read_result, thread_result, resumed);
+        attempt.codex_thread(config_read_result, thread_result, resumed);
         Some(attempt)
     }
 }
 
 impl Attempt {
-    fn codex_thread(
-        &mut self,
-        codex: &IsolatingCodex,
-        config_read_result: &Value,
-        thread_result: &Value,
-        resumed: bool,
-    ) {
+    fn codex_thread(&mut self, config_read_result: &Value, thread_result: &Value, resumed: bool) {
         let Some(row) = self.row.as_mut() else { return };
         // Codex reserves the provider id `openai` and ignores an empty base URL.
         // With a ChatGPT login, the ChatGPT URL can also redirect requests.
@@ -58,10 +49,7 @@ impl Attempt {
         let chatgpt_url = &config["chatgpt_base_url"];
         let redirected = !(base_url.is_null() || base_url == "")
             || !(chatgpt_url.is_null() || chatgpt_url == DEFAULT_CHATGPT_URL);
-        if *codex.version() != CODEX_VERSION
-            || thread_result["modelProvider"] != "openai"
-            || redirected
-        {
+        if thread_result["modelProvider"] != "openai" || redirected {
             return;
         }
         row.gap = Some("interrupted");
@@ -141,6 +129,8 @@ impl Thread {
             // The baseline already included part of this turn.
             return Err("ambiguous");
         }
+        // Contradictory totals can still differ by a plausible amount.
+        Counts::default().add(before).map_err(|()| "invalid")?;
         // Codex restarts from zero when a request exceeds the context window.
         if more != [0; 5] {
             for (count, before) in more.iter_mut().zip(before) {
