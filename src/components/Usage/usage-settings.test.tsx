@@ -378,6 +378,20 @@ describe('Usage results during a read', () => {
     expect(button('Remove filter Task: Parent · P')).toBeInTheDocument();
   });
 
+  it('explains what a model filter leaves out while a model is ticked', async () => {
+    const user = userEvent.setup();
+    await openLoaded();
+    const notice = 'Only matching labels included. Unknown and requested models are separate.';
+    await user.click(checkbox(/^c1 \(API\), /));
+    expect(screen.queryByText(notice)).toBeNull();
+    await user.click(checkbox(/^haiku, /));
+    await user.click(checkbox(/^opus, /));
+    await user.click(button('Remove filter Model: haiku'));
+    expect(screen.getByText(notice)).toBeVisible();
+    await user.click(button('Remove filter Model: opus'));
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
   it('starts another workspace without the search text of the last one', async () => {
     const user = userEvent.setup();
     const values = Array.from({ length: 10 }, (_, index) => ({

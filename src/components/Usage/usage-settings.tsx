@@ -143,6 +143,7 @@ function Report({ workspaces, initial }: ReportProps) {
         </div>
         <FilterChips facets={shown?.report.facets} selected={selected} descendants={descendants} fallback={statusRow}
           onRemove={toggle} onClear={() => update({ type: 'read', change: { selected: noSelection } })} />
+        {selected.model.length > 0 && <div>Only matching labels included. Unknown and requested models are separate.</div>}
       </>}
       <div className={styles.columns}>
         <div id={filtersId} className={styles.filters} data-open={filtersOpen || !workspace}>
