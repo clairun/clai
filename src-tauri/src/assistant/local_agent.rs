@@ -1316,18 +1316,19 @@ impl ClaudeLiveInput {
     // lower index than expected repeats a turn that is already saved; a higher
     // one means a result was lost.
     fn observe_result(&mut self, value: &Value) {
-        let index = value["result_index"].as_u64();
+        // The maximum has no successor, so it is as invalid as a missing index.
+        let index = value["result_index"].as_u64().filter(|i| *i < u64::MAX);
         if index.is_some_and(|index| index < self.next_result) {
             return;
         }
         // Without an init of its own the turn still leaves a gap.
         self.ensure_observation();
         if let Some(attempt) = &mut self.observation {
-            attempt.claude_result(value, self.next_result);
+            attempt.claude_result(value, index == Some(self.next_result));
         }
         super::usage::cli_finished(&mut self.observation, value["is_error"] != true);
         if let Some(index) = index {
-            self.next_result = index.saturating_add(1);
+            self.next_result = index + 1;
         }
     }
 
@@ -7857,6 +7858,9 @@ mod tests {
         let other_model = claude_result(0, &json!({"n": claude_model_usage(2)}), 2, 2);
         let mut unnumbered = result(1, 2);
         unnumbered["result_index"] = Value::Null;
+        let (mut last, mut maximum) = (result(1, 2), result(1, 2));
+        last["result_index"] = json!(u64::MAX - 1);
+        maximum["result_index"] = json!(u64::MAX);
         let turn = |frames: &[&Value]| frames.iter().copied().cloned().collect::<Vec<_>>();
         let rows = claude_observations(&[
             // Each run ends with a Stop, which only an open turn records.
@@ -7877,6 +7881,14 @@ mod tests {
                 turn(&[&init, &one, &init, &unnumbered, &init, &two]),
             ),
             ("invalid", turn(&[&init, &result(-1, 2), &init, &one])),
+            (
+                "maximum",
+                turn(&[&init, &maximum, &init, &maximum, &init, &one]),
+            ),
+            (
+                "after last",
+                turn(&[&init, &last, &init, &maximum, &init, &maximum]),
+            ),
             ("no init", turn(&[&init, &one, &two])),
             (
                 "old",
@@ -7912,6 +7924,12 @@ mod tests {
                 "unnumbered: all ok reported m 120/16 read 60 write 40",
                 "invalid: all ok requested ambiguous",
                 "invalid: all ok reported m 60/8 read 30 write 20",
+                "maximum: all ok requested ambiguous",
+                "maximum: all ok requested ambiguous",
+                "maximum: all ok reported m 60/8 read 30 write 20",
+                "after last: all ok requested ambiguous",
+                "after last: all ok requested ambiguous",
+                "after last: all ok requested ambiguous",
                 "no init: all ok reported m 60/8 read 30 write 20",
                 "no init: all ok requested unsupported",
                 "old: all ok requested unsupported",

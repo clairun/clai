@@ -34,16 +34,16 @@ impl Attempt {
         }
     }
 
-    /// The `result` that ends this attempt's turn. `index` is the one it must
-    /// carry: the CLI numbers the results of a process from 0, and the first
-    /// one with an index is final.
-    pub(in crate::assistant) fn claude_result(&mut self, json: &Value, index: u64) {
+    /// The `result` that ends this attempt's turn. The CLI numbers the results
+    /// of a process from 0, and the first one with an index is final.
+    /// `expected` tells whether this one has the index the turn must have.
+    pub(in crate::assistant) fn claude_result(&mut self, json: &Value, expected: bool) {
         let Some(row) = self.row.as_mut() else { return };
         if row.gap == Some("unsupported") {
             self.claude_gap("unsupported");
             return;
         }
-        if json["result_index"].as_u64() != Some(index) {
+        if !expected {
             self.claude_gap("ambiguous");
             return;
         }
@@ -125,7 +125,7 @@ impl Attempt {
             return;
         };
         if json["type"] == "result" {
-            self.claude_result(&json, 0);
+            self.claude_result(&json, json["result_index"] == 0);
         } else if json["type"] == "system" && json["subtype"] == "init" {
             self.claude_init(&json);
         }
