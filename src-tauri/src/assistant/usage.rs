@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 mod claude;
+mod codex;
 pub(crate) mod report;
 mod writer;
 #[cfg(test)]
@@ -165,6 +166,8 @@ pub(super) struct Attempt {
     /// Time of the first error reported before the end. It outweighs any later
     /// outcome and dates the gap if no result follows.
     failed: Option<i64>,
+    /// Set once a Codex app-server thread can be counted.
+    codex: Option<codex::Thread>,
 }
 impl Attempt {
     pub(super) fn fail(&mut self) {
@@ -217,6 +220,7 @@ impl Attempt {
             started: false,
             unfinished: None,
             failed: None,
+            codex: None,
         })
     }
     pub(super) fn finish(&mut self, outcome: &'static str) {
@@ -238,6 +242,10 @@ impl Attempt {
             if row.received == 0 {
                 row.received = time;
                 row.counts = Counts::default();
+            }
+            // Codex reports while the turn runs, so only its end completes them.
+            if self.codex.is_some() && outcome != "ok" {
+                self.unfinished.get_or_insert(("interrupted", time));
             }
             let unfinished =
                 self.unfinished
