@@ -1,6 +1,6 @@
 import type { UsageCounts } from '../../assistant/usage';
 import { cellOf, measures, type Measure } from './analytics-model';
-import { count, shortCount } from './usage-summary';
+import { count, exactCount, shortCount } from './usage-summary';
 import styles from './analytics.module.css';
 
 function note(counts: UsageCounts, measure: Measure) {
@@ -21,7 +21,7 @@ export function UsageHeadline({ counts, measure, onMeasureChange }: HeadlineProp
           <button key={item} type="button" className={styles.tile} aria-pressed={item === measure}
             onClick={() => onMeasureChange(item)}>
             <span>{measures[item]}</span>
-            <strong>{shortCount(value, missing)}</strong>
+            <strong title={value === null ? undefined : exactCount(value, missing !== '0')}>{shortCount(value, missing)}</strong>
             <small>{note(counts, item)}</small>
           </button>
         );

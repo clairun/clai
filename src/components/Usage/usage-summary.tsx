@@ -3,7 +3,7 @@ import { formatCount } from '../../utils/formatCount';
 import { cellOf, compactCount, isEmpty, type Cell, type Measure } from './analytics-model';
 import styles from './usage.module.css';
 
-function exactCount(value: string, capped: boolean) {
+export function exactCount(value: string, capped: boolean) {
   return Number.isSafeInteger(Number(value))
     ? formatCount(Number(value), capped)
     : BigInt(value).toLocaleString() + (capped ? '+' : '');
@@ -13,8 +13,9 @@ export function count(value: string | null, missing = '0', format = exactCount) 
   if (value === null) return <><span aria-hidden="true">—</span><span className={styles.sr}>Not reported</span></>;
   const capped = missing !== '0';
   const text = format(value, capped);
-  if (!capped) return text;
-  return <><span aria-hidden="true">{text}</span><span className={styles.sr}>{text.slice(0, -1)} or more</span></>;
+  const words = exactCount(value, false) + (capped ? ' or more' : '');
+  if (text === words) return text;
+  return <><span aria-hidden="true">{text}</span><span className={styles.sr}>{words}</span></>;
 }
 
 // Not a gap and not a zero: no observation matches.

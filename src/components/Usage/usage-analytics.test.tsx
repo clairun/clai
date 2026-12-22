@@ -81,6 +81,38 @@ describe('TimeChart', () => {
     expect(props.onZoom).toHaveBeenCalledTimes(1);
   });
 
+  it('shows lower bounds and gaps in the tooltip', async () => {
+    const user = userEvent.setup();
+    const { container } = chart('otherWithGaps');
+    const tip = () => container.querySelector('[class*="tip_"]');
+    await user.hover(plot().getByRole('button', { name: /^Fri/ }));
+    expect(tip()).toHaveTextContent(/^Fri, Dec 18, 2026Total tokens 351\+/);
+    expect(tip()).toHaveTextContent(/Other \(3\)21\+/);
+    expect(tip()).toHaveTextContent(/Without counts: 1 interrupted$/);
+  });
+
+  it('tells empty hours from hours to come, and does not zoom into an hour', async () => {
+    const user = userEvent.setup();
+    const start = Date.UTC(2026, 11, 21);
+    const { report } = fixtures.daily;
+    const [recorded] = report.series?.buckets ?? [];
+    if (!recorded) throw new Error('fixture without a bucket');
+    const { container, props } = chart('daily', {
+      range: { fromMs: start, toMs: start + 86400000 },
+      report: {
+        ...report, sources: [{ id: 'A', status: 'ok', readMs: start + 2.5 * 3600000 }],
+        series: { bucket: 'hour', keys: [], otherValues: 0, buckets: [{ ...recorded, startMs: start }] },
+      },
+    });
+    const hours = plot(/^Total tokens per hour/);
+    expect(hours.getByRole('img', { name: 'Mon, Dec 21, 2026, 01:00: Nothing recorded' })).toBeInTheDocument();
+    expect(hours.getByRole('img', { name: 'Mon, Dec 21, 2026, 03:00: Not yet' })).toBeInTheDocument();
+    await user.hover(hours.getByRole('img', { name: /01:00/ }));
+    expect(container.querySelector('[class*="tip_"]')).toHaveTextContent('Nothing recorded. This is not a measured zero.');
+    await user.click(hours.getByRole('img', { name: /00:00/ }));
+    expect(props.onZoom).not.toHaveBeenCalled();
+  });
+
   it('dims the other series when one is highlighted, without removing any', async () => {
     const user = userEvent.setup();
     const { container } = chart('otherWithGaps');
@@ -112,6 +144,19 @@ describe('UsageHeadline', () => {
     expect(tile(/^Observations/)).toHaveTextContent(/^Observations83 without counts$/);
     await user.click(tile(/^Input/));
     expect(onMeasureChange).toHaveBeenCalledExactlyOnceWith('input');
+  });
+
+  it('gives the exact number behind each short one, as a title and in the name', () => {
+    // The separator depends on the locale.
+    const counts = { ...fixtures.daily.report.counts, total: '1262345', output: null, cacheRead: { value: '1262345', reporters: '2' } };
+    const { rerender } = render(<UsageHeadline counts={counts} measure="total" onMeasureChange={vi.fn()} />);
+    const tile = (name: RegExp) => screen.getByRole('button', { name });
+    expect(tile(/^Total tokens.*1.262.345 or more/)).toHaveTextContent('1.2M+');
+    expect(within(tile(/^Total/)).getByTitle(/^1.262.345\+$/)).toBeInTheDocument();
+    expect(within(tile(/^Cached.*1.262.345 or more.*2 of 5/)).getByTitle(/^1.262.345\+$/)).toBeInTheDocument();
+    expect(tile(/^Output.*Not reported/).querySelector('[title]')).toBeNull();
+    rerender(<UsageHeadline counts={{ ...counts, missing: '0' }} measure="total" onMeasureChange={vi.fn()} />);
+    expect(within(tile(/^Total tokens.*1.262.345(?! or more)/)).getByTitle(/^1.262.345$/)).toHaveTextContent('1.3M');
   });
 });
 
