@@ -405,6 +405,30 @@ describe('Usage results during a read', () => {
     expect(screen.queryByText(notice)).toBeNull();
   });
 
+  it.each(['reply', 'failure'])('moves the focus of an unticked value that leaves with the %s to its section', async (end) => {
+    const user = userEvent.setup();
+    const model = { key: ['anthropic', 'reported', 'idle'], label: 'idle', included: true,
+      counts: { input: null, output: null, total: null, counted: '0', missing: '0' } };
+    // As the backend does, a value without rows is listed only while it is ticked.
+    reports.mockImplementation(async (query) => {
+      const report = answer(query);
+      const { model: facet } = report.facets;
+      return query.models ? { ...report, facets: { ...report.facets, model: { ...facet, values: [...facet.values, model] } } } : report;
+    });
+    await openLoaded();
+    await user.click(checkbox(/^haiku, /));
+    await user.click(checkbox(/^idle, no matches/));
+    await user.click(button('Remove filter Model: haiku'));
+    const read = holdRead();
+    act(() => checkbox(/^idle, no matches/).focus());
+    await user.keyboard(' ');
+    expect(checkbox(/^idle, no matches/)).toHaveFocus();
+    if (end === 'reply') await read.resolve(answer(read.query()));
+    else await read.reject({ code: 'timeout' });
+    expect(screen.queryByRole('checkbox', { name: /^idle/ })).toBeNull();
+    expect(within(screen.getByRole('group', { name: 'Filters' })).getByRole('button', { name: /Model$/ })).toHaveFocus();
+  });
+
   it('starts another workspace without the search text of the last one', async () => {
     const user = userEvent.setup();
     const values = Array.from({ length: 10 }, (_, index) => ({

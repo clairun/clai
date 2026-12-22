@@ -136,6 +136,17 @@ describe('FacetRail', () => {
     expect(screen.getByText('No match for “task 99”.')).toBeInTheDocument();
   });
 
+  it('keeps the search box in use when the list becomes short', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<Harness facets={withTasks(10)} />);
+    const box = screen.getByRole('searchbox', { name: 'Find task' });
+    await user.type(box, 'a');
+    rerender(<Harness facets={withTasks(3)} />);
+    await user.keyboard('{Backspace}');
+    expect(box).toHaveFocus();
+    expect(names('Task')).toHaveLength(3);
+  });
+
   it('keeps ticked values in view during a search, and the focus when one leaves', async () => {
     const user = userEvent.setup();
     render(<Harness facets={withTasks(10)} initial={{ task: [{ key: ['A', 't8'], label: 'Task 8' }] }} />);

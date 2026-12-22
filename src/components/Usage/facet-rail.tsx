@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type RefObject } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { FacetValue, FacetValues, UsageAnalytics, UsageFacet, UsageOption } from '../../assistant/usage';
 import { canAdd, cellOf, compareCounts, facetLabels, facetNames, isEmpty, keyId, type Measure, type Selection } from './analytics-model';
 import { TaskScope } from './task-scope';
@@ -35,7 +35,9 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
   const [open, setOpen] = useState(true);
   const [expanded, setExpanded] = useState(false);
   const [search, setSearch] = useState('');
+  const [searched, setSearched] = useState(false);
   const header = useRef<HTMLButtonElement>(null);
+  const focusedRow = useRef<Element | null>(null);
   const id = useId();
   const name = facetLabels[facet];
   const ticked = new Set(selected.map(({ key }) => keyId(key)));
@@ -50,11 +52,16 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
   // The previous report does not know yet which subtasks a new selection covers.
   const covers = facet === 'task' && descendants && selected.length > 0 && !updating;
 
-  function handleToggle(row: Row, checked: boolean) {
-    const { key, label, counts } = row;
-    // Unticking can take the row off the list. Keep the row, or the focus, in reach.
+  // A row can leave the list at once, with the reply, or when the read fails. Its focus goes to the header.
+  useLayoutEffect(() => {
+    if (!focusedRow.current || focusedRow.current.isConnected) return;
+    focusedRow.current = null;
+    header.current?.focus();
+  });
+
+  function handleToggle({ key, label }: Row, checked: boolean) {
+    // Unticking can put the row below the cut.
     if (!checked && cut) setExpanded(true);
-    if (!checked && (!counts || !matches(row))) header.current?.focus();
     onToggle(facet, { key, label });
   }
   return (
@@ -65,9 +72,11 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
         {selected.length > 0 && <small>{selected.length} selected</small>}
       </button>
       <div id={id} hidden={!open}>
-        {(long || search) && <input type="search" className={form.input} placeholder="Find…"
-          aria-label={`Find ${name.toLowerCase()}`} value={search} onChange={(event) => setSearch(event.target.value)} />}
-        <ul aria-label={name}>
+        {(long || searched) && <input type="search" className={form.input} placeholder="Find…"
+          aria-label={`Find ${name.toLowerCase()}`} value={search} onFocus={() => setSearched(true)}
+          onChange={(event) => setSearch(event.target.value)} />}
+        <ul aria-label={name} onFocus={(event) => { focusedRow.current = event.target; }}
+          onBlur={() => { focusedRow.current = null; }}>
           {shown.map((row) => {
             const { key, label, counts, included } = row;
             const checked = ticked.has(keyId(key));
