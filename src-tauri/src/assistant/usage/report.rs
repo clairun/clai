@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+mod analytics;
 
 type Key = Vec<String>;
 #[derive(Debug, Serialize, PartialEq)]
@@ -65,6 +66,14 @@ enum Group {
     Day,
     Purpose,
     Provider,
+    #[serde(skip_deserializing)]
+    Status,
+}
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum View {
+    TaskLifetime,
+    Analytics,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,11 +84,31 @@ struct Query {
     to_ms: Option<i64>,
     #[serde(default, deserialize_with = "selection")]
     task: Selection,
-    view: Option<String>,
+    view: Option<View>,
     model: Option<Key>,
     provider: Option<Key>,
     purpose: Option<String>,
     group_by: Option<Group>,
+    // Filters of the analytics view. An absent one means "all".
+    models: Option<Vec<Key>>,
+    providers: Option<Vec<Key>>,
+    purposes: Option<Key>,
+    statuses: Option<Key>,
+    tasks: Option<analytics::TaskFilter>,
+}
+fn distinct<T: Eq + std::hash::Hash>(items: &[T]) -> bool {
+    (1..=100).contains(&items.len()) && items.iter().collect::<HashSet<_>>().len() == items.len()
+}
+fn valid_model(key: &[String]) -> bool {
+    key.iter().all(|s| valid(s))
+        && match key {
+            [_, o] => matches!(o.as_str(), "unknown" | "mixed"),
+            [_, o, _] => matches!(o.as_str(), "requested" | "reported"),
+            _ => false,
+        }
+}
+fn valid_provider(key: &[String]) -> bool {
+    matches!(key, [id, t] if valid(id) && matches!(t.as_str(), "api" | "cli"))
 }
 impl Query {
     fn parse(value: Value) -> Result<Self, Failure> {
@@ -94,44 +123,41 @@ impl Query {
             return Err(InvalidQuery);
         }
         if let Selection::Tasks(t) = &q.task {
-            if !(1..=100).contains(&t.ids.len())
-                || !t.ids.iter().all(|id| valid(id))
-                || t.ids.iter().collect::<HashSet<_>>().len() != t.ids.len()
-            {
+            if !distinct(&t.ids) || !t.ids.iter().all(|id| valid(id)) {
                 return Err(InvalidQuery);
             }
         }
-        if let Some(view) = &q.view {
-            if view != "taskLifetime"
-                || !matches!(&q.task,Selection::Tasks(t) if t.ids.len()==1)
-                || q.from_ms.is_some()
-                || q.to_ms.is_some()
-                || q.model.is_some()
-                || q.provider.is_some()
-                || q.purpose.is_some()
-                || q.group_by.is_some()
-            {
-                return Err(InvalidQuery);
+        let range =
+            matches!((q.from_ms,q.to_ms),(Some(a),Some(b)) if a>=0 && a<b && b<=253402300800000);
+        let grouped = q.model.is_some()
+            || q.provider.is_some()
+            || q.purpose.is_some()
+            || q.group_by.is_some();
+        let analytics = q.models.is_some()
+            || q.providers.is_some()
+            || q.purposes.is_some()
+            || q.statuses.is_some()
+            || q.tasks.is_some();
+        let accepted = match q.view {
+            Some(View::TaskLifetime) => {
+                matches!(&q.task, Selection::Tasks(t) if t.ids.len() == 1)
+                    && q.from_ms.is_none()
+                    && q.to_ms.is_none()
+                    && !grouped
+                    && !analytics
             }
-        } else if !matches!((q.from_ms,q.to_ms),(Some(a),Some(b)) if a>=0 && a<b && b<=253402300800000)
-            || q.group_by.is_none()
-        {
-            return Err(InvalidQuery);
-        }
-        if let Some(m) = &q.model {
-            if !m.iter().all(|s| valid(s))
-                || !match m.as_slice() {
-                    [_, o] => matches!(o.as_str(), "unknown" | "mixed"),
-                    [_, o, _] => matches!(o.as_str(), "requested" | "reported"),
-                    _ => false,
-                }
-            {
-                return Err(InvalidQuery);
+            Some(View::Analytics) => {
+                range
+                    && matches!(q.task, Selection::All)
+                    && !grouped
+                    && analytics::valid_filters(&q)
             }
-        }
-        if q.provider.as_ref().is_some_and(
-            |p| !matches!(p.as_slice(),[id,t] if valid(id) && matches!(t.as_str(),"api"|"cli")),
-        ) || !matches!(q.purpose.as_deref(), None | Some("chat" | "summary"))
+            None => range && q.group_by.is_some() && !analytics,
+        };
+        if !accepted
+            || !q.model.as_ref().is_none_or(|key| valid_model(key))
+            || !q.provider.as_ref().is_none_or(|key| valid_provider(key))
+            || !matches!(q.purpose.as_deref(), None | Some("chat" | "summary"))
         {
             return Err(InvalidQuery);
         }
@@ -364,10 +390,10 @@ pub(crate) async fn load(state: &AppState, window: &str, value: Value) -> Result
     // No SQLite worker exists until the open starts. A cancelled config
     // lookup must release the deletion barrier without requiring shutdown.
     let unopened = closed.drop_guard();
-    let providers = if q.group_by.is_some() {
-        provider_names(state, &token, deadline).await?
-    } else {
+    let providers = if q.view == Some(View::TaskLifetime) {
         Names::new()
+    } else {
+        provider_names(state, &token, deadline).await?
     };
     check_read(&token, deadline)?;
     if state.workspace_root(&id).as_ref() != Some(&location.root_path) {
@@ -445,7 +471,19 @@ const MODEL: &str = "CASE origin
     ELSE json_array(protocol_id, origin) END";
 const PROVIDER: &str = "json_array(connection_id,transport)";
 const PURPOSE: &str = "CASE WHEN purpose='chat' THEN 'chat' ELSE 'summary' END";
+const STATUS: &str = "coalesce(gap,'counted')";
 const RANGE: &str = "received_ms>=?1 AND received_ms<?2";
+// The recursive step from the tasks in `tree` to their subtasks.
+const SUBTASKS: &str =
+    " UNION SELECT w.id FROM workspace_tasks w JOIN tree ON w.parent_task_id=tree.id";
+// Read back by `Counts::read`, in this order.
+const COUNTS: &str = "count(input), sum(input), sum(output),
+    count(cache_read), sum(cache_read), count(cache_write), sum(cache_write),
+    count(reasoning), sum(reasoning), count(partial_input), sum(partial_input),
+    count(partial_output), sum(partial_output),
+    count(*) FILTER(WHERE gap='unsupported'), count(*) FILTER(WHERE gap='absent'),
+    count(*) FILTER(WHERE gap='interrupted'), count(*) FILTER(WHERE gap='ambiguous'),
+    count(*) FILTER(WHERE gap='invalid'), count(*) FILTER(WHERE gap='partial')";
 fn expression(group: Option<Group>) -> String {
     match group {
         Some(Group::Task) => {
@@ -455,6 +493,7 @@ fn expression(group: Option<Group>) -> String {
         Some(Group::Model) => MODEL.into(),
         Some(Group::Provider) => PROVIDER.into(),
         Some(Group::Purpose) => format!("json_array({PURPOSE})"),
+        Some(Group::Status) => format!("json_array({STATUS})"),
         Some(Group::Day) => "json_array(date(received_ms/1000,'unixepoch'))".into(),
         None => "'[]'".into(),
     }
@@ -471,11 +510,7 @@ async fn aggregate(db: &mut SqliteConnection, q: &Query) -> Result<Vec<SqliteRow
         Selection::All => {}
         Selection::Standalone => filters.push("task_id IS NULL".into()),
         Selection::Tasks(t) => {
-            let descendants = if t.descendants {
-                " UNION SELECT w.id FROM workspace_tasks w JOIN tree ON w.parent_task_id=tree.id"
-            } else {
-                ""
-            };
+            let descendants = if t.descendants { SUBTASKS } else { "" };
             filters.push(format!(
                 "task_id IN (WITH RECURSIVE tree(id) AS (
                     SELECT id FROM workspace_tasks WHERE id IN (SELECT value FROM json_each(?{}))
@@ -498,14 +533,7 @@ async fn aggregate(db: &mut SqliteConnection, q: &Query) -> Result<Vec<SqliteRow
     }
     // Two purposes per bucket at most, so a 1001st row proves overflow.
     let sql = format!(
-        "SELECT {} AS bucket, {PURPOSE} AS kind,
-            count(input), sum(input), sum(output),
-            count(cache_read), sum(cache_read), count(cache_write), sum(cache_write),
-            count(reasoning), sum(reasoning), count(partial_input), sum(partial_input),
-            count(partial_output), sum(partial_output),
-            count(*) FILTER(WHERE gap='unsupported'), count(*) FILTER(WHERE gap='absent'),
-            count(*) FILTER(WHERE gap='interrupted'), count(*) FILTER(WHERE gap='ambiguous'),
-            count(*) FILTER(WHERE gap='invalid'), count(*) FILTER(WHERE gap='partial')
+        "SELECT {} AS bucket, {PURPOSE} AS kind, {COUNTS}
          FROM assistant_usage WHERE {} GROUP BY bucket, kind LIMIT 1001",
         expression(q.group_by),
         filters.join(" AND ")
@@ -544,25 +572,50 @@ struct Counts {
     details: [(i64, i64); 5],
     gaps: [i64; 6],
 }
-fn add(value: &mut i64, row: &SqliteRow, index: usize) -> Result<(), Failure> {
-    let n = row.try_get::<Option<i64>, _>(index)?.unwrap_or_default();
+fn add(value: &mut i64, n: i64) -> Result<(), Failure> {
     *value = value.checked_add(n).ok_or(Overflow)?;
     Ok(())
 }
 impl Counts {
-    fn include(&mut self, row: &SqliteRow) -> Result<(), Failure> {
-        add(&mut self.counted, row, 2)?;
-        add(&mut self.input, row, 3)?;
-        add(&mut self.output, row, 4)?;
-        self.input.checked_add(self.output).ok_or(Overflow)?;
-        for (i, (n, sum)) in self.details.iter_mut().enumerate() {
-            add(n, row, 5 + 2 * i)?;
-            add(sum, row, 6 + 2 * i)?;
+    // `first` is the position of the `COUNTS` columns in the row.
+    fn read(row: &SqliteRow, first: usize) -> Result<Self, Failure> {
+        let mut column = first;
+        let mut next = || -> Result<i64, Failure> {
+            let n = row.try_get::<Option<i64>, _>(column)?;
+            column += 1;
+            Ok(n.unwrap_or_default())
+        };
+        let mut counts = Self {
+            counted: next()?,
+            input: next()?,
+            output: next()?,
+            ..Self::default()
+        };
+        for (n, sum) in &mut counts.details {
+            *n = next()?;
+            *sum = next()?;
         }
-        for (i, n) in self.gaps.iter_mut().enumerate() {
-            add(n, row, 15 + i)?;
+        for n in &mut counts.gaps {
+            *n = next()?;
+        }
+        Ok(counts)
+    }
+    fn add(&mut self, other: &Self) -> Result<(), Failure> {
+        add(&mut self.counted, other.counted)?;
+        add(&mut self.input, other.input)?;
+        add(&mut self.output, other.output)?;
+        self.input.checked_add(self.output).ok_or(Overflow)?;
+        for ((n, sum), (other_n, other_sum)) in self.details.iter_mut().zip(other.details) {
+            add(n, other_n)?;
+            add(sum, other_sum)?;
+        }
+        for (n, other) in self.gaps.iter_mut().zip(other.gaps) {
+            add(n, other)?;
         }
         Ok(())
+    }
+    fn observations(&self) -> i64 {
+        self.counted + self.gaps.iter().sum::<i64>()
     }
     fn total(&self) -> Option<i64> {
         (self.counted > 0).then_some(self.input + self.output)
@@ -617,6 +670,18 @@ fn model_name(key: &[String]) -> String {
         "requested" => format!("{} (requested)", key[2]),
         "mixed" => "Mixed models".into(),
         _ => "Unknown model".into(),
+    }
+}
+fn status_name(status: &str) -> &str {
+    match status {
+        "counted" => "With counts",
+        "unsupported" => "Unsupported",
+        "absent" => "Not reported",
+        "invalid" => "Invalid",
+        "interrupted" => "Interrupted",
+        "ambiguous" => "Ambiguous",
+        "partial" => "Partly reported",
+        other => other,
     }
 }
 // Match the workspace selector's JavaScript trim and whitespace collapse.
@@ -702,32 +767,42 @@ impl Labels {
         let deleted = roots
             .into_iter()
             .filter(|id| !labels.tasks.contains_key(*id));
-        labels.task_collisions = collisions(
-            labels
-                .tasks
+        let ids: Vec<String> = labels.tasks.keys().chain(deleted).cloned().collect();
+        let displayed = |group| -> Vec<Key> {
+            grouped
                 .keys()
-                .chain(deleted)
-                .map(|id| (labels.task_path(id), id.as_str())),
-        );
+                .filter(|_| q.group_by == Some(group))
+                .cloned()
+                .collect()
+        };
+        let models = [labels.models.clone(), displayed(Group::Model)].concat();
+        let connections = [labels.providers.clone(), displayed(Group::Provider)].concat();
+        labels.find_collisions(&ids, &models, &connections, providers);
+        Ok(labels)
+    }
+    fn find_collisions(
+        &mut self,
+        tasks: &[String],
+        models: &[Key],
+        providers: &[Key],
+        names: &Names,
+    ) {
+        self.task_collisions = collisions(tasks.iter().map(|id| (self.task_path(id), id.as_str())));
         // Settings prepends both task options regardless of the rows returned.
-        labels.task_collisions.insert("All tasks".into());
-        labels.task_collisions.insert(STANDALONE.into());
-        let displayed = |group| grouped.keys().filter(move |_| q.group_by == Some(group));
-        let models = labels.models.iter().chain(displayed(Group::Model));
-        labels.model_collisions =
-            collisions(models.clone().map(|key| (model_name(key), key[0].as_str())));
-        labels.origin_collisions = collisions(models.map(|key| (model_name(key), key[1].as_str())));
+        self.task_collisions.insert("All tasks".into());
+        self.task_collisions.insert(STANDALONE.into());
+        let models = models.iter().map(|key| (model_name(key), key));
+        self.model_collisions =
+            collisions(models.clone().map(|(name, key)| (name, key[0].as_str())));
+        self.origin_collisions = collisions(models.map(|(name, key)| (name, key[1].as_str())));
         // A reported model can match the built-in option verbatim. Provider
         // labels always include the transport.
-        labels.model_collisions.insert("All".into());
-        labels.provider_collisions = collisions(
-            labels
-                .providers
+        self.model_collisions.insert("All".into());
+        self.provider_collisions = collisions(
+            providers
                 .iter()
-                .chain(displayed(Group::Provider))
-                .map(|key| (provider_name(key, providers), key[0].as_str())),
+                .map(|key| (provider_name(key, names), key[0].as_str())),
         );
-        Ok(labels)
     }
     fn task_path(&self, id: &str) -> String {
         let mut seen = HashSet::new();
@@ -755,6 +830,7 @@ impl Labels {
             Group::Workspace => title.into(),
             Group::Day => key[0].clone(),
             Group::Purpose => if key[0] == "chat" { "Chat" } else { "Summary" }.into(),
+            Group::Status => status_name(&key[0]).into(),
             Group::Task => {
                 let Some(id) = key.get(1) else {
                     return STANDALONE.into();
@@ -871,21 +947,25 @@ async fn snapshot(
     if !has_usage {
         return Err(Failure::UpgradeRequired);
     }
+    if q.view == Some(View::Analytics) {
+        return analytics::snapshot(db, q, providers, read_ms).await;
+    }
     let rows = aggregate(db, q).await?;
     let mut all = Counts::default();
     let mut chat = Counts::default();
     let mut summaries = Counts::default();
     let mut grouped = BTreeMap::<Key, Counts>::new();
     for row in rows {
-        all.include(&row)?;
+        let counts = Counts::read(&row, 2)?;
+        all.add(&counts)?;
         if row.try_get::<&str, _>(1)? == "chat" {
-            chat.include(&row)?;
+            chat.add(&counts)?;
         } else {
-            summaries.include(&row)?;
+            summaries.add(&counts)?;
         }
         if q.group_by.is_some() {
             let key = serde_json::from_str(row.try_get(0)?).map_err(|_| Unavailable)?;
-            grouped.entry(key).or_default().include(&row)?;
+            grouped.entry(key).or_default().add(&counts)?;
             if grouped.len() > 500 {
                 return Err(Failure::TooManyGroups);
             }
@@ -928,6 +1008,9 @@ mod tests {
     }
     fn settings() -> Value {
         json!({"requestId":"q","workspaceIds":["A"],"fromMs":10,"toMs":14,"groupBy":"task"})
+    }
+    fn analytics() -> Value {
+        json!({"requestId":"q","workspaceIds":["A"],"view":"analytics","fromMs":10,"toMs":14})
     }
     async fn report(db: &mut SqliteConnection, query: Value) -> Value {
         snapshot(db, &Query::parse(query).unwrap(), "A", &Names::new())
@@ -1002,6 +1085,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_analytics_names_connections_and_can_be_cancelled() {
+        let (root, state) = report_state().await;
+        let connection = json!({"id":"c1","name":"Personal","authMode":"developer_api_key","secretRef":"",
+            "modelId":"m","enabled":true,"createdAt":0,"updatedAt":0});
+        state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_provider_connection(serde_json::from_value(connection).unwrap())
+            .unwrap();
+        let mut query = analytics();
+        query["providers"] = json!([["c1", "api"]]);
+        let window = "usage-analytics";
+        let named = load(&state, window, query.clone()).await.unwrap();
+        assert_eq!(
+            named["facets"]["provider"]["values"][0]["label"],
+            "Personal (API)"
+        );
+
+        let opened = CancellationToken::new();
+        let release = CancellationToken::new();
+        let read = HOLD_READ.scope(
+            (opened.clone(), release.clone()),
+            load(&state, window, query),
+        );
+        let stop = async {
+            opened.cancelled().await;
+            cancel(window, "q".into());
+        };
+        let (result, ()) = tokio::join!(read, stop);
+        assert_eq!(result, Err(Failure::Cancelled));
+        release.cancel();
+        drop(before_delete(root.path()).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn usage_picker_and_report_leave_unselected_workspace_cold() {
         let (root, state) = report_state().await;
         let missing = root.path().join("unavailable");
@@ -1034,7 +1153,7 @@ mod tests {
             .execute(&mut db)
             .await
             .unwrap();
-        for query in [settings(), lifetime(true)] {
+        for query in [settings(), lifetime(true), analytics()] {
             let error = snapshot(&mut db, &Query::parse(query).unwrap(), "A", &Names::new())
                 .await
                 .unwrap_err();
