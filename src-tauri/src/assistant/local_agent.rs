@@ -1190,16 +1190,16 @@ struct StreamStep {
     may_close: bool,
 }
 
-// Poll the send only after the last preparation step and Stop check.
+// Arm and poll the send only after the last preparation step and Stop check.
 async fn submit_cli_turn(
-    usage: &super::usage::Scope,
+    arm: impl FnOnce() -> Option<super::usage::Attempt>,
     cancel: &CancellationToken,
     send: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<Option<super::usage::Attempt>, LocalAgentRunError> {
     if cancel.is_cancelled() {
         return Err(LocalAgentRunError::Cancelled);
     }
-    let mut observation = usage.cli();
+    let mut observation = arm();
     let Some(result) = cancel.run_until_cancelled(send).await else {
         super::usage::finish(&mut observation, "cancelled");
         return Err(LocalAgentRunError::Cancelled);
@@ -1218,7 +1218,7 @@ async fn write_cli_prompt(
     let Some(mut stdin) = child.stdin.take() else {
         return Ok(None);
     };
-    let result = submit_cli_turn(usage, cancel, async {
+    let result = submit_cli_turn(|| usage.cli(), cancel, async {
         stdin
             .write_all(prompt.as_bytes())
             .await
@@ -2354,8 +2354,9 @@ async fn run_codex_turn_app_server(
         input.push(aps::local_image_user_input(&image_path.to_string_lossy()));
     }
     let request = aps::turn_start_request(TURN_START_REQUEST_ID, &thread_id, input);
-    let mut observation = match submit_cli_turn(usage, cancel_token, transport.send(&request)).await
-    {
+    let resumed = thread_options.thread_id.is_some();
+    let arm = || usage.codex_turn(&codex, &effective_config, &thread_result, resumed);
+    let mut observation = match submit_cli_turn(arm, cancel_token, transport.send(&request)).await {
         Ok(observation) => observation,
         Err(error) => {
             transport.kill().await;
@@ -2507,6 +2508,10 @@ async fn run_codex_turn_app_server(
         let Some(method) = aps::notification_method(&message) else {
             continue;
         };
+        let turn_id = accepted_turn_id.as_deref().or(active_turn_id.as_deref());
+        if let Some(observation) = &mut observation {
+            observation.codex_notification(&message, &thread_id, turn_id);
+        }
         if method == aps::TOKEN_USAGE_UPDATED {
             if let Some(window) = compaction_budget::codex_usable_window(
                 message.get("params").unwrap_or(&Value::Null),
@@ -2527,11 +2532,7 @@ async fn run_codex_turn_app_server(
             continue;
         }
         if matches!(method, "turn/started" | "turn/completed" | "error")
-            && stale_app_server_event(
-                &message,
-                &thread_id,
-                accepted_turn_id.as_deref().or(active_turn_id.as_deref()),
-            )
+            && stale_app_server_event(&message, &thread_id, turn_id)
         {
             continue;
         }
@@ -7527,7 +7528,7 @@ mod tests {
                                 .map_err(|e| e.to_string())
                         };
                         assert!(matches!(
-                            submit_cli_turn(&scope, &cancel, send).await,
+                            submit_cli_turn(|| scope.cli(), &cancel, send).await,
                             Err(LocalAgentRunError::Cancelled)
                         ));
                     }
@@ -7578,7 +7579,7 @@ mod tests {
         };
         cancel.cancel();
         assert!(matches!(
-            submit_cli_turn(&scope, &cancel, send).await,
+            submit_cli_turn(|| scope.cli(), &cancel, send).await,
             Err(LocalAgentRunError::Cancelled)
         ));
         assert!(!sent);
@@ -8100,6 +8101,442 @@ mod tests {
                 "invalid: all ok requested invalid",
             ]
         );
+    }
+
+    /// Totals of `turn` in thread `t`: input, cache reads and writes, output
+    /// and reasoning.
+    fn codex_totals(turn: &str, [input, read, write, output, reasoning]: [i64; 5]) -> Value {
+        serde_json::json!({
+            "method": "thread/tokenUsage/updated",
+            "params": { "threadId": "t", "turnId": turn, "tokenUsage": {
+                "total": {
+                    "totalTokens": 258_400, "inputTokens": input, "cachedInputTokens": read,
+                    "cacheWriteInputTokens": write, "outputTokens": output,
+                    "reasoningOutputTokens": reasoning,
+                },
+                // Never counted: it can be an estimate.
+                "last": { "totalTokens": 999, "inputTokens": 999, "outputTokens": 999 },
+            }},
+        })
+    }
+
+    fn codex_started(turn: &str) -> Value {
+        serde_json::json!({
+            "method": "turn/started", "params": { "threadId": "t", "turn": { "id": turn } },
+        })
+    }
+
+    fn codex_completed(status: &str) -> Value {
+        serde_json::json!({
+            "method": "turn/completed",
+            "params": { "threadId": "t", "turn": { "id": "new", "status": status } },
+        })
+    }
+
+    /// The answers to `initialize`, `config/read` and the thread request of an
+    /// unconfigured Codex 0.179.0.
+    fn codex_setup() -> [Value; 3] {
+        [
+            serde_json::json!({ "userAgent": "clai/0.179.0 (Linux; x86_64)" }),
+            serde_json::json!({ "config": {
+                "openai_base_url": null, "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+                "mcp_servers": {},
+            } }),
+            serde_json::json!({ "model": "m", "modelProvider": "openai" }),
+        ]
+    }
+
+    /// Runs one turn's notifications as the app-server loop does, then stops
+    /// it unless it ended. Returns the observations as text, absent columns
+    /// left out.
+    async fn codex_observations(
+        [initialized, config, thread]: &[Value; 3],
+        resumed: bool,
+        frames: &[Value],
+    ) -> Vec<String> {
+        use crate::assistant::usage;
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+            .execute(&pool).await.unwrap();
+        let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+        let scope = usage::context(&pool, "s", None, "chat", &connection).await;
+        let codex = codex_app_server::isolating_codex(initialized).unwrap();
+        let mut observation = scope.codex_turn(&codex, config, thread, resumed);
+        let mut turn = None;
+        for (time, frame) in (1..).zip(frames) {
+            usage::TEST_TIME.sync_scope(time, || {
+                if let Some(attempt) = &mut observation {
+                    attempt.codex_notification(frame, "t", turn);
+                }
+                let method = codex_app_server::notification_method(frame).unwrap();
+                observe_app_server_terminal(method, frame, &mut observation);
+            });
+            if frame["method"] == "turn/started" {
+                turn = frame["params"]["turn"]["id"].as_str();
+            }
+        }
+        usage::TEST_TIME.sync_scope(99, || usage::finish(&mut observation, "cancelled"));
+        codex_rows(&pool).await
+    }
+
+    async fn codex_rows(pool: &crate::db::DbPool) -> Vec<String> {
+        crate::assistant::usage::drain(pool).await;
+        sqlx::query_scalar(
+            "SELECT concat_ws(' ', unit_id, outcome, origin, reported_model, gap,
+                input || '/' || output, 'read ' || cache_read, 'write ' || cache_write,
+                'reasoning ' || reasoning, 'at ' || received_ms)
+             FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_codex_unfinished_submission_is_interrupted_if_verified() {
+        use crate::assistant::usage;
+        use futures::FutureExt;
+        use tokio::io::AsyncWriteExt;
+        let mut unverified = codex_setup();
+        unverified[0]["userAgent"] = "clai/0.179.1 (Linux)".into();
+        for ([initialized, config, thread], gap) in [
+            (codex_setup(), "reported m interrupted"),
+            (unverified, "unknown unsupported"),
+        ] {
+            let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+            sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
+                .execute(&pool).await.unwrap();
+            let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
+            let scope = usage::context(&pool, "s", None, "chat", &connection).await;
+            let codex = codex_app_server::isolating_codex(&initialized).unwrap();
+            let arm = || scope.codex_turn(&codex, &config, &thread, false);
+            let send = |mut stdin: tokio::io::DuplexStream| async move {
+                let written = stdin.write_all(b"request\n").await;
+                written.map_err(|error| error.to_string())
+            };
+
+            // The unread pipe is full when Stop arrives.
+            let (stdin, _reader) = tokio::io::duplex(4);
+            let cancel = CancellationToken::new();
+            let mut blocked = Box::pin(submit_cli_turn(arm, &cancel, send(stdin)));
+            assert!(blocked.as_mut().now_or_never().is_none());
+            cancel.cancel();
+            let stopped = usage::TEST_TIME.sync_scope(1, || blocked.as_mut().now_or_never());
+            assert!(matches!(stopped, Some(Err(LocalAgentRunError::Cancelled))));
+
+            // Stop before submission records nothing.
+            let (stdin, _reader) = tokio::io::duplex(64);
+            assert!(submit_cli_turn(arm, &cancel, send(stdin)).await.is_err());
+
+            let (stdin, reader) = tokio::io::duplex(4);
+            drop(reader);
+            let cancel = CancellationToken::new();
+            let broken = submit_cli_turn(arm, &cancel, send(stdin));
+            assert!(usage::TEST_TIME.scope(2, broken).await.is_err());
+
+            assert_eq!(
+                codex_rows(&pool).await,
+                [
+                    format!("all cancelled {gap} at 1"),
+                    format!("all error {gap} at 2"),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_resumed_turn_needs_the_totals_before_it() {
+        let old = || codex_totals("old", [80, 4, 0, 20, 1]);
+        let start = || codex_started("new");
+        let new = |totals| codex_totals("new", totals);
+        let end = || codex_completed("completed");
+        for (case, frames, expected) in [
+            (
+                "a resumed thread leaves its earlier turns out",
+                vec![old(), start(), new([110, 8, 0, 30, 2]), end()],
+                "all ok reported m 30/10 read 4 reasoning 1 at 3",
+            ),
+            (
+                "the last totals before the turn are the baseline",
+                vec![
+                    codex_totals("old", [50, 0, 0, 10, 0]),
+                    old(),
+                    start(),
+                    new([110, 4, 0, 30, 1]),
+                    end(),
+                ],
+                "all ok reported m 30/10 at 4",
+            ),
+            (
+                "a baseline of zeros is known",
+                vec![
+                    codex_totals("old", [0; 5]),
+                    start(),
+                    new([30, 0, 0, 10, 0]),
+                    end(),
+                ],
+                "all ok reported m 30/10 at 3",
+            ),
+            (
+                "no baseline",
+                vec![start(), new([110, 8, 0, 30, 2]), end()],
+                "all ok reported m ambiguous at 3",
+            ),
+            (
+                "a late baseline",
+                vec![start(), old(), new([110, 8, 0, 30, 2]), end()],
+                "all ok reported m ambiguous at 4",
+            ),
+            (
+                "a baseline of the new turn itself",
+                vec![
+                    new([90, 0, 0, 22, 0]),
+                    start(),
+                    new([110, 8, 0, 30, 2]),
+                    end(),
+                ],
+                "all ok reported m ambiguous at 4",
+            ),
+        ] {
+            let rows = codex_observations(&codex_setup(), true, &frames).await;
+            assert_eq!(rows, [expected], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_baseline_must_name_an_earlier_turn() {
+        for id in [Some(""), None] {
+            let mut unnamed = codex_totals(id.unwrap_or_default(), [90, 0, 0, 25, 0]);
+            if id.is_none() {
+                unnamed["params"].as_object_mut().unwrap().remove("turnId");
+            }
+            for earlier in [vec![], vec![codex_totals("old", [80, 0, 0, 20, 0])]] {
+                let mut frames = earlier;
+                frames.extend([
+                    unnamed.clone(),
+                    codex_started("new"),
+                    codex_totals("new", [110, 0, 0, 32, 0]),
+                    codex_completed("completed"),
+                ]);
+                let rows = codex_observations(&codex_setup(), true, &frames).await;
+                let expected = format!("all ok reported m ambiguous at {}", frames.len());
+                assert_eq!(rows, [expected], "{id:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_counts_only_what_the_turn_adds_to_its_thread() {
+        let old = || codex_totals("old", [80, 4, 0, 20, 1]);
+        let start = || codex_started("new");
+        let new = |totals| codex_totals("new", totals);
+        let end = || codex_completed("completed");
+        let mut other_thread = new([500, 0, 0, 500, 0]);
+        other_thread["params"]["threadId"] = "other".into();
+        let mut negative = new([30, 0, 0, 10, 0]);
+        negative["params"]["tokenUsage"]["total"]["outputTokens"] = serde_json::json!(-1);
+        for (case, resumed, frames, expected) in [
+            (
+                "a new thread starts from zero and repeats add nothing",
+                false,
+                vec![
+                    start(),
+                    new([10, 4, 2, 2, 1]),
+                    new([25, 8, 2, 5, 2]),
+                    new([25, 8, 2, 5, 2]),
+                    end(),
+                ],
+                "all ok reported m 25/5 read 8 write 2 reasoning 2 at 3",
+            ),
+            (
+                "totals of other turns and threads",
+                true,
+                vec![
+                    old(),
+                    start(),
+                    codex_totals("old", [90, 4, 0, 25, 1]),
+                    other_thread,
+                    new([110, 8, 0, 30, 2]),
+                    end(),
+                ],
+                "all ok reported m 30/10 read 4 reasoning 1 at 5",
+            ),
+            (
+                "counting goes on after a reset",
+                false,
+                vec![
+                    start(),
+                    new([10, 0, 0, 2, 0]),
+                    new([0; 5]),
+                    new([7, 0, 0, 1, 0]),
+                    end(),
+                ],
+                "all ok reported m 17/3 at 4",
+            ),
+            (
+                "any other decrease",
+                false,
+                vec![
+                    start(),
+                    new([10, 0, 0, 2, 0]),
+                    new([9, 0, 0, 3, 0]),
+                    new([30, 0, 0, 9, 0]),
+                    end(),
+                ],
+                "all ok reported m ambiguous at 5",
+            ),
+            (
+                "more cached tokens than input",
+                false,
+                vec![start(), new([10, 6, 5, 2, 0]), end()],
+                "all ok reported m invalid at 3",
+            ),
+            (
+                "more reasoning than output",
+                false,
+                vec![start(), new([10, 0, 0, 2, 3]), end()],
+                "all ok reported m invalid at 3",
+            ),
+            (
+                "a negative count",
+                false,
+                vec![start(), negative, end()],
+                "all ok reported m invalid at 3",
+            ),
+            (
+                "a turn that adds nothing",
+                true,
+                vec![old(), start(), new([80, 4, 0, 20, 1]), end()],
+                "all ok reported m absent at 4",
+            ),
+        ] {
+            let rows = codex_observations(&codex_setup(), resumed, &frames).await;
+            assert_eq!(rows, [expected], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_keeps_reported_counts_beside_a_gap() {
+        use serde_json::json;
+        let start = || codex_started("new");
+        let used = || codex_totals("new", [10, 4, 0, 2, 1]);
+        let counted =
+            |outcome: &str| format!("all {outcome} reported m 10/2 read 4 reasoning 1 at 2");
+        let compaction = |turn: &str| {
+            json!({
+                "method": "item/started",
+                "params": { "threadId": "t", "turnId": turn, "item": { "type": "contextCompaction" } },
+            })
+        };
+        let rerouted = json!({
+            "method": "model/rerouted",
+            "params": { "threadId": "t", "turnId": "new", "fromModel": "m", "toModel": "n" },
+        });
+        let error = json!({
+            "method": "error", "params": { "threadId": "t", "turnId": "new", "willRetry": false },
+        });
+        for (frames, expected) in [
+            (
+                vec![start(), used()],
+                vec![
+                    counted("cancelled"),
+                    "unfinished cancelled unknown interrupted at 99".into(),
+                ],
+            ),
+            (
+                vec![start(), used(), codex_completed("failed")],
+                vec![
+                    counted("error"),
+                    "unfinished error unknown interrupted at 3".into(),
+                ],
+            ),
+            (
+                vec![start(), used(), error],
+                vec![
+                    counted("error"),
+                    "unfinished error unknown interrupted at 3".into(),
+                ],
+            ),
+            (
+                vec![start(), codex_completed("interrupted")],
+                vec!["all cancelled reported m interrupted at 2".into()],
+            ),
+            (
+                vec![
+                    start(),
+                    used(),
+                    compaction("new"),
+                    codex_completed("completed"),
+                ],
+                vec![counted("ok"), "unfinished ok unknown absent at 3".into()],
+            ),
+            (
+                vec![
+                    start(),
+                    used(),
+                    compaction("old"),
+                    codex_completed("completed"),
+                ],
+                vec![counted("ok")],
+            ),
+            (
+                vec![start(), used(), rerouted, codex_completed("completed")],
+                vec!["all ok mixed 10/2 read 4 reasoning 1 at 2".into()],
+            ),
+        ] {
+            let rows = codex_observations(&codex_setup(), false, &frames).await;
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_codex_counts_only_verified_setups() {
+        use serde_json::json;
+        let frames = [
+            codex_started("new"),
+            codex_totals("new", [30, 0, 0, 10, 0]),
+            codex_completed("completed"),
+        ];
+        let counted = "all ok reported m 30/10 at 2";
+        let unsupported = "all ok unknown unsupported at 3";
+        for (answer, pointer, value, expected) in [
+            (0, "/userAgent", json!("clai/0.179.1 (Linux)"), unsupported),
+            (
+                0,
+                "/userAgent",
+                json!("clai/0.179.0+dev (Linux)"),
+                unsupported,
+            ),
+            (
+                1,
+                "/config",
+                json!({ "openai_base_url": "https://proxy.test/v1" }),
+                unsupported,
+            ),
+            (
+                1,
+                "/config",
+                json!({ "chatgpt_base_url": "https://proxy.test" }),
+                unsupported,
+            ),
+            // Only the exact default is no override.
+            (
+                1,
+                "/config",
+                json!({ "chatgpt_base_url": "https://chatgpt.com/backend-api/v2" }),
+                unsupported,
+            ),
+            (1, "/config", json!({ "chatgpt_base_url": "" }), unsupported),
+            (1, "/config", json!({ "openai_base_url": "" }), counted),
+            (1, "/config", json!({}), counted),
+            (2, "/modelProvider", json!("proxy"), unsupported),
+            (2, "/modelProvider", Value::Null, unsupported),
+        ] {
+            let mut setup = codex_setup();
+            *setup[answer].pointer_mut(pointer).unwrap() = value.clone();
+            let rows = codex_observations(&setup, false, &frames).await;
+            assert_eq!(rows, [expected], "{pointer} {value}");
+        }
     }
 
     #[test]

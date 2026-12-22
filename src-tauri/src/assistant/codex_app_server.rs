@@ -177,8 +177,9 @@ pub(crate) fn is_server_request(value: &Value) -> bool {
     value.get("method").is_some() && value.get("id").is_some()
 }
 
-/// Token usage of the active turn; its `modelContextWindow` is the usable
-/// window Codex enforces.
+/// Token usage of the thread, after each response of the active turn and once
+/// after a resume, under an earlier turn. Its `modelContextWindow` is the
+/// usable window Codex enforces.
 pub(crate) const TOKEN_USAGE_UPDATED: &str = "thread/tokenUsage/updated";
 
 /// A notification carries a `method` and no `id`.
@@ -252,8 +253,15 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
 }
 
 /// A Codex known to apply [`clai_tools_only`] and [`thread_config`]'s
-/// isolation. Only the checks below make one, so a turn can't skip them.
-pub(crate) struct IsolatingCodex(());
+/// isolation, with its version. Only the checks below make one, so a turn
+/// can't skip them.
+pub(crate) struct IsolatingCodex(semver::Version);
+
+impl IsolatingCodex {
+    pub(crate) fn version(&self) -> &semver::Version {
+        &self.0
+    }
+}
 
 /// Checks the app server that sent this `initialize` result, whose
 /// `userAgent` reads `<client>/<version> (<os>; <arch>) ...`, before anything
@@ -314,7 +322,7 @@ pub(crate) fn isolating_codex_cli(version_output: &str) -> Result<IsolatingCodex
 fn checked_version(version: Option<semver::Version>) -> Result<IsolatingCodex, String> {
     let minimum = semver::Version::new(ISOLATION_SINCE.0, ISOLATION_SINCE.1, ISOLATION_SINCE.2);
     let found = match version {
-        Some(version) if version >= minimum => return Ok(IsolatingCodex(())),
+        Some(version) if version >= minimum => return Ok(IsolatingCodex(version)),
         Some(version)
             if (version.major, version.minor, version.patch) == DEVELOPMENT_BUILD
                 && version.pre.is_empty() =>
@@ -578,13 +586,9 @@ fn thread_start_request(id: i64, options: &ThreadOptions, config: Value) -> Valu
 /// must be set again on resume, mirroring how the exec path re-passes its flags
 /// on `exec resume`).
 ///
-/// Deliberately omits `excludeTurns`, which leaves the app server's default —
-/// the thread is restored with its turns included. Nothing here depends on the
-/// difference any more (the one notification we used to consume on resume,
-/// `thread/tokenUsage/updated`, no longer has a handler), so this is a
-/// deliberate "follow upstream's default" rather than a load-bearing flag.
-/// Setting it would be a behaviour change to weigh on its own merits, which is
-/// why the assertion below pins the current shape.
+/// Deliberately omits `excludeTurns`: only a thread restored with its turns
+/// repeats its token totals ([`TOKEN_USAGE_UPDATED`]) before the new turn, and
+/// usage accounting needs them to tell the new turn's tokens from earlier ones.
 fn thread_resume_request(
     id: i64,
     thread_id: &str,
@@ -829,8 +833,7 @@ mod tests {
         let clai = &params["config"]["mcp_servers"]["clai"];
         assert_eq!(clai["url"], "http://127.0.0.1:9/mcp");
         assert_eq!(clai["tool_timeout_sec"], 3600);
-        // Pins upstream's default rather than a requirement of ours: see the
-        // doc comment on `thread_resume_request`.
+        // Usage accounting needs the totals that come with the turns.
         assert!(params.get("excludeTurns").is_none());
     }
 
