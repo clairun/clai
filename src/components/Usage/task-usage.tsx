@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useRef, useState } from 'react';
-import type { UsageQuery, UsageReport } from '../../assistant/usage';
+import type { TaskUsageQuery, UsageReport } from '../../assistant/usage';
 import { TaskScope } from './task-scope';
 import { count, UsageSummary } from './usage-summary';
 import { useUsage } from './use-usage';
@@ -74,7 +74,7 @@ function Snapshot({ report, status }: SnapshotProps) {
       </span>
       <span ref={tooltip} id={id} role="tooltip" className={styles.tooltip} data-visible={visible}>
         All recorded history · {status}<br />
-        <UsageSummary report={report} view="task" /><br />
+        <UsageSummary report={report} /><br />
         ↑ Input sent {count(input)} · ↓ Output received {count(output)}<br />
         {details.map(([key, , explanation]) => {
           const detail = counts[key];
@@ -91,7 +91,7 @@ function Snapshot({ report, status }: SnapshotProps) {
 
 type TaskUsageProps = { workspaceId: string; taskId: string };
 export const TaskUsage = memo(function TaskUsage({ workspaceId, taskId }: TaskUsageProps) {
-  const [query, setQuery] = useState<Extract<UsageQuery, { view: 'taskLifetime' }>>(() => ({
+  const [query, setQuery] = useState<TaskUsageQuery>(() => ({
     workspaceIds: [workspaceId], view: 'taskLifetime', task: { ids: [taskId], descendants: false },
   }));
   const { report, error, status, loading, cancel, action } = useUsage(query);

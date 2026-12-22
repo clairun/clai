@@ -1,36 +1,53 @@
-import type { Detail, UsageReport } from '../../assistant/usage';
-import { count, gaps } from './usage-summary';
+import { useState } from 'react';
+import type { UsageCounts, UsageOption } from '../../assistant/usage';
+import { cellOf, compareCounts, keyId, type Field } from './analytics-model';
+import { cellCount, gaps } from './usage-summary';
 import styles from './usage.module.css';
 
-function detail(value: Detail | undefined, measured: string) {
-  if (!value) return count(null);
-  return <>{count(value.value)}{value.reporters !== measured && <small>{value.reporters} of {measured}</small>}</>;
-}
+const columns: [Field, string][] = [
+  ['input', 'Input'], ['cacheRead', 'Cached'], ['cacheWrite', 'Cache written'], ['output', 'Output'],
+  ['reasoning', 'Reasoning'], ['total', 'Total'], ['observations', 'Observations'], ['missing', 'Gaps'],
+];
 
-type TableProps = { report: UsageReport; group: string; caption: string; workspaceLabel?: string };
-export function UsageTable({ report, group, caption, workspaceLabel }: TableProps) {
+type Row = UsageOption & { counts: UsageCounts };
+type TableProps = {
+  rows: Row[];
+  rest?: { label: string; counts: UsageCounts }; // Sum of the values that are not listed. Always last.
+  group: string;
+  caption: string;
+};
+export function UsageTable({ rows, rest, group, caption }: TableProps) {
+  const [sort, setSort] = useState<{ column: Field | 'label'; descending: boolean }>({ column: 'total', descending: true });
+  const { column, descending } = sort;
+  const sorted = [...rows].sort((a, b) => (column === 'label'
+    ? a.label.localeCompare(b.label) * (descending ? -1 : 1)
+    : compareCounts(a.counts, b.counts, column, descending)));
+
+  function header(id: Field | 'label', label: string) {
+    const active = column === id;
+    const direction = descending ? 'descending' : 'ascending';
+    return (
+      <th key={id} scope="col" aria-sort={active ? direction : 'none'}>
+        <button type="button" className={styles.sort}
+          onClick={() => setSort({ column: id, descending: active ? !descending : id !== 'label' })}>
+          {label}{active && <span aria-hidden="true">{descending ? ' ↓' : ' ↑'}</span>}
+        </button>
+      </th>
+    );
+  }
+  const cells = (counts: UsageCounts) => columns.map(([field]) => (
+    <td key={field}>{field === 'missing' ? gaps(counts) || '—' : cellCount(cellOf(counts, field))}</td>
+  ));
   return (
     <div className={styles.scroll} role="region" aria-label="Usage breakdown" tabIndex={0}>
       <table>
         <caption>Usage by {group.toLowerCase()}, {caption}</caption>
-        <thead><tr>
-          {[group, 'Input', 'Cached', 'Cache written', 'Output', 'Reasoning', 'Total', 'Gaps'].map((column) => (
-            <th key={column} scope="col">{column}</th>
-          ))}
-        </tr></thead>
+        <thead><tr>{header('label', group)}{columns.map(([field, label]) => header(field, label))}</tr></thead>
         <tbody>
-          {report.groups.map(({ key, label, counts }) => (
-            <tr key={JSON.stringify(key)}>
-              <th scope="row">{workspaceLabel ?? label}</th>
-              <td>{count(counts.input)}</td>
-              <td>{detail(counts.cacheRead, counts.counted)}</td>
-              <td>{detail(counts.cacheWrite, counts.counted)}</td>
-              <td>{count(counts.output)}</td>
-              <td>{detail(counts.reasoning, counts.counted)}</td>
-              <td>{count(counts.total, counts.missing)}</td>
-              <td>{gaps(counts) || '—'}</td>
-            </tr>
+          {sorted.map(({ key, label, counts }) => (
+            <tr key={keyId(key)}><th scope="row">{label}</th>{cells(counts)}</tr>
           ))}
+          {rest && <tr><th scope="row">{rest.label}</th>{cells(rest.counts)}</tr>}
         </tbody>
       </table>
     </div>

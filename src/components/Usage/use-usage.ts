@@ -1,28 +1,31 @@
 import { useEffect, useState } from 'react';
-import { cancelUsage, readUsage, type UsageFailure, type UsageQuery, type UsageReport } from '../../assistant/usage';
+import { cancelUsage, readUsage, type ReportOf, type UsageFailure, type UsageQuery } from '../../assistant/usage';
 
 const errors = {
   invalidQuery: 'Check the selected filters.',
   cancelled: 'Loading cancelled.',
-  tooManyGroups: 'Too many groups. Narrow the range.',
+  tooManyGroups: 'Too many distinct tasks and models in this range. Narrow the range.',
   unavailable: 'Workspace unavailable.',
   overflow: 'Counts exceed the supported range.',
   timeout: 'The read timed out.',
   upgradeRequired: 'Recorded by an older version of Clai.',
 } satisfies Record<UsageFailure['code'], string>;
 
-function failureMessage(error: unknown) {
+function failureMessage(error: unknown, { view }: UsageQuery) {
   if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-      && Object.hasOwn(errors, error.code)) return errors[error.code as keyof typeof errors];
+      && Object.hasOwn(errors, error.code)) {
+    const message = errors[error.code as keyof typeof errors];
+    return view === 'analytics' && error.code === 'timeout' ? `${message} Narrow the range.` : message;
+  }
   return errors.unavailable;
 }
 
-type Result = { report: UsageReport; asOf: string } | { error: string };
+type Result<Query extends UsageQuery> = { report: ReportOf<Query>; asOf: string } | { error: string };
 
 // A fresh query object represents one explicit read, even for an identical Refresh.
-export function useUsage(query: UsageQuery | null) {
-  const [reply, setReply] = useState<{ query: UsageQuery; result: Result }>();
-  const [cancelled, setCancelled] = useState<UsageQuery>();
+export function useUsage<Query extends UsageQuery>(query: Query | null) {
+  const [reply, setReply] = useState<{ query: Query; result: Result<Query> }>();
+  const [cancelled, setCancelled] = useState<Query>();
   // Release labels and totals when the selection is cleared, including on deletion.
   if (!query && reply) setReply(undefined);
   if (!query && cancelled) setCancelled(undefined);
@@ -39,11 +42,10 @@ export function useUsage(query: UsageQuery | null) {
       pending = true;
       try {
         const report = await readUsage(active, requestId);
-        const readAt = 'view' in active ? report.sources[0]?.readMs : undefined;
-        const asOf = new Date(readAt ?? Date.now()).toISOString().slice(11, 19);
+        const asOf = new Date(report.sources[0]?.readMs ?? Date.now()).toISOString().slice(11, 19);
         if (!disposed) setReply({ query: active, result: { report, asOf } });
       } catch (error) {
-        if (!disposed) setReply({ query: active, result: { error: failureMessage(error) } });
+        if (!disposed) setReply({ query: active, result: { error: failureMessage(error, active) } });
       } finally {
         pending = false;
       }
@@ -61,7 +63,6 @@ export function useUsage(query: UsageQuery | null) {
   const status = query === cancelled ? 'Loading cancelled.' : 'Loading usage…';
   return {
     report, error, loading,
-    options: report?.options,
     status: active && result && 'asOf' in result ? `As of ${result.asOf} UTC` : status,
     action: error ? 'Try again' : (query === cancelled ? 'Load usage' : action),
     cancel: () => { if (query) setCancelled(query); },

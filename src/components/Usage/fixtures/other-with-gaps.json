@@ -1,0 +1,256 @@
+{
+  "query": {
+    "workspaceIds": ["A"],
+    "view": "analytics",
+    "fromMs": 1797552000000,
+    "toMs": 1797638400000,
+    "series": {"bucket": "day", "splitBy": "model"}
+  },
+  "report": {
+    "requestId": "fixture",
+    "sources": [
+      {"id": "A", "status": "ok", "readMs": 1797900000000}
+    ],
+    "writeLossPossible": false,
+    "counts": {
+      "input": "351",
+      "output": "0",
+      "total": "351",
+      "counted": "8",
+      "missing": "1",
+      "gaps": {"interrupted": "1"}
+    },
+    "facets": {
+      "model": {
+        "values": [
+          {
+            "key": ["anthropic", "reported", "m1"],
+            "label": "m1",
+            "counts": {"input": "80", "output": "0", "total": "80", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m2"],
+            "label": "m2",
+            "counts": {"input": "70", "output": "0", "total": "70", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m3"],
+            "label": "m3",
+            "counts": {"input": "60", "output": "0", "total": "60", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m4"],
+            "label": "m4",
+            "counts": {"input": "50", "output": "0", "total": "50", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m5"],
+            "label": "m5",
+            "counts": {"input": "40", "output": "0", "total": "40", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m6"],
+            "label": "m6",
+            "counts": {"input": "30", "output": "0", "total": "30", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m7"],
+            "label": "m7",
+            "counts": {"input": "20", "output": "0", "total": "20", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "we\"ird é\\m"],
+            "label": "we\"ird é\\m",
+            "counts": {"input": "1", "output": "0", "total": "1", "counted": "1", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["anthropic", "reported", "m8"],
+            "label": "m8",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "gaps": {"interrupted": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0,
+        "restValues": 0
+      },
+      "provider": {
+        "values": [
+          {
+            "key": ["c1", "api"],
+            "label": "c1 (API)",
+            "counts": {
+              "input": "351",
+              "output": "0",
+              "total": "351",
+              "counted": "8",
+              "missing": "1",
+              "gaps": {"interrupted": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0,
+        "restValues": 0
+      },
+      "purpose": {
+        "values": [
+          {
+            "key": ["chat"],
+            "label": "Chat",
+            "counts": {
+              "input": "351",
+              "output": "0",
+              "total": "351",
+              "counted": "8",
+              "missing": "1",
+              "gaps": {"interrupted": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0,
+        "restValues": 0
+      },
+      "task": {
+        "values": [
+          {
+            "key": ["A", "P"],
+            "label": "Parent",
+            "counts": {
+              "input": "351",
+              "output": "0",
+              "total": "351",
+              "counted": "8",
+              "missing": "1",
+              "gaps": {"interrupted": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0,
+        "restValues": 0
+      },
+      "status": {
+        "values": [
+          {
+            "key": ["counted"],
+            "label": "With counts",
+            "counts": {"input": "351", "output": "0", "total": "351", "counted": "8", "missing": "0"},
+            "included": true
+          },
+          {
+            "key": ["interrupted"],
+            "label": "Interrupted",
+            "counts": {
+              "input": null,
+              "output": null,
+              "total": null,
+              "counted": "0",
+              "missing": "1",
+              "gaps": {"interrupted": "1"}
+            },
+            "included": true
+          }
+        ],
+        "more": 0,
+        "restValues": 0
+      }
+    },
+    "series": {
+      "bucket": "day",
+      "splitBy": "model",
+      "keys": [
+        {
+          "key": ["anthropic", "reported", "m1"],
+          "label": "m1"
+        },
+        {
+          "key": ["anthropic", "reported", "m2"],
+          "label": "m2"
+        },
+        {
+          "key": ["anthropic", "reported", "m3"],
+          "label": "m3"
+        },
+        {
+          "key": ["anthropic", "reported", "m4"],
+          "label": "m4"
+        },
+        {
+          "key": ["anthropic", "reported", "m5"],
+          "label": "m5"
+        },
+        {
+          "key": ["anthropic", "reported", "m6"],
+          "label": "m6"
+        }
+      ],
+      "otherValues": 3,
+      "buckets": [
+        {
+          "startMs": 1797552000000,
+          "counts": {
+            "input": "351",
+            "output": "0",
+            "total": "351",
+            "counted": "8",
+            "missing": "1",
+            "gaps": {"interrupted": "1"}
+          },
+          "parts": [
+            {
+              "key": ["anthropic", "reported", "m1"],
+              "counts": {"input": "80", "output": "0", "total": "80", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": ["anthropic", "reported", "m2"],
+              "counts": {"input": "70", "output": "0", "total": "70", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": ["anthropic", "reported", "m3"],
+              "counts": {"input": "60", "output": "0", "total": "60", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": ["anthropic", "reported", "m4"],
+              "counts": {"input": "50", "output": "0", "total": "50", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": ["anthropic", "reported", "m5"],
+              "counts": {"input": "40", "output": "0", "total": "40", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": ["anthropic", "reported", "m6"],
+              "counts": {"input": "30", "output": "0", "total": "30", "counted": "1", "missing": "0"}
+            },
+            {
+              "key": null,
+              "counts": {
+                "input": "21",
+                "output": "0",
+                "total": "21",
+                "counted": "2",
+                "missing": "1",
+                "gaps": {"interrupted": "1"}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

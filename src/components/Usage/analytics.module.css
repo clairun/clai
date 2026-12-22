@@ -1,0 +1,595 @@
+/* The usage page. Widths follow the page, not the window. */
+
+.page {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.toolbar {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+/* Keeps Cancel in reach from anywhere on the page. It sticks because the page is not a grid. */
+.statusRow {
+  position: sticky;
+  top: -20px; /* Over the padding of the pane, which the page would show through. */
+  z-index: 2;
+  padding: 8px 0;
+  background: var(--color-bg-primary);
+}
+
+/* A control that takes the focus does not scroll under the status row, which wraps on a narrow page. */
+.chips button, .columns :is(button, input, select, [tabindex]) {
+  scroll-margin-top: 120px;
+}
+
+.toolbar input {
+  width: auto;
+  max-width: 100%;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+
+.filters {
+  min-width: 0;
+}
+
+.toolbar .filtersButton {
+  display: none;
+}
+
+.workspace {
+  display: grid;
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-light);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.workspace select {
+  width: 100%;
+}
+
+.results {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  transition: opacity var(--transition-fast);
+}
+
+/* Results of an earlier selection, while the next ones load. */
+.results[inert] {
+  opacity: 0.45;
+}
+
+.skeleton {
+  height: 12rem;
+  background: repeating-linear-gradient(var(--color-bg-secondary) 0 2rem, transparent 2rem 3rem);
+}
+
+.notice {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.empty {
+  align-items: center;
+  padding: 32px 16px;
+  text-align: center;
+}
+
+.empty p {
+  margin: 0 0 12px;
+}
+
+.coverage {
+  font-size: 12px;
+}
+
+.coverage summary {
+  color: var(--color-text-primary);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.headline {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-md);
+  background: var(--color-border-light);
+}
+
+.tile {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  border: 0;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-tertiary);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tile:hover {
+  background: var(--color-bg-hover);
+}
+
+.tile:focus-visible {
+  outline-offset: -3px;
+}
+
+.tile strong {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.tile small {
+  font-size: inherit;
+}
+
+.tile[aria-pressed='true'] {
+  background: var(--color-bg-primary);
+  box-shadow: inset 0 -3px var(--color-primary);
+}
+
+.tile[aria-pressed='true'] > :first-child {
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+/* ── Panels ── */
+
+.panel {
+  --table-background: var(--color-bg-secondary);
+}
+
+.panelHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.controls {
+  min-width: 0;
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.split {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-tertiary);
+}
+
+.tabs {
+  flex-wrap: wrap;
+}
+
+.panelHeader > .tabs {
+  margin-left: auto;
+}
+
+.panelBody {
+  min-width: 0;
+  padding: 12px 14px;
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Time chart ── */
+
+.plot {
+  position: relative;
+  min-width: 0;
+}
+
+.plot svg {
+  display: block;
+  width: 100%;
+}
+
+.plot text {
+  font-size: 11px;
+  fill: var(--color-text-secondary);
+}
+
+.grid {
+  stroke: var(--chart-grid);
+}
+
+.axis {
+  stroke: var(--chart-axis);
+}
+
+.hatchLine {
+  stroke: var(--color-text-tertiary);
+  stroke-width: 1.4;
+}
+
+.gapBox {
+  stroke: var(--color-text-tertiary);
+  stroke-dasharray: 2 2;
+}
+
+.column {
+  fill: transparent;
+}
+
+.slot[role='button'] {
+  cursor: pointer;
+}
+
+.slot:hover .column, .slot:focus .column {
+  fill: var(--color-overlay-06);
+}
+
+/* An outline around the group would follow the bar, not its column. */
+.slot:focus-visible {
+  outline: none;
+}
+
+.slot:focus-visible .column {
+  stroke: var(--color-border-focus);
+  stroke-width: 2;
+}
+
+.tip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-medium);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-lg);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.tip p, .tip dl, .tip dd {
+  margin: 0;
+}
+
+.tip dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tip dt {
+  min-width: 0;
+}
+
+.tip dd {
+  text-align: right;
+}
+
+.tip small {
+  margin-left: 4px;
+}
+
+.tipGaps {
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-text-tertiary);
+}
+
+.swatch, .hatch {
+  flex-shrink: 0;
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+
+.hatch {
+  border: 1px dashed var(--color-text-tertiary);
+  background: repeating-linear-gradient(135deg, var(--color-text-tertiary) 0 1px, transparent 1px 4px);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.legend button {
+  max-width: 240px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px 2px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.legend button:hover {
+  background: var(--color-bg-hover);
+}
+
+.legend button[aria-pressed='true'] {
+  background: var(--color-primary-alpha-15);
+  color: var(--color-text-primary);
+}
+
+/* ── Breakdown ── */
+
+.bars {
+  display: grid;
+  gap: 2px;
+  padding: 12px 8px 0;
+}
+
+.bar {
+  min-width: 0;
+  min-height: 30px;
+  display: grid;
+  grid-template-columns: minmax(0, 200px) minmax(0, 1fr) 112px;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+button.bar:enabled {
+  cursor: pointer;
+}
+
+button.bar:enabled:hover {
+  background: var(--color-bg-hover);
+}
+
+.bar[aria-pressed='true'] {
+  background: var(--color-primary-alpha-10);
+}
+
+.bar[aria-pressed='true'] .name {
+  font-weight: 600;
+}
+
+.track {
+  min-width: 0;
+  height: 14px;
+  display: flex;
+}
+
+/* The longest bar leaves room for its gap mark. */
+.fill {
+  width: calc(var(--share) * (100% - 12px));
+  background: var(--chart-color-1);
+}
+
+[data-other] .fill {
+  background: var(--chart-color-8);
+}
+
+.track .hatch {
+  height: auto;
+  margin: 0;
+  border-radius: 0;
+}
+
+.track .hatch[data-unknown='true'] {
+  width: 26px;
+}
+
+.amount {
+  text-align: right;
+}
+
+.amount small {
+  display: block;
+  color: var(--color-text-tertiary);
+}
+
+/* ── Filters ── */
+
+.rail {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.rail ul, .rail p {
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rail small {
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+
+.facet {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.facetHeader {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.facetHeader small {
+  margin-left: auto;
+  font-weight: 500;
+}
+
+.value {
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.value:hover {
+  background: var(--color-bg-hover);
+}
+
+.value:has(:disabled) {
+  cursor: default;
+}
+
+.value input {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--color-primary);
+}
+
+.value input:checked + .name {
+  font-weight: 600;
+}
+
+.valueCount {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--color-text-tertiary);
+  text-align: right;
+}
+
+.reported {
+  display: block;
+}
+
+.rail [role='radiogroup'] {
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chip {
+  max-width: min(100%, 20rem);
+  display: inline-flex;
+  align-items: center;
+  padding-left: 10px;
+  border: 1px solid var(--color-border-medium);
+  border-radius: var(--radius-full);
+  background: var(--color-primary-alpha-10);
+  color: var(--color-text-primary);
+  font-size: 12px;
+}
+
+/* Six tiles beside the filters need this much for a number like 888.8B+. */
+@container (max-width: 859px) {
+  .headline {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 719px) {
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .toolbar .filtersButton {
+    display: inline-flex;
+  }
+
+  .filters {
+    padding: 12px;
+    border: 1px solid var(--color-border-light);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-secondary);
+  }
+
+  .filters[data-open='false'] {
+    display: none;
+  }
+
+  .controls, .panelHeader > .tabs {
+    margin-left: 0;
+  }
+}
+
+@container (max-width: 479px) {
+  .headline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .track {
+    grid-area: 2 / 1 / auto / -1;
+  }
+}

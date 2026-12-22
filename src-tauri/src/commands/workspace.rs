@@ -5860,7 +5860,7 @@ mod tests {
         let workspace = DetailsWorkspace::new().await;
         let state = &workspace.state;
         let root = state.workspace_root(DETAILS_WORKSPACE_ID).unwrap();
-        let query = serde_json::json!({"requestId":"held","workspaceIds":[DETAILS_WORKSPACE_ID],"fromMs":10,"toMs":14,"groupBy":"task"});
+        let query = serde_json::json!({"requestId":"held","workspaceIds":[DETAILS_WORKSPACE_ID],"view":"analytics","fromMs":10,"toMs":14});
         let opened = CancellationToken::new();
         let release = CancellationToken::new();
         let read = HOLD_READ.scope(

@@ -72,9 +72,10 @@ import {
 import { shouldCancelRunOnKey } from '../utils/cancelRunHotkey';
 import { fixedRightAlignedMenuStyle, sameFloatingMenuStyle } from '../utils/floatingMenu';
 import { formatCount } from '../utils/formatCount';
+import { openGlobalSettings } from '../utils/globalSettings';
 import { formatScheduleCadence, formatScheduleDetail, formatTimeUntil } from '../utils/scheduleFormat';
 import styles from './Workspace.module.css';
-import { AgentsIcon, ArtifactsIcon, MemoriesIcon, TasksIcon } from './workspaceHeaderIcons';
+import { AgentsIcon, ArtifactsIcon, MemoriesIcon, TasksIcon, UsageIcon } from './workspaceHeaderIcons';
 import { useWindowUi } from '../windowUi';
 import { useCtrlShiftShortcut } from '../hooks/useCtrlShiftShortcut';
 
@@ -1377,6 +1378,18 @@ const WorkspaceHeader = ({
               'artifacts',
               <ArtifactsIcon />
             )
+          )}
+          {withSeparator(
+            <button
+              type="button"
+              className={styles.metricButton}
+              onClick={() => openGlobalSettings({ tab: 'usage' })}
+              aria-label="Usage"
+              title="Open usage for this workspace"
+            >
+              <span className={styles.metricIcon}><UsageIcon /></span>
+              <span className={styles.metricLabel}>usage</span>
+            </button>
           )}
         </div>
       </div>

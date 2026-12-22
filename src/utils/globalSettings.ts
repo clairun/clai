@@ -13,7 +13,7 @@ export const OPEN_GLOBAL_SETTINGS_EVENT = 'open-global-settings';
 
 export interface OpenGlobalSettingsDetail {
   /** Settings tab to open. Matches SettingsModal's TABS values. */
-  tab?: 'provider' | 'agents' | 'skills' | 'mcp_servers' | 'applications' | 'appearance' | 'about';
+  tab?: 'provider' | 'agents' | 'skills' | 'mcp_servers' | 'applications' | 'appearance' | 'about' | 'usage';
   /** Open the provider tab with the "Add Connection" form already open. */
   providerAction?: 'new';
   /**
