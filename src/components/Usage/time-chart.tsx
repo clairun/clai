@@ -99,7 +99,7 @@ export function TimeChart({
         </div>}
       </div>
       <div className={styles.panelBody}>
-        {!data && <p>Range too long to chart. Choose 7 years or less.</p>}
+        {!data && <p>Range too long to chart. Choose about 7 and a half years or less.</p>}
         {data && asTable && <ChartData slots={slots} series={series} measure={measure} bucket={data.bucket} caption={`${title} (UTC)`} />}
         {data && !asTable && <>
           <TimeChartPlot slots={slots} series={series} measure={measure} highlighted={highlighted} color={color}

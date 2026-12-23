@@ -197,7 +197,7 @@ describe('Usage reads', () => {
     await user.type(end, '9999-12-31');
     await user.click(button('Apply'));
     expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({ toMs: 253402300800000, series: undefined }));
-    expect(screen.getByText('Range too long to chart. Choose 7 years or less.')).toBeVisible();
+    expect(screen.getByText('Range too long to chart. Choose about 7 and a half years or less.')).toBeVisible();
     expect(tile(/^Total tokens/)).toHaveTextContent('455+');
   });
 

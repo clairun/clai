@@ -137,7 +137,7 @@ describe('TimeChart', () => {
     expect(screen.getByRole('button', { name: 'Hour' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Week' })).toBeEnabled();
     rerender(<TimeChart {...props} report={{ ...props.report, series: undefined }} />);
-    expect(screen.getByText('Range too long to chart. Choose 7 years or less.')).toBeInTheDocument();
+    expect(screen.getByText('Range too long to chart. Choose about 7 and a half years or less.')).toBeInTheDocument();
   });
 });
 
