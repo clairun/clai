@@ -104,7 +104,8 @@ export function TimeChart({
         {data && !asTable && <>
           <TimeChartPlot slots={slots} series={series} measure={measure} highlighted={highlighted} color={color}
             label={`${title}. Use the arrow keys to read the bars.`}
-            onPick={onPick} onZoom={data.bucket === 'hour' ? undefined : onZoom} />
+            // A single bar already is the whole range.
+            onPick={onPick} onZoom={data.bucket === 'hour' || slots.length === 1 ? undefined : onZoom} />
           <div className={styles.legend}>
             {series.length > 1 && series.map(({ id, label }) => (
               <button key={id} type="button" title={`Highlight ${label}`} aria-pressed={id === highlighted}

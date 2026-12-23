@@ -18,6 +18,7 @@ function chart(name: keyof typeof fixtures, change: Partial<ChartProps> = {}) {
   return { ...render(<TimeChart {...props} />), props };
 }
 const plot = (name = /^Total tokens per day/) => within(screen.getByRole('group', { name }));
+const twoDays = { fromMs: Date.UTC(2026, 11, 17), toMs: Date.UTC(2026, 11, 19) };
 const rowTexts = () => screen.getAllByRole('row').slice(1).map(({ textContent }) => textContent);
 
 describe('TimeChart', () => {
@@ -69,7 +70,7 @@ describe('TimeChart', () => {
 
   it('filters by a split segment, and zooms from Other', async () => {
     const user = userEvent.setup();
-    const { container, props } = chart('otherWithGaps');
+    const { container, props } = chart('otherWithGaps', { range: twoDays });
     expect(plot().getByRole('button', { name: /^Fri.*351 or more.*Other \(3\) 21 or more/ })).toBeInTheDocument();
     const segments = [...container.querySelectorAll('rect[data-series]')];
     expect(segments).toHaveLength(7);
@@ -81,11 +82,21 @@ describe('TimeChart', () => {
     expect(props.onZoom).toHaveBeenCalledTimes(1);
   });
 
+  it('offers no zoom into a bar that is the whole range', async () => {
+    const user = userEvent.setup();
+    const { props } = chart('otherWithGaps');
+    const bar = plot().getByRole('img', { name: /^Fri/ });
+    act(() => bar.focus());
+    await user.keyboard('{Enter}');
+    await user.click(bar);
+    expect(props.onZoom).not.toHaveBeenCalled();
+  });
+
   it('shows lower bounds and gaps in the tooltip', async () => {
     const user = userEvent.setup();
     const { container } = chart('otherWithGaps');
     const tip = () => container.querySelector('[class*="tip_"]');
-    await user.hover(plot().getByRole('button', { name: /^Fri/ }));
+    await user.hover(plot().getByRole('img', { name: /^Fri/ }));
     expect(tip()).toHaveTextContent(/^Fri, Dec 18, 2026Total tokens 351\+/);
     expect(tip()).toHaveTextContent(/Other \(3\)21\+/);
     expect(tip()).toHaveTextContent(/Without counts: 1 interrupted$/);
