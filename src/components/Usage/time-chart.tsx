@@ -4,7 +4,7 @@ import {
   assignColors, cellOf, chartSeries, facetLabels, fillSlots, hasTokenTypes, keyId, measures, offeredBuckets,
   type ChartSeries, type Measure, type Slot, type Split, type TimeRange,
 } from './analytics-model';
-import { emptySlot, Swatch, TimeChartPlot } from './time-chart-plot';
+import { emptySlot, PartCount, Swatch, TimeChartPlot } from './time-chart-plot';
 import { cellCount, gaps, noMatches } from './usage-summary';
 import form from '../Settings/SettingsForm.module.css';
 import styles from './analytics.module.css';
@@ -31,7 +31,7 @@ function ChartData({ slots, series, measure, bucket, caption }: DataProps) {
               {slot.counts ? <>
                 {parts.map(({ id, cell }) => {
                   const part = cell(slot);
-                  return <td key={id}>{part ? cellCount(part) : noMatches}</td>;
+                  return <td key={id}>{part ? <PartCount part={part} /> : noMatches}</td>;
                 })}
                 <td>{cellCount(cellOf(slot.counts, measure))}</td>
                 <td>{gaps(slot.counts) || '—'}</td>
@@ -99,12 +99,13 @@ export function TimeChart({
         </div>}
       </div>
       <div className={styles.panelBody}>
-        {!data && <p>Range too long to chart. Choose 7 years or less.</p>}
+        {!data && <p>Range too long to chart. Choose about 7 and a half years or less.</p>}
         {data && asTable && <ChartData slots={slots} series={series} measure={measure} bucket={data.bucket} caption={`${title} (UTC)`} />}
         {data && !asTable && <>
           <TimeChartPlot slots={slots} series={series} measure={measure} highlighted={highlighted} color={color}
             label={`${title}. Use the arrow keys to read the bars.`}
-            onPick={onPick} onZoom={data.bucket === 'hour' ? undefined : onZoom} />
+            // A single bar already is the whole range.
+            onPick={onPick} onZoom={data.bucket === 'hour' || slots.length === 1 ? undefined : onZoom} />
           <div className={styles.legend}>
             {series.length > 1 && series.map(({ id, label }) => (
               <button key={id} type="button" title={`Highlight ${label}`} aria-pressed={id === highlighted}

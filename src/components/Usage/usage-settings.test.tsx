@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { MemoryRouter } from 'react-router';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyticsQuery, FacetValue, TaskUsageQuery, UsageAnalytics, UsageReport } from '../../assistant/usage';
@@ -34,6 +34,8 @@ const reports = vi.fn<(query: Query) => Promise<UsageAnalytics>>();
 const taskReports = vi.fn<(query: TaskQuery) => Promise<UsageReport>>();
 let removeWorkspace: (id: string) => void;
 beforeEach(() => {
+  // The example days have to be among the last seven.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 22, 18, 40, 12));
   listen.mockReset().mockImplementation(async (name, handler) => {
     expect(name).toBe('workspace://deleted');
     removeWorkspace = (workspaceId) => act(() => handler({ payload: { workspaceId } }));
@@ -197,7 +199,7 @@ describe('Usage reads', () => {
     await user.type(end, '9999-12-31');
     await user.click(button('Apply'));
     expect(reports).toHaveBeenLastCalledWith(expect.objectContaining({ toMs: 253402300800000, series: undefined }));
-    expect(screen.getByText('Range too long to chart. Choose 7 years or less.')).toBeVisible();
+    expect(screen.getByText('Range too long to chart. Choose about 7 and a half years or less.')).toBeVisible();
     expect(tile(/^Total tokens/)).toHaveTextContent('455+');
   });
 
@@ -594,18 +596,36 @@ describe('Usage results', () => {
     expect(statusRow()).toHaveFocus();
   });
 
-  it('leaves no tooltip behind after a mouse click on a segment', async () => {
+  it('shows no tooltip after a mouse click on a segment until the pointer moves', async () => {
     const user = userEvent.setup();
     reports.mockImplementation(async (query) => answer(query, 'otherWithGaps'));
     const { container } = await openLoaded();
     const tip = () => container.querySelector('[class*="tip_"]');
     const segment = container.querySelector('rect[data-series]') as Element;
     const read = holdRead();
-    await user.click(segment);
+    await user.hover(segment);
     expect(tip()).not.toBeNull();
-    await user.unhover(segment);
-    await read.resolve(answer(read.query(), 'otherWithGaps'));
+    await user.click(segment);
     expect(tip()).toBeNull();
+    await read.resolve(answer(read.query(), 'otherWithGaps'));
+    // Browsers can send this for a pointer that rests where the results stop being inert.
+    fireEvent.mouseEnter(segment.parentElement as Element);
+    expect(tip()).toBeNull();
+    await user.pointer({ target: segment, coords: { x: 1, y: 1 } });
+    expect(tip()).not.toBeNull();
+  });
+
+  it('returns the focus to a bar with its tooltip after Enter', async () => {
+    const user = userEvent.setup();
+    const { container } = await openLoaded();
+    const bar = button(/^Fri, Dec 18, 2026/);
+    const read = holdRead();
+    act(() => bar.focus());
+    await user.keyboard('{Enter}');
+    expect(statusRow()).toHaveFocus();
+    await read.resolve(answer(read.query()));
+    expect(bar).toHaveFocus();
+    expect(container.querySelector('[class*="tip_"]')).toHaveTextContent(/^Fri, Dec 18, 2026/);
   });
 
   it('adds and removes a filter by its chart segment', async () => {

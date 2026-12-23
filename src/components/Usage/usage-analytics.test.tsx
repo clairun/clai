@@ -18,6 +18,7 @@ function chart(name: keyof typeof fixtures, change: Partial<ChartProps> = {}) {
   return { ...render(<TimeChart {...props} />), props };
 }
 const plot = (name = /^Total tokens per day/) => within(screen.getByRole('group', { name }));
+const twoDays = { fromMs: Date.UTC(2026, 11, 17), toMs: Date.UTC(2026, 11, 19) };
 const rowTexts = () => screen.getAllByRole('row').slice(1).map(({ textContent }) => textContent);
 
 describe('TimeChart', () => {
@@ -69,7 +70,7 @@ describe('TimeChart', () => {
 
   it('filters by a split segment, and zooms from Other', async () => {
     const user = userEvent.setup();
-    const { container, props } = chart('otherWithGaps');
+    const { container, props } = chart('otherWithGaps', { range: twoDays });
     expect(plot().getByRole('button', { name: /^Fri.*351 or more.*Other \(3\) 21 or more/ })).toBeInTheDocument();
     const segments = [...container.querySelectorAll('rect[data-series]')];
     expect(segments).toHaveLength(7);
@@ -81,14 +82,53 @@ describe('TimeChart', () => {
     expect(props.onZoom).toHaveBeenCalledTimes(1);
   });
 
+  it('offers no zoom into a bar that is the whole range', async () => {
+    const user = userEvent.setup();
+    const { props } = chart('otherWithGaps');
+    const bar = plot().getByRole('img', { name: /^Fri/ });
+    act(() => bar.focus());
+    await user.keyboard('{Enter}');
+    await user.click(bar);
+    expect(props.onZoom).not.toHaveBeenCalled();
+  });
+
   it('shows lower bounds and gaps in the tooltip', async () => {
     const user = userEvent.setup();
     const { container } = chart('otherWithGaps');
     const tip = () => container.querySelector('[class*="tip_"]');
-    await user.hover(plot().getByRole('button', { name: /^Fri/ }));
+    await user.hover(plot().getByRole('img', { name: /^Fri/ }));
     expect(tip()).toHaveTextContent(/^Fri, Dec 18, 2026Total tokens 351\+/);
     expect(tip()).toHaveTextContent(/Other \(3\)21\+/);
     expect(tip()).toHaveTextContent(/Without counts: 1 interrupted$/);
+  });
+
+  it.each([
+    ['absent', 'interrupted', '1 not reported', '1 interrupted'],
+    ['interrupted', 'absent', '1 interrupted', '1 not reported'],
+  ])('gives each part its own gaps when they are %s and %s', async (first, second, opus, haiku) => {
+    const user = userEvent.setup();
+    const { report } = fixtures.otherWithGaps;
+    const counts = (total: string, ...kinds: string[]) => ({
+      input: total, output: '0', total, counted: '1', missing: String(kinds.length),
+      gaps: Object.fromEntries(kinds.map((kind) => [kind, '1'])),
+    });
+    const keys = ['opus', 'haiku'].map((label) => ({ key: ['anthropic', 'reported', label], label }));
+    const parts = [counts('20', first), counts('30', second)].map((part, index) => ({ key: keys[index]?.key ?? null, counts: part }));
+    const { container } = chart('otherWithGaps', { report: { ...report, series: {
+      bucket: 'day', splitBy: 'model', keys, otherValues: 0,
+      buckets: [{ startMs: Date.UTC(2026, 11, 18), counts: counts('50', 'absent', 'interrupted'), parts }],
+    } } });
+    const all = '1 not reported · 1 interrupted';
+    const bar = plot().getByRole('img', { name:
+      `Fri, Dec 18, 2026: 50 or more, opus 20 or more (${opus}), haiku 30 or more (${haiku}), ${all}` });
+    await user.hover(bar);
+    const [opusTip, haikuTip] = container.querySelectorAll('[class*="tip_"] dd');
+    expect(opusTip).toHaveTextContent(`20+20 or more${opus}`);
+    expect(haikuTip).toHaveTextContent(`30+30 or more${haiku}`);
+    await user.click(screen.getByRole('button', { name: 'Show as table' }));
+    expect(screen.getAllByRole('cell').map(({ textContent }) => textContent)).toEqual([
+      `20+20 or more${opus}`, `30+30 or more${haiku}`, '50+50 or more', all,
+    ]);
   });
 
   it('tells empty hours from hours to come, and does not zoom into an hour', async () => {
@@ -126,7 +166,7 @@ describe('TimeChart', () => {
     expect(screen.getByRole('button', { name: 'Hour' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Week' })).toBeEnabled();
     rerender(<TimeChart {...props} report={{ ...props.report, series: undefined }} />);
-    expect(screen.getByText('Range too long to chart. Choose 7 years or less.')).toBeInTheDocument();
+    expect(screen.getByText('Range too long to chart. Choose about 7 and a half years or less.')).toBeInTheDocument();
   });
 });
 

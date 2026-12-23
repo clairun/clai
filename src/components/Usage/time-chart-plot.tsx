@@ -1,6 +1,8 @@
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { UsageOption } from '../../assistant/usage';
-import { cellOf, compactCount, measures, type ChartSeries, type Measure, type Slot, type TimeRange } from './analytics-model';
+import {
+  cellOf, compactCount, measures, type ChartSeries, type Measure, type Part, type Slot, type TimeRange,
+} from './analytics-model';
 import { layoutChart, plot } from './time-chart-layout';
 import { cellCount, countWords, gaps } from './usage-summary';
 import styles from './analytics.module.css';
@@ -12,12 +14,21 @@ export function Swatch({ id, color }: { id: string; color: string }) {
   return <span className={styles.swatch} style={{ background: color }} />;
 }
 
+const ownGaps = ({ counts }: Part) => (counts ? gaps(counts) : '');
+
+export function PartCount({ part }: { part: Part }) {
+  const own = ownGaps(part);
+  return <>{cellCount(part)}{own && <small>{own}</small>}</>;
+}
+
 function slotWords(slot: Slot, series: ChartSeries[], measure: Measure) {
   if (!slot.counts) return `${slot.title}: ${emptySlot(slot)}`;
   const total = cellOf(slot.counts, measure);
   const parts = series.length < 2 ? [] : series.flatMap(({ label, cell }) => {
     const part = cell(slot);
-    return part ? `${label} ${countWords(part)}` : [];
+    if (!part) return [];
+    const own = ownGaps(part);
+    return `${label} ${countWords(part)}${own && ` (${own})`}`;
   });
   const whole = total.value === null ? 'Total unknown' : countWords(total);
   return `${slot.title}: ${[whole, ...parts, gaps(slot.counts)].filter(Boolean).join(', ')}`;
@@ -37,7 +48,7 @@ function Tip({ slot, series, measure, color }: TipProps) {
       {series.map(({ id, label, cell }) => {
         const part = cell(slot);
         return part && <div key={id}>
-          <dt><Swatch id={id} color={color(id)} />{label}</dt><dd>{cellCount(part)}</dd>
+          <dt><Swatch id={id} color={color(id)} />{label}</dt><dd><PartCount part={part} /></dd>
         </div>;
       })}
     </dl>}
@@ -124,13 +135,16 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
             const middle = left + step / 2;
             const box = { x, width: barWidth, fill: `url(#${hatch})`, className: styles.gapBox };
             const laneText = missing && compactCount(missing);
+            const clickable = slot.counts && (onZoom || pickable);
             return (
               <g key={slot.fromMs} role={onZoom && slot.counts ? 'button' : 'img'} className={styles.slot} data-state={state}
                 aria-label={slotWords(slot, series, measure)} tabIndex={index === stop ? 0 : -1}
                 onFocus={() => { setCurrent(index); setActive(index); }} onBlur={() => setActive(undefined)}
-                onMouseEnter={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
+                onMouseMove={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
                 // A click that starts a read takes no focus. Returning it later would open the tooltip again.
-                onMouseDown={(event) => { if (slot.counts && (onZoom || pickable)) event.preventDefault(); }}
+                onMouseDown={(event) => { if (clickable) event.preventDefault(); }}
+                // Only a move of the pointer shows the tooltip again, not the results coming back under it.
+                onClickCapture={() => { if (clickable) setActive(undefined); }}
                 onKeyDown={(event) => handleKeyDown(event, index)} onClick={() => zoom(index)}>
                 <rect className={styles.column} x={left} y={plot.top - 20} width={step} height={plot.height + 20 + lane} />
                 {segments.map(({ id, y, height }) => {
