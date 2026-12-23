@@ -34,6 +34,8 @@ const reports = vi.fn<(query: Query) => Promise<UsageAnalytics>>();
 const taskReports = vi.fn<(query: TaskQuery) => Promise<UsageReport>>();
 let removeWorkspace: (id: string) => void;
 beforeEach(() => {
+  // The example days have to be among the last seven.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 11, 22, 18, 40, 12));
   listen.mockReset().mockImplementation(async (name, handler) => {
     expect(name).toBe('workspace://deleted');
     removeWorkspace = (workspaceId) => act(() => handler({ payload: { workspaceId } }));
