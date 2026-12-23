@@ -124,13 +124,16 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
             const middle = left + step / 2;
             const box = { x, width: barWidth, fill: `url(#${hatch})`, className: styles.gapBox };
             const laneText = missing && compactCount(missing);
+            const clickable = slot.counts && (onZoom || pickable);
             return (
               <g key={slot.fromMs} role={onZoom && slot.counts ? 'button' : 'img'} className={styles.slot} data-state={state}
                 aria-label={slotWords(slot, series, measure)} tabIndex={index === stop ? 0 : -1}
                 onFocus={() => { setCurrent(index); setActive(index); }} onBlur={() => setActive(undefined)}
-                onMouseEnter={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
+                onMouseMove={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
                 // A click that starts a read takes no focus. Returning it later would open the tooltip again.
-                onMouseDown={(event) => { if (slot.counts && (onZoom || pickable)) event.preventDefault(); }}
+                onMouseDown={(event) => { if (clickable) event.preventDefault(); }}
+                // Only a move of the pointer shows the tooltip again, not the results coming back under it.
+                onClickCapture={() => { if (clickable) setActive(undefined); }}
                 onKeyDown={(event) => handleKeyDown(event, index)} onClick={() => zoom(index)}>
                 <rect className={styles.column} x={left} y={plot.top - 20} width={step} height={plot.height + 20 + lane} />
                 {segments.map(({ id, y, height }) => {
