@@ -4,7 +4,7 @@ import {
   assignColors, cellOf, chartSeries, facetLabels, fillSlots, hasTokenTypes, keyId, measures, offeredBuckets,
   type ChartSeries, type Measure, type Slot, type Split, type TimeRange,
 } from './analytics-model';
-import { emptySlot, Swatch, TimeChartPlot } from './time-chart-plot';
+import { emptySlot, PartCount, Swatch, TimeChartPlot } from './time-chart-plot';
 import { cellCount, gaps, noMatches } from './usage-summary';
 import form from '../Settings/SettingsForm.module.css';
 import styles from './analytics.module.css';
@@ -31,7 +31,7 @@ function ChartData({ slots, series, measure, bucket, caption }: DataProps) {
               {slot.counts ? <>
                 {parts.map(({ id, cell }) => {
                   const part = cell(slot);
-                  return <td key={id}>{part ? cellCount(part) : noMatches}</td>;
+                  return <td key={id}>{part ? <PartCount part={part} /> : noMatches}</td>;
                 })}
                 <td>{cellCount(cellOf(slot.counts, measure))}</td>
                 <td>{gaps(slot.counts) || '—'}</td>

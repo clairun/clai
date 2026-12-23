@@ -252,11 +252,13 @@ export function compactCount(value: string, lowerBound = false) {
 
 // ── Chart series ──
 
+// `counts` is set for a value of the split, which has gaps of its own.
+export type Part = Cell & { counts?: UsageCounts };
 export type ChartSeries = {
   id: string;
   label: string;
   option?: UsageOption; // The filter value behind the series, if it has one.
-  cell: (slot: Slot) => Cell | undefined;
+  cell: (slot: Slot) => Part | undefined;
 };
 
 const inputTypes = [['cacheRead', 'Cached input'], ['cacheWrite', 'Cache-written input'], ['otherInput', 'Other input']] as const;
@@ -276,7 +278,7 @@ export function chartSeries(series: NonNullable<UsageAnalytics['series']>, measu
   if (series.splitBy) {
     const partCell = (id: string) => ({ parts }: Slot) => {
       const part = parts?.find(({ key }) => keyId(key) === id);
-      return part && cellOf(part.counts, measure);
+      return part && { ...cellOf(part.counts, measure), counts: part.counts };
     };
     const named = series.keys.map((option): ChartSeries => {
       const id = keyId(option.key);
