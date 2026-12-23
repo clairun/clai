@@ -59,11 +59,6 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
     header.current?.focus();
   });
 
-  function handleToggle({ key, label }: Row, checked: boolean) {
-    // Unticking can put the row below the cut.
-    if (!checked && cut) setExpanded(true);
-    onToggle(facet, { key, label });
-  }
   return (
     <section className={styles.facet}>
       <button ref={header} type="button" className={styles.facetHeader} aria-expanded={open} aria-controls={id}
@@ -87,7 +82,7 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
               <li key={keyId(key)}>
                 <label className={styles.value} title={label}>
                   <input type="checkbox" checked={checked} disabled={!checked && !canAdd(selected, row)} aria-label={words}
-                    onChange={(event) => handleToggle(row, event.target.checked)} />
+                    onChange={() => onToggle(facet, { key, label })} />
                   <span className={styles.name}>{label}</span>
                   {covered && <small>via parent</small>}
                   {values && <span className={styles.valueCount} aria-hidden="true"><RowCount counts={counts} measure={measure} /></span>}

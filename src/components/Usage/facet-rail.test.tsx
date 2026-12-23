@@ -113,13 +113,26 @@ describe('FacetRail', () => {
     const user = userEvent.setup();
     render(<Harness facets={withTasks(10)} initial={{ task: [{ key: ['A', 't8'], label: 'Task 8' }] }} />);
     expect(names('Task')).toHaveLength(7);
-    // An unticked value stays in the list, so the focus is not lost.
-    await user.click(screen.getByRole('checkbox', { name: /^Task 8/ }));
-    expect(screen.getByRole('checkbox', { name: /^Task 8/ })).toHaveFocus();
+    await user.click(button('Show all 10'));
     expect(names('Task')).toHaveLength(10);
     await user.click(button('Show fewer'));
+    expect(names('Task')).toHaveLength(7);
+  });
+
+  it('stays collapsed or expanded when a value is unticked', async () => {
+    const user = userEvent.setup();
+    const task = [2, 3, 8].map((index) => ({ key: ['A', `t${index}`], label: `Task ${index}` }));
+    render(<Harness facets={withTasks(10)} initial={{ task }} />);
+    const box = (index: number) => screen.getByRole('checkbox', { name: new RegExp(`^Task ${index},`) });
+    await user.click(box(2));
+    expect(names('Task')).toHaveLength(7);
+    expect(box(2)).toHaveFocus();
+    // Below the first six, only a tick keeps a value in the collapsed list.
+    await user.click(box(8));
     expect(names('Task')).toHaveLength(6);
+    expect(button(/^Task/)).toHaveFocus();
     await user.click(button('Show all 10'));
+    await user.click(box(3));
     expect(names('Task')).toHaveLength(10);
   });
 
