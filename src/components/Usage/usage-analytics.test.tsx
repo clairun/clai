@@ -92,6 +92,22 @@ describe('TimeChart', () => {
     expect(props.onZoom).not.toHaveBeenCalled();
   });
 
+  it('keeps the tooltip after a click that starts nothing', async () => {
+    const user = userEvent.setup();
+    const { container, props } = chart('otherWithGaps');
+    const tip = () => container.querySelector('[class*="tip_"]');
+    const segments = container.querySelectorAll('rect[data-series]');
+    // Above the segments, and on Other.
+    for (const target of [container.querySelector('[class*="column_"]'), segments[6]]) {
+      await user.click(target as Element);
+      expect(tip()).toHaveTextContent(/^Fri, Dec 18, 2026/);
+    }
+    expect(props.onPick).not.toHaveBeenCalled();
+    await user.click(segments[0] as Element);
+    expect(props.onPick).toHaveBeenCalledOnce();
+    expect(tip()).toBeNull();
+  });
+
   it('shows lower bounds and gaps in the tooltip', async () => {
     const user = userEvent.setup();
     const { container } = chart('otherWithGaps');

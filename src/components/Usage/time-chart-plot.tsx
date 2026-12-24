@@ -18,7 +18,7 @@ const ownGaps = ({ counts }: Part) => (counts ? gaps(counts) : '');
 
 export function PartCount({ part }: { part: Part }) {
   const own = ownGaps(part);
-  return <>{cellCount(part)}{own && <small>{own}</small>}</>;
+  return <>{cellCount(part)}{own && <small className={styles.ownGaps}>{own}</small>}</>;
 }
 
 function slotWords(slot: Slot, series: ChartSeries[], measure: Measure) {
@@ -104,7 +104,9 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
   }
   function zoom(index: number) {
     const slot = slots[index];
-    if (slot?.counts) onZoom?.({ fromMs: slot.fromMs, toMs: slot.toMs });
+    if (!slot?.counts || !onZoom) return;
+    setActive(undefined);
+    onZoom({ fromMs: slot.fromMs, toMs: slot.toMs });
   }
 
   return (
@@ -135,16 +137,14 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
             const middle = left + step / 2;
             const box = { x, width: barWidth, fill: `url(#${hatch})`, className: styles.gapBox };
             const laneText = missing && compactCount(missing);
-            const clickable = slot.counts && (onZoom || pickable);
             return (
               <g key={slot.fromMs} role={onZoom && slot.counts ? 'button' : 'img'} className={styles.slot} data-state={state}
                 aria-label={slotWords(slot, series, measure)} tabIndex={index === stop ? 0 : -1}
                 onFocus={() => { setCurrent(index); setActive(index); }} onBlur={() => setActive(undefined)}
+                // Not on enter: results that come back under a resting pointer must not show the tooltip again after a click.
                 onMouseMove={() => setActive(index)} onMouseLeave={() => setActive(undefined)}
                 // A click that starts a read takes no focus. Returning it later would open the tooltip again.
-                onMouseDown={(event) => { if (clickable) event.preventDefault(); }}
-                // Only a move of the pointer shows the tooltip again, not the results coming back under it.
-                onClickCapture={() => { if (clickable) setActive(undefined); }}
+                onMouseDown={(event) => { if (slot.counts && (onZoom || pickable)) event.preventDefault(); }}
                 onKeyDown={(event) => handleKeyDown(event, index)} onClick={() => zoom(index)}>
                 <rect className={styles.column} x={left} y={plot.top - 20} width={step} height={plot.height + 20 + lane} />
                 {segments.map(({ id, y, height }) => {
@@ -154,7 +154,7 @@ export function TimeChartPlot({ slots, series, measure, label, highlighted, colo
                     <rect key={id} data-series={id} x={x} y={y} width={barWidth} height={height > 3 ? height - 1 : height}
                       fill={id === 'missing' ? `url(#${hatch})` : color(id)}
                       opacity={highlighted && highlighted !== id ? 0.2 : 1}
-                      onClick={option && ((event) => { event.stopPropagation(); onPick(option); })} />
+                      onClick={option && ((event) => { event.stopPropagation(); setActive(undefined); onPick(option); })} />
                   );
                 })}
                 {state === 'capped' && <>
