@@ -852,7 +852,7 @@ mod tests {
             let _lock = state.config_manager.lock().unwrap();
             let owners = std::sync::Arc::strong_count(&state.config_manager);
             for _ in 0..64 {
-                let mut waiting = Box::pin(read());
+                let mut waiting = std::pin::pin!(read());
                 assert!(waiting.as_mut().now_or_never().is_none());
                 assert_eq!(read().now_or_never(), Some(Err(InvalidQuery)));
                 cancel(window, "q".into());
