@@ -18,7 +18,7 @@ const ownGaps = ({ counts }: Part) => (counts ? gaps(counts) : '');
 
 export function PartCount({ part }: { part: Part }) {
   const own = ownGaps(part);
-  return <>{cellCount(part)}{own && <small>{own}</small>}</>;
+  return <>{cellCount(part)}{own && <small className={styles.ownGaps}>{own}</small>}</>;
 }
 
 function slotWords(slot: Slot, series: ChartSeries[], measure: Measure) {

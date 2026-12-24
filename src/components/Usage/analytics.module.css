@@ -299,20 +299,33 @@
 
 .tip dl > div {
   display: flex;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  column-gap: 8px;
 }
 
 .tip dt {
+  flex: 1;
   min-width: 0;
 }
 
+/* Its number stands beside the label, its gaps on a line below both. */
 .tip dd {
-  text-align: right;
+  display: contents;
 }
 
 .tip small {
   margin-left: 4px;
+}
+
+.tip .ownGaps {
+  flex-basis: 100%;
+  margin: 0;
+  text-align: right;
+}
+
+/* The table keeps other small text on one line. Several gaps would make its columns very wide. */
+.panelBody .ownGaps {
+  white-space: normal;
 }
 
 .tipGaps {
