@@ -34,6 +34,7 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -596,7 +597,8 @@ async fn run_scheduled_agent(
     let deps = AssistantDeps {
         workspace_id: workspace_id.to_string(),
         pool: pool.clone(),
-        app: app_handle.clone(),
+        state: app_handle.state::<AppState>().inner().clone(),
+        host: Arc::new(app_handle.clone()),
     };
 
     tracing::info!(

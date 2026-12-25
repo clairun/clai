@@ -1,8 +1,5 @@
-use tauri::Manager;
-
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::tools::{ask_user, local, registry, workspace_tasks};
-use crate::AppState;
 
 use super::ToolExecutionContext;
 
@@ -132,8 +129,7 @@ async fn execute_external_mcp_tool(
     tool_name: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let state = deps.app.state::<AppState>();
-    let mut manager = state.mcp_client_manager.lock().await;
+    let mut manager = deps.state.mcp_client_manager.lock().await;
     manager
         .execute_tool(&context.run_context.mcp_server_ids, tool_name, params)
         .await

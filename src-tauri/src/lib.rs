@@ -34,6 +34,7 @@ mod cli;
 mod commands;
 mod config;
 mod db;
+mod desktop_host;
 mod fs_removal;
 #[cfg(target_os = "linux")]
 mod linux_launchers;
@@ -76,7 +77,22 @@ pub mod runtime {
 /// This struct holds all the shared resources that commands need access to.
 /// It's registered with Tauri via `.manage()` and injected into commands
 /// via `State<'_, AppState>`.
-pub struct AppState {
+///
+/// Clones share the same resources, so the engine can hold the state without
+/// a Tauri handle.
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &AppStateInner {
+        &self.0
+    }
+}
+
+/// The fields of [`AppState`], reached through it.
+pub struct AppStateInner {
     /// Configuration manager for providers, automations, and MCP servers.
     pub config_manager: Arc<Mutex<ConfigManager>>,
     /// External MCP client registry.
@@ -103,18 +119,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Construct application state for integration tests that exercise helper
-    /// code without starting a Tauri app.
-    #[doc(hidden)]
-    pub fn new_for_tests(
-        config_manager: ConfigManager,
-        workspace_index: WorkspaceIndex,
-    ) -> Result<Self, String> {
-        let initial_config = config_manager.get();
+    /// Builds the state; opens no database and starts no task.
+    pub fn new(config_manager: ConfigManager, workspace_index: WorkspaceIndex) -> Self {
         let mut mcp_client_manager = mcp::client::McpClientManager::new();
-        mcp_client_manager.sync_from_config(&initial_config);
+        mcp_client_manager.sync_from_config(&config_manager.get());
 
-        Ok(Self {
+        Self(Arc::new(AppStateInner {
             config_manager: Arc::new(Mutex::new(config_manager)),
             mcp_discovery: mcp_client_manager.discovery_status(),
             mcp_client_manager: AsyncMutex::new(mcp_client_manager),
@@ -127,7 +137,17 @@ impl AppState {
             terminals: commands::terminal::TerminalRegistry::new(),
             app_updates: commands::app_updates::AppUpdateRuntime::new(),
             storage_ready: watch::channel(None).0,
-        })
+        }))
+    }
+
+    /// [`Self::new`] for integration tests that exercise helper code
+    /// without starting a Tauri app.
+    #[doc(hidden)]
+    pub fn new_for_tests(
+        config_manager: ConfigManager,
+        workspace_index: WorkspaceIndex,
+    ) -> Result<Self, String> {
+        Ok(Self::new(config_manager, workspace_index))
     }
 
     /// The workspace's stored configuration plus the roster it currently
@@ -334,34 +354,13 @@ pub fn run() {
             std::process::exit(error.code);
         });
 
-    // Initialize agent scheduler
-    let scheduler = agents::create_shared_scheduler();
-
-    // Register default automation definitions and restore enabled instances
-    agents::init::initialize_scheduler(&scheduler, &config_manager);
-
-    // Clone scheduler before moving into state (needed for runner and for
-    // post-DB population from workspace_agents).
-    let runner_scheduler = scheduler.clone();
-    let post_db_scheduler = scheduler.clone();
-
     // Create the shared application state
-    let mut mcp_client_manager = mcp::client::McpClientManager::new();
-    mcp_client_manager.sync_from_config(&initial_config);
-    let state = AppState {
-        config_manager: Arc::new(Mutex::new(config_manager)),
-        mcp_discovery: mcp_client_manager.discovery_status(),
-        mcp_client_manager: AsyncMutex::new(mcp_client_manager),
-        pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
-        scheduler,
-        pending_approvals: assistant::approvals::permissions::PendingApprovals::new(),
-        pending_path_grants: assistant::approvals::path_grants::PendingPathGrants::new(),
-        pending_network_requests: Default::default(),
-        workspace_index: Arc::new(RwLock::new(workspace_index)),
-        terminals: commands::terminal::TerminalRegistry::new(),
-        app_updates: commands::app_updates::AppUpdateRuntime::new(),
-        storage_ready: watch::channel(None).0,
-    };
+    let state = AppState::new(config_manager, workspace_index);
+
+    // Clone the scheduler before the state moves into Tauri (needed for the
+    // runner and for post-DB population from workspace_agents).
+    let runner_scheduler = state.scheduler.clone();
+    let post_db_scheduler = state.scheduler.clone();
 
     // Build and run the Tauri application
     tauri::Builder::default()
@@ -917,7 +916,8 @@ fn resume_open_workspaces(app: &tauri::AppHandle, state: &AppState) {
         let deps = assistant::engine::AssistantDeps {
             workspace_id: locator.id,
             pool,
-            app: app.clone(),
+            state: state.clone(),
+            host: Arc::new(app.clone()),
         };
         tauri::async_runtime::spawn(assistant::dispatcher::resume_workspace(deps));
     }

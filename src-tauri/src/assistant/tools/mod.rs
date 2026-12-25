@@ -18,10 +18,28 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::assistant::engine::AssistantDeps;
+use crate::assistant::host::{RequestRoute, UserRequest};
 use crate::assistant::network::run_state::RunNetwork;
 use crate::assistant::run_context::RunContext;
 use crate::assistant::types::{RunId, SessionId, ToolCallId};
 use crate::config::FilesystemPathGrant;
+
+/// Fails with the host's reason when no user can answer `request`. Call it
+/// before registering the request, so a refused one leaves nothing waiting.
+fn require_user(
+    deps: &AssistantDeps,
+    context: &ToolExecutionContext,
+    request: UserRequest<'_>,
+) -> Result<(), String> {
+    match deps.host.route_request(request) {
+        RequestRoute::AskUser => Ok(()),
+        RequestRoute::Refuse(reason) => {
+            context.note_warning();
+            Err(reason)
+        }
+    }
+}
 
 /// Terminal human-wait handling: if a CLAI-owned prompt for user input or
 /// permission is abandoned without a decision, cancel the run and never return

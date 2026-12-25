@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 
-use tauri::{Emitter, State};
+use tauri::State;
 
 use crate::assistant::approvals::permissions::{
-    AskFirstDecision, AttentionUpdate, PendingApprovalOutcome, PermissionRequest,
-    PERMISSION_ATTENTION_EVENT, PERMISSION_REQUEST_EVENT, PERMISSION_RESOLVED_EVENT,
+    AskFirstDecision, PendingApprovalOutcome, PermissionRequest,
 };
+use crate::assistant::approvals::{publish_requested, publish_resolved};
+use crate::assistant::host::{ApprovalKind, ApprovalRequest};
 use crate::config::workspace_config;
 use crate::AppState;
 
@@ -57,14 +58,16 @@ pub async fn submit_permission_decision(
         &request_id,
         decision,
         |workspace_id, remaining| {
-            emit_permission_resolved(&app, &request_id);
-            emit_attention(&app, workspace_id, remaining);
+            publish_resolved(
+                &app,
+                ApprovalKind::Permission,
+                &request_id,
+                workspace_id.as_deref(),
+                remaining,
+            );
         },
         |request, pending| {
-            if let Err(e) = app.emit(PERMISSION_REQUEST_EVENT, request) {
-                tracing::warn!("Failed to emit permission request event: {}", e);
-            }
-            emit_attention(&app, request.workspace_id.clone(), pending);
+            publish_requested(&app, ApprovalRequest::Permission(request), pending);
         },
     )
     .await
@@ -207,31 +210,6 @@ fn remove_ask_first_rules(agent: &mut workspace_config::WorkspaceAgent, rules: &
     let before = list.len();
     list.retain(|entry| !rules.iter().any(|rule| rule.trim() == entry.trim()));
     list.len() != before
-}
-
-/// Emits the per-workspace pending-count update so the fleet card UI can
-/// render a badge.
-pub fn emit_attention(app: &tauri::AppHandle, workspace_id: Option<String>, pending_count: u32) {
-    if let Some(id) = workspace_id.as_deref() {
-        crate::attention_notifications::AttentionNotifications::schedule_refresh(app, id);
-    }
-    let payload = AttentionUpdate {
-        workspace_id,
-        pending_count,
-    };
-    if let Err(e) = app.emit(PERMISSION_ATTENTION_EVENT, payload) {
-        tracing::warn!("Failed to emit permission attention event: {}", e);
-    }
-}
-
-/// Tell the frontend to drop the approval card for `request_id`.
-pub fn emit_permission_resolved(app: &tauri::AppHandle, request_id: &str) {
-    if let Err(e) = app.emit(
-        PERMISSION_RESOLVED_EVENT,
-        serde_json::json!({ "requestId": request_id }),
-    ) {
-        tracing::warn!("Failed to emit permission resolved event: {}", e);
-    }
 }
 
 #[cfg(test)]

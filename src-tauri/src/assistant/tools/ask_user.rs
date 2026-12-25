@@ -39,7 +39,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::assistant::engine::AssistantDeps;
-use crate::assistant::events::{emit_event, AssistantUiEvent};
+use crate::assistant::events::AssistantUiEvent;
+use crate::assistant::host::UserRequest;
 use crate::assistant::repository;
 use crate::assistant::tools::ToolExecutionContext;
 
@@ -233,8 +234,7 @@ pub fn purge_workspace(workspace_id: &str) -> usize {
 /// human answer (a no-op when the run already ended).
 struct PendingGuard {
     id: String,
-    app: tauri::AppHandle,
-    workspace_id: String,
+    deps: AssistantDeps,
     session: crate::assistant::types::AssistantSession,
     run_id: String,
     cancel_token: tokio_util::sync::CancellationToken,
@@ -248,9 +248,7 @@ impl PendingGuard {
 
     async fn abandon_and_stop<T>(&mut self) -> T {
         forget(&self.id);
-        let _ = emit_event(
-            &self.app,
-            &self.workspace_id,
+        let _ = self.deps.emit(
             &self.session,
             Some(self.run_id.as_str()),
             AssistantUiEvent::AskUserResolved {
@@ -269,15 +267,12 @@ impl Drop for PendingGuard {
         }
         self.cancel_token.cancel();
         forget(&self.id);
-        let app = self.app.clone();
-        let workspace_id = self.workspace_id.clone();
+        let deps = self.deps.clone();
         let session = self.session.clone();
         let run_id = self.run_id.clone();
         let pending_id = self.id.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = emit_event(
-                &app,
-                &workspace_id,
+            let _ = deps.emit(
                 &session,
                 Some(run_id.as_str()),
                 AssistantUiEvent::AskUserResolved { pending_id },
@@ -333,6 +328,7 @@ pub async fn execute(
         extra_context: params.context,
         requested_at: repository::now_ms(),
     };
+    super::require_user(deps, context, UserRequest::Question(&ask))?;
     let requested = AssistantUiEvent::AskUserRequested {
         pending_id: pending_id.clone(),
         question: ask.question.clone(),
@@ -347,8 +343,7 @@ pub async fn execute(
         .insert(pending_id.clone(), PendingEntry { ask, tx });
     let mut guard = PendingGuard {
         id: pending_id.clone(),
-        app: deps.app.clone(),
-        workspace_id: deps.workspace_id.clone(),
+        deps: deps.clone(),
         session: session.clone(),
         run_id: context.run_id.clone(),
         cancel_token: context.cancel_token.clone(),

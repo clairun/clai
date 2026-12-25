@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 
-use tauri::{Emitter, State};
+use tauri::State;
 
 use crate::assistant::approvals::network_access::{
     LocalListenerCard, NetworkAccessDecision, NetworkAccessRequest, PendingNetworkOutcome,
-    NETWORK_ACCESS_ATTENTION_EVENT, NETWORK_ACCESS_REQUEST_EVENT, NETWORK_ACCESS_RESOLVED_EVENT,
 };
-use crate::assistant::approvals::permissions::AttentionUpdate;
+use crate::assistant::approvals::{publish_requested, publish_resolved};
+use crate::assistant::host::{ApprovalKind, ApprovalRequest};
 use crate::assistant::network::matcher::{
     approved_entry, is_local_name, parse_entry, parse_local_port, LOCALHOST,
 };
@@ -48,14 +48,16 @@ pub async fn submit_network_access_decision(
         &request_id,
         decision,
         |workspace_id, remaining| {
-            emit_network_access_resolved(&app, &request_id);
-            emit_attention(&app, workspace_id, remaining);
+            publish_resolved(
+                &app,
+                ApprovalKind::NetworkAccess,
+                &request_id,
+                workspace_id.as_deref(),
+                remaining,
+            );
         },
         |request, pending| {
-            if let Err(e) = app.emit(NETWORK_ACCESS_REQUEST_EVENT, request) {
-                tracing::warn!("Failed to emit network access request event: {}", e);
-            }
-            emit_attention(&app, request.workspace_id.clone(), pending);
+            publish_requested(&app, ApprovalRequest::NetworkAccess(request), pending);
         },
     )
     .await
@@ -268,29 +270,6 @@ fn add_local_port(policy: &mut NetworkPolicy, grant: &LocalPortGrant) -> bool {
         policy.local_ports.push(grant.clone());
     }
     !listed
-}
-
-pub fn emit_attention(app: &tauri::AppHandle, workspace_id: Option<String>, pending_count: u32) {
-    if let Some(id) = workspace_id.as_deref() {
-        crate::attention_notifications::AttentionNotifications::schedule_refresh(app, id);
-    }
-    let payload = AttentionUpdate {
-        workspace_id,
-        pending_count,
-    };
-    if let Err(e) = app.emit(NETWORK_ACCESS_ATTENTION_EVENT, payload) {
-        tracing::warn!("Failed to emit network access attention event: {}", e);
-    }
-}
-
-/// Tells every view showing the request to drop it.
-pub fn emit_network_access_resolved(app: &tauri::AppHandle, request_id: &str) {
-    if let Err(e) = app.emit(
-        NETWORK_ACCESS_RESOLVED_EVENT,
-        serde_json::json!({ "requestId": request_id }),
-    ) {
-        tracing::warn!("Failed to emit network access resolved event: {}", e);
-    }
 }
 
 #[cfg(test)]

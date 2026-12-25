@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use tauri::{AppHandle, Manager};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::assistant::events::{emit_event, AssistantUiEvent};
+use crate::assistant::host::EngineHost;
 use crate::assistant::providers;
 use crate::assistant::providers::types::ProviderError;
 use crate::assistant::repository;
@@ -20,7 +20,8 @@ pub struct AssistantDeps {
     /// The workspace that owns `pool`.
     pub workspace_id: String,
     pub pool: DbPool,
-    pub app: AppHandle,
+    pub state: AppState,
+    pub host: Arc<dyn EngineHost>,
 }
 
 impl AssistantDeps {
@@ -31,14 +32,18 @@ impl AssistantDeps {
         run_id: Option<&str>,
         event: AssistantUiEvent,
     ) -> Result<(), String> {
-        emit_event(&self.app, &self.workspace_id, session, run_id, event)
+        emit_event(
+            self.host.as_ref(),
+            &self.workspace_id,
+            session,
+            run_id,
+            event,
+        )
     }
 
-    /// The connection `id` as configured now, `None` when it is gone or the
-    /// app state is unavailable.
+    /// The connection `id` as configured now, `None` when it is gone.
     pub fn provider_connection(&self, id: &str) -> Option<ProviderConnection> {
-        self.app
-            .try_state::<AppState>()?
+        self.state
             .config_manager
             .lock()
             .ok()?
@@ -87,19 +92,15 @@ pub(super) async fn run_session_turn(
     let session = repository::get_session(&deps.pool, &input.session_id)
         .await?
         .ok_or_else(|| AssistantEngineError::SessionNotFound(input.session_id.clone()))?;
-    let app_state = deps.app.try_state::<AppState>();
     let Some(connection) = deps.provider_connection(&input.connection_id) else {
         let error = AssistantEngineError::ProviderNotConfigured(input.connection_id.clone());
         return fail_before_start(deps, &session, &input, error).await;
     };
-    let run_context = match app_state.as_ref() {
-        Some(state) => resolve_run_context(
-            state.inner(),
-            &deps.workspace_id,
-            session.context.automation_id.as_deref(),
-        ),
-        None => Err("application state is not available".to_string()),
-    };
+    let run_context = resolve_run_context(
+        &deps.state,
+        &deps.workspace_id,
+        session.context.automation_id.as_deref(),
+    );
     let run_context = match run_context {
         Ok(run_context) => Arc::new(run_context),
         Err(error) => {

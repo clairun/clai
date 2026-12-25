@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 
-use tauri::{Emitter, State};
+use tauri::State;
 
 use crate::assistant::approvals::path_grants::{
-    PathGrantAttentionUpdate, PathGrantDecision, PathGrantRequest, PendingPathGrantOutcome,
-    PATH_GRANT_ATTENTION_EVENT, PATH_GRANT_RESOLVED_EVENT,
+    PathGrantDecision, PathGrantRequest, PendingPathGrantOutcome,
 };
+use crate::assistant::approvals::publish_resolved;
+use crate::assistant::host::ApprovalKind;
 use crate::config::{FilesystemPathAccess, FilesystemPathGrant, GrantOrigin};
 use crate::AppState;
 
@@ -57,8 +58,13 @@ pub async fn submit_path_grant_decision(
         return Err(no_pending_path_grant(&request_id));
     };
     // The request has left the queue, so say so even if persisting fails.
-    emit_path_grant_resolved(&app, &request_id);
-    emit_attention(&app, entry.workspace_id.clone(), remaining);
+    publish_resolved(
+        &app,
+        ApprovalKind::PathGrant,
+        &request_id,
+        entry.workspace_id.as_deref(),
+        remaining,
+    );
 
     // Persist *before* delivering. If the process dies between persist and
     // deliver, the next session reads the grant from extra_paths and the
@@ -215,29 +221,6 @@ fn upsert_grant(
         access,
         origin: Some(origin),
     });
-}
-
-pub fn emit_attention(app: &tauri::AppHandle, workspace_id: Option<String>, pending_count: u32) {
-    if let Some(id) = workspace_id.as_deref() {
-        crate::attention_notifications::AttentionNotifications::schedule_refresh(app, id);
-    }
-    let payload = PathGrantAttentionUpdate {
-        workspace_id,
-        pending_count,
-    };
-    if let Err(e) = app.emit(PATH_GRANT_ATTENTION_EVENT, payload) {
-        tracing::warn!("Failed to emit path-grant attention event: {}", e);
-    }
-}
-
-/// Tell the frontend to drop the path-grant card for `request_id`.
-pub fn emit_path_grant_resolved(app: &tauri::AppHandle, request_id: &str) {
-    if let Err(e) = app.emit(
-        PATH_GRANT_RESOLVED_EVENT,
-        serde_json::json!({ "requestId": request_id }),
-    ) {
-        tracing::warn!("Failed to emit path-grant resolved event: {}", e);
-    }
 }
 
 /// Helper for tools that need to enrich the request id on outbound logs.

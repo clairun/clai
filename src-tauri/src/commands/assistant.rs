@@ -24,6 +24,7 @@ use crate::db::DbPool;
 use crate::AppState;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -458,7 +459,8 @@ pub async fn assistant_send_message(
     let deps = AssistantDeps {
         workspace_id,
         pool: target_pool.clone(),
-        app,
+        state: state.inner().clone(),
+        host: Arc::new(app),
     };
     let (run, queued) = match dispatcher::kick(&deps, &session.id).await? {
         Kick::Started { run, .. } => (Some(run), false),
@@ -707,7 +709,8 @@ pub async fn assistant_cancel_run(
         let deps = AssistantDeps {
             workspace_id,
             pool: target_pool.clone(),
-            app,
+            state: state.inner().clone(),
+            host: Arc::new(app),
         };
         workspace_tasks::stop_task(&deps, &task.id).await?;
         return Ok(repository::get_run(&target_pool, &run_id)
