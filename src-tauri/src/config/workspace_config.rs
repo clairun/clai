@@ -15,7 +15,10 @@ use crate::config::{
 /// an `agents` array and a `defaultAgentId`. The number is the signal a
 /// downgraded build needs to say "this file is newer than me" rather than read
 /// it as an empty workspace.
-const WORKSPACE_CONFIG_VERSION: u32 = 2;
+///
+/// Bumped to 3 when the sixth field of a cron expression changed from a
+/// trailing year to leading seconds; see [`upgrade_schedule`].
+const WORKSPACE_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug)]
 pub enum WorkspaceConfigError {
@@ -62,8 +65,8 @@ pub struct WorkspaceSchedule {
     pub paused: bool,
     /// How the next run is computed. `Interval` (current behavior) fires
     /// `N` minutes after the previous completion. `Cron` fires at the
-    /// next wall-clock time matching a Vixie-style 5-field expression in
-    /// a user-chosen IANA timezone.
+    /// next wall-clock time matching a Vixie-style expression in a
+    /// user-chosen IANA timezone.
     #[serde(default)]
     pub kind: ScheduleKind,
     /// Unix-ms wall-clock time when this workspace's manager should run
@@ -113,7 +116,8 @@ pub enum ScheduleKind {
     Interval { interval_minutes: u32 },
     /// Fire at the next wall-clock time matching a 5-field Vixie cron
     /// expression in the given IANA timezone (e.g. `0 9 * * 1-5` in
-    /// `America/New_York` = weekdays at 9am NY-local across DST).
+    /// `America/New_York` = weekdays at 9am NY-local across DST). A sixth,
+    /// leading field selects seconds: `*/15 * * * * *` = every 15 s.
     Cron {
         expression: String,
         /// IANA timezone name. Empty / unknown values are rejected by
@@ -340,6 +344,17 @@ fn recover_legacy_main(
     serde_json::from_value(main.clone()).ok()
 }
 
+/// Before version 3, a six-field cron expression ended in a year. The text
+/// alone can't tell that form from leading seconds, so the version decides.
+fn upgrade_schedule(mut schedule: WorkspaceSchedule, version: u32) -> WorkspaceSchedule {
+    if version < 3 {
+        if let ScheduleKind::Cron { expression, .. } = &mut schedule.kind {
+            *expression = crate::agents::schedule::drop_wildcard_year(expression);
+        }
+    }
+    schedule
+}
+
 impl From<WorkspaceConfigFile> for WorkspaceConfig {
     fn from(file: WorkspaceConfigFile) -> Self {
         let main_agent = match file.main_agent {
@@ -357,7 +372,7 @@ impl From<WorkspaceConfigFile> for WorkspaceConfig {
             last_run_completed_at: file.last_run_completed_at,
             last_opened_at: file.last_opened_at,
             starred_at: file.starred_at,
-            schedule: file.schedule,
+            schedule: upgrade_schedule(file.schedule, file.version),
             main_agent,
             assignments: file.assignments,
             context: file.context,
@@ -1657,6 +1672,38 @@ mod main_agent_recovery_tests {
         let still: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&backup).unwrap()).unwrap();
         assert_eq!(still["agents"][1]["id"], "mate-1");
+    }
+
+    #[test]
+    fn a_year_wildcard_saved_before_seconds_is_never_read_as_seconds() {
+        let every_15 = "*/15 * * * * *";
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config =
+            WorkspaceConfig::new("ws".to_string(), "T".to_string(), 1, "main".to_string());
+        config.schedule.kind = ScheduleKind::Cron {
+            expression: every_15.to_string(),
+            timezone: "UTC".to_string(),
+        };
+        let expression = |config: &WorkspaceConfig| match &config.schedule.kind {
+            ScheduleKind::Cron { expression, .. } => expression.clone(),
+            other => panic!("expected Cron, got {other:?}"),
+        };
+
+        // Saved by this version, the first field is seconds and stays.
+        save(tmp.path(), &config).unwrap();
+        assert_eq!(expression(&load(tmp.path()).unwrap()), every_15);
+
+        // The same text in a version 2 file means every 15 minutes, and
+        // still does once this version has rewritten the file.
+        let path = config_path(tmp.path());
+        let saved = fs::read_to_string(&path).unwrap();
+        let old = saved.replace("\"version\": 3", "\"version\": 2");
+        assert_ne!(old, saved);
+        fs::write(&path, old).unwrap();
+        let upgraded = load(tmp.path()).unwrap();
+        assert_eq!(expression(&upgraded), "*/15 * * * *");
+        save(tmp.path(), &upgraded).unwrap();
+        assert_eq!(expression(&load(tmp.path()).unwrap()), "*/15 * * * *");
     }
 
     #[test]

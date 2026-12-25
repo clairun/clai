@@ -746,6 +746,42 @@ mod tests {
         assert!(instance.next_run_at.is_some());
     }
 
+    /// The next fire is computed when the run ends, so the fires that passed
+    /// while it ran are skipped rather than queued.
+    #[tokio::test]
+    async fn completing_a_tick_waits_for_the_next_15_second_fire() {
+        use crate::config::workspace_config::ScheduleKind;
+
+        let scheduler = crate::agents::create_shared_scheduler();
+        {
+            let mut sched = scheduler.lock().await;
+            sched.register_definition(crate::agents::AgentDefinition::new("agent-1", "Agent"));
+            sched.create_instance("agent-1").unwrap();
+            // Due a minute ago: four fires have passed since.
+            let due = chrono::Utc::now().timestamp_millis() - 60_000;
+            sched.set_instance_next_run_at("agent-1", Some(due));
+        }
+        let instance_id = claim_next_instance(&scheduler).await.expect("due");
+        let agent = AgentConfig::new(
+            "Agent".into(),
+            String::new(),
+            ScheduleKind::Cron {
+                expression: "*/15 * * * * *".into(),
+                timezone: "UTC".into(),
+            },
+        );
+
+        let before = chrono::Utc::now().timestamp_millis();
+        let next = complete_tick(&scheduler, &instance_id, true, &agent)
+            .await
+            .expect("valid schedule");
+        let after = chrono::Utc::now().timestamp_millis();
+
+        assert!(before < next && next <= after + 15_000);
+        assert_eq!(next % 15_000, 0);
+        assert_eq!(scheduler.lock().await.next_due_ms(), Some(next));
+    }
+
     // The scheduled agent is looked up in its own workspace only: another
     // workspace's unreadable config must not stop it from starting.
     #[test]
