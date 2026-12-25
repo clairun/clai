@@ -120,8 +120,15 @@ pub fn apply_workspace_schedule(
 /// the wrong day. Valid targets are kept even when `now` is behind them,
 /// so a slow clock can't add a run. Past-due targets are kept so the
 /// missed run still fires, and any error keeps the stored value.
+///
+/// Without a stored target the workspace runs now, unless its schedule is
+/// invalid: the runner stored none because it could not compute one, and
+/// running now would repeat on every app start.
 fn seeded_next_run_at(schedule: &workspace_config::WorkspaceSchedule, now: i64) -> Option<i64> {
-    let stored = schedule.next_run_at_unix_ms?;
+    let Some(stored) = schedule.next_run_at_unix_ms else {
+        let next = crate::agents::schedule::compute_next_run_at(&schedule.kind, now);
+        return next.is_err().then_some(i64::MAX);
+    };
     let workspace_config::ScheduleKind::Cron {
         expression,
         timezone,
@@ -248,6 +255,15 @@ mod tests {
         assert_eq!(
             seeded_next_run_at(&schedule(cron("0 9 * * 1"), None), now),
             None
+        );
+    }
+
+    #[test]
+    fn an_invalid_schedule_without_a_target_stays_parked_after_a_restart() {
+        let with_year = schedule(cron("0 9 * * 1 2026"), None);
+        assert_eq!(
+            seeded_next_run_at(&with_year, utc_ms(8, 0, 0)),
+            Some(i64::MAX)
         );
     }
 
