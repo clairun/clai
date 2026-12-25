@@ -26,12 +26,12 @@ const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
 const openWorkspacePath = vi.mocked(workspaceClient.openWorkspacePath);
 const openPdf = vi.mocked(pdfDocument.openPdf);
 
-const entry: WorkspaceFileEntry = {
+const pdfEntry: WorkspaceFileEntry = {
   path: 'out/report.pdf', relativePath: 'out/report.pdf', name: 'report.pdf', viewer: 'pdf', size: null, updatedAt: null, preview: null,
 };
 
 // The panel as the workspace page renders it.
-const Page = () => {
+const Page = ({ entry = pdfEntry }: { entry?: WorkspaceFileEntry }) => {
   const opens = useDefaultAppOpens();
   return (
     <WorkspaceFilePreviewPanel
@@ -87,7 +87,7 @@ beforeEach(() => {
     }
     disconnect() {}
   });
-  readBytes.mockResolvedValue({ path: entry.path, mime: 'application/octet-stream', base64: btoa('%PDF') });
+  readBytes.mockResolvedValue({ path: pdfEntry.path, mime: 'application/octet-stream', base64: btoa('%PDF') });
 });
 afterEach(() => {
   // Unmount first: pending effects still need the observers.
@@ -126,6 +126,37 @@ describe('PDF preview', () => {
     expect(canvasIn('Page 1 of 2')).toBeNull();
     expect(canvas).toHaveProperty('width', 0);
     expect(first.cleanup).toHaveBeenCalled();
+  });
+
+  it('draws one page at a time and frees its images before the next', async () => {
+    let finish = () => {};
+    const first = pageOf(200, 300, () => new Promise((resolve) => { finish = resolve; }));
+    const [second, third] = [pageOf(), pageOf()];
+    openPdf.mockResolvedValue({ pageCount: 3, pages: [first.page, second.page, third.page] });
+    render(<Page />);
+    await screen.findByText('3 pages');
+    for (const n of [1, 2, 3]) await setNear(`Page ${n} of 3`, true);
+    expect(first.render).toHaveBeenCalled();
+    expect(second.render).not.toHaveBeenCalled();
+
+    // Scrolled past before its turn.
+    await setNear('Page 2 of 3', false);
+    await act(async () => finish());
+    expect(canvasIn('Page 1 of 3')).not.toBeNull();
+    expect(second.render).not.toHaveBeenCalled();
+    expect(canvasIn('Page 3 of 3')).not.toBeNull();
+    expect(first.cleanup.mock.invocationCallOrder[0]).toBeLessThan(third.render.mock.invocationCallOrder[0] ?? 0);
+  });
+
+  it('replaces the pages with the reason when the images need too much memory', async () => {
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
+    render(<Page />);
+    await screen.findByText('1 page');
+    act(() => openPdf.mock.calls[0]?.[1].onTooLarge());
+
+    expect(screen.getByRole('alert')).toHaveTextContent('This PDF can’t be shown here. Its images need too much memory.');
+    expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
+    expect(screen.queryByRole('img')).not.toBeInTheDocument();
   });
 
   it('zooms in, out and back to the width, drawing the page again at each size', async () => {

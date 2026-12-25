@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import type { PDFPageProxy } from 'pdfjs-dist';
+import type { PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 import { base64ToBytes } from '../utils/htmlBundle';
 import { openPdf, pdfErrorMessage, type PdfDocument } from '../utils/pdfDocument';
@@ -29,10 +29,12 @@ interface PdfPageProps {
   /** CSS pixels. */
   width: number;
   scrollerRef: RefObject<HTMLElement | null>;
+  /** Settles when the pages asked to draw have: they draw one at a time, to hold one page's images. */
+  queueRef: RefObject<Promise<void>>;
 }
 
 /** One page, holding a canvas only while it is within a screen of the visible area. */
-function PdfPage({ page, label, width, scrollerRef }: PdfPageProps) {
+function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
   const [failed, setFailed] = useState(!page);
@@ -64,27 +66,33 @@ function PdfPage({ page, label, width, scrollerRef }: PdfPageProps) {
     const base = page.getViewport({ scale: 1 });
     const wanted = (width / base.width) * window.devicePixelRatio;
     const viewport = page.getViewport({ scale: canvasScale(base.width, base.height, wanted) });
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
-    const task = page.render({ canvas, viewport });
+    let task: RenderTask | undefined;
     let cancelled = false;
-    // The previous canvas stays, stretched, until this one is complete.
-    task.promise.then(
-      () => {
+    const draw = async () => {
+      if (cancelled) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      task = page.render({ canvas, viewport });
+      try {
+        await task.promise;
         if (cancelled) return;
+        // The previous canvas stays, stretched, until this one is complete.
         showCanvas(host, canvas);
         setFailed(false);
-      },
-      () => {
+      } catch {
         if (!cancelled) setFailed(true);
-      },
-    );
+      } finally {
+        // Frees the decoded images; drawing the page again decodes them again.
+        page.cleanup();
+      }
+    };
+    queueRef.current = queueRef.current.then(draw);
     return () => {
       cancelled = true;
-      task.cancel();
+      task?.cancel();
     };
-  }, [page, near, width]);
+  }, [page, near, width, queueRef]);
 
   return (
     <div className={styles.pdfPage} style={{ width, height: (width * size.height) / size.width }}>
@@ -100,6 +108,7 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
   const [fitWidth, setFitWidth] = useState(0);
   const width = fitWidth * zoom;
   const shownWidth = useRef(0);
+  const queueRef = useRef(Promise.resolve());
 
   useEffect(() => {
     const scroller = scrollerRef.current;
@@ -137,6 +146,7 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
               label={`Page ${index + 1} of ${pdf.pageCount}`}
               width={width}
               scrollerRef={scrollerRef}
+              queueRef={queueRef}
             />
           ))}
         </div>
@@ -183,6 +193,7 @@ export default function PdfPreview({ workspaceId, path, onOpenInDefaultApp }: Pd
           onMissingData: () => {
             if (!signal.aborted) setMissingData(true);
           },
+          onTooLarge: () => settle({ status: 'error', message: 'Its images need too much memory.' }),
         });
         settle({ status: 'ready', pdf });
       } catch (error) {
