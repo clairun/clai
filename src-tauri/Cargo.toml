@@ -140,8 +140,8 @@ chrono = { version = "0.4", features = ["serde"] }
 # across DST boundaries.
 chrono-tz = "0.10"
 # Parse and iterate Vixie-style cron expressions for workspace
-# schedules. We expose 5-field cron to the user and pad with a leading
-# "0 " internally because this crate requires a seconds field.
+# schedules. Users write 5 fields, or 6 with leading seconds; 5-field
+# expressions get a leading "0 " because this crate requires seconds.
 cron = "0.12"
 # Resolve the host's IANA timezone name once at startup so the frontend
 # can default new cron schedules to the user's local zone instead of
