@@ -17,11 +17,12 @@ const HELPER: &str = env!("CARGO_BIN_EXE_clai-sandbox-helper");
 /// A port no other test in this process gets. Not probed with a bind: a
 /// probe's socket is copied into every child forked meanwhile and keeps the
 /// port taken. Below the ephemeral range (32768+), so the kernel never
-/// hands these out; the process id keeps parallel test processes apart.
+/// hands these out; the process id makes a clash between parallel test
+/// processes unlikely.
 fn unique_port() -> u16 {
     const FIRST: u16 = 20_000;
     const PER_PROCESS: u16 = 20;
-    const BLOCKS: u32 = 500;
+    const BLOCKS: u32 = 10_000 / PER_PROCESS as u32;
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     assert!(
