@@ -46,11 +46,12 @@ const Page = ({ entry = pdfEntry }: { entry?: WorkspaceFileEntry }) => {
 };
 
 // jsdom has no layout: the test decides the panel's width and what is near.
+let resizePanel = (_width: number) => {};
 const observers: { target: Element; notify: (near: boolean) => void }[] = [];
 const PANEL_WIDTH = 400;
 
 const pageOf = (width = 200, height = 300, draw: () => Promise<void> = async () => {}) => {
-  const render = vi.fn((_options: { canvas: HTMLCanvasElement }) => ({ promise: draw(), cancel: vi.fn() }));
+  const render = vi.fn((_options: { canvas: HTMLCanvasElement }) => ({ promise: draw() }));
   const page = {
     getViewport: ({ scale }: { scale: number }) => ({ width: width * scale, height: height * scale }),
     render,
@@ -83,7 +84,8 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class {
     constructor(private callback: (entries: { contentRect: { width: number } }[]) => void) {}
     observe() {
-      this.callback([{ contentRect: { width: PANEL_WIDTH } }]);
+      resizePanel = (width) => this.callback([{ contentRect: { width } }]);
+      resizePanel(PANEL_WIDTH);
     }
     disconnect() {}
   });
@@ -148,6 +150,26 @@ describe('PDF preview', () => {
     expect(first.cleanup.mock.invocationCallOrder[0]).toBeLessThan(third.render.mock.invocationCallOrder[0] ?? 0);
   });
 
+  it('finishes a started drawing before it draws the page at a new width, and shows only the new one', async () => {
+    const finish: (() => void)[] = [];
+    const only = pageOf(200, 300, () => new Promise((resolve) => { finish.push(resolve); }));
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [only.page] });
+    render(<Page />);
+    await screen.findByText('1 page');
+    await setNear('Page 1 of 1', true);
+    for (const width of [500, 600]) await act(async () => resizePanel(width));
+    expect(only.render).toHaveBeenCalledTimes(1);
+
+    await act(async () => finish[0]?.());
+    expect(canvasIn('Page 1 of 1')).toBeNull();
+    expect(only.render.mock.calls[0]?.[0].canvas.width).toBe(0);
+    expect(only.cleanup.mock.invocationCallOrder[0]).toBeLessThan(only.render.mock.invocationCallOrder[1] ?? 0);
+
+    await act(async () => finish[1]?.());
+    expect(canvasIn('Page 1 of 1')).toHaveProperty('width', 600);
+    expect(only.render).toHaveBeenCalledTimes(2);
+  });
+
   it('replaces the pages with the reason when the images need too much memory', async () => {
     openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
     render(<Page />);
@@ -192,15 +214,14 @@ describe('PDF preview', () => {
 
   it('says which page is broken and still shows the others', async () => {
     const failing = pageOf(200, 300, () => Promise.reject(new Error('bad stream')));
-    openPdf.mockResolvedValue({ pageCount: 3, pages: [null, failing.page, pageOf().page] });
+    const throwing = pageOf(200, 300, () => { throw new Error('no canvas'); });
+    openPdf.mockResolvedValue({ pageCount: 4, pages: [null, failing.page, throwing.page, pageOf().page] });
     render(<Page />);
-    await screen.findByText('3 pages');
-    await setNear('Page 2 of 3', true);
-    await setNear('Page 3 of 3', true);
+    await screen.findByText('4 pages');
+    for (const n of [2, 3, 4]) await setNear(`Page ${n} of 4`, true);
 
-    expect(screen.getByText('Page 1 of 3 can’t be shown.')).toBeInTheDocument();
-    expect(screen.getByText('Page 2 of 3 can’t be shown.')).toBeInTheDocument();
-    expect(canvasIn('Page 3 of 3')).not.toBeNull();
+    for (const n of [1, 2, 3]) expect(screen.getByText(`Page ${n} of 4 can’t be shown.`)).toBeInTheDocument();
+    expect(canvasIn('Page 4 of 4')).not.toBeNull();
   });
 
   it('says when content or pages are left out', async () => {

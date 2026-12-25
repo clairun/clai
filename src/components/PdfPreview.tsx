@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import type { PDFPageProxy, RenderTask } from 'pdfjs-dist';
+import type { PDFPageProxy } from 'pdfjs-dist';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 import { base64ToBytes } from '../utils/htmlBundle';
 import { openPdf, pdfErrorMessage, type PdfDocument } from '../utils/pdfDocument';
@@ -66,31 +66,31 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
     const base = page.getViewport({ scale: 1 });
     const wanted = (width / base.width) * window.devicePixelRatio;
     const viewport = page.getViewport({ scale: canvasScale(base.width, base.height, wanted) });
-    let task: RenderTask | undefined;
-    let cancelled = false;
+    let outdated = false;
+    // Once started, a drawing finishes even if it is outdated: pdf.js goes on
+    // decoding the images of a cancelled one, next to those of the next.
     const draw = async () => {
-      if (cancelled) return;
+      if (outdated) return;
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
-      task = page.render({ canvas, viewport });
       try {
-        await task.promise;
-        if (cancelled) return;
+        await page.render({ canvas, viewport }).promise;
+        if (outdated) return;
         // The previous canvas stays, stretched, until this one is complete.
         showCanvas(host, canvas);
         setFailed(false);
       } catch {
-        if (!cancelled) setFailed(true);
+        if (!outdated) setFailed(true);
       } finally {
+        if (canvas.parentNode !== host) canvas.width = 0;
         // Frees the decoded images; drawing the page again decodes them again.
         page.cleanup();
       }
     };
     queueRef.current = queueRef.current.then(draw);
     return () => {
-      cancelled = true;
-      task?.cancel();
+      outdated = true;
     };
   }, [page, near, width, queueRef]);
 
