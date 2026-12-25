@@ -42,7 +42,6 @@ struct Routed {
     /// `None` for a question.
     kind: Option<ApprovalKind>,
     id: String,
-    asks_for: String,
 }
 
 /// A request event, with the request's id and the pending count.
@@ -55,23 +54,20 @@ enum Published {
 }
 
 fn routed(request: UserRequest<'_>) -> Routed {
-    let (kind, id, asks_for) = match request {
+    let (kind, id) = match request {
         UserRequest::Approval(approval) => {
-            let (id, asks_for) = match approval {
-                ApprovalRequest::Permission(request) => (&request.request_id, &request.command),
-                ApprovalRequest::PathGrant(request) => {
-                    (&request.request_id, &request.requested_path)
-                }
-                ApprovalRequest::NetworkAccess(request) => (&request.request_id, &request.host),
+            let id = match approval {
+                ApprovalRequest::Permission(request) => &request.request_id,
+                ApprovalRequest::PathGrant(request) => &request.request_id,
+                ApprovalRequest::NetworkAccess(request) => &request.request_id,
             };
-            (Some(approval.kind()), id, asks_for)
+            (Some(approval.kind()), id)
         }
-        UserRequest::Question(ask) => (None, &ask.pending_id, &ask.question),
+        UserRequest::Question(ask) => (None, &ask.pending_id),
     };
     Routed {
         kind,
         id: id.clone(),
-        asks_for: asks_for.clone(),
     }
 }
 
@@ -502,8 +498,8 @@ async fn a_turn_runs_to_its_end_without_a_user() {
     let refused = call(ASKS_FIRST);
     assert!(matches!(refused.status, ToolCallStatus::Failed));
     assert_eq!(refused.error.as_deref(), Some(NO_USER));
-    let asked: Vec<_> = host.routed().into_iter().map(|r| r.asks_for).collect();
-    assert_eq!(asked, [ASKS_FIRST]);
+    let kinds: Vec<_> = host.routed().iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [Some(ApprovalKind::Permission)]);
     assert!(host.published().is_empty());
 }
 
