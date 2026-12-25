@@ -409,8 +409,10 @@ impl From<WorkspaceConfig> for WorkspaceConfigFile {
     }
 }
 
+/// Every save writes the version, so a file without one is treated as the
+/// oldest format.
 fn default_workspace_config_version() -> u32 {
-    WORKSPACE_CONFIG_VERSION
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1704,6 +1706,26 @@ mod main_agent_recovery_tests {
         assert_eq!(expression(&upgraded), "*/15 * * * *");
         save(tmp.path(), &upgraded).unwrap();
         assert_eq!(expression(&load(tmp.path()).unwrap()), "*/15 * * * *");
+    }
+
+    #[test]
+    fn a_config_without_a_version_is_upgraded_like_an_old_one() {
+        let config = parse(serde_json::json!({
+            "id": "ws",
+            "title": "T",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "schedule": {
+                "enabled": true,
+                "kind": { "type": "cron", "expression": "*/15 * * * * *", "timezone": "UTC" }
+            }
+        }));
+        let kind = ScheduleKind::Cron {
+            expression: "*/15 * * * *".to_string(),
+            timezone: "UTC".to_string(),
+        };
+        assert_eq!(config.schedule.kind, kind);
+        assert_eq!(serde_json::to_value(&config).unwrap()["version"], 3);
     }
 
     #[test]
