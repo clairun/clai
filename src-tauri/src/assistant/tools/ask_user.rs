@@ -302,6 +302,19 @@ pub async fn execute(
     // Read before the question is registered: an error after that point
     // would drop the guard and cancel the run.
 
+    let pending_id = Uuid::new_v4().to_string();
+    let ask = PendingAsk {
+        pending_id: pending_id.clone(),
+        workspace_id: deps.workspace_id.clone(),
+        session_id: session.id.clone(),
+        question,
+        options: sanitize_options(params.options),
+        multi_select: params.multi_select.unwrap_or(false),
+        extra_context: params.context,
+        requested_at: repository::now_ms(),
+    };
+    super::require_user(deps, context, UserRequest::Question(&ask))?;
+
     // Supersede any orphaned ask for this session (the model re-asking
     // after a CLI transport drop lost the original call). The frontend
     // keeps one ask panel per session, so the fresh question below
@@ -317,18 +330,6 @@ pub async fn execute(
         );
     }
 
-    let pending_id = Uuid::new_v4().to_string();
-    let ask = PendingAsk {
-        pending_id: pending_id.clone(),
-        workspace_id: deps.workspace_id.clone(),
-        session_id: session.id.clone(),
-        question,
-        options: sanitize_options(params.options),
-        multi_select: params.multi_select.unwrap_or(false),
-        extra_context: params.context,
-        requested_at: repository::now_ms(),
-    };
-    super::require_user(deps, context, UserRequest::Question(&ask))?;
     let requested = AssistantUiEvent::AskUserRequested {
         pending_id: pending_id.clone(),
         question: ask.question.clone(),

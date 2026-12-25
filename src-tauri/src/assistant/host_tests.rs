@@ -284,6 +284,30 @@ async fn a_request_the_host_refuses_fails_at_once_and_leaves_nothing_waiting() {
     assert!(!context.cancel_token.is_cancelled(), "the run goes on");
 }
 
+/// The older question's own call may still be waiting for its answer.
+#[tokio::test]
+async fn a_refused_question_leaves_an_older_one_waiting() {
+    let fixture = Fixture::new(TestHost::new(RequestRoute::AskUser)).await;
+    let (older, newer) = (fixture.context(), fixture.context());
+    let without_user = AssistantDeps {
+        host: TestHost::without_user(),
+        ..fixture.deps.clone()
+    };
+    let is_waiting = || ask_user::session_has_pending_ask(&fixture.session_id);
+
+    let refused = async {
+        eventually(async || is_waiting().then_some(())).await;
+        let params = json!({ "question": "And now?" });
+        let result = bounded(execute_tool(&without_user, &newer, "ask_user", params)).await;
+        assert_eq!(result.unwrap_err(), NO_USER);
+        assert!(is_waiting(), "the older question was withdrawn");
+    };
+    tokio::select! {
+        result = fixture.ask(&older) => panic!("nobody answered: {result:?}"),
+        () = refused => {}
+    }
+}
+
 #[tokio::test]
 async fn a_forwarded_grant_waits_for_the_answer() {
     let fixture = Fixture::new(TestHost::new(RequestRoute::AskUser)).await;
