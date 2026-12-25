@@ -1,0 +1,213 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { PDFPageProxy } from 'pdfjs-dist';
+import * as workspaceClient from '../workspace/client';
+import * as pdfDocument from '../utils/pdfDocument';
+import { useDefaultAppOpens } from '../hooks/useDefaultAppOpens';
+import type { WorkspaceFileEntry } from '../generated/bindings';
+import WorkspaceFilePreviewPanel from './WorkspaceFilePreviewPanel';
+
+vi.mock('../workspace/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../workspace/client')>()),
+  readWorkspaceFile: vi.fn(),
+  readWorkspaceFileBase64: vi.fn(),
+  openWorkspaceArtifact: vi.fn(),
+  openWorkspacePath: vi.fn(),
+}));
+vi.mock('../utils/pdfDocument', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../utils/pdfDocument')>()),
+  openPdf: vi.fn(),
+}));
+
+const readWorkspaceFile = vi.mocked(workspaceClient.readWorkspaceFile);
+const readBytes = vi.mocked(workspaceClient.readWorkspaceFileBase64);
+const openWorkspaceArtifact = vi.mocked(workspaceClient.openWorkspaceArtifact);
+const openWorkspacePath = vi.mocked(workspaceClient.openWorkspacePath);
+const openPdf = vi.mocked(pdfDocument.openPdf);
+
+const entry: WorkspaceFileEntry = {
+  path: 'out/report.pdf', relativePath: 'out/report.pdf', name: 'report.pdf', viewer: 'pdf', size: null, updatedAt: null, preview: null,
+};
+
+// The panel as the workspace page renders it.
+const Page = () => {
+  const opens = useDefaultAppOpens();
+  return (
+    <WorkspaceFilePreviewPanel
+      workspaceId="ws-1"
+      kind="artifact"
+      entry={entry}
+      onClose={() => {}}
+      defaultAppOpen={opens.statusOf('ws-1', entry.path)}
+      onOpenInDefaultApp={() => void opens.open('ws-1', entry.path)}
+    />
+  );
+};
+
+// jsdom has no layout: the test decides the panel's width and what is near.
+const observers: { target: Element; notify: (near: boolean) => void }[] = [];
+const PANEL_WIDTH = 400;
+
+const pageOf = (width = 200, height = 300, draw: () => Promise<void> = async () => {}) => {
+  const render = vi.fn((_options: { canvas: HTMLCanvasElement }) => ({ promise: draw(), cancel: vi.fn() }));
+  const page = {
+    getViewport: ({ scale }: { scale: number }) => ({ width: width * scale, height: height * scale }),
+    render,
+    cleanup: vi.fn(),
+  };
+  return { page: page as unknown as PDFPageProxy, render, cleanup: page.cleanup };
+};
+
+const canvasIn = (name: string) => screen.getByRole('img', { name }).querySelector('canvas');
+const setNear = async (name: string, near: boolean) => {
+  const observer = await waitFor(() => {
+    const found = observers.find(({ target }) => target === screen.getByRole('img', { name }));
+    if (!found) throw new Error(`${name} is not observed yet`);
+    return found;
+  });
+  act(() => observer.notify(near));
+  // The page it starts to draw settles.
+  await act(async () => {});
+};
+
+beforeEach(() => {
+  observers.length = 0;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private callback: (entries: { isIntersecting: boolean }[]) => void) {}
+    observe(target: Element) {
+      observers.push({ target, notify: (isIntersecting) => this.callback([{ isIntersecting }]) });
+    }
+    disconnect() {}
+  });
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private callback: (entries: { contentRect: { width: number } }[]) => void) {}
+    observe() {
+      this.callback([{ contentRect: { width: PANEL_WIDTH } }]);
+    }
+    disconnect() {}
+  });
+  readBytes.mockResolvedValue({ path: entry.path, mime: 'application/octet-stream', base64: btoa('%PDF') });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe('PDF preview', () => {
+  it('shows it is loading, then every page, without reading the file as text', async () => {
+    let finish: (pdf: pdfDocument.PdfDocument) => void = () => {};
+    openPdf.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<Page />);
+    expect(screen.getByRole('status')).toHaveTextContent('Loading PDF…');
+
+    await act(async () => finish({ pageCount: 2, pages: [pageOf().page, pageOf().page] }));
+    expect(screen.getByText('2 pages')).toBeInTheDocument();
+    expect(screen.getAllByRole('img').map((page) => page.getAttribute('aria-label'))).toEqual(['Page 1 of 2', 'Page 2 of 2']);
+    expect(new TextDecoder().decode(openPdf.mock.calls[0]?.[0])).toBe('%PDF');
+    expect(readWorkspaceFile).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps a canvas only for the pages near the visible area', async () => {
+    const [first, second] = [pageOf(), pageOf()];
+    openPdf.mockResolvedValue({ pageCount: 2, pages: [first.page, second.page] });
+    render(<Page />);
+    await screen.findByText('2 pages');
+    expect(first.render).not.toHaveBeenCalled();
+
+    await setNear('Page 1 of 2', true);
+    const canvas = canvasIn('Page 1 of 2');
+    expect(canvas).toHaveProperty('width', PANEL_WIDTH);
+    expect(second.render).not.toHaveBeenCalled();
+
+    await setNear('Page 1 of 2', false);
+    expect(canvasIn('Page 1 of 2')).toBeNull();
+    expect(canvas).toHaveProperty('width', 0);
+    expect(first.cleanup).toHaveBeenCalled();
+  });
+
+  it('zooms in, out and back to the width, drawing the page again at each size', async () => {
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
+    render(<Page />);
+    await screen.findByText('1 page');
+    await setNear('Page 1 of 1', true);
+    const zoom = within(screen.getByRole('group', { name: 'Zoom' }));
+
+    await userEvent.click(zoom.getByRole('button', { name: 'Zoom in' }));
+    expect(canvasIn('Page 1 of 1')).toHaveProperty('width', PANEL_WIDTH * 1.25);
+    await userEvent.click(zoom.getByRole('button', { name: '125%, fit to width' }));
+    expect(canvasIn('Page 1 of 1')).toHaveProperty('width', PANEL_WIDTH);
+    await userEvent.click(zoom.getByRole('button', { name: 'Zoom out' }));
+    await userEvent.click(zoom.getByRole('button', { name: 'Zoom out' }));
+    expect(canvasIn('Page 1 of 1')).toHaveProperty('width', PANEL_WIDTH * 0.5);
+    expect(zoom.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+  });
+
+  it('caps the canvas of a huge page', async () => {
+    openPdf.mockResolvedValue({ pageCount: 2, pages: [pageOf(10, 14_400).page, pageOf(14_400, 14_400).page] });
+    render(<Page />);
+    await screen.findByText('2 pages');
+    for (let i = 0; i < 5; i += 1) await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    for (const name of ['Page 1 of 2', 'Page 2 of 2']) {
+      await setNear(name, true);
+      const { width = 0, height = 0 } = canvasIn(name) ?? {};
+      expect(width * height).toBeGreaterThan(0);
+      expect(width * height).toBeLessThanOrEqual(16 * 1024 * 1024);
+      expect(Math.max(width, height)).toBeLessThanOrEqual(16_384);
+    }
+  });
+
+  it('says which page is broken and still shows the others', async () => {
+    const failing = pageOf(200, 300, () => Promise.reject(new Error('bad stream')));
+    openPdf.mockResolvedValue({ pageCount: 3, pages: [null, failing.page, pageOf().page] });
+    render(<Page />);
+    await screen.findByText('3 pages');
+    await setNear('Page 2 of 3', true);
+    await setNear('Page 3 of 3', true);
+
+    expect(screen.getByText('Page 1 of 3 can’t be shown.')).toBeInTheDocument();
+    expect(screen.getByText('Page 2 of 3 can’t be shown.')).toBeInTheDocument();
+    expect(canvasIn('Page 3 of 3')).not.toBeNull();
+  });
+
+  it('says when content or pages are left out', async () => {
+    openPdf.mockImplementation(async (_bytes, { onMissingData }) => {
+      onMissingData();
+      return { pageCount: 1500, pages: [pageOf().page] };
+    });
+    render(<Page />);
+
+    const notice = await screen.findByText(/use a format the preview can’t show/);
+    expect(notice.closest('[role=status]')).toHaveTextContent('Only the first 1 of 1500 pages are shown.');
+  });
+
+  it('shows the size limit without opening the file', async () => {
+    readBytes.mockRejectedValue('/ws/out/report.pdf is too large to inline (more than 10000000 bytes)');
+    render(<Page />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('This PDF can’t be shown here. /ws/out/report.pdf is too large');
+    expect(openPdf).not.toHaveBeenCalled();
+  });
+
+  it('refuses to hand a program renamed to .pdf to the system from the error screen', async () => {
+    openPdf.mockRejectedValue(Object.assign(new Error('Invalid PDF structure.'), { name: 'InvalidPDFException' }));
+    const refusal = 'CLAI does not open programs, scripts, installers or shortcuts: out/report.pdf';
+    openWorkspaceArtifact.mockRejectedValue(refusal);
+    render(<Page />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('This file is damaged or is not a PDF.');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Open with the system app' }));
+    expect(openWorkspaceArtifact.mock.calls).toEqual([['ws-1', 'out/report.pdf', 'manual']]);
+    // The unchecked route.
+    expect(openWorkspacePath).not.toHaveBeenCalled();
+    expect(screen.getByText(refusal)).toBeInTheDocument();
+  });
+
+  it('stops the document when the preview closes', async () => {
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
+    const { unmount } = render(<Page />);
+    await screen.findByText('1 page');
+    const signal = openPdf.mock.calls[0]?.[1].signal;
+    expect(signal?.aborted).toBe(false);
+    unmount();
+    expect(signal?.aborted).toBe(true);
+  });
+});

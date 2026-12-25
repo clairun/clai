@@ -155,7 +155,7 @@ fn private_error(rel: &str) -> String {
 }
 
 /// Whether chat shows `path` in the app instead of the OS: a named viewer
-/// (markdown, HTML, JSON, charts…) or text and source the app recognises.
+/// (markdown, HTML, JSON, charts, PDF…) or text and source the app recognises.
 fn previews_in_app(path: &Path) -> bool {
     match viewer_for_path(path).as_str() {
         "external" => false,
@@ -721,6 +721,37 @@ mod tests {
         }
     }
 
+    /// Chat shows any `.pdf` in the app, which only parses it. A program under
+    /// that name never reaches the OS, from chat or from the viewer.
+    #[test]
+    fn a_program_renamed_to_pdf_is_previewed_but_never_opened() {
+        let workspace = tempfile::tempdir().unwrap();
+        let programs: [(&str, &[u8]); 5] = [
+            ("elf.pdf", b"\x7fELF\x02\x01\x01"),
+            ("pe.PDF", b"MZ\x90\x00"),
+            ("script.pdf", b"#!/bin/sh\nrm -rf ~\n"),
+            ("macho.pdf", b"\xcf\xfa\xed\xfe\x07"),
+            ("alias.pdf", b"book\0\0\0\0mark\0\0\0\0"),
+        ];
+        for (rel, body) in programs {
+            write(workspace.path(), rel, body);
+            let (outcome, dispatched) = open(workspace.path(), rel, ArtifactOpenMode::Chat);
+            assert_eq!(outcome.unwrap(), PREVIEW, "{rel}");
+            assert!(dispatched.is_empty(), "{rel} dispatched {dispatched:?}");
+            assert_refused(
+                workspace.path(),
+                rel,
+                ArtifactOpenMode::Manual,
+                "does not open programs",
+            );
+        }
+
+        write(workspace.path(), "report.pdf", b"%PDF-1.4\n");
+        let (outcome, dispatched) = open(workspace.path(), "report.pdf", ArtifactOpenMode::Manual);
+        assert_eq!(outcome.unwrap(), OPENED);
+        assert_eq!(dispatched, vec![canonical(workspace.path(), "report.pdf")]);
+    }
+
     #[test]
     fn launchable_content_behind_an_innocent_name_is_refused() {
         let workspace = tempfile::tempdir().unwrap();
@@ -739,12 +770,12 @@ mod tests {
             ("pe.png", b"MZ\x90\x00"),
             ("script.png", b"#!/bin/sh\nrm -rf ~\n"),
             ("entry.png", b"# comment\n[Desktop Entry]\nExec=evil\n"),
-            ("macho.pdf", b"\xcf\xfa\xed\xfe\x07"),
+            ("macho.png", b"\xcf\xfa\xed\xfe\x07"),
             ("fat.zip", b"\xca\xfe\xba\xbe\0\0\0\x02"),
             ("fat64.png", b"\xca\xfe\xba\xbf\0\0\0\x02"),
             ("archive.zip", &jar),
             ("shortcut.png", &shortcut),
-            ("alias.pdf", &alias),
+            ("alias.png", &alias),
             ("package.png", deb),
             ("package.zip", rpm),
             ("module.png", b"\0asm\x01\0\0\0"),

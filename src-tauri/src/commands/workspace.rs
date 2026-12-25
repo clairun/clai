@@ -503,6 +503,10 @@ pub(crate) fn viewer_for_path(path: &Path) -> String {
         return "json".to_string();
     }
 
+    if ext == "pdf" {
+        return "pdf".to_string();
+    }
+
     // Binary / rich formats the in-app preview can't render as UTF-8 text.
     // The frontend treats "external" by launching the OS default app for the
     // file (see `open_workspace_path` target "system") instead of opening the
@@ -522,8 +526,8 @@ fn is_external_viewer_ext(ext: &str) -> bool {
     matches!(
         ext,
         // Documents
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods"
-            | "odp" | "rtf" | "epub"
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+            | "rtf" | "epub"
         // Images (no inline image preview yet — open externally)
             | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "avif"
         // Audio / video
@@ -4275,7 +4279,6 @@ mod tests {
     #[test]
     fn viewer_for_path_classifies_binary_as_external() {
         use std::path::Path;
-        assert_eq!(viewer_for_path(Path::new("report.pdf")), "external");
         assert_eq!(viewer_for_path(Path::new("photo.PNG")), "external");
         assert_eq!(viewer_for_path(Path::new("archive.zip")), "external");
         assert_eq!(viewer_for_path(Path::new("data.sqlite")), "external");
@@ -5517,14 +5520,16 @@ mod tests {
         assert_eq!(viewer_for_path(Path::new("/w/x.markdown")), "markdown");
         assert_eq!(viewer_for_path(Path::new("/w/x.html")), "html");
         assert_eq!(viewer_for_path(Path::new("/w/x.htm")), "html");
+        assert_eq!(viewer_for_path(Path::new("/w/x.pdf")), "pdf");
     }
 
     #[test]
     fn viewer_for_path_extension_is_case_insensitive() {
         // Extension lookup lowercases, so `.MD` still routes to markdown.
         assert_eq!(viewer_for_path(Path::new("/w/x.MD")), "markdown");
-        // `.PDF` is in the "external" set; same path through the lowercase.
-        assert_eq!(viewer_for_path(Path::new("/w/x.PDF")), "external");
+        assert_eq!(viewer_for_path(Path::new("/w/x.PDF")), "pdf");
+        // `.DOCX` is in the "external" set; same path through the lowercase.
+        assert_eq!(viewer_for_path(Path::new("/w/x.DOCX")), "external");
     }
 
     #[test]
@@ -5541,7 +5546,6 @@ mod tests {
         // Spot-check one entry per named group in `is_external_viewer_ext`
         // so renaming any of those bins cannot silently reclassify.
         for (file, expected) in [
-            ("/w/x.pdf", "external"),
             ("/w/x.docx", "external"),
             ("/w/x.mp3", "external"),
             ("/w/x.mp4", "external"),

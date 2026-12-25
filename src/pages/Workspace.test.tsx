@@ -71,6 +71,7 @@ vi.mock('../workspace/client', async (importOriginal) => ({
   importWorkspaceFiles: vi.fn(async () => []),
   getWorkspaceTask: vi.fn(async () => null),
   openWorkspaceArtifact: vi.fn(),
+  openWorkspacePath: vi.fn(async () => {}),
   deleteWorkspacePath: vi.fn(async () => {}),
 }));
 
@@ -1824,6 +1825,28 @@ describe('Workspace file preview', () => {
       ['a', 'report.md'],
       ['a', 'data'],
     ]);
+  });
+
+  it('previews a PDF from the artifacts tree, never launching it, and still opens other documents in their app', async () => {
+    const openWorkspacePath = vi.mocked(workspaceClient.openWorkspacePath);
+    onTestFinished(() => {
+      listWorkspaceDir.mockImplementation(async () => []);
+    });
+    const file = (name: string, viewer: string) =>
+      ({ path: name, name, kind: 'file', viewer, size: 1n, updatedAt: 1n, childCount: null });
+    listWorkspaceDir.mockImplementation(async () => [file('program.pdf', 'pdf'), file('notes.docx', 'external')]);
+    readWorkspaceFileBase64.mockRejectedValueOnce('unreadable');
+    renderWorkspace();
+    await userEvent.click(await screen.findByRole('button', { name: /artifacts/i }));
+
+    await userEvent.click(await screen.findByText('program.pdf'));
+    const panel = await screen.findByRole('region', { name: 'Artifact: program.pdf' });
+    expect(await within(panel).findByRole('alert')).toHaveTextContent('This PDF can’t be shown here. unreadable');
+    expect(openWorkspacePath).not.toHaveBeenCalled();
+    expect(openWorkspaceArtifact).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByText('notes.docx'));
+    expect(openWorkspacePath.mock.calls).toEqual([['a', 'notes.docx', 'system']]);
   });
 
   it('opens a Markdown link rendered and switches between rendered and source', async () => {

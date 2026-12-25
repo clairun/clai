@@ -11,6 +11,7 @@ import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation }
 import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
 import type { DefaultAppOpen } from '../hooks/useDefaultAppOpens';
 import { joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
+import PdfPreview from './PdfPreview';
 import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
@@ -397,6 +398,9 @@ export default function WorkspaceFilePreviewPanel({
   // images read, in the new workspace.
   const readKey = entry?.path ? JSON.stringify([workspaceId, entry.path, navigationId ?? null]) : null;
   const imagePath = entry?.path && /\.png$/i.test(entry.path) ? entry.path : null;
+  const pdfPath = entry?.path && (entry.viewer === 'pdf' || /\.pdf$/i.test(entry.path)) ? entry.path : null;
+  // Images and PDFs read their own bytes, not the text read below.
+  const readsOwnBytes = Boolean(imagePath || pdfPath);
   const [loadKey, setLoadKey] = useState<string | null>(readKey);
   const current = loadKey === readKey;
   const file = current ? loadedFile : null;
@@ -480,7 +484,7 @@ export default function WorkspaceFilePreviewPanel({
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change or a new activation, with cancellation guard; setLoadKey/setLoading/setError/setFile is outside the lint's set-state model.
     setLoadKey(readKey);
-    if (!entry?.path || imagePath) {
+    if (!entry?.path || readsOwnBytes) {
       setFile(null);
       setError('');
       setLoading(false);
@@ -525,7 +529,7 @@ export default function WorkspaceFilePreviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [readKey, workspaceId, entry?.path, entry?.viewer, imagePath]);
+  }, [readKey, workspaceId, entry?.path, entry?.viewer, readsOwnBytes]);
 
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset copy feedback when navigating to another file or source line.
@@ -860,7 +864,10 @@ export default function WorkspaceFilePreviewPanel({
         {imagePath && (
           <ResolvedWorkspaceImage key={readKey} workspaceId={workspaceId} resolvedPath={imagePath} path={imagePath} alt={`Zoom ${entry.name}`} />
         )}
-        {!imagePath && loading && <div className={styles.empty}>Loading…</div>}
+        {pdfPath && (
+          <PdfPreview key={readKey} workspaceId={workspaceId} path={pdfPath} onOpenInDefaultApp={onOpenInDefaultApp} />
+        )}
+        {!readsOwnBytes && loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
         {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
       </div>

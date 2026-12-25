@@ -1,0 +1,261 @@
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import type { PDFPageProxy } from 'pdfjs-dist';
+import { readWorkspaceFileBase64 } from '../workspace/client';
+import { base64ToBytes } from '../utils/htmlBundle';
+import { openPdf, pdfErrorMessage, type PdfDocument } from '../utils/pdfDocument';
+import styles from './WorkspaceFilePreviewPanel.module.css';
+
+// 1 fits the page to the panel's width.
+const ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+const FIT_WIDTH = ZOOM_LEVELS.indexOf(1);
+
+// Limits for one page's canvas: 64 MB of pixels, and a side every webview
+// accepts. A page zoomed past them is drawn at lower resolution and stretched.
+const MAX_CANVAS_PIXELS = 16 * 1024 * 1024;
+const MAX_CANVAS_SIDE = 16_384;
+
+const canvasScale = (width: number, height: number, wanted: number): number =>
+  Math.min(wanted, Math.sqrt(MAX_CANVAS_PIXELS / (width * height)), MAX_CANVAS_SIDE / Math.max(width, height));
+
+/** Shows `canvas`, or nothing, in `host`; the one it replaces frees its pixels now. */
+const showCanvas = (host: HTMLElement, canvas: HTMLCanvasElement | null) => {
+  for (const old of host.querySelectorAll('canvas')) old.width = 0;
+  host.replaceChildren(...(canvas ? [canvas] : []));
+};
+
+interface PdfPageProps {
+  page: PDFPageProxy | null;
+  label: string;
+  /** CSS pixels. */
+  width: number;
+  scrollerRef: RefObject<HTMLElement | null>;
+}
+
+/** One page, holding a canvas only while it is within a screen of the visible area. */
+function PdfPage({ page, label, width, scrollerRef }: PdfPageProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(false);
+  const [failed, setFailed] = useState(!page);
+  const size = page?.getViewport({ scale: 1 }) ?? { width: 1, height: 1 };
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => setNear(entries.at(-1)?.isIntersecting ?? false),
+      { root: scrollerRef.current, rootMargin: '100% 0px' },
+    );
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [scrollerRef]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || !page || !near) return undefined;
+    return () => {
+      showCanvas(host, null);
+      page.cleanup();
+    };
+  }, [page, near]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || !page || !near) return undefined;
+    const base = page.getViewport({ scale: 1 });
+    const wanted = (width / base.width) * window.devicePixelRatio;
+    const viewport = page.getViewport({ scale: canvasScale(base.width, base.height, wanted) });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const task = page.render({ canvas, viewport });
+    let cancelled = false;
+    // The previous canvas stays, stretched, until this one is complete.
+    task.promise.then(
+      () => {
+        if (cancelled) return;
+        showCanvas(host, canvas);
+        setFailed(false);
+      },
+      () => {
+        if (!cancelled) setFailed(true);
+      },
+    );
+    return () => {
+      cancelled = true;
+      task.cancel();
+    };
+  }, [page, near, width]);
+
+  return (
+    <div className={styles.pdfPage} style={{ width, height: (width * size.height) / size.width }}>
+      <div ref={hostRef} className={styles.pdfCanvas} role="img" aria-label={label} />
+      {failed && <p className={styles.pdfPageError}>{label} can’t be shown.</p>}
+    </div>
+  );
+}
+
+/** The pages at one zoom, in their own scroll area. */
+function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const [fitWidth, setFitWidth] = useState(0);
+  const width = fitWidth * zoom;
+  const shownWidth = useRef(0);
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setFitWidth(Math.floor(entry.contentRect.width));
+    });
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, []);
+
+  // Keep the middle of the visible area in place when the pages change size.
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || !width) return;
+    if (shownWidth.current) {
+      const ratio = width / shownWidth.current;
+      const { clientWidth, clientHeight, scrollLeft, scrollTop } = scroller;
+      scroller.scrollLeft = (scrollLeft + clientWidth / 2) * ratio - clientWidth / 2;
+      scroller.scrollTop = (scrollTop + clientHeight / 2) * ratio - clientHeight / 2;
+    }
+    shownWidth.current = width;
+  }, [width]);
+
+  return (
+    // Focusable, so the keyboard can scroll it.
+    <div ref={scrollerRef} className={styles.pdfScroller} role="region" aria-label="PDF pages" tabIndex={0}>
+      {width > 0 && (
+        // The gap scales with the pages, which keeps the scroll position exact.
+        <div className={styles.pdfPages} style={{ gap: width * 0.02 }}>
+          {pdf.pages.map((page, index) => (
+            <PdfPage
+              key={index}
+              page={page}
+              label={`Page ${index + 1} of ${pdf.pageCount}`}
+              width={width}
+              scrollerRef={scrollerRef}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface PdfPreviewProps {
+  workspaceId: string;
+  path: string;
+  /** Must refuse programs disguised as a PDF. Omit to hide the action. */
+  onOpenInDefaultApp?: () => void;
+}
+
+type PdfState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; pdf: PdfDocument };
+
+/** Shows a workspace PDF. Mount it anew (`key`) to read the file again. */
+export default function PdfPreview({ workspaceId, path, onOpenInDefaultApp }: PdfPreviewProps) {
+  const [state, setState] = useState<PdfState>({ status: 'loading' });
+  const [missingData, setMissingData] = useState(false);
+  const [zoomIndex, setZoomIndex] = useState(FIT_WIDTH);
+  const zoom = ZOOM_LEVELS[zoomIndex] ?? 1;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const settle = (next: PdfState) => {
+      if (!signal.aborted) setState(next);
+    };
+    const load = async () => {
+      let base64: string;
+      try {
+        ({ base64 } = await readWorkspaceFileBase64(workspaceId, path));
+      } catch (error) {
+        // Tauri rejects with the command's error string, such as the size limit.
+        settle({ status: 'error', message: error instanceof Error ? error.message : String(error) });
+        return;
+      }
+      if (signal.aborted) return;
+      try {
+        const pdf = await openPdf(base64ToBytes(base64), {
+          signal,
+          onMissingData: () => {
+            if (!signal.aborted) setMissingData(true);
+          },
+        });
+        settle({ status: 'ready', pdf });
+      } catch (error) {
+        settle({ status: 'error', message: pdfErrorMessage(error) });
+      }
+    };
+    void load();
+    return () => controller.abort();
+  }, [workspaceId, path]);
+
+  const openButton = onOpenInDefaultApp && (
+    <button type="button" className={styles.openExternalButton} onClick={onOpenInDefaultApp}>
+      Open with the system app
+    </button>
+  );
+
+  if (state.status === 'loading') {
+    return <div className={styles.empty} role="status">Loading PDF…</div>;
+  }
+  if (state.status === 'error') {
+    return (
+      <div className={styles.error} role="alert">
+        <div>This PDF can’t be shown here. {state.message}</div>
+        {openButton}
+      </div>
+    );
+  }
+
+  const { pdf } = state;
+  const hiddenPages = pdf.pageCount - pdf.pages.length;
+  const percent = `${zoom * 100}%`;
+  return (
+    <div className={styles.htmlBody}>
+      {(missingData || hiddenPages > 0) && (
+        <div className={styles.previewNotice} role="status">
+          {missingData && <p>Some text or images in this PDF use a format the preview can’t show.</p>}
+          {hiddenPages > 0 && <p>Only the first {pdf.pages.length} of {pdf.pageCount} pages are shown.</p>}
+          {openButton && <div className={styles.previewNoticeActions}>{openButton}</div>}
+        </div>
+      )}
+      <div className={styles.pdfToolbar} role="group" aria-label="Zoom">
+        <span>{pdf.pageCount} {pdf.pageCount === 1 ? 'page' : 'pages'}</span>
+        <button
+          type="button"
+          className={styles.iconButton}
+          onClick={() => setZoomIndex(zoomIndex - 1)}
+          disabled={zoomIndex === 0}
+          title="Zoom out"
+          aria-label="Zoom out"
+        >
+          −
+        </button>
+        <button
+          type="button"
+          className={styles.viewSwitchButton}
+          onClick={() => setZoomIndex(FIT_WIDTH)}
+          title="Fit to width"
+          aria-label={`${percent}, fit to width`}
+        >
+          {percent}
+        </button>
+        <button
+          type="button"
+          className={styles.iconButton}
+          onClick={() => setZoomIndex(zoomIndex + 1)}
+          disabled={zoomIndex === ZOOM_LEVELS.length - 1}
+          title="Zoom in"
+          aria-label="Zoom in"
+        >
+          +
+        </button>
+      </div>
+      <PdfPages pdf={pdf} zoom={zoom} />
+    </div>
+  );
+}
