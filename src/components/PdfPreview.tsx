@@ -53,12 +53,9 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
 
   useEffect(() => {
     const host = hostRef.current;
-    if (!host || !page || !near) return undefined;
-    return () => {
-      showCanvas(host, null);
-      page.cleanup();
-    };
-  }, [page, near]);
+    if (!host || !near) return undefined;
+    return () => showCanvas(host, null);
+  }, [near]);
 
   useEffect(() => {
     const host = hostRef.current;
