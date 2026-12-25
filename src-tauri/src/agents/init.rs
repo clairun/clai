@@ -104,8 +104,7 @@ pub fn apply_workspace_schedule(
             // Seed the in-memory `next_run_at` from the persisted
             // wall-clock value. Without this, every scheduled workspace
             // would fire immediately on app start regardless of when it
-            // was actually due — the `Instant` `next_run_at` doesn't
-            // survive process restart.
+            // was actually due.
             let now = chrono::Utc::now().timestamp_millis();
             sched.set_instance_next_run_at(&instance_id, seeded_next_run_at(&config.schedule, now));
             if config.schedule.paused {

@@ -72,7 +72,7 @@ pub struct WorkspaceSchedule {
     /// "clear" value when the schedule is disabled.
     ///
     /// Persisting this is what survives an app restart: without it, the
-    /// scheduler's in-memory `Instant` next_run_at resets to the
+    /// scheduler's in-memory next_run_at resets to the
     /// "ready-now" state on startup and every scheduled workspace fires
     /// immediately. The runner writes this after each completed tick;
     /// `apply_workspace_schedule` reads it when (re)creating the live
