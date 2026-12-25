@@ -236,6 +236,25 @@ describe('PDF preview', () => {
     expect(screen.getByText(refusal)).toBeInTheDocument();
   });
 
+  it('offers no unchecked way to open a PDF: "Open in editor" can be the system app', async () => {
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
+    readWorkspaceFile.mockResolvedValue({ content: 'notes', viewer: 'text' } as never);
+    const { rerender } = render(<Page />);
+    await screen.findByText('1 page');
+    expect(screen.queryByRole('button', { name: 'Open in editor' })).not.toBeInTheDocument();
+    for (const button of screen.getAllByRole('button', { name: /^open/i })) await userEvent.click(button);
+    expect(openWorkspaceArtifact).toHaveBeenCalled();
+    expect(openWorkspacePath).not.toHaveBeenCalled();
+
+    // By name alone: a chat link carries no viewer.
+    rerender(<Page entry={{ ...pdfEntry, path: 'out/B.PDF', viewer: 'text' }} />);
+    expect(screen.queryByRole('button', { name: 'Open in editor' })).not.toBeInTheDocument();
+
+    rerender(<Page entry={{ ...pdfEntry, path: 'notes.txt', viewer: 'text' }} />);
+    expect(screen.getByRole('button', { name: 'Open in editor' })).toBeInTheDocument();
+    expect(await screen.findByText('notes')).toBeInTheDocument();
+  });
+
   it('stops the document when the preview closes', async () => {
     openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
     const { unmount } = render(<Page />);
