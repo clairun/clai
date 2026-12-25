@@ -11,7 +11,7 @@ import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation }
 import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
 import type { DefaultAppOpen } from '../hooks/useDefaultAppOpens';
 import { joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
-import PdfPreview from './PdfPreview';
+import PdfPreview, { type OpenInDefaultAppProps } from './PdfPreview';
 import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
@@ -655,6 +655,22 @@ export default function WorkspaceFilePreviewPanel({
   const path = file?.path || entry.path;
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
 
+  // Shared by every button that opens the file in its default app.
+  const openInDefaultAppProps: OpenInDefaultAppProps | undefined = onOpenInDefaultApp && {
+    onClick: (event) => {
+      // The later clicks of a double click are not new requests: the first
+      // launch may already have returned. Keyboard activation reports 0.
+      if (event.detail <= 1) onOpenInDefaultApp();
+    },
+    onKeyDown: (event) => {
+      // A held Enter repeats its keydown, and the browser clicks the button on
+      // each one once the launch settled. A press is one request, so the
+      // repeats do nothing.
+      if (event.key === 'Enter' && event.repeat) event.preventDefault();
+    },
+    disabled: !entry.path || openingDefaultApp,
+  };
+
   return (
     <aside
       className={`${styles.panel} ${fullscreen ? styles.panelFullscreen : ''}`}
@@ -694,23 +710,11 @@ export default function WorkspaceFilePreviewPanel({
               </svg>
             </button>
           )}
-          {kind === 'artifact' && onOpenInDefaultApp && (
+          {kind === 'artifact' && openInDefaultAppProps && (
             <button
               type="button"
               className={styles.iconButton}
-              onClick={(event) => {
-                // The later clicks of a double click are not new requests:
-                // the first launch may already have returned. Keyboard
-                // activation reports 0.
-                if (event.detail <= 1) onOpenInDefaultApp();
-              }}
-              onKeyDown={(event) => {
-                // A held Enter repeats its keydown, and the browser clicks the
-                // button on each one once the launch settled. A press is one
-                // request, so the repeats do nothing.
-                if (event.key === 'Enter' && event.repeat) event.preventDefault();
-              }}
-              disabled={!entry?.path || openingDefaultApp}
+              {...openInDefaultAppProps}
               title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
               aria-label="Open in default app"
             >
@@ -869,7 +873,7 @@ export default function WorkspaceFilePreviewPanel({
           <ResolvedWorkspaceImage key={readKey} workspaceId={workspaceId} resolvedPath={imagePath} path={imagePath} alt={`Zoom ${entry.name}`} />
         )}
         {pdfPath && (
-          <PdfPreview key={readKey} workspaceId={workspaceId} path={pdfPath} onOpenInDefaultApp={onOpenInDefaultApp} />
+          <PdfPreview key={readKey} workspaceId={workspaceId} path={pdfPath} openInDefaultAppProps={openInDefaultAppProps} />
         )}
         {!readsOwnBytes && loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}

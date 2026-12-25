@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type RefObject } from 'react';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 import { base64ToBytes } from '../utils/htmlBundle';
@@ -155,17 +155,19 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
   );
 }
 
+export type OpenInDefaultAppProps = Pick<ComponentProps<'button'>, 'onClick' | 'onKeyDown' | 'disabled'>;
+
 interface PdfPreviewProps {
   workspaceId: string;
   path: string;
   /** Must refuse programs disguised as a PDF. Omit to hide the action. */
-  onOpenInDefaultApp?: () => void;
+  openInDefaultAppProps?: OpenInDefaultAppProps;
 }
 
 type PdfState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; pdf: PdfDocument };
 
 /** Shows a workspace PDF. Mount it anew (`key`) to read the file again. */
-export default function PdfPreview({ workspaceId, path, onOpenInDefaultApp }: PdfPreviewProps) {
+export default function PdfPreview({ workspaceId, path, openInDefaultAppProps }: PdfPreviewProps) {
   const [state, setState] = useState<PdfState>({ status: 'loading' });
   const [missingData, setMissingData] = useState(false);
   const [zoomIndex, setZoomIndex] = useState(FIT_WIDTH);
@@ -203,8 +205,8 @@ export default function PdfPreview({ workspaceId, path, onOpenInDefaultApp }: Pd
     return () => controller.abort();
   }, [workspaceId, path]);
 
-  const openButton = onOpenInDefaultApp && (
-    <button type="button" className={styles.openExternalButton} onClick={onOpenInDefaultApp}>
+  const openButton = openInDefaultAppProps && (
+    <button type="button" className={styles.openExternalButton} {...openInDefaultAppProps}>
       Open with the system app
     </button>
   );
