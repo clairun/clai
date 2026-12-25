@@ -154,7 +154,8 @@ impl Scheduler {
     // Scheduling
     // =========================================================================
 
-    /// Gets the next agent that is ready to run.
+    /// Claims the ready agent that has been due the longest, so schedules
+    /// that are due again after every run cannot starve another one.
     ///
     /// Returns `None` if:
     /// - Scheduler is paused/stopped
@@ -173,16 +174,14 @@ impl Scheduler {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // Find first ready instance
-        for instance in self.instances.values_mut() {
-            if instance.is_ready(now_ms) {
-                instance.is_running = true;
-                self.running = Some(instance.instance_id.clone());
-                return Some(instance.instance_id.clone());
-            }
-        }
-
-        None
+        let instance = self
+            .instances
+            .values_mut()
+            .filter(|instance| instance.is_ready(now_ms))
+            .min_by_key(|instance| instance.due_ms())?;
+        instance.is_running = true;
+        self.running = Some(instance.instance_id.clone());
+        self.running.clone()
     }
 
     /// When the next claimable instance is due, in Unix ms: 0 if one is ready
@@ -194,7 +193,7 @@ impl Scheduler {
         self.instances
             .values()
             .filter(|instance| instance.is_claimable())
-            .map(|instance| instance.next_run_at.unwrap_or(0))
+            .map(AgentInstance::due_ms)
             .min()
     }
 
@@ -574,6 +573,31 @@ mod tests {
         // Just a smoke check that the function doesn't panic on a
         // missing id — covers the early-return branch.
         scheduler.set_instance_next_run_at("nonexistent", Some(0));
+    }
+
+    /// `HashMap` order is random, so there are enough instances that claiming
+    /// in map order cannot pass by chance (1 in 20!).
+    #[test]
+    fn overdue_agents_are_claimed_oldest_first() {
+        let mut scheduler = Scheduler::new();
+        let ids: Vec<String> = (0..20).map(|n| format!("agent-{n}")).collect();
+        for (due, id) in ids.iter().enumerate().rev() {
+            scheduler.register_definition(definition_named(id));
+            scheduler.create_instance(id);
+            scheduler.set_instance_next_run_at(id, Some(due as i64 + 1));
+        }
+        // "Run now" goes ahead of every overdue schedule.
+        scheduler.force_ready("agent-19");
+
+        let mut claimed = Vec::new();
+        while let Some(id) = scheduler.next_ready() {
+            scheduler.complete_agent(&id, true, i64::MAX);
+            claimed.push(id);
+        }
+
+        let mut expected = ids;
+        expected.rotate_right(1);
+        assert_eq!(claimed, expected);
     }
 
     #[test]

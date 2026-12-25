@@ -162,9 +162,15 @@ impl AgentInstance {
         (self.enabled || self.manual_run_pending) && !self.is_running
     }
 
+    /// When this agent is due, in Unix ms. Without a `next_run_at` ("Run
+    /// now", or a schedule that never ran) that is 0: before any fire time.
+    pub fn due_ms(&self) -> i64 {
+        self.next_run_at.unwrap_or(0)
+    }
+
     /// Returns true if this agent is claimable and due at `now_ms` (Unix ms).
     pub fn is_ready(&self, now_ms: i64) -> bool {
-        self.is_claimable() && self.next_run_at.is_none_or(|due| due <= now_ms)
+        self.is_claimable() && self.due_ms() <= now_ms
     }
 
     /// Returns seconds until the next scheduled run (0 if ready now or no schedule).
