@@ -8,17 +8,27 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::Duration;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_clai-sandbox-helper");
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A port no other test in this process gets. Not probed with a bind: a
+/// probe's socket is copied into every child forked meanwhile and keeps the
+/// port taken. Below the ephemeral range (32768+), so the kernel never
+/// hands these out; the process id keeps parallel test processes apart.
+fn unique_port() -> u16 {
+    const FIRST: u16 = 20_000;
+    const PER_PROCESS: u16 = 20;
+    const BLOCKS: u32 = 500;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        n < PER_PROCESS,
+        "raise PER_PROCESS: more ports than one block"
+    );
+    FIRST + (std::process::id() % BLOCKS) as u16 * PER_PROCESS + n
 }
 
 fn read_head(stream: &mut UnixStream) -> String {
@@ -98,7 +108,7 @@ fn forwarding_bridge(socket: &str, port: u16) -> Output {
             "--socket",
             socket,
             "--http",
-            &free_port().to_string(),
+            &unique_port().to_string(),
         ])
         .args([
             "--forward",
@@ -115,7 +125,7 @@ fn forwarding_bridge(socket: &str, port: u16) -> Output {
 
 /// `bridge` around the helper's own `connect`, as ssh would run it.
 fn bridged_connect(socket: &str, host: &str, stdin: &[u8]) -> Output {
-    let port = free_port().to_string();
+    let port = unique_port().to_string();
     let proxy = format!("127.0.0.1:{port}");
     let mut child = Command::new(HELPER)
         .args(["bridge", "--socket", socket, "--http", &port, "--"])
@@ -136,7 +146,14 @@ fn bridge_status(script: &str) -> std::process::ExitStatus {
         .arg("bridge")
         .arg("--socket")
         .arg(&socket)
-        .args(["--http", &free_port().to_string(), "--", "sh", "-c", script])
+        .args([
+            "--http",
+            &unique_port().to_string(),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
         .status()
         .unwrap()
 }
@@ -160,7 +177,7 @@ fn ssh_traffic_reaches_the_proxy_through_the_bridge() {
 fn bytes_written_while_the_tunnel_stays_open_arrive_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, _proxy) = proxy_socket(dir.path(), "HTTP/1.1 200 Connection established\r\n\r\n");
-    let port = free_port().to_string();
+    let port = unique_port().to_string();
     let proxy = format!("127.0.0.1:{port}");
     let mut child = Command::new(HELPER)
         .args(["bridge", "--socket", &socket, "--http", &port, "--"])
@@ -222,7 +239,7 @@ fn killing_the_process_group_leaves_no_command_behind() {
         .arg(dir.path().join("unused.sock"))
         .args([
             "--http",
-            &free_port().to_string(),
+            &unique_port().to_string(),
             "--",
             "sh",
             "-c",
@@ -263,7 +280,7 @@ fn a_forwarded_port_answers_on_both_loopbacks_through_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, heads) =
         proxy_for_every_connection(dir.path(), "HTTP/1.1 200 Connection established\r\n\r\n");
-    let port = free_port();
+    let port = unique_port();
     let output = forwarding_bridge(&socket, port);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -285,7 +302,7 @@ fn a_refused_forward_closes_the_connection() {
         dir.path(),
         "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nPort 5432 on this computer is now served by `/usr/bin/nc`.\n",
     );
-    let output = forwarding_bridge(&socket, free_port());
+    let output = forwarding_bridge(&socket, unique_port());
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -306,7 +323,7 @@ fn a_port_that_cannot_be_forwarded_still_runs_the_command() {
         .arg("bridge")
         .arg("--socket")
         .arg(dir.path().join("unused.sock"))
-        .args(["--http", &free_port().to_string(), "--forward", &port])
+        .args(["--http", &unique_port().to_string(), "--forward", &port])
         .args(["--", "sh", "-c", "echo ran"])
         .output()
         .unwrap();
@@ -326,7 +343,7 @@ fn a_port_that_cannot_be_forwarded_still_runs_the_command() {
 #[test]
 fn the_proxy_port_is_not_forwarded() {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port().to_string();
+    let port = unique_port().to_string();
     let output = Command::new(HELPER)
         .arg("bridge")
         .arg("--socket")
