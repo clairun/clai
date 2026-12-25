@@ -142,10 +142,13 @@ fn is_allowed_seconds(field: &str) -> bool {
 
 /// Upgrades an expression saved when a sixth field meant a trailing year.
 ///
-/// A wildcard year (`*`, `?`, `*/2`) is dropped, because it is also a valid
-/// day of the week: read with seconds first, `*/15 * * * * *` would go from
-/// every 15 minutes to every 15 seconds. A specific year is left in place;
-/// it is never a valid day of the week, so `parse_cron` rejects it.
+/// A wildcard year is dropped, because it is also a valid day of the week:
+/// read with seconds first, `*/15 * * * * *` would go from every 15 minutes
+/// to every 15 seconds. Dropping `*` keeps the meaning; a step such as `*/2`
+/// changes from every other year to every year. `?` was never a valid year,
+/// but it is a valid day of the week, so it is dropped too. A specific year
+/// is left in place; it is never a valid day of the week, so `parse_cron`
+/// rejects it.
 pub(crate) fn drop_wildcard_year(expression: &str) -> String {
     let fields = cron_fields(expression);
     match fields.as_slice() {
