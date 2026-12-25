@@ -45,6 +45,11 @@ tokio::task_local! {
  static EXIT: Exit;
 }
 
+/// Accounting must not hold up a send. A loaded test machine can stall a
+/// trivial query for longer than that, and no test is about this limit.
+const TASK_LOOKUP: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 5_000 } else { 100 });
+
 fn valid(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.contains('\0')
 }
@@ -75,7 +80,7 @@ pub(super) async fn context(
         )
         .bind(session)
         .fetch_all(pool);
-        match tokio::time::timeout(std::time::Duration::from_millis(100), lookup).await {
+        match tokio::time::timeout(TASK_LOOKUP, lookup).await {
             Ok(Ok(tasks)) if tasks.len() <= 1 => tasks.into_iter().next(),
             _ => {
                 writer::lost(pool, "context", 1);
