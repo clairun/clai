@@ -118,6 +118,18 @@ describe('openPdf', () => {
     expect(workers[0]?.destroyed).toBe(true);
   });
 
+  it('reports an image the worker left out, and keeps the document open', async () => {
+    getDocument.mockReturnValue(taskOf(Promise.resolve(documentOf(1))));
+    const { onMissingData, signal } = optionsOf();
+    await openPdf(bytes, { onMissingData, signal });
+    const [worker] = workers;
+    worker?.port.dispatchEvent(new MessageEvent('message', { data: { targetName: 'main', action: 'commonobj' } }));
+    expect(onMissingData).not.toHaveBeenCalled();
+    worker?.port.dispatchEvent(new MessageEvent('message', { data: { claiPdf: 'image-left-out' } }));
+    expect(onMissingData).toHaveBeenCalledTimes(1);
+    expect(worker?.destroyed).toBe(false);
+  });
+
   it('refuses to parse on the app’s own thread when the worker does not start', async () => {
     start.port = () => new EventTarget();
     await expect(openPdf(bytes, optionsOf())).rejects.toThrow('worker did not start');

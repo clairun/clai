@@ -5,9 +5,21 @@ export const MAX_PDF_PAGES = 1_000;
 
 /**
  * Largest image decoded, in pixels; A4 at 600 dpi is 35 million. pdf.js leaves
- * a larger one out, blank, and doesn't report it.
+ * out a larger one, which `onMissingData` reports.
  */
 const MAX_IMAGE_PIXELS = 40_000_000;
+
+// Runs in the worker before pdf.js, which only logs that it left an image out.
+// In a block, because pdf.js declares its own `warn`. pdf.js ignores messages
+// that aren't addressed to it.
+const REPORT_LEFT_OUT_IMAGES = `{
+  const { warn } = console;
+  console.warn = (...args) => {
+    warn(...args);
+    if (String(args[0]).includes('Image exceeded maximum allowed size')) postMessage({ claiPdf: 'image-left-out' });
+  };
+}
+`;
 
 /** How long the worker of a closed document gets to finish before it is ended. */
 const WORKER_GRACE_MS = 1_000;
@@ -30,7 +42,7 @@ const loadLibrary = (): Promise<PdfLibrary> => {
     import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?raw'),
   ]).then(([library, worker]) => {
     library.GlobalWorkerOptions.workerSrc = URL.createObjectURL(
-      new Blob([worker.default], { type: 'text/javascript' }),
+      new Blob([REPORT_LEFT_OUT_IMAGES, worker.default], { type: 'text/javascript' }),
     );
     return library;
   }).catch((error: unknown) => {
@@ -44,7 +56,8 @@ const loadLibrary = (): Promise<PdfLibrary> => {
  * Opens an untrusted PDF. pdf.js gets the bytes and no URL, so it requests
  * nothing: the data files it can load on demand (character maps for CJK fonts
  * that aren't embedded, symbol fonts, JPEG 2000 and JBIG2 decoders) aren't
- * shipped, and `onMissingData` reports that the document needs one. Its
+ * shipped. `onMissingData` reports that the document needs one, or has an image
+ * over MAX_IMAGE_PIXELS; it can be called several times. The
  * scripting module isn't shipped either, so document JavaScript never runs.
  * While it is open, pdf.js adds the document's fonts, and a hidden element for
  * its colour filters, to the app's page.
@@ -79,6 +92,9 @@ export async function openPdf(
     // file freezes the window.
     const { port } = worker;
     if (!(port instanceof Worker)) throw new Error('The PDF worker did not start');
+    port.addEventListener('message', ({ data }: MessageEvent) => {
+      if (data?.claiPdf === 'image-left-out') onMissingData();
+    });
     task = getDocument({
       data: bytes,
       worker,
