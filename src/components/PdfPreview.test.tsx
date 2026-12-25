@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import * as workspaceClient from '../workspace/client';
@@ -89,7 +89,11 @@ beforeEach(() => {
   });
   readBytes.mockResolvedValue({ path: entry.path, mime: 'application/octet-stream', base64: btoa('%PDF') });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  // Unmount first: pending effects still need the observers.
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe('PDF preview', () => {
   it('shows it is loading, then every page, without reading the file as text', async () => {
