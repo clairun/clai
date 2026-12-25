@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::assistant::sandbox::filesystem::{normalize_path, CLI_PROJECT_CONFIG_DIRS};
 use std::sync::RwLock;
@@ -2817,7 +2818,8 @@ pub async fn workspace_stop_task(
     let deps = crate::assistant::engine::AssistantDeps {
         workspace_id: workspace_id.clone(),
         pool,
-        app,
+        state: state.inner().clone(),
+        host: Arc::new(app),
     };
     let task = crate::assistant::tools::workspace_tasks::stop_task(&deps, &request.task_id)
         .await?
@@ -2839,7 +2841,8 @@ pub async fn workspace_send_task_message(
     let deps = crate::assistant::engine::AssistantDeps {
         workspace_id,
         pool,
-        app,
+        state: state.inner().clone(),
+        host: Arc::new(app),
     };
     crate::assistant::tools::workspace_tasks::send_task_message(
         &deps,

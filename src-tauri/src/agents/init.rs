@@ -5,15 +5,8 @@
 //! which runs after the DB pool is ready.
 
 use crate::agents::{AgentDefinition, SharedScheduler};
-use crate::config::{workspace_config, ConfigManager, ExecutionCapabilityConfig, ShellAccessMode};
+use crate::config::{workspace_config, ExecutionCapabilityConfig, ShellAccessMode};
 use crate::AppState;
-
-/// No-op kept so the synchronous lib.rs setup path stays untouched. The real
-/// scheduler population now happens in `populate_scheduler_from_workspace_agents`
-/// once the DB pool is initialized.
-pub fn initialize_scheduler(_scheduler: &SharedScheduler, _config_manager: &ConfigManager) {
-    // intentionally empty
-}
 
 /// Populates the scheduler with scheduled workspace-local agents from workspace configs.
 ///

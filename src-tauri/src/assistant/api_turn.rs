@@ -5,7 +5,6 @@ use crate::assistant::{
 };
 use futures::{StreamExt, TryFutureExt};
 use std::sync::Arc;
-use tauri::Manager;
 
 use crate::assistant::compaction::CompactionError;
 use crate::assistant::compaction_budget::CompactionBudget;
@@ -475,8 +474,7 @@ async fn start_api_turn(
 
     // Get available tools for this session's context
     let external_tools = {
-        let state = deps.app.state::<crate::AppState>();
-        let mut manager = state.mcp_client_manager.lock().await;
+        let mut manager = deps.state.mcp_client_manager.lock().await;
         manager
             .list_tools_for_servers(&run_context.mcp_server_ids)
             .await
