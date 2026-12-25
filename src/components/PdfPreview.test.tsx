@@ -187,6 +187,19 @@ describe('PDF preview', () => {
     expect(zoom.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
   });
 
+  it('keeps the middle of the visible area in place when zooming', async () => {
+    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
+    render(<Page />);
+    const scroller = await screen.findByRole('region', { name: 'PDF pages' });
+    Object.defineProperties(scroller, { clientWidth: { value: 400 }, clientHeight: { value: 200 } });
+    scroller.scrollLeft = 40;
+    scroller.scrollTop = 1000;
+
+    await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    // The middle was at 240, 1100; at 125% it is at 300, 1375.
+    expect([scroller.scrollLeft, scroller.scrollTop]).toEqual([100, 1275]);
+  });
+
   it('caps the canvas of a huge page', async () => {
     openPdf.mockResolvedValue({ pageCount: 2, pages: [pageOf(10, 14_400).page, pageOf(14_400, 14_400).page] });
     render(<Page />);
