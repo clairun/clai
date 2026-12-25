@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  Control teams of AI agents. Local-first, open source, sandboxed.
+  Claude Code, Codex and local models. One workspace.
 </p>
 
 <p align="center">
-  <em>One team per workspace — every agent with its own provider, files, tools,
-  and permissions, working in parallel, on your schedule, and reporting to you
-  from one Fleet cockpit.</em>
+  <em>Give each agent its own model and its own access to your files, shell
+  and network. Start with a single agent and build a team when you need one.
+  Local-first, open source, MIT.</em>
 </p>
 
 <p align="center">
