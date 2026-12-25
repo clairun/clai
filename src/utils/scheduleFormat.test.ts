@@ -77,6 +77,7 @@ describe('describeCron', () => {
     ['*/1 * * * *', 'every minute'],
     ['0 */1 * * *', 'hourly'],
     ['  0   18 * * *  ', 'daily 18:00'],
+    ['*/15 * * * * *', 'every 15 s'],
   ])('%s → %s', (expression, text) => {
     expect(describeCron(expression)).toBe(text);
   });
@@ -112,6 +113,8 @@ describe('describeCron', () => {
     '0 25 * * *',
     '0 18 * *',
     '0 0 18 * * *',
+    '0,30 * * * * *',
+    '*/15 * 9 * * *',
     '',
   ])('does not describe %j', (expression) => {
     expect(describeCron(expression)).toBeNull();

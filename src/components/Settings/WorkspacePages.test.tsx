@@ -113,6 +113,40 @@ describe('SchedulePage', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Cron expression is required.');
   });
 
+  it('explains the optional seconds field under the cron input', () => {
+    const details = {
+      ...DETAILS,
+      scheduleEnabled: true,
+      scheduleKind: { type: 'cron', expression: '0 9 * * *', timezone: 'Europe/Madrid' },
+    } as WorkspaceDetails;
+    render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+
+    expect(screen.getByText(
+      '[second ·] minute · hour · day of month · month · day of week. Seconds: 0, 15, 30, 45 or */15.'
+    )).toBeInTheDocument();
+  });
+
+  it('shows seconds only for previewed runs that are off the whole minute', async () => {
+    const onMinute = new Date(2099, 0, 5, 9, 0, 0).getTime();
+    mockInvoke.mockImplementation((cmd: string) => Promise.resolve(
+      cmd === 'workspace_preview_schedule' ? [onMinute, onMinute + 15_000, onMinute + 30_000] : null
+    ));
+    const details = {
+      ...DETAILS,
+      scheduleEnabled: true,
+      scheduleKind: { type: 'cron', expression: '*/15 * * * * *', timezone: 'Europe/Madrid' },
+    } as WorkspaceDetails;
+    render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+
+    const runs = (await screen.findAllByRole('listitem')).map((run) => run.textContent);
+    expect(runs).toHaveLength(3);
+    expect(runs[0]).toBe(new Date(onMinute).toLocaleString(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }));
+    expect(runs[1]).toMatch(/00.15\b/);
+    expect(runs[2]).toMatch(/00.30\b/);
+  });
+
   it('pauses at once, without going through the save bar', async () => {
     const user = userEvent.setup();
     const onDetailsRefresh = vi.fn();

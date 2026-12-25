@@ -80,11 +80,13 @@ const describeDays = (field: string): string | null => {
 
 /**
  * Plain words for the common 5-field cron shapes — every minute, every N
- * minutes or hours, hourly, daily, weekdays, weekends, one named day.
+ * minutes or hours, hourly, daily, weekdays, weekends, one named day — and
+ * for the 6-field "every 15 seconds".
  * Null for anything else; callers show the raw expression then.
  */
 export const describeCron = (expression: string): string | null => {
   const fields = expression.trim().split(/\s+/);
+  if (fields.join(' ') === '*/15 * * * * *') return 'every 15 s';
   if (fields.length !== 5) return null;
   const [minute = '', hour = '', dayOfMonth = '', month = '', dayOfWeek = ''] = fields;
   if (dayOfMonth !== '*' || month !== '*') return null;

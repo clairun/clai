@@ -164,6 +164,7 @@ const formatAbsolute = (ms: number): string => {
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    second: d.getSeconds() === 0 ? undefined : '2-digit',
   });
 };
 
@@ -392,7 +393,9 @@ export const SchedulePage = ({
                     autoCorrect="off"
                     autoCapitalize="off"
                   />
-                  <p className={form.hint}>minute · hour · day of month · month · day of week</p>
+                  <p className={form.hint}>
+                    [second ·] minute · hour · day of month · month · day of week. Seconds: 0, 15, 30, 45 or */15.
+                  </p>
                 </div>
                 <div className={form.field}>
                   <label className={form.label} htmlFor="ws-cron-tz">Timezone</label>

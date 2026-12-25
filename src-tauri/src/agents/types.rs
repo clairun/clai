@@ -3,7 +3,6 @@
 //! These are the runtime types used by the scheduler and executor.
 
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
 // =============================================================================
 // Agent Definition
@@ -123,9 +122,11 @@ pub struct AgentInstance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_conversation_id: Option<String>,
 
-    /// When this agent should run next (not serialized).
+    /// When this agent should run next, in wall-clock Unix ms; `None` means
+    /// now. Not an `Instant`: that clock stops while the system is suspended,
+    /// which would delay the run by the length of the suspend. Not serialized.
     #[serde(skip)]
-    pub next_run_at: Option<Instant>,
+    pub next_run_at: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -153,29 +154,30 @@ impl AgentInstance {
         }
     }
 
-    /// Returns true if this agent is ready to run. A paused instance
-    /// (`!enabled`) is still picked up once if a manual run was queued
-    /// via `force_ready` — that's how the Fleet "Run now" button works
-    /// against paused schedules.
-    pub fn is_ready(&self, now: Instant) -> bool {
-        (self.enabled || self.manual_run_pending)
-            && !self.is_running
-            && self.next_run_at.map(|t| t <= now).unwrap_or(true)
+    /// Whether the runner may claim this agent once it is due. A paused
+    /// instance (`!enabled`) is still picked up once if a manual run was
+    /// queued via `force_ready` — that's how the Fleet "Run now" button
+    /// works against paused schedules.
+    pub fn is_claimable(&self) -> bool {
+        (self.enabled || self.manual_run_pending) && !self.is_running
+    }
+
+    /// When this agent is due, in Unix ms. Without a `next_run_at` ("Run
+    /// now", or a schedule that never ran) that is 0: before any fire time.
+    pub fn due_ms(&self) -> i64 {
+        self.next_run_at.unwrap_or(0)
+    }
+
+    /// Returns true if this agent is claimable and due at `now_ms` (Unix ms).
+    pub fn is_ready(&self, now_ms: i64) -> bool {
+        self.is_claimable() && self.due_ms() <= now_ms
     }
 
     /// Returns seconds until the next scheduled run (0 if ready now or no schedule).
     pub fn seconds_until_next_run(&self) -> u64 {
-        match self.next_run_at {
-            Some(next) => {
-                let now = Instant::now();
-                if next > now {
-                    next.duration_since(now).as_secs()
-                } else {
-                    0
-                }
-            }
-            None => 0,
-        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.next_run_at
+            .map_or(0, |due| due.saturating_sub(now_ms).max(0) as u64 / 1000)
     }
 }
 
@@ -227,7 +229,7 @@ mod tests {
     fn test_agent_instance_is_ready() {
         let def = AgentDefinition::new("test-agent", "Test Agent");
         let mut instance = AgentInstance::new(&def);
-        let now = Instant::now();
+        let now = 1_000_000;
 
         // Initially ready (no next_run_at set)
         assert!(instance.is_ready(now));
@@ -242,12 +244,10 @@ mod tests {
         assert!(!instance.is_ready(now));
         instance.enabled = true;
 
-        // Not ready when scheduled for future
-        instance.next_run_at = Some(now + std::time::Duration::from_secs(60));
-        assert!(!instance.is_ready(now));
-
-        // Ready when scheduled time has passed
-        instance.next_run_at = Some(now - std::time::Duration::from_secs(1));
+        // Not ready until the scheduled millisecond, ready from then on
+        instance.next_run_at = Some(now);
+        assert!(!instance.is_ready(now - 1));
         assert!(instance.is_ready(now));
+        assert!(instance.is_ready(now + 1));
     }
 }

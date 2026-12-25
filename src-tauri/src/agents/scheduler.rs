@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::sync::Mutex;
 
@@ -155,7 +154,8 @@ impl Scheduler {
     // Scheduling
     // =========================================================================
 
-    /// Gets the next agent that is ready to run.
+    /// Claims the ready agent that has been due the longest, so schedules
+    /// that are due again after every run cannot starve another one.
     ///
     /// Returns `None` if:
     /// - Scheduler is paused/stopped
@@ -172,18 +172,29 @@ impl Scheduler {
             return None;
         }
 
-        let now = Instant::now();
+        let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // Find first ready instance
-        for instance in self.instances.values_mut() {
-            if instance.is_ready(now) {
-                instance.is_running = true;
-                self.running = Some(instance.instance_id.clone());
-                return Some(instance.instance_id.clone());
-            }
+        let instance = self
+            .instances
+            .values_mut()
+            .filter(|instance| instance.is_ready(now_ms))
+            .min_by_key(|instance| instance.due_ms())?;
+        instance.is_running = true;
+        self.running = Some(instance.instance_id.clone());
+        self.running.clone()
+    }
+
+    /// When the next claimable instance is due, in Unix ms: 0 if one is ready
+    /// now, `None` if nothing can be claimed.
+    pub fn next_due_ms(&self) -> Option<i64> {
+        if self.state != SchedulerState::Running || self.running.is_some() {
+            return None;
         }
-
-        None
+        self.instances
+            .values()
+            .filter(|instance| instance.is_claimable())
+            .map(AgentInstance::due_ms)
+            .min()
     }
 
     /// Marks an agent as completed and schedules its next run.
@@ -194,8 +205,7 @@ impl Scheduler {
     /// * `success` - Whether the run was successful
     /// * `next_run_at_unix_ms` - Wall-clock target for the next fire,
     ///   computed by `agents::schedule::compute_next_run_at` against the
-    ///   workspace's current `ScheduleKind`. The scheduler translates
-    ///   this into an `Instant` via `set_instance_next_run_at`.
+    ///   workspace's current `ScheduleKind`.
     pub fn complete_agent(&mut self, instance_id: &str, success: bool, next_run_at_unix_ms: i64) {
         if let Some(instance) = self.instances.get_mut(instance_id) {
             instance.is_running = false;
@@ -208,10 +218,6 @@ impl Scheduler {
             }
         }
 
-        // Seed the in-memory next_run_at from the wall-clock target so
-        // both interval and cron modes share one code path. Past
-        // targets clear next_run_at to "ready-now", matching the
-        // catch-up semantic.
         self.set_instance_next_run_at(instance_id, Some(next_run_at_unix_ms));
 
         if self.running.as_ref() == Some(&instance_id.to_string()) {
@@ -310,25 +316,12 @@ impl Scheduler {
     ///
     /// `target_unix_ms = None` clears `next_run_at` (instance becomes
     /// ready-now, matching the "fresh schedule, no anchor" semantic).
-    /// A past target also clears `next_run_at` so the instance catches
-    /// up on the next tick — useful when the app was down across one or
-    /// more intervals.
+    /// A past target is ready too, so the instance catches up with one run
+    /// when the app was down across one or more fires.
     pub fn set_instance_next_run_at(&mut self, instance_id: &str, target_unix_ms: Option<i64>) {
-        let Some(instance) = self.instances.get_mut(instance_id) else {
-            return;
-        };
-        let Some(target) = target_unix_ms else {
-            instance.next_run_at = None;
-            return;
-        };
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if target <= now_ms {
-            // Past target — let the next tick pick it up.
-            instance.next_run_at = None;
-            return;
+        if let Some(instance) = self.instances.get_mut(instance_id) {
+            instance.next_run_at = target_unix_ms;
         }
-        let remaining = (target - now_ms) as u64;
-        instance.next_run_at = Some(Instant::now() + std::time::Duration::from_millis(remaining));
     }
 }
 
@@ -542,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn set_instance_next_run_at_past_target_clears_to_ready_now() {
+    fn set_instance_next_run_at_past_target_is_ready_now() {
         let mut scheduler = Scheduler::new();
         scheduler.register_definition(create_test_definition());
         let instance_id = scheduler.create_instance("test-agent").unwrap();
@@ -552,9 +545,9 @@ mod tests {
         scheduler.set_instance_next_run_at(&instance_id, Some(future));
         assert!(scheduler.next_ready().is_none());
 
-        // Past anchor (1 hour ago) — clears next_run_at so the next tick
-        // picks it up. Matches "catch up after restart" semantics when
-        // the app was down across an interval boundary.
+        // Past anchor (1 hour ago) — the next tick picks it up. Matches
+        // "catch up after restart" semantics when the app was down across
+        // an interval boundary.
         let past = chrono::Utc::now().timestamp_millis() - 60 * 60 * 1000;
         scheduler.set_instance_next_run_at(&instance_id, Some(past));
         assert!(scheduler.next_ready().is_some());
@@ -580,5 +573,60 @@ mod tests {
         // Just a smoke check that the function doesn't panic on a
         // missing id — covers the early-return branch.
         scheduler.set_instance_next_run_at("nonexistent", Some(0));
+    }
+
+    /// `HashMap` order is random, so there are enough instances that claiming
+    /// in map order cannot pass by chance (1 in 20!).
+    #[test]
+    fn overdue_agents_are_claimed_oldest_first() {
+        let mut scheduler = Scheduler::new();
+        let ids: Vec<String> = (0..20).map(|n| format!("agent-{n}")).collect();
+        for (due, id) in ids.iter().enumerate().rev() {
+            scheduler.register_definition(definition_named(id));
+            scheduler.create_instance(id);
+            scheduler.set_instance_next_run_at(id, Some(due as i64 + 1));
+        }
+        // "Run now" goes ahead of every overdue schedule.
+        scheduler.force_ready("agent-19");
+
+        let mut claimed = Vec::new();
+        while let Some(id) = scheduler.next_ready() {
+            scheduler.complete_agent(&id, true, i64::MAX);
+            claimed.push(id);
+        }
+
+        let mut expected = ids;
+        expected.rotate_right(1);
+        assert_eq!(claimed, expected);
+    }
+
+    #[test]
+    fn next_due_ms_is_the_earliest_claimable_target() {
+        let mut scheduler = Scheduler::new();
+        assert_eq!(scheduler.next_due_ms(), None);
+
+        for (id, due) in [("early", 1_000), ("late", 2_000)] {
+            scheduler.register_definition(definition_named(id));
+            scheduler.create_instance(id);
+            scheduler.set_instance_next_run_at(id, Some(due));
+        }
+        assert_eq!(scheduler.next_due_ms(), Some(1_000));
+
+        // A paused schedule doesn't wake the runner, unless "Run now" was
+        // requested for it.
+        scheduler.set_instance_enabled("early", false);
+        assert_eq!(scheduler.next_due_ms(), Some(2_000));
+        scheduler.force_ready("early");
+        assert_eq!(scheduler.next_due_ms(), Some(0));
+        scheduler.complete_agent("early", true, 1_000);
+        assert_eq!(scheduler.next_due_ms(), Some(2_000));
+
+        // Nothing can be claimed while an agent runs or everything is paused.
+        assert_eq!(scheduler.next_ready().as_deref(), Some("late"));
+        assert_eq!(scheduler.next_due_ms(), None);
+        scheduler.complete_agent("late", true, 3_000);
+        assert_eq!(scheduler.next_due_ms(), Some(3_000));
+        scheduler.pause("Paused by user".to_string());
+        assert_eq!(scheduler.next_due_ms(), None);
     }
 }

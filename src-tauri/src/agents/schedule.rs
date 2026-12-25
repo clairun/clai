@@ -6,8 +6,8 @@
 //! The function takes a `ScheduleKind` and a wall-clock `now` (Unix ms),
 //! and returns the next fire time as Unix ms. For `Interval` mode this
 //! is just `now + interval_ms`; for `Cron` it parses a 5-field
-//! expression, computes the next fire in the user's IANA timezone, and
-//! converts back to Unix ms.
+//! expression, or 6 fields with leading seconds, computes the next fire
+//! in the user's IANA timezone, and converts back to Unix ms.
 //!
 //! Errors:
 //! - `Interval` with `interval_minutes == 0`: rejected — would degenerate
@@ -108,17 +108,55 @@ fn parse_cron(expression: &str) -> Result<Schedule, String> {
         return Err("Cron expression is empty.".to_string());
     }
     // Users write 5-field Vixie cron (`min hour dom mon dow`), optionally
-    // followed by a year. The `cron` crate requires a leading seconds
-    // field; pad with `"0 "` so schedules fire on the minute boundary.
+    // preceded by seconds. The `cron` crate requires the seconds field;
+    // without one, schedules fire on the minute boundary.
     let mut fields = cron_fields(trimmed);
-    if !(5..=6).contains(&fields.len()) {
+    let seconds = if fields.len() == 6 {
+        fields.remove(0)
+    } else {
+        "0".to_string()
+    };
+    if fields.len() != 5 {
         return Err("Invalid cron expression: it must have 5 fields \
-                    (minute hour day-of-month month day-of-week)."
+                    (minute hour day-of-month month day-of-week), \
+                    or 6 with a leading seconds field."
+            .to_string());
+    }
+    if !is_allowed_seconds(&seconds) {
+        return Err("Invalid cron expression: seconds must be 0, 15, 30 or 45, \
+                    a list of them (0,30), or */15."
             .to_string());
     }
     fields[4] = day_of_week_names(&fields[4])?;
-    let padded = format!("0 {}", fields.join(" "));
-    Schedule::from_str(&padded).map_err(|e| format!("Invalid cron expression: {}", e))
+    let with_seconds = format!("{seconds} {}", fields.join(" "));
+    Schedule::from_str(&with_seconds).map_err(|e| format!("Invalid cron expression: {}", e))
+}
+
+/// Schedules have 15-second precision.
+fn is_allowed_seconds(field: &str) -> bool {
+    field == "*/15"
+        || field
+            .split(',')
+            .all(|second| matches!(second, "0" | "15" | "30" | "45"))
+}
+
+/// Upgrades an expression saved when a sixth field meant a trailing year.
+///
+/// A wildcard year is dropped, because it is also a valid day of the week:
+/// read with seconds first, `*/15 * * * * *` would go from every 15 minutes
+/// to every 15 seconds. Dropping `*` keeps the meaning; a step such as `*/2`
+/// changes from every other year to every year. `?` was never a valid year,
+/// but it is a valid day of the week, so it is dropped too. A specific year
+/// is left in place; it is never a valid day of the week, so `parse_cron`
+/// rejects it.
+pub(crate) fn drop_wildcard_year(expression: &str) -> String {
+    let fields = cron_fields(expression);
+    match fields.as_slice() {
+        [schedule @ .., year] if schedule.len() == 5 && year.contains(['*', '?']) => {
+            schedule.join(" ")
+        }
+        _ => expression.to_owned(),
+    }
 }
 
 /// Splits on whitespace, rejoining tokens around `,`, `-` and `/`: the
@@ -406,6 +444,13 @@ mod tests {
             Ok(false)
         );
         assert!(cron_fires_at("0 9 * * 8", "UTC", monday_9).is_err());
+
+        let every_15s = "*/15 * * * * *";
+        assert_eq!(cron_fires_at(every_15s, "UTC", monday_9 + 15_000), Ok(true));
+        assert_eq!(
+            cron_fires_at(every_15s, "UTC", monday_9 + 10_000),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -498,15 +543,96 @@ mod tests {
     }
 
     #[test]
-    fn field_count_must_be_five_or_six_with_a_year() {
-        for expression in ["0 9 * *", "0 9 * * 1 2027 3"] {
+    fn field_count_must_be_five_or_six() {
+        for expression in ["0 9 * *", "0 0 9 * * 1 2027"] {
             let err = runs(expression, 1).unwrap_err();
             assert!(
                 err.starts_with("Invalid cron expression:") && err.contains("5 fields"),
                 "`{expression}`: {err}"
             );
         }
-        assert_eq!(runs("0 9 * * 1 2026", 1).unwrap(), [utc(2026, 11, 9, 9, 0)]);
+    }
+
+    #[test]
+    fn a_trailing_year_is_rejected() {
+        for expression in ["0 9 * * 1 2026", "0 9 * * 1 2026-2027", "5 9 * * 1 2026"] {
+            let err = runs(expression, 1).unwrap_err();
+            assert!(
+                err.starts_with("Invalid cron expression:"),
+                "`{expression}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_seconds_field_selects_seconds() {
+        let at = |minute, second| utc(2026, 11, 9, 9, minute) + chrono::Duration::seconds(second);
+        let cases = [
+            (
+                "*/15 * 9 * * 1",
+                [at(0, 0), at(0, 15), at(0, 30), at(0, 45)],
+            ),
+            ("0,30 * 9 * * 1", [at(0, 0), at(0, 30), at(1, 0), at(1, 30)]),
+            (
+                "15, 45 * 9 * * 1",
+                [at(0, 15), at(0, 45), at(1, 15), at(1, 45)],
+            ),
+            ("0 * 9 * * 1", [at(0, 0), at(1, 0), at(2, 0), at(3, 0)]),
+        ];
+        for (expression, expected) in cases {
+            assert_eq!(runs(expression, 4).unwrap(), expected, "`{expression}`");
+        }
+    }
+
+    #[test]
+    fn day_of_week_keeps_standard_numbering_after_seconds() {
+        assert_eq!(
+            runs("0 0 9 * * 1-5", 6).unwrap(),
+            [9, 10, 11, 12, 13, 16].map(|day| utc(2026, 11, day, 9, 0))
+        );
+    }
+
+    #[test]
+    fn next_run_skips_the_fires_before_now() {
+        let kind = ScheduleKind::Cron {
+            expression: "*/15 * * * * *".to_string(),
+            timezone: "UTC".to_string(),
+        };
+        let noon = utc(2026, 11, 9, 12, 0).timestamp_millis();
+        for (now, next) in [
+            (noon, noon + 15_000),
+            (noon + 40_500, noon + 45_000),
+            (noon + 45_000, noon + 60_000),
+        ] {
+            assert_eq!(compute_next_run_at(&kind, now), Ok(next));
+        }
+    }
+
+    #[test]
+    fn other_seconds_are_rejected() {
+        for seconds in [
+            "*", "?", "*/10", "*/30", "0/15", "10", "0-30", "60", "00", "0,10",
+        ] {
+            let err = runs(&format!("{seconds} * * * * *"), 1).unwrap_err();
+            assert!(
+                err.starts_with("Invalid cron expression: seconds must be"),
+                "seconds `{seconds}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_wildcard_year_is_dropped() {
+        for (saved, upgraded) in [
+            ("*/15 * * * * *", "*/15 * * * *"),
+            ("0 9 * * 1 ?", "0 9 * * 1"),
+            ("0 9 * * 1 */2", "0 9 * * 1"),
+            ("0, 30 9 * * 1 *", "0,30 9 * * 1"),
+            ("0 9 * * 1 2026", "0 9 * * 1 2026"),
+            ("0 9 * * *", "0 9 * * *"),
+        ] {
+            assert_eq!(drop_wildcard_year(saved), upgraded);
+        }
     }
 
     #[test]
