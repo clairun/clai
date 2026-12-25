@@ -4,6 +4,7 @@
 //! abstraction, event protocol, and persistence foundations.
 
 mod api_turn;
+pub mod approvals;
 pub mod auth;
 pub mod codex_app_server;
 pub mod compaction;

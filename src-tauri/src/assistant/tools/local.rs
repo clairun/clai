@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tokio::time::Duration;
 
+#[cfg(target_os = "linux")]
+use crate::assistant::approvals::network_access::{
+    LocalListenerCard, LocalSnapshot, NetworkAccessDecision,
+};
 use crate::assistant::network::addr::{
     embedded_ipv4, is_blocked_web_fetch_hostname, reject_private_web_fetch_addrs,
     reject_private_web_fetch_ip, strip_ipv6_url_brackets,
@@ -26,15 +30,13 @@ use crate::assistant::sandbox::{
     SandboxCommandOutput, SandboxEnv, SandboxNetworkMode, SandboxProfile, SandboxSessionBusMode,
     SessionBusProxy, SocketPolicy,
 };
-#[cfg(target_os = "linux")]
-use crate::commands::network_access::{LocalListenerCard, LocalSnapshot, NetworkAccessDecision};
 use crate::config::{
     ExecutionCapabilityConfig, FilesystemPathAccess, FilesystemPathGrant, GrantOrigin, NetworkMode,
     SandboxSessionBusConfig, ShellAccessMode,
 };
 
 use super::ToolExecutionContext;
-use crate::commands::permissions::{AskFirstDecision, AskFirstRow};
+use crate::assistant::approvals::permissions::{AskFirstDecision, AskFirstRow};
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
 const MAX_BASH_TIMEOUT_MS: u64 = 1_800_000;
@@ -1102,9 +1104,10 @@ async fn await_ask_first(
     command: &str,
     rows: Vec<AskFirstRow>,
 ) -> Result<(), String> {
-    use crate::commands::permissions::{
-        emit_attention, PendingApprovalOutcome, PermissionRequest, PERMISSION_REQUEST_EVENT,
+    use crate::assistant::approvals::permissions::{
+        PendingApprovalOutcome, PermissionRequest, PERMISSION_REQUEST_EVENT,
     };
+    use crate::commands::permissions::emit_attention;
     use tauri::{Emitter, Manager};
 
     let app_state = deps.app.state::<crate::AppState>();
@@ -1239,7 +1242,7 @@ async fn execute_fs_request_grant(
         }));
     }
 
-    let request = crate::commands::path_grants::PathGrantRequest {
+    let request = crate::assistant::approvals::path_grants::PathGrantRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         workspace_id: Some(deps.workspace_id.clone()),
         agent_id: context.run_context.automation_id.clone(),
@@ -1252,12 +1255,12 @@ async fn execute_fs_request_grant(
     let decision = await_path_grant_decision(deps, context, request).await?;
 
     match decision {
-        crate::commands::path_grants::PathGrantDecision::Deny => {
+        crate::assistant::approvals::path_grants::PathGrantDecision::Deny => {
             let msg = format!("User denied path grant for `{}`", canonical_str);
             context.note_warning();
             Err(msg)
         }
-        crate::commands::path_grants::PathGrantDecision::AllowOnce { path, access } => {
+        crate::assistant::approvals::path_grants::PathGrantDecision::AllowOnce { path, access } => {
             apply_session_grant(context, &path, access);
             context.note_warning();
             Ok(serde_json::json!({
@@ -1268,7 +1271,7 @@ async fn execute_fs_request_grant(
                 "note": "Valid for the current turn only — NOT retained for later turns. If you need this path again in a future turn, request it again, or ask the user to grant it always.",
             }))
         }
-        crate::commands::path_grants::PathGrantDecision::AllowAlways {
+        crate::assistant::approvals::path_grants::PathGrantDecision::AllowAlways {
             path,
             access,
             scope: _,
@@ -1464,11 +1467,12 @@ impl Drop for AbandonedPathGrantGuard {
 async fn await_path_grant_decision(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
-    request: crate::commands::path_grants::PathGrantRequest,
-) -> Result<crate::commands::path_grants::PathGrantDecision, String> {
-    use crate::commands::path_grants::{
-        emit_attention, PendingPathGrantOutcome, PATH_GRANT_REQUEST_EVENT,
+    request: crate::assistant::approvals::path_grants::PathGrantRequest,
+) -> Result<crate::assistant::approvals::path_grants::PathGrantDecision, String> {
+    use crate::assistant::approvals::path_grants::{
+        PendingPathGrantOutcome, PATH_GRANT_REQUEST_EVENT,
     };
+    use crate::commands::path_grants::emit_attention;
     use tauri::{Emitter, Manager};
 
     let app_state = deps.app.state::<crate::AppState>();
@@ -1598,7 +1602,7 @@ async fn execute_net_request_access(
     context: &ToolExecutionContext,
     params: NetRequestAccessParams,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessRequest;
+    use crate::assistant::approvals::network_access::NetworkAccessRequest;
     use tauri::Manager;
 
     let ask = requested_host(
@@ -1666,7 +1670,7 @@ async fn local_port_access(
     local: LocalAsk,
     reason: String,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessRequest;
+    use crate::assistant::approvals::network_access::NetworkAccessRequest;
     use tauri::Manager;
 
     let inspector = crate::assistant::network::local_listener::host_inspector();
@@ -1916,9 +1920,9 @@ fn requested_local_port(
 fn apply_network_decision(
     context: &ToolExecutionContext,
     host: &str,
-    decision: crate::commands::network_access::NetworkAccessDecision,
+    decision: crate::assistant::approvals::network_access::NetworkAccessDecision,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessDecision;
+    use crate::assistant::approvals::network_access::NetworkAccessDecision;
 
     let (entry, scope) = match decision {
         NetworkAccessDecision::AllowRun => (host.to_string(), "run"),
@@ -1988,12 +1992,12 @@ impl<C: FnOnce()> Drop for AbandonedNetworkRequestGuard<C> {
 async fn await_network_access_decision(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
-    request: crate::commands::network_access::NetworkAccessRequest,
-) -> Result<crate::commands::network_access::NetworkAccessDecision, String> {
-    use crate::commands::network_access::{
-        emit_attention, emit_network_access_resolved, PendingNetworkOutcome,
-        NETWORK_ACCESS_REQUEST_EVENT,
+    request: crate::assistant::approvals::network_access::NetworkAccessRequest,
+) -> Result<crate::assistant::approvals::network_access::NetworkAccessDecision, String> {
+    use crate::assistant::approvals::network_access::{
+        PendingNetworkOutcome, NETWORK_ACCESS_REQUEST_EVENT,
     };
+    use crate::commands::network_access::{emit_attention, emit_network_access_resolved};
     use tauri::{Emitter, Manager};
 
     let app_state = deps.app.state::<crate::AppState>();
@@ -3019,7 +3023,7 @@ mod tests {
 
     #[test]
     fn an_answer_widens_this_run_and_a_denial_carries_its_reason() {
-        use crate::commands::network_access::NetworkAccessDecision;
+        use crate::assistant::approvals::network_access::NetworkAccessDecision;
 
         let workspace = tempdir().unwrap();
         let mut context = context_with_grants(workspace.path(), Vec::new());
@@ -3087,8 +3091,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod local_port_requests {
         use super::*;
+        use crate::assistant::approvals::network_access::{
+            NetworkAccessRequest, PendingNetworkRequests,
+        };
         use crate::assistant::network::local_listener::{Holder, Program, RunOnly};
-        use crate::commands::network_access::{NetworkAccessRequest, PendingNetworkRequests};
         use crate::config::types::LocalPortGrant;
         use std::sync::{Arc, Mutex};
 

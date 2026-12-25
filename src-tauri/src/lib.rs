@@ -88,11 +88,11 @@ pub struct AppState {
     /// Agent scheduler (manages agent instances)
     pub scheduler: SharedScheduler,
     /// In-flight shell-permission approval requests awaiting user decision.
-    pub pending_approvals: commands::permissions::PendingApprovals,
+    pub pending_approvals: assistant::approvals::permissions::PendingApprovals,
     /// In-flight filesystem path-grant requests awaiting user decision.
-    pub pending_path_grants: commands::path_grants::PendingPathGrants,
+    pub pending_path_grants: assistant::approvals::path_grants::PendingPathGrants,
     /// In-flight network access requests awaiting user decision.
-    pub pending_network_requests: commands::network_access::PendingNetworkRequests,
+    pub pending_network_requests: assistant::approvals::network_access::PendingNetworkRequests,
     /// File-backed workspace discovery index.
     pub workspace_index: Arc<RwLock<WorkspaceIndex>>,
     /// Live integrated-terminal sessions (Phase 1 spike).
@@ -120,8 +120,8 @@ impl AppState {
             mcp_client_manager: AsyncMutex::new(mcp_client_manager),
             pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
             scheduler: agents::create_shared_scheduler(),
-            pending_approvals: commands::permissions::PendingApprovals::new(),
-            pending_path_grants: commands::path_grants::PendingPathGrants::new(),
+            pending_approvals: assistant::approvals::permissions::PendingApprovals::new(),
+            pending_path_grants: assistant::approvals::path_grants::PendingPathGrants::new(),
             pending_network_requests: Default::default(),
             workspace_index: Arc::new(RwLock::new(workspace_index)),
             terminals: commands::terminal::TerminalRegistry::new(),
@@ -354,8 +354,8 @@ pub fn run() {
         mcp_client_manager: AsyncMutex::new(mcp_client_manager),
         pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
         scheduler,
-        pending_approvals: commands::permissions::PendingApprovals::new(),
-        pending_path_grants: commands::path_grants::PendingPathGrants::new(),
+        pending_approvals: assistant::approvals::permissions::PendingApprovals::new(),
+        pending_path_grants: assistant::approvals::path_grants::PendingPathGrants::new(),
         pending_network_requests: Default::default(),
         workspace_index: Arc::new(RwLock::new(workspace_index)),
         terminals: commands::terminal::TerminalRegistry::new(),

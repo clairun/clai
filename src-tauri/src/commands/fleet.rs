@@ -9,14 +9,14 @@ use serde::Serialize;
 use tauri::State;
 use ts_rs::TS;
 
+use crate::assistant::approvals::network_access::NetworkAccessRequest;
+use crate::assistant::approvals::path_grants::PathGrantRequest;
+use crate::assistant::approvals::permissions::PermissionRequest;
 use crate::assistant::repository;
 use crate::assistant::tools::ask_user::{self, PendingAsk};
 use crate::assistant::types::{AgentRefSnapshot, AssistantMessage, AssistantRun, ContentPart};
 use crate::assistant::workspace_agents::{agent_display_names, load_workspace_agent_rows};
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskResponse};
-use crate::commands::network_access::NetworkAccessRequest;
-use crate::commands::path_grants::PathGrantRequest;
-use crate::commands::permissions::PermissionRequest;
 use crate::db::DbPool;
 use crate::workspace_index::WorkspaceLocator;
 use crate::AppState;
