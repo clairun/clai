@@ -1,14 +1,15 @@
 //! Agent Runner - Background task that executes agents.
 //!
 //! This module provides the background loop that:
-//! 1. Periodically checks the scheduler for ready agents
+//! 1. Checks the scheduler for ready agents when the next one is due
 //! 2. Executes automations through the assistant runtime
 //! 3. Handles completion and errors
 //!
 //! # Starting the Runner
 //!
 //! The runner is started during app initialization via `start_agent_runner()`.
-//! It runs continuously in the background, checking for work every 5 seconds.
+//! It runs continuously in the background, checking for work at the next fire
+//! time and at least every 5 seconds.
 //!
 //! # Architecture
 //!
@@ -17,9 +18,6 @@
 //! │                      AGENT RUNNER                                │
 //! │                                                                  │
 //! │  loop {                                                          │
-//! │      sleep(CHECK_INTERVAL)                                       │
-//! │           │                                                      │
-//! │           ▼                                                      │
 //! │      scheduler.next_ready()                                      │
 //! │           │                                                      │
 //! │           ▼ (if Some)                                            │
@@ -30,6 +28,9 @@
 //! │           │                                                      │
 //! │           ▼                                                      │
 //! │      scheduler.complete_agent(success)                           │
+//! │           │                                                      │
+//! │           ▼                                                      │
+//! │      sleep(until the next fire, at most MAX_CHECK_INTERVAL)      │
 //! │  }                                                               │
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
@@ -112,8 +113,10 @@ fn load_workspace_agent_as_config(
 // Configuration
 // =============================================================================
 
-/// How often to check for ready agents (in seconds).
-const CHECK_INTERVAL_SECS: u64 = 5;
+/// The longest wait between checks for ready agents. The runner sleeps until
+/// the next fire, but "Run now", schedule edits, clock changes and system
+/// suspend don't wake it, so this bounds how late it notices them.
+const MAX_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long a scheduled fire that failed to start (no enabled provider,
 /// config or DB error, ...) waits before it is retried.
@@ -125,8 +128,8 @@ const START_FAILURE_RETRY_MS: i64 = 5 * 60 * 1000;
 
 /// Starts the agent runner background task.
 ///
-/// This spawns a tokio task that runs indefinitely, periodically checking
-/// for agents that need to run and executing them.
+/// This spawns a tokio task that runs indefinitely, executing each agent
+/// when it is due.
 ///
 /// # Arguments
 ///
@@ -138,30 +141,41 @@ const START_FAILURE_RETRY_MS: i64 = 5 * 60 * 1000;
 /// A handle to the spawned task (can be used to abort if needed).
 pub fn start_agent_runner(app_handle: AppHandle, scheduler: SharedScheduler) {
     tracing::info!(
-        check_interval_secs = CHECK_INTERVAL_SECS,
+        max_check_interval_secs = MAX_CHECK_INTERVAL.as_secs(),
         "Starting agent runner"
     );
 
     // Use Tauri's async runtime to spawn the background task
     tauri::async_runtime::spawn(async move {
         tracing::info!("Agent runner background task started");
+        // Sleep first to avoid running immediately on startup
+        tokio::time::sleep(MAX_CHECK_INTERVAL).await;
         loop {
-            // Sleep first to avoid running immediately on startup
-            tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL_SECS)).await;
-
             tracing::debug!("Checking for ready agents...");
 
             // Check for and run agents
             if let Err(e) = run_next_agent(&app_handle, &scheduler).await {
                 tracing::error!(error = %e, "Agent runner error");
             }
+
+            let next_due_ms = scheduler.lock().await.next_due_ms();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            tokio::time::sleep(delay_until_next_check(next_due_ms, now_ms)).await;
         }
     });
 }
 
+/// How long to sleep before the next check: until `next_due_ms`, but never
+/// longer than [`MAX_CHECK_INTERVAL`].
+fn delay_until_next_check(next_due_ms: Option<i64>, now_ms: i64) -> Duration {
+    next_due_ms.map_or(MAX_CHECK_INTERVAL, |due| {
+        Duration::from_millis(due.saturating_sub(now_ms).max(0) as u64).min(MAX_CHECK_INTERVAL)
+    })
+}
+
 /// Checks for and runs the next ready agent.
 ///
-/// This is called periodically by the runner loop. It:
+/// This is called by the runner loop at each check. It:
 /// 1. Checks if the scheduler is paused
 /// 2. Gets the next ready agent (if any)
 /// 3. Executes the agent
@@ -663,6 +677,25 @@ mod tests {
         assert!(text.contains("agent-1"));
     }
 
+    #[test]
+    fn the_next_check_waits_for_the_next_fire_up_to_the_cap() {
+        let now = 1_000_000;
+        for (due, expected_ms) in [
+            (Some(now + 1_200), 1_200),
+            (Some(now + 60_000), 5_000),
+            (Some(i64::MAX), 5_000),
+            (None, 5_000),
+            (Some(now), 0),
+            (Some(0), 0),
+        ] {
+            assert_eq!(
+                delay_until_next_check(due, now),
+                Duration::from_millis(expected_ms),
+                "{due:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_start_releases_scheduler_slot() {
         let scheduler = crate::agents::create_shared_scheduler();
@@ -713,6 +746,42 @@ mod tests {
         assert!(!sched.is_running());
         let instance = sched.get_instance(&instance_id).unwrap();
         assert!(instance.next_run_at.is_some());
+    }
+
+    /// The next fire is computed when the run ends, so the fires that passed
+    /// while it ran are skipped rather than queued.
+    #[tokio::test]
+    async fn completing_a_tick_waits_for_the_next_15_second_fire() {
+        use crate::config::workspace_config::ScheduleKind;
+
+        let scheduler = crate::agents::create_shared_scheduler();
+        {
+            let mut sched = scheduler.lock().await;
+            sched.register_definition(crate::agents::AgentDefinition::new("agent-1", "Agent"));
+            sched.create_instance("agent-1").unwrap();
+            // Due a minute ago: four fires have passed since.
+            let due = chrono::Utc::now().timestamp_millis() - 60_000;
+            sched.set_instance_next_run_at("agent-1", Some(due));
+        }
+        let instance_id = claim_next_instance(&scheduler).await.expect("due");
+        let agent = AgentConfig::new(
+            "Agent".into(),
+            String::new(),
+            ScheduleKind::Cron {
+                expression: "*/15 * * * * *".into(),
+                timezone: "UTC".into(),
+            },
+        );
+
+        let before = chrono::Utc::now().timestamp_millis();
+        let next = complete_tick(&scheduler, &instance_id, true, &agent)
+            .await
+            .expect("valid schedule");
+        let after = chrono::Utc::now().timestamp_millis();
+
+        assert!(before < next && next <= after + 15_000);
+        assert_eq!(next % 15_000, 0);
+        assert_eq!(scheduler.lock().await.next_due_ms(), Some(next));
     }
 
     // The scheduled agent is looked up in its own workspace only: another
