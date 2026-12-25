@@ -11,9 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **PDFs open inside CLAI.** A PDF from the artifacts panel or a chat link opens
   in the file preview, with scrolling and zoom, instead of in another app. Its
-  scripts never run and its links are inactive. Files over 10 MB, damaged files,
-  password-protected files and files whose images need too much memory show the
-  reason and an *Open with the system app* button.
+  scripts never run, and there is no text selection, search, links or printing.
+  Files over 10 MB, damaged files and password-protected files show the reason
+  and an *Open with the system app* button. Files of more than 1,000
+  pages show the first 1,000.
 - **Agents are shared across workspaces.** Settings gains an *Agents* tab: a
   library of teammate definitions — instructions, skills, providers, MCP
   selection, shell policy — that any workspace can add to its team. One edit

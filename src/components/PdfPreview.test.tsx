@@ -170,17 +170,6 @@ describe('PDF preview', () => {
     expect(only.render).toHaveBeenCalledTimes(2);
   });
 
-  it('replaces the pages with the reason when the images need too much memory', async () => {
-    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
-    render(<Page />);
-    await screen.findByText('1 page');
-    act(() => openPdf.mock.calls[0]?.[1].onTooLarge());
-
-    expect(screen.getByRole('alert')).toHaveTextContent('This PDF can’t be shown here. Its images need too much memory.');
-    expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
-    expect(screen.queryByRole('img')).not.toBeInTheDocument();
-  });
-
   it('zooms in, out and back to the width, drawing the page again at each size', async () => {
     openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
     render(<Page />);

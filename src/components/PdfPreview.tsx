@@ -193,7 +193,6 @@ export default function PdfPreview({ workspaceId, path, onOpenInDefaultApp }: Pd
           onMissingData: () => {
             if (!signal.aborted) setMissingData(true);
           },
-          onTooLarge: () => settle({ status: 'error', message: 'Its images need too much memory.' }),
         });
         settle({ status: 'ready', pdf });
       } catch (error) {

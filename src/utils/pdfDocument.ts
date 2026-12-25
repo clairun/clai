@@ -9,12 +9,6 @@ export const MAX_PDF_PAGES = 1_000;
  */
 const MAX_IMAGE_PIXELS = 40_000_000;
 
-/**
- * Decoded images a document may hold at once; an A4 scan at 600 dpi is 104 MB.
- * Decoding and drawing them takes several times more for a moment.
- */
-const MAX_HELD_IMAGE_BYTES = 160_000_000;
-
 /** How long the worker of a closed document gets to finish before it is ended. */
 const WORKER_GRACE_MS = 1_000;
 
@@ -46,16 +40,6 @@ const loadLibrary = (): Promise<PdfLibrary> => {
   return libraryPromise;
 };
 
-const heldImageBytes = (pages: PdfDocument['pages']): number => {
-  // Images used on several pages live in `commonObjs`, which all pages share.
-  const stores = [pages.find(Boolean)?.commonObjs, ...pages.map((page) => page?.objs)];
-  let bytes = 0;
-  for (const store of stores) {
-    for (const [, object] of store ?? []) bytes += object?.dataLen ?? 0;
-  }
-  return bytes;
-};
-
 /**
  * Opens an untrusted PDF. pdf.js gets the bytes and no URL, so it requests
  * nothing: the data files it can load on demand (character maps for CJK fonts
@@ -65,12 +49,15 @@ const heldImageBytes = (pages: PdfDocument['pages']): number => {
  * While it is open, pdf.js adds the document's fonts, and a hidden element for
  * its colour filters, to the app's page.
  *
- * Aborting `signal` ends the document's worker and frees its memory. So does
- * holding too many decoded images, which `onTooLarge` reports.
+ * The memory a document takes has no limit: one with many huge images can
+ * exhaust it.
+ *
+ * Aborting `signal` ends the document's worker. If it has to be killed, the
+ * document's fonts stay in the app's page.
  */
 export async function openPdf(
   bytes: Uint8Array,
-  { signal, onMissingData, onTooLarge }: { signal: AbortSignal; onMissingData: () => void; onTooLarge: () => void },
+  { signal, onMissingData }: { signal: AbortSignal; onMissingData: () => void },
 ): Promise<PdfDocument> {
   const { PDFWorker, getDocument } = await loadLibrary();
   signal.throwIfAborted();
@@ -112,13 +99,6 @@ export async function openPdf(
     const pages = await Promise.all(
       Array.from({ length: shown }, (_, index) => pdf.getPage(index + 1).catch(() => null)),
     );
-    // The worker decodes a page's images without waiting for them to be drawn,
-    // so only ending it keeps a page full of large ones from filling memory.
-    port.addEventListener('message', () => {
-      if (worker.destroyed || heldImageBytes(pages) <= MAX_HELD_IMAGE_BYTES) return;
-      worker.destroy();
-      onTooLarge();
-    });
     return { pageCount: pdf.numPages, pages };
   } catch (error) {
     close();

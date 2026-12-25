@@ -29,7 +29,7 @@ const bytes = new Uint8Array([1]);
 const documentOf = (numPages: number, getPage = async (n: number) => ({ n }) as unknown) => ({ numPages, getPage: vi.fn(getPage) });
 const taskOf = (promise: Promise<unknown>, destroy = async () => {}) => ({ promise, destroy: vi.fn(destroy) });
 const never = () => new Promise<never>(() => {});
-const optionsOf = (signal = new AbortController().signal) => ({ signal, onMissingData: vi.fn(), onTooLarge: vi.fn() });
+const optionsOf = (signal = new AbortController().signal) => ({ signal, onMissingData: vi.fn() });
 
 beforeEach(() => {
   workers.length = 0;
@@ -116,27 +116,6 @@ describe('openPdf', () => {
     expect(workers[0]?.destroyed).toBe(false);
     await vi.advanceTimersByTimeAsync(200);
     expect(workers[0]?.destroyed).toBe(true);
-  });
-
-  it('ends the document when it holds too many decoded images, counting shared ones once', async () => {
-    const commonObjs = [['shared', { dataLen: 50_000_000 }], ['font', {}]];
-    const objs: [string, unknown][][] = [[], []];
-    const pdf = documentOf(2, async (n) => ({ commonObjs, objs: objs[n - 1] }));
-    getDocument.mockReturnValue(taskOf(Promise.resolve(pdf)));
-    const options = optionsOf();
-    await openPdf(bytes, options);
-    const [worker] = workers;
-
-    objs[0]?.push(['a', { dataLen: 60_000_000 }]);
-    objs[1]?.push(['b', { dataLen: 50_000_000 }], ['pattern', null]);
-    worker?.port.dispatchEvent(new Event('message'));
-    expect(worker?.destroyed).toBe(false);
-
-    objs[1]?.push(['c', { dataLen: 1 }]);
-    worker?.port.dispatchEvent(new Event('message'));
-    worker?.port.dispatchEvent(new Event('message'));
-    expect(worker?.destroyed).toBe(true);
-    expect(options.onTooLarge).toHaveBeenCalledTimes(1);
   });
 
   it('refuses to parse on the app’s own thread when the worker does not start', async () => {
