@@ -1107,7 +1107,7 @@ impl Drop for AbandonedApprovalGuard {
 /// does not continue around a missing human decision. "Always allow" is saved
 /// on the agent by [`crate::commands::permissions::submit_permission_decision`]
 /// before the decision is delivered.
-async fn await_ask_first(
+pub(in crate::assistant) async fn await_ask_first(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
     command: &str,
@@ -2021,7 +2021,7 @@ impl<C: FnOnce()> Drop for AbandonedNetworkRequestGuard<C> {
 
 /// Registers the request, shows the card and waits for the user, as
 /// [`await_path_grant_decision`] does for paths.
-async fn await_network_access_decision(
+pub(in crate::assistant) async fn await_network_access_decision(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
     request: crate::assistant::approvals::network_access::NetworkAccessRequest,

@@ -1,18 +1,23 @@
 //! The engine on a host that is not the desktop.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::assistant::approvals::network_access::{self, NetworkAccessDecision};
 use crate::assistant::approvals::path_grants::{PathGrantDecision, PendingPathGrantOutcome};
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::events::AssistantUiEvent;
-use crate::assistant::host::{ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest};
+use crate::assistant::host::{
+    ApprovalKind, ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest,
+};
 use crate::assistant::repository;
 use crate::assistant::run_context::RunContext;
 use crate::assistant::tools::ask_user::{self, AskUserAnswer};
+use crate::assistant::tools::local::{await_ask_first, await_network_access_decision};
 use crate::assistant::tools::{execute_tool, ToolExecutionContext};
 use crate::config::FilesystemPathAccess;
 use crate::db::test_support::workspace_pool;
@@ -20,15 +25,54 @@ use crate::db::DbPool;
 use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
 
 const WORKSPACE: &str = "ws-1";
+const COMMAND: &str = "git push";
+const HOST: &str = "mirror.example.org";
 const NO_USER: &str = "No user is available to answer.";
 
 /// Records what the engine sends it.
 struct TestHost {
     route: RequestRoute,
-    /// The requests it was asked to route, by what they ask for.
-    routed: Mutex<Vec<String>>,
-    /// The request events published, with the pending count they carry.
-    published: Mutex<Vec<String>>,
+    routed: Mutex<Vec<Routed>>,
+    published: Mutex<Vec<Published>>,
+}
+
+/// A request the host was asked to route.
+#[derive(Debug, Clone)]
+struct Routed {
+    /// `None` for a question.
+    kind: Option<ApprovalKind>,
+    id: String,
+    asks_for: String,
+}
+
+/// A request event, with the request's id and the pending count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Published {
+    Requested(ApprovalKind, String, u32),
+    Resolved(ApprovalKind, String, u32),
+    Asked,
+    Answered,
+}
+
+fn routed(request: UserRequest<'_>) -> Routed {
+    let (kind, id, asks_for) = match request {
+        UserRequest::Approval(approval) => {
+            let (id, asks_for) = match approval {
+                ApprovalRequest::Permission(request) => (&request.request_id, &request.command),
+                ApprovalRequest::PathGrant(request) => {
+                    (&request.request_id, &request.requested_path)
+                }
+                ApprovalRequest::NetworkAccess(request) => (&request.request_id, &request.host),
+            };
+            (Some(approval.kind()), id, asks_for)
+        }
+        UserRequest::Question(ask) => (None, &ask.pending_id, &ask.question),
+    };
+    Routed {
+        kind,
+        id: id.clone(),
+        asks_for: asks_for.clone(),
+    }
 }
 
 impl TestHost {
@@ -44,35 +88,40 @@ impl TestHost {
         Self::new(RequestRoute::Refuse(NO_USER.to_string()))
     }
 
-    fn published(&self) -> Vec<String> {
+    fn routed(&self) -> Vec<Routed> {
+        self.routed.lock().unwrap().clone()
+    }
+
+    fn published(&self) -> Vec<Published> {
         self.published.lock().unwrap().clone()
     }
 }
 
 impl EngineHost for TestHost {
     fn publish(&self, event: EngineEvent<'_>) -> Result<(), String> {
-        let line = match event {
-            EngineEvent::ApprovalRequested { pending, .. } => format!("requested {pending}"),
-            EngineEvent::ApprovalResolved { pending, .. } => format!("resolved {pending}"),
+        let event = match event {
+            EngineEvent::ApprovalRequested { request, pending } => {
+                let id = routed(UserRequest::Approval(request)).id;
+                Published::Requested(request.kind(), id, pending)
+            }
+            EngineEvent::ApprovalResolved {
+                kind,
+                request_id,
+                pending,
+                ..
+            } => Published::Resolved(kind, request_id.to_string(), pending),
             EngineEvent::Conversation(envelope) => match &envelope.event {
-                AssistantUiEvent::AskUserRequested { .. } => "asked".to_string(),
-                AssistantUiEvent::AskUserResolved { .. } => "answered".to_string(),
+                AssistantUiEvent::AskUserRequested { .. } => Published::Asked,
+                AssistantUiEvent::AskUserResolved { .. } => Published::Answered,
                 _ => return Ok(()),
             },
         };
-        self.published.lock().unwrap().push(line);
+        self.published.lock().unwrap().push(event);
         Ok(())
     }
 
     fn route_request(&self, request: UserRequest<'_>) -> RequestRoute {
-        self.routed.lock().unwrap().push(match request {
-            UserRequest::Approval(ApprovalRequest::Permission(request)) => request.command.clone(),
-            UserRequest::Approval(ApprovalRequest::PathGrant(request)) => {
-                request.requested_path.clone()
-            }
-            UserRequest::Approval(ApprovalRequest::NetworkAccess(request)) => request.host.clone(),
-            UserRequest::Question(ask) => ask.question.clone(),
-        });
+        self.routed.lock().unwrap().push(routed(request));
         self.route.clone()
     }
 }
@@ -149,17 +198,28 @@ impl Fixture {
             .await
     }
 
-    /// Bounded, because a request that waits by mistake never returns.
+    /// Asks to run a command, past the sandbox check `bash_exec` does first.
+    async fn ask_first(&self, context: &ToolExecutionContext) -> Result<(), String> {
+        bounded(await_ask_first(&self.deps, context, COMMAND, Vec::new())).await
+    }
+
+    /// Asks for a host, past the check `net_request_access` does first that
+    /// this computer can enforce an allowlist.
+    async fn request_host(
+        &self,
+        context: &ToolExecutionContext,
+    ) -> Result<NetworkAccessDecision, String> {
+        let request = network_access::tests::request(Some(WORKSPACE), None, HOST);
+        bounded(await_network_access_decision(&self.deps, context, request)).await
+    }
+
     async fn call(
         &self,
         context: &ToolExecutionContext,
         tool: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let call = execute_tool(&self.deps, context, tool, params);
-        tokio::time::timeout(Duration::from_secs(30), call)
-            .await
-            .expect("the tool call kept waiting")
+        bounded(execute_tool(&self.deps, context, tool, params)).await
     }
 
     /// Answers the path grant once it waits, as the desktop command does.
@@ -171,6 +231,13 @@ impl Fixture {
             .sender
             .send(PendingPathGrantOutcome::Decision(decision));
     }
+}
+
+/// A request that waits by mistake never returns.
+async fn bounded<T>(call: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), call)
+        .await
+        .expect("the tool call kept waiting")
 }
 
 async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
@@ -192,12 +259,26 @@ async fn a_request_the_host_refuses_fails_at_once_and_leaves_nothing_waiting() {
     let context = fixture.context();
 
     assert_eq!(fixture.request_grant(&context).await.unwrap_err(), NO_USER);
+    assert_eq!(fixture.ask_first(&context).await.unwrap_err(), NO_USER);
+    assert_eq!(fixture.request_host(&context).await.unwrap_err(), NO_USER);
     assert_eq!(fixture.ask(&context).await.unwrap_err(), NO_USER);
 
-    assert_eq!(fixture.host.routed.lock().unwrap().len(), 2);
+    let kinds: Vec<_> = fixture.host.routed().iter().map(|r| r.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(ApprovalKind::PathGrant),
+            Some(ApprovalKind::Permission),
+            Some(ApprovalKind::NetworkAccess),
+            None
+        ]
+    );
     assert!(fixture.host.published().is_empty(), "no card is shown");
     let state = &fixture.deps.state;
     assert!(state.pending_path_grants.counts_snapshot().await.is_empty());
+    assert!(state.pending_approvals.counts_snapshot().await.is_empty());
+    let hosts = &state.pending_network_requests;
+    assert!(hosts.counts_snapshot().await.is_empty());
     assert!(!ask_user::session_has_pending_ask(&fixture.session_id));
     assert!(context.had_warnings(), "the run ends with warnings");
     assert!(!context.cancel_token.is_cancelled(), "the run goes on");
@@ -221,7 +302,12 @@ async fn a_forwarded_grant_waits_for_the_answer() {
         fixture.answer_grant(PathGrantDecision::Deny)
     );
     assert!(denied.unwrap_err().starts_with("User denied path grant"));
-    assert_eq!(fixture.host.published(), ["requested 1", "requested 1"]);
+    let ids = fixture.host.routed().into_iter().map(|request| request.id);
+    let shown: Vec<_> = ids
+        .map(|id| Published::Requested(ApprovalKind::PathGrant, id, 1))
+        .collect();
+    assert_eq!(shown.len(), 2);
+    assert_eq!(fixture.host.published(), shown);
 }
 
 #[tokio::test]
@@ -247,25 +333,47 @@ async fn a_forwarded_question_returns_the_answer() {
     let (result, ()) = tokio::join!(fixture.ask(&context), answer);
 
     assert_eq!(result.unwrap()["answer"], "Because");
-    assert_eq!(fixture.host.published(), ["asked", "answered"]);
+    assert_eq!(
+        fixture.host.published(),
+        [Published::Asked, Published::Answered]
+    );
 }
 
 /// A cancelled run drops the tool call that waits.
 #[tokio::test]
 async fn dropping_a_waiting_request_withdraws_it_and_cancels_the_run() {
-    let fixture = Fixture::new(TestHost::new(RequestRoute::AskUser)).await;
-    let context = fixture.context();
-    let pending = &fixture.deps.state.pending_path_grants;
+    for kind in [
+        ApprovalKind::Permission,
+        ApprovalKind::PathGrant,
+        ApprovalKind::NetworkAccess,
+    ] {
+        let fixture = Fixture::new(TestHost::new(RequestRoute::AskUser)).await;
+        let context = fixture.context();
+        let host = &fixture.host;
+        let call = async {
+            match kind {
+                ApprovalKind::Permission => drop(fixture.ask_first(&context).await),
+                ApprovalKind::PathGrant => drop(fixture.request_grant(&context).await),
+                ApprovalKind::NetworkAccess => drop(fixture.request_host(&context).await),
+            }
+        };
 
-    tokio::select! {
-        result = fixture.request_grant(&context) => panic!("nobody answered: {result:?}"),
-        _ = eventually(async || pending.list_for_workspace(WORKSPACE).await.pop()) => {}
+        tokio::select! {
+            () = call => panic!("nobody answered the {kind:?} request"),
+            () = eventually(async || (!host.published().is_empty()).then_some(())) => {}
+        }
+
+        assert!(context.cancel_token.is_cancelled());
+        eventually(async || (host.published().len() == 2).then_some(())).await;
+        let id = host.routed().remove(0).id;
+        assert_eq!(
+            host.published(),
+            [
+                Published::Requested(kind, id.clone(), 1),
+                Published::Resolved(kind, id, 0)
+            ]
+        );
     }
-
-    assert!(context.cancel_token.is_cancelled());
-    eventually(async || (fixture.host.published().len() == 2).then_some(())).await;
-    assert_eq!(fixture.host.published(), ["requested 1", "resolved 0"]);
-    assert!(pending.counts_snapshot().await.is_empty());
 }
 
 /// One whole turn against a local provider: a permitted command runs, and
@@ -370,7 +478,8 @@ async fn a_turn_runs_to_its_end_without_a_user() {
     let refused = call(ASKS_FIRST);
     assert!(matches!(refused.status, ToolCallStatus::Failed));
     assert_eq!(refused.error.as_deref(), Some(NO_USER));
-    assert_eq!(*host.routed.lock().unwrap(), [ASKS_FIRST]);
+    let asked: Vec<_> = host.routed().into_iter().map(|r| r.asks_for).collect();
+    assert_eq!(asked, [ASKS_FIRST]);
     assert!(host.published().is_empty());
 }
 
