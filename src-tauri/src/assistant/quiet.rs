@@ -148,36 +148,32 @@ mod tests {
         assert_eq!(pending.session_ids, [session.id.as_str()]);
     }
 
-    /// A run that starts while the database is read is waited for.
+    /// A run that starts while the database is read is waited for, also
+    /// when the read finds nothing.
     #[tokio::test]
     async fn a_run_that_starts_during_the_read_is_waited_for() {
         const WS: &str = "ws-quiet-read";
         let (_tmp, pool) = workspace_pool().await;
-        let session = repository::create_session(&pool, Default::default())
-            .await
-            .unwrap();
-        let text = ContentPart::Text { text: "go".into() };
-        repository::create_user_message_with_content(&pool, session.id, vec![text], Some("conn"))
-            .await
-            .unwrap();
         let first = runtime::register_run(LiveRunKey::new(WS, "first"), "run-1");
-        let wait = tokio::spawn({
-            let pool = pool.clone();
-            async move { run_until_quiet(WS, &pool).await }
-        });
+        let mut wait = std::pin::pin!(run_until_quiet(WS, &pool));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
 
-        // On this one thread the wait runs only while the test yields: once
-        // to start waiting, then as far as its first read.
-        tokio::task::yield_now().await;
+        // With every connection held, the read cannot finish before the
+        // second run is registered.
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
         drop(first);
-        tokio::task::yield_now().await;
+        assert!(futures::poll!(wait.as_mut()).is_pending(), "reading");
         let second = runtime::register_run(LiveRunKey::new(WS, "second"), "run-2");
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(!wait.is_finished(), "the second run is live");
+        drop(held);
 
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), wait.as_mut());
+        assert!(early.await.is_err(), "the second run is live");
         drop(second);
         let left = tokio::time::timeout(std::time::Duration::from_secs(20), wait).await;
-        assert!(!left.unwrap().unwrap().unwrap().is_empty());
+        assert!(left.unwrap().unwrap().is_empty());
     }
 
     /// A message for a connection that is gone can never start a run: the
