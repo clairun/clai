@@ -133,7 +133,8 @@ fn has_tool_result(body: &str) -> bool {
 /// connection `conn`, and a second workspace `exec` has no business in. It
 /// lies inside the home directory `exec` is given and outside `/tmp`: with
 /// its default network mode the sandbox runs no command for a workspace
-/// elsewhere.
+/// elsewhere. Its folders have short names: the sandbox's proxy listens on a
+/// socket beside the workspaces, and a socket's path holds 107 bytes.
 struct Profile {
     dir: TempDir,
 }
@@ -167,18 +168,13 @@ impl Profile {
         profile
     }
 
-    /// The home directory of the user `exec` runs as.
-    fn user(&self) -> PathBuf {
-        self.dir.path().join("user")
-    }
-
     /// `CLAI_HOME`.
     fn home(&self) -> PathBuf {
-        self.user().join("profile")
+        self.dir.path().join("p")
     }
 
     fn root(&self, workspace_id: &str) -> PathBuf {
-        self.home().join("workspaces").join(workspace_id)
+        self.home().join("w").join(workspace_id)
     }
 
     fn config_path(&self) -> PathBuf {
@@ -190,7 +186,7 @@ impl Profile {
         let mut config = match std::fs::read(self.config_path()) {
             Ok(saved) => serde_json::from_slice(&saved).unwrap(),
             Err(_) => serde_json::to_value(AppConfig {
-                workspace_dirs: vec![self.home().join("workspaces")],
+                workspace_dirs: vec![self.home().join("w")],
                 ..AppConfig::default()
             })
             .unwrap(),
@@ -221,7 +217,7 @@ impl Profile {
         let mut command = Command::new(CLAI);
         command
             .args(["exec", "--workspace-id", workspace_id])
-            .env("HOME", self.user())
+            .env("HOME", self.dir.path())
             .env("CLAI_HOME", self.home())
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
