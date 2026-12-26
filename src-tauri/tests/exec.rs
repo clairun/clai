@@ -471,16 +471,17 @@ async fn a_task_given_to_a_teammate_is_waited_for() {
 async fn a_run_that_fails_is_reported_as_failed() {
     let server = provider(|_| json!({ "error": { "message": "no such model" } }).to_string());
     let profile = Profile::new(&server.url);
-    // The connection's key is not in the profile; the user's keyring, which
-    // would be asked for it over this bus, is not asked.
-    let bus = UnixListener::bind(profile.dir.path().join("bus")).unwrap();
-    bus.set_nonblocking(true).unwrap();
+    // The connection's key is not in the profile. The user's keyring would
+    // be asked for it over this bus, which hangs up on whoever calls.
+    let socket = tempfile::tempdir().unwrap();
+    let bus = UnixListener::bind(socket.path().join("bus")).unwrap();
+    let asked = std::thread::spawn(move || bus.accept().is_ok());
     let mut exec = profile.exec();
-    let address = format!("unix:path={}", profile.dir.path().join("bus").display());
+    let address = format!("unix:path={}", socket.path().join("bus").display());
     exec.env("DBUS_SESSION_BUS_ADDRESS", address);
 
     let ended = run(exec, "go");
-    assert!(bus.accept().is_err(), "exec asked the keyring");
+    assert!(!asked.is_finished(), "exec asked the keyring");
 
     let line = &ended.line;
     assert_eq!(ended.code, 1, "{line}");
@@ -606,16 +607,16 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
     };
     connection("enabled", json!(false));
     refused(profile.exec(), "go", "connection_disabled");
-    connection("enabled", json!(true));
+    // A connection to a provider's CLI is named first, even switched off,
     connection("protocolId", json!("claude-code"));
     refused(profile.exec(), "go", "cli_provider_unsupported");
+    connection("enabled", json!(true));
     connection("protocolId", json!("openai"));
-    // Nor may the profile hold one that Main does not use, even switched off.
+    // and even when no agent uses it.
     profile.edit_config(|config| {
         let mut cli = config["providerConnections"][0].clone();
         cli["id"] = json!("cli");
         cli["protocolId"] = json!("codex");
-        cli["enabled"] = json!(false);
         let connections = config["providerConnections"].as_array_mut().unwrap();
         connections.push(cli);
     });
@@ -643,8 +644,8 @@ fn a_workspace_outside_the_profile_is_refused_unopened() {
     assert!(!workspace_config::data_path(&root).exists());
 }
 
-/// Work an earlier process left behind is not this instruction's: `exec`
-/// starts nothing on top of it.
+/// Each `exec` on a profile counts its own tokens. Work an earlier process
+/// left behind is not this instruction's: `exec` starts nothing on top of it.
 #[tokio::test]
 async fn a_workspace_with_work_left_behind_is_refused() {
     let server = provider(|_| says("done"));
@@ -654,6 +655,7 @@ async fn a_workspace_with_work_left_behind_is_refused() {
     assert_eq!(first.line["status"], "completed");
     // A second one counts its own tokens only.
     let second = run(profile.exec(), "go");
+    assert_eq!(second.code, 0, "{}", second.line);
     assert_eq!(
         second.line["usage"]["input"], INPUT_TOKENS,
         "{}",
