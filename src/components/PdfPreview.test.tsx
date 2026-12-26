@@ -194,7 +194,9 @@ describe('PDF preview', () => {
     // Ten pages, each 1.5 times as high as wide with a gap of 0.02 widths:
     // 15.18 widths in all. As in a browser, the scroll position is limited to
     // what the pages' present size allows, also when they shrink under it.
-    const showPages = async (size: { width: number; height: number }) => {
+    // A horizontal scrollbar takes `scrollbar` pixels while the pages are wider
+    // than the panel.
+    const showPages = async (size: { width: number; height: number }, scrollbar = 0) => {
       openPdf.mockResolvedValue({ pageCount: 10, pages: Array.from({ length: 10 }, () => pageOf().page) });
       render(<Page />);
       const firstPage = (await screen.findByRole('img', { name: 'Page 1 of 10' })).parentElement;
@@ -207,9 +209,10 @@ describe('PDF preview', () => {
       };
       Object.defineProperties(scroller, {
         clientWidth: { get: () => size.width },
-        clientHeight: { get: () => size.height },
+        offsetHeight: { get: () => size.height },
+        clientHeight: { get: () => size.height - (pageWidth() > size.width ? scrollbar : 0) },
         scrollLeft: position(() => pageWidth() - size.width),
-        scrollTop: position(() => pageWidth() * 15.18 - size.height),
+        scrollTop: position(() => pageWidth() * 15.18 - scroller.clientHeight),
       });
       const scrollTo = (left: number, top: number) => {
         scroller.scrollLeft = left;
@@ -254,6 +257,21 @@ describe('PDF preview', () => {
       // The pages went from 500 to 375 wide: the middle from 280, 7100 to 210, 5325.
       expect(scroller.scrollTop).toBeCloseTo(5225);
       expect(scroller.scrollLeft).toBeCloseTo(60);
+    });
+
+    it('when the panel gets narrower in steps and scrollbars take space', async () => {
+      const { scroller, scrollTo, resize } = await showPages({ width: 400, height: 200 }, 20);
+      scrollTo(0, 3000);
+      // The scrollbar shows at each step until the pages follow.
+      for (const width of [380, 360, 340, 320, 300]) await resize({ width, height: 200 });
+      // The middle was at 3100; at 300 wide it is at 2325.
+      expect(scroller.scrollTop).toBeCloseTo(2225);
+
+      // Zoomed in, the scrollbar stays.
+      await zoomIn();
+      for (const width of [280, 260, 240]) await resize({ width, height: 200 });
+      // The pages are 300 wide again.
+      expect(scroller.scrollTop).toBeCloseTo(2225);
     });
 
     it('after the panel changed height only', async () => {

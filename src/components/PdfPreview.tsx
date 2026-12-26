@@ -81,8 +81,8 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
         if (!outdated) setFailed(true);
       } finally {
         if (canvas.parentNode !== host) canvas.width = 0;
-        // Frees the images only this page uses; drawing it again decodes them
-        // again. pdf.js keeps images that several pages share.
+        // Asks pdf.js to free this page's images; ones that pages share may
+        // stay cached.
         page.cleanup();
       }
     };
@@ -100,10 +100,13 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
   );
 }
 
-/** The middle of the visible area, in the scrolled content. */
-const middleOf = ({ scrollLeft, scrollTop, clientWidth, clientHeight }: HTMLElement) => ({
+/**
+ * The middle of the visible area, in the scrolled content. The height includes
+ * the horizontal scrollbar, which comes and goes as the panel changes width.
+ */
+const middleOf = ({ scrollLeft, scrollTop, clientWidth, offsetHeight }: HTMLElement) => ({
   x: scrollLeft + clientWidth / 2,
-  y: scrollTop + clientHeight / 2,
+  y: scrollTop + offsetHeight / 2,
 });
 
 /** The pages at one zoom, in their own scroll area. */
@@ -121,7 +124,8 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
     const observer = new ResizeObserver(([entry]) => {
       if (entry) setFitWidth(Math.floor(entry.contentRect.width));
       // A new height moves the middle without a scroll event. A new width does
-      // too, but the pages are about to follow it.
+      // too, but the pages are about to follow it; until they do, a horizontal
+      // scrollbar can show.
       middle.current.y = middleOf(scroller).y;
     });
     observer.observe(scroller);
@@ -138,7 +142,7 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
       const ratio = width / shownWidth.current;
       const { x, y } = middle.current;
       scroller.scrollLeft = x * ratio - scroller.clientWidth / 2;
-      scroller.scrollTop = y * ratio - scroller.clientHeight / 2;
+      scroller.scrollTop = y * ratio - scroller.offsetHeight / 2;
     }
     shownWidth.current = width;
     middle.current = middleOf(scroller);
