@@ -1064,7 +1064,7 @@ unread: boolean,
  */
 starred: boolean, updatedAt: bigint, 
 /**
- * Why the workspace's database could not be opened or read. The rail
+ * Why the workspace's database could not be opened. The rail
  * still lists the workspace, so one damaged database does not hide the
  * others; its counts are zero.
  */

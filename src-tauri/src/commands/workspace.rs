@@ -2895,7 +2895,7 @@ pub struct WorkspaceListEntry {
     /// section. Derived from `WorkspaceConfig::starred_at > 0`.
     pub starred: bool,
     pub updated_at: i64,
-    /// Why the workspace's database could not be opened or read. The rail
+    /// Why the workspace's database could not be opened. The rail
     /// still lists the workspace, so one damaged database does not hide the
     /// others; its counts are zero.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3144,18 +3144,23 @@ async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, St
         // No `config.json` access in this loop: everything a rail card needs
         // is already on the in-memory locator. Reaching for the config here
         // cost five full read+parse cycles per workspace on every 5s poll.
-        let counts = async {
-            let workspace_pool = state.workspace_db(&id).await?;
-            let message_count =
-                count_session_messages(&workspace_pool, &locator.default_agent_id).await;
-            let running_task_count = running_task_count(&workspace_pool).await?;
-            Ok::<_, String>((message_count, running_task_count))
-        }
-        .await;
-        let (message_count, running_task_count, unavailable) = match counts {
-            Ok((message_count, running_task_count)) => (message_count, running_task_count, None),
-            Err(error) => (0, 0, Some(error)),
-        };
+        // Only a database that cannot be opened makes the workspace
+        // unavailable. A count that fails on an open database reads as zero,
+        // so a passing read error does not take an open workspace off screen.
+        let (message_count, running_task_count, unavailable) =
+            match state.workspace_db(&id).await {
+                Ok(workspace_pool) => (
+                    count_session_messages(&workspace_pool, &locator.default_agent_id).await,
+                    running_task_count(&workspace_pool)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(workspace_id = %id, error = %error, "Workspace list");
+                            0
+                        }),
+                    None,
+                ),
+                Err(error) => (0, 0, Some(error)),
+            };
         let unread = locator_is_unread(&locator);
         let schedule = locator.schedule;
         let next_run_in_seconds = schedule
