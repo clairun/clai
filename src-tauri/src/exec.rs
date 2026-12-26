@@ -263,7 +263,8 @@ async fn run_instruction(
     Ok(())
 }
 
-/// The exit code for the first SIGINT or SIGTERM: 128 plus its number.
+/// The exit code for the first SIGINT or SIGTERM seen, 128 plus its number;
+/// either one when both have arrived.
 async fn signalled([interrupt, terminate]: &mut [Signal; 2]) -> i32 {
     tokio::select! {
         _ = interrupt.recv() => 130,

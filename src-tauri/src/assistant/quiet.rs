@@ -235,9 +235,11 @@ mod tests {
         insert_task(&pool, "task", "queued", None, None).await;
 
         let mut stop = std::pin::pin!(stop_until_quiet(&deps));
-        let early = tokio::time::timeout(std::time::Duration::from_millis(200), stop.as_mut());
-        assert!(early.await.is_err(), "the run has not ended");
-        assert!(registration.token().is_cancelled());
+        let token = registration.token();
+        tokio::select! {
+            _ = stop.as_mut() => panic!("the run has not ended"),
+            () = token.cancelled() => {}
+        }
         let left = pending_work(&pool).await.unwrap();
         assert!(left.task_ids.is_empty(), "the task is stopped");
 

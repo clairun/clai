@@ -705,14 +705,12 @@ fn interrupt(signal: &str, pid: u32, marker: &str) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let kill = || {
-        Command::new("kill")
+    for _ in 0..2 {
+        let sent = Command::new("kill")
             .args([signal, &pid.to_string()])
-            .status()
-    };
-    assert!(kill().unwrap().success());
-    // `exec` may have ended already.
-    let _ = kill();
+            .status();
+        assert!(sent.unwrap().success());
+    }
 }
 
 /// What every interrupted `exec` leaves: its line and exit code, no run
