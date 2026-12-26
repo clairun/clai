@@ -104,8 +104,8 @@ pub(super) async fn context(
     })))
 }
 
-/// The scope of a dispatched turn that no task owns. Dispatch knows the
-/// owner, so nothing is looked up and the 100 ms limit cannot empty the scope.
+/// A scope with no owning task, built as dispatch builds it: without the
+/// lookup, so its 100 ms limit cannot empty the scope.
 #[cfg(test)]
 pub(super) async fn dispatched(
     pool: &DbPool,
