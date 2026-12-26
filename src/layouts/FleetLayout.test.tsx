@@ -217,6 +217,27 @@ describe('FleetLayout unavailable workspace', () => {
       vi.useRealTimers();
     }
   });
+
+  it('shows the rail in a window opened on an unavailable workspace, and only there', async () => {
+    window.history.pushState({}, '', '/?workspace=a');
+    try {
+      getSchedulerPaused.mockResolvedValue(false);
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha', { unavailable: REASON }), entry('b', 'Beta')]);
+      const unavailable = renderFleet('/workspace/a');
+      expect(await screen.findByText(MESSAGE)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Beta/ })).toBeInTheDocument();
+      unavailable.unmount();
+
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha'), entry('b', 'Beta')]);
+      const calls = listWorkspaces.mock.calls.length;
+      renderFleet('/workspace/a');
+      expect(await screen.findByTestId('workspace')).toBeInTheDocument();
+      await waitFor(() => expect(listWorkspaces.mock.calls.length).toBeGreaterThan(calls));
+      expect(screen.queryByRole('button', { name: /^Beta/ })).toBeNull();
+    } finally {
+      window.history.pushState({}, '', '/');
+    }
+  });
 });
 
 describe('FleetLayout global scheduler pause', () => {
