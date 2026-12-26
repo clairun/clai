@@ -173,6 +173,14 @@ const FleetLayout = () => {
     return counts;
   }, [pendingPermissionCounts, fleetCards]);
 
+  // The 5s list refresh clears this once the database opens again.
+  const unavailable = workspaces.find((w) => w.id === selectedId)?.unavailable;
+  // The button that brings a hidden rail back is in the workspace view,
+  // which an unavailable workspace does not show.
+  useEffect(() => {
+    if (unavailable) showRail();
+  }, [unavailable, showRail]);
+
   const [refreshWorkspaces] = useState(createSingleFlight);
   const loadWorkspaces = useCallback((source: RefreshSource = 'explicit') => refreshWorkspaces('rail', async () => {
     try {
@@ -581,7 +589,14 @@ const FleetLayout = () => {
           onArtifactDrop={handleArtifactDrop}
         />}
         <div className={styles.detail}>
-          <Outlet context={{ workspaces, loadWorkspaces, attentionCounts, showAttention }} />
+          {unavailable ? (
+            <div className={styles.unavailable} role="alert">
+              <p>This workspace&apos;s database could not be opened.</p>
+              <p className={styles.unavailableError}>{unavailable}</p>
+            </div>
+          ) : (
+            <Outlet context={{ workspaces, loadWorkspaces, attentionCounts, showAttention }} />
+          )}
         </div>
       </div>
 

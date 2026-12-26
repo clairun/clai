@@ -513,8 +513,16 @@
   height: 11px;
 }
 
-.rowMetaPaused {
+.rowMetaPaused,
+.rowMetaUnavailable {
   color: var(--color-text-tertiary);
+}
+
+/* Its database cannot be opened. The label stays at full strength. */
+.rowUnavailable .statusDot,
+.rowUnavailable .rowTitle,
+.rowUnavailable .collapsedInitial {
+  opacity: 0.5;
 }
 
 /* "Run now skipped" feedback. It appears right after a Run now click, so
