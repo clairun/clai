@@ -1588,7 +1588,7 @@ fn matches_prefix_literal(p: &str, command: &str) -> bool {
 /// Which hosts the web tools may reach for one agent. They run in this
 /// process, so they follow the mode on every PC, one without a sandbox too.
 #[derive(Debug, Clone, Copy)]
-enum WebGate<'a> {
+pub(crate) enum WebGate<'a> {
     /// Host network: any public host.
     AnyHost,
     /// Allowlist: only the hosts the run allows, on every redirect hop.
@@ -2351,7 +2351,7 @@ fn validate_web_fetch_scheme(url: &reqwest::Url) -> Result<(), String> {
     }
 }
 
-async fn fetch_public_url(
+pub(crate) async fn fetch_public_url(
     mut url: reqwest::Url,
     timeout_ms: u64,
     gate: WebGate<'_>,

@@ -541,6 +541,7 @@ pub fn run() {
             // MCP server commands
             commands::mcp_servers::get_mcp_servers,
             commands::mcp_servers::get_mcp_server_catalog,
+            commands::mcp_servers::get_mcp_server_icon,
             commands::mcp_servers::create_mcp_server,
             commands::mcp_servers::update_mcp_server,
             commands::mcp_servers::delete_mcp_server,
