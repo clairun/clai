@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Files over 10 MB, damaged files and password-protected files show the reason
   and an *Open with the system app* button. Some content is left out, with a
   notice: images over 40 megapixels, JPEG 2000, JBIG2 and CCITT (fax) images,
-  and Chinese, Japanese or Korean text whose font is not embedded. Files of more
-  than 1,000 pages show the first 1,000.
+  and some Chinese, Japanese or Korean text. Files of more than 1,000 pages show
+  the first 1,000.
 - **Agents are shared across workspaces.** Settings gains an *Agents* tab: a
   library of teammate definitions — instructions, skills, providers, MCP
   selection, shell policy — that any workspace can add to its team. One edit

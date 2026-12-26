@@ -54,12 +54,12 @@ const loadLibrary = (): Promise<PdfLibrary> => {
 
 /**
  * Opens an untrusted PDF. pdf.js gets the bytes and no URL, so it requests
- * nothing: the data files it can load on demand (character maps for CJK fonts
- * that aren't embedded, symbol fonts, the JPEG 2000 decoder, and the JBIG2 one,
- * which also decodes CCITT fax images) aren't shipped. `onMissingData` reports
- * that the document needs one, or has an image over MAX_IMAGE_PIXELS; it can be
- * called several times. The scripting module isn't shipped either, so document
- * JavaScript never runs.
+ * nothing: the data files it can load on demand (character maps that some CJK
+ * fonts need, embedded or not, symbol fonts, the JPEG 2000 decoder, and the
+ * JBIG2 one, which also decodes CCITT fax images) aren't shipped.
+ * `onMissingData` reports that the document needs one, or has an image over
+ * MAX_IMAGE_PIXELS; it can be called several times. The scripting module isn't
+ * shipped either, so document JavaScript never runs.
  * While it is open, pdf.js adds the document's fonts, and a hidden element for
  * its colour filters, to the app's page.
  *
