@@ -1062,7 +1062,13 @@ unread: boolean,
  * User starred this workspace — the rail pins it in the "Starred"
  * section. Derived from `WorkspaceConfig::starred_at > 0`.
  */
-starred: boolean, updatedAt: bigint, };
+starred: boolean, updatedAt: bigint, 
+/**
+ * Why the workspace's database could not be opened or read. The rail
+ * still lists the workspace, so one damaged database does not hide the
+ * others; its counts are zero.
+ */
+unavailable?: string, };
 
 export type WorkspaceSessionBinding = { session: AssistantSession, providerConnectionId: string | null, };
 
