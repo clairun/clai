@@ -6,7 +6,7 @@
 pkgname=clai-desktop-bin
 pkgver=@PKGVER@
 pkgrel=1
-pkgdesc="Desktop app for building, running, and supervising teams of AI agents"
+pkgdesc="Claude Code, Codex and local models. One workspace."
 arch=('x86_64')
 url="https://github.com/clairun/clai"
 license=('MIT')

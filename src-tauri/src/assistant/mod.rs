@@ -4,6 +4,7 @@
 //! abstraction, event protocol, and persistence foundations.
 
 mod api_turn;
+pub mod approvals;
 pub mod auth;
 pub mod codex_app_server;
 pub mod compaction;
@@ -15,6 +16,7 @@ pub mod dispatcher;
 pub mod display;
 pub mod engine;
 pub mod events;
+pub mod host;
 pub mod image_store;
 pub mod local_agent;
 pub mod local_mcp;
@@ -35,5 +37,7 @@ pub(crate) mod usage;
 pub mod workspace_agents;
 pub mod workspace_tasks_repo;
 
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod repository_tests;

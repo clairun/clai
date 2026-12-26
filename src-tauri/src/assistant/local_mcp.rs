@@ -18,7 +18,6 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::transport::StreamableHttpServerConfig;
 use rmcp::ServerHandler;
-use tauri::{AppHandle, Manager};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -28,7 +27,6 @@ use crate::assistant::tools::{self, ToolExecutionContext};
 use crate::assistant::types::ToolDefinition;
 use crate::db::DbPool;
 use crate::mcp::client::{external_tool_names, STATUS_TOOL};
-use crate::AppState;
 
 static LOCAL_MCP_RUNTIME: OnceLock<tokio::sync::Mutex<Option<Arc<LocalMcpRuntime>>>> =
     OnceLock::new();
@@ -40,11 +38,10 @@ fn runtime_slot() -> &'static tokio::sync::Mutex<Option<Arc<LocalMcpRuntime>>> {
 #[derive(Clone)]
 pub struct LocalMcpRuntime {
     url: String,
-    // Only process-wide state lives on the runtime. The DB pool is
-    // per-workspace and rides on each ToolBinding instead — pinning a
-    // pool here would silently route every workspace's MCP calls to
-    // whichever workspace happened to bind first.
-    app: AppHandle,
+    // Only process-wide state lives on the runtime. The engine
+    // dependencies are per-workspace and ride on each ToolBinding instead
+    // — pinning a DB pool here would silently route every workspace's MCP
+    // calls to whichever workspace happened to bind first.
     cancellation_token: CancellationToken,
     bindings: Arc<RwLock<HashMap<String, BoundRun>>>,
 }
@@ -64,14 +61,13 @@ struct BoundRun {
 
 #[derive(Clone)]
 pub struct ToolBinding {
-    /// The workspace this run's session lives in, and its DB pool. Carried
-    /// per-binding because the local MCP runtime is a process singleton
-    /// while pools are per-workspace.
-    pub workspace_id: String,
+    /// The run's workspace, DB pool and host. Carried per-binding because
+    /// the local MCP runtime is a process singleton while pools are
+    /// per-workspace.
+    pub deps: AssistantDeps,
     /// The agent configuration resolved when the run started. Every tool
     /// list and call in the run reads this one snapshot.
     pub run_context: Arc<RunContext>,
-    pub pool: DbPool,
     pub session_id: String,
     pub run_id: String,
     pub cancel_token: CancellationToken,
@@ -178,7 +174,7 @@ impl Drop for BindingGuard {
     }
 }
 
-pub async fn ensure_started(app: &AppHandle) -> Result<Arc<LocalMcpRuntime>, String> {
+pub async fn ensure_started() -> Result<Arc<LocalMcpRuntime>, String> {
     let mut guard = runtime_slot().lock().await;
     if let Some(runtime) = guard.as_ref() {
         return Ok(runtime.clone());
@@ -196,7 +192,6 @@ pub async fn ensure_started(app: &AppHandle) -> Result<Arc<LocalMcpRuntime>, Str
 
     let runtime_with_url = Arc::new(LocalMcpRuntime {
         url,
-        app: app.clone(),
         cancellation_token: cancellation_token.clone(),
         bindings,
     });
@@ -278,13 +273,12 @@ impl ServerHandler for ClaiMcpService {
         async move {
             let binding = self.runtime.binding_from_request(&context)?.binding;
             let external_tools = {
-                let state = self.runtime.app.state::<AppState>();
-                let mut manager = state.mcp_client_manager.lock().await;
+                let mut manager = binding.deps.state.mcp_client_manager.lock().await;
                 manager
                     .list_tools_for_servers(&binding.run_context.mcp_server_ids)
                     .await
             };
-            let is_task_session = is_task_session(&binding.pool, &binding.session_id)
+            let is_task_session = is_task_session(&binding.deps.pool, &binding.session_id)
                 .await
                 .map_err(|error| McpError::internal_error(error, None))?;
             *self
@@ -330,13 +324,7 @@ impl ServerHandler for ClaiMcpService {
 
             let result = run_until_mcp_request_cancelled(
                 &context.ct,
-                execute_bound_tool(
-                    &self.runtime.app,
-                    &bound.binding,
-                    &bound.run_scope,
-                    &tool_name,
-                    params,
-                ),
+                execute_bound_tool(&bound.binding, &bound.run_scope, &tool_name, params),
             )
             .await;
 
@@ -394,7 +382,6 @@ where
 /// did its own writes we'd end up with two disconnected tool_call records
 /// per invocation.
 async fn execute_bound_tool(
-    app: &AppHandle,
     binding: &ToolBinding,
     run_scope: &CancellationToken,
     tool_name: &str,
@@ -403,15 +390,6 @@ async fn execute_bound_tool(
     if binding.cancel_token.is_cancelled() {
         return Err("run cancelled".to_string());
     }
-
-    // Rebuild AssistantDeps from the per-binding pool plus the singleton's
-    // app handle, so downstream `tools::execute_tool` keeps its existing
-    // `&AssistantDeps` API but operates on the correct workspace DB.
-    let deps = AssistantDeps {
-        workspace_id: binding.workspace_id.clone(),
-        pool: binding.pool.clone(),
-        app: app.clone(),
-    };
 
     let tool_context = ToolExecutionContext {
         session_id: binding.session_id.clone(),
@@ -438,7 +416,7 @@ async fn execute_bound_tool(
         // Dropping them fires their cleanup guards (pending-approval
         // removal, `resolved` UI events).
         _ = run_scope.cancelled() => Err("run ended before this tool call completed".to_string()),
-        result = tools::execute_tool(&deps, &tool_context, tool_name, params) => result,
+        result = tools::execute_tool(&binding.deps, &tool_context, tool_name, params) => result,
     }
 }
 
@@ -588,9 +566,10 @@ mod tests {
 
     fn test_binding() -> ToolBinding {
         ToolBinding {
-            workspace_id: "ws-1".to_string(),
+            deps: crate::assistant::host_tests::deps_without_user(
+                sqlx::Pool::connect_lazy("sqlite::memory:").expect("lazy pool"),
+            ),
             run_context: Arc::default(),
-            pool: sqlx::Pool::connect_lazy("sqlite::memory:").expect("lazy pool"),
             session_id: "session-1".to_string(),
             run_id: "run-1".to_string(),
             cancel_token: CancellationToken::new(),

@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tokio::time::Duration;
 
+#[cfg(target_os = "linux")]
+use crate::assistant::approvals::network_access::{
+    LocalListenerCard, LocalSnapshot, NetworkAccessDecision,
+};
 use crate::assistant::network::addr::{
     embedded_ipv4, is_blocked_web_fetch_hostname, reject_private_web_fetch_addrs,
     reject_private_web_fetch_ip, strip_ipv6_url_brackets,
@@ -26,15 +30,15 @@ use crate::assistant::sandbox::{
     SandboxCommandOutput, SandboxEnv, SandboxNetworkMode, SandboxProfile, SandboxSessionBusMode,
     SessionBusProxy, SocketPolicy,
 };
-#[cfg(target_os = "linux")]
-use crate::commands::network_access::{LocalListenerCard, LocalSnapshot, NetworkAccessDecision};
 use crate::config::{
     ExecutionCapabilityConfig, FilesystemPathAccess, FilesystemPathGrant, GrantOrigin, NetworkMode,
     SandboxSessionBusConfig, ShellAccessMode,
 };
 
 use super::ToolExecutionContext;
-use crate::commands::permissions::{AskFirstDecision, AskFirstRow};
+use crate::assistant::approvals::permissions::{AskFirstDecision, AskFirstRow};
+use crate::assistant::approvals::{publish_requested, publish_resolved};
+use crate::assistant::host::{ApprovalKind, ApprovalRequest, UserRequest};
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
 const MAX_BASH_TIMEOUT_MS: u64 = 1_800_000;
@@ -1039,7 +1043,7 @@ fn word_runs(text: &str) -> impl Iterator<Item = String> {
 /// `Drop` can't await. `take` is a no-op if the entry was already removed
 /// (e.g. a decision raced in), so the guard is safe even if it fires late.
 struct AbandonedApprovalGuard {
-    app: tauri::AppHandle,
+    deps: crate::assistant::engine::AssistantDeps,
     cancel_token: tokio_util::sync::CancellationToken,
     request_id: String,
     workspace_id: Option<String>,
@@ -1052,14 +1056,18 @@ impl AbandonedApprovalGuard {
     }
 
     async fn expire_and_stop<T>(&mut self) -> T {
-        use tauri::Manager;
-
-        let state = self.app.state::<crate::AppState>();
-        if let Some((_, remaining)) = state.pending_approvals.take(&self.request_id).await {
-            crate::commands::permissions::emit_permission_resolved(&self.app, &self.request_id);
-            crate::commands::permissions::emit_attention(
-                &self.app,
-                self.workspace_id.clone(),
+        if let Some((_, remaining)) = self
+            .deps
+            .state
+            .pending_approvals
+            .take(&self.request_id)
+            .await
+        {
+            publish_resolved(
+                self.deps.host.as_ref(),
+                ApprovalKind::Permission,
+                &self.request_id,
+                self.workspace_id.as_deref(),
                 remaining,
             );
         }
@@ -1074,15 +1082,18 @@ impl Drop for AbandonedApprovalGuard {
             return;
         }
         self.cancel_token.cancel();
-        use tauri::Manager;
-        let app = self.app.clone();
+        let deps = self.deps.clone();
         let request_id = std::mem::take(&mut self.request_id);
         let workspace_id = self.workspace_id.take();
         tauri::async_runtime::spawn(async move {
-            let state = app.state::<crate::AppState>();
-            if let Some((_, remaining)) = state.pending_approvals.take(&request_id).await {
-                crate::commands::permissions::emit_permission_resolved(&app, &request_id);
-                crate::commands::permissions::emit_attention(&app, workspace_id, remaining);
+            if let Some((_, remaining)) = deps.state.pending_approvals.take(&request_id).await {
+                publish_resolved(
+                    deps.host.as_ref(),
+                    ApprovalKind::Permission,
+                    &request_id,
+                    workspace_id.as_deref(),
+                    remaining,
+                );
             }
         });
     }
@@ -1096,18 +1107,14 @@ impl Drop for AbandonedApprovalGuard {
 /// does not continue around a missing human decision. "Always allow" is saved
 /// on the agent by [`crate::commands::permissions::submit_permission_decision`]
 /// before the decision is delivered.
-async fn await_ask_first(
+pub(in crate::assistant) async fn await_ask_first(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
     command: &str,
     rows: Vec<AskFirstRow>,
 ) -> Result<(), String> {
-    use crate::commands::permissions::{
-        emit_attention, PendingApprovalOutcome, PermissionRequest, PERMISSION_REQUEST_EVENT,
-    };
-    use tauri::{Emitter, Manager};
+    use crate::assistant::approvals::permissions::{PendingApprovalOutcome, PermissionRequest};
 
-    let app_state = deps.app.state::<crate::AppState>();
     let workspace_id = Some(deps.workspace_id.clone());
     let agent_id = context.run_context.automation_id.clone();
 
@@ -1115,7 +1122,7 @@ async fn await_ask_first(
     // workspace for its Main, or on a shared definition in force wherever
     // that teammate works.
     let request = PermissionRequest::for_agent(
-        &app_state,
+        &deps.state,
         workspace_id.clone(),
         agent_id,
         command.to_string(),
@@ -1124,6 +1131,12 @@ async fn await_ask_first(
     let request_id = request.request_id.clone();
     let rules = request.rules();
 
+    super::require_user(
+        deps,
+        context,
+        UserRequest::Approval(ApprovalRequest::Permission(&request)),
+    )?;
+
     // Supersede: if a previous request for this exact run + command is
     // still pending, it is an orphan — its CLI transport dropped mid-call
     // and the model is now re-asking. Replace it (and its UI card) with
@@ -1131,31 +1144,39 @@ async fn await_ask_first(
     // longer meaningfully answer. The stale waiter receives an explicit
     // supersede outcome (no run cancellation — this run is alive and
     // waiting on the NEW request).
-    for stale in app_state
+    for stale in deps
+        .state
         .pending_approvals
         .take_superseded(&context.run_id, command)
         .await
     {
-        crate::commands::permissions::emit_permission_resolved(&deps.app, &stale.request_id);
-        emit_attention(&deps.app, stale.workspace_id.clone(), stale.remaining);
+        publish_resolved(
+            deps.host.as_ref(),
+            ApprovalKind::Permission,
+            &stale.request_id,
+            stale.workspace_id.as_deref(),
+            stale.remaining,
+        );
     }
 
-    let (rx, count) = app_state
+    let (rx, count) = deps
+        .state
         .pending_approvals
         .register(request.clone(), context.run_id.clone())
         .await;
 
-    if let Err(e) = deps.app.emit(PERMISSION_REQUEST_EVENT, &request) {
-        tracing::warn!("Failed to emit permission request event: {}", e);
-    }
-    emit_attention(&deps.app, workspace_id.clone(), count);
+    publish_requested(
+        deps.host.as_ref(),
+        ApprovalRequest::Permission(&request),
+        count,
+    );
 
     // Cleans up if this future is abandoned before a decision (CLI transport
     // drop mid-call, or run cancellation): clears the pending entry and tells
     // the frontend to drop the now-useless approval card. Disarmed below on a
     // normal decision and explicit supersede.
     let mut abandon_guard = AbandonedApprovalGuard {
-        app: deps.app.clone(),
+        deps: deps.clone(),
         cancel_token: context.cancel_token.clone(),
         request_id: request_id.clone(),
         workspace_id: workspace_id.clone(),
@@ -1239,7 +1260,7 @@ async fn execute_fs_request_grant(
         }));
     }
 
-    let request = crate::commands::path_grants::PathGrantRequest {
+    let request = crate::assistant::approvals::path_grants::PathGrantRequest {
         request_id: uuid::Uuid::new_v4().to_string(),
         workspace_id: Some(deps.workspace_id.clone()),
         agent_id: context.run_context.automation_id.clone(),
@@ -1252,12 +1273,12 @@ async fn execute_fs_request_grant(
     let decision = await_path_grant_decision(deps, context, request).await?;
 
     match decision {
-        crate::commands::path_grants::PathGrantDecision::Deny => {
+        crate::assistant::approvals::path_grants::PathGrantDecision::Deny => {
             let msg = format!("User denied path grant for `{}`", canonical_str);
             context.note_warning();
             Err(msg)
         }
-        crate::commands::path_grants::PathGrantDecision::AllowOnce { path, access } => {
+        crate::assistant::approvals::path_grants::PathGrantDecision::AllowOnce { path, access } => {
             apply_session_grant(context, &path, access);
             context.note_warning();
             Ok(serde_json::json!({
@@ -1268,7 +1289,7 @@ async fn execute_fs_request_grant(
                 "note": "Valid for the current turn only — NOT retained for later turns. If you need this path again in a future turn, request it again, or ask the user to grant it always.",
             }))
         }
-        crate::commands::path_grants::PathGrantDecision::AllowAlways {
+        crate::assistant::approvals::path_grants::PathGrantDecision::AllowAlways {
             path,
             access,
             scope: _,
@@ -1409,7 +1430,7 @@ fn access_to_str(access: FilesystemPathAccess) -> &'static str {
 /// the approval-wait future is abandoned (run cancellation, or run-end
 /// reaping of a wait orphaned by a CLI transport drop).
 struct AbandonedPathGrantGuard {
-    app: tauri::AppHandle,
+    deps: crate::assistant::engine::AssistantDeps,
     cancel_token: tokio_util::sync::CancellationToken,
     request_id: String,
     workspace_id: Option<String>,
@@ -1422,14 +1443,18 @@ impl AbandonedPathGrantGuard {
     }
 
     async fn expire_and_stop<T>(&mut self) -> T {
-        use tauri::Manager;
-
-        let state = self.app.state::<crate::AppState>();
-        if let Some((_, remaining)) = state.pending_path_grants.take(&self.request_id).await {
-            crate::commands::path_grants::emit_path_grant_resolved(&self.app, &self.request_id);
-            crate::commands::path_grants::emit_attention(
-                &self.app,
-                self.workspace_id.clone(),
+        if let Some((_, remaining)) = self
+            .deps
+            .state
+            .pending_path_grants
+            .take(&self.request_id)
+            .await
+        {
+            publish_resolved(
+                self.deps.host.as_ref(),
+                ApprovalKind::PathGrant,
+                &self.request_id,
+                self.workspace_id.as_deref(),
                 remaining,
             );
         }
@@ -1444,15 +1469,18 @@ impl Drop for AbandonedPathGrantGuard {
             return;
         }
         self.cancel_token.cancel();
-        use tauri::Manager;
-        let app = self.app.clone();
+        let deps = self.deps.clone();
         let request_id = std::mem::take(&mut self.request_id);
         let workspace_id = self.workspace_id.take();
         tauri::async_runtime::spawn(async move {
-            let state = app.state::<crate::AppState>();
-            if let Some((_, remaining)) = state.pending_path_grants.take(&request_id).await {
-                crate::commands::path_grants::emit_path_grant_resolved(&app, &request_id);
-                crate::commands::path_grants::emit_attention(&app, workspace_id, remaining);
+            if let Some((_, remaining)) = deps.state.pending_path_grants.take(&request_id).await {
+                publish_resolved(
+                    deps.host.as_ref(),
+                    ApprovalKind::PathGrant,
+                    &request_id,
+                    workspace_id.as_deref(),
+                    remaining,
+                );
             }
         });
     }
@@ -1464,21 +1492,24 @@ impl Drop for AbandonedPathGrantGuard {
 async fn await_path_grant_decision(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
-    request: crate::commands::path_grants::PathGrantRequest,
-) -> Result<crate::commands::path_grants::PathGrantDecision, String> {
-    use crate::commands::path_grants::{
-        emit_attention, PendingPathGrantOutcome, PATH_GRANT_REQUEST_EVENT,
-    };
-    use tauri::{Emitter, Manager};
+    request: crate::assistant::approvals::path_grants::PathGrantRequest,
+) -> Result<crate::assistant::approvals::path_grants::PathGrantDecision, String> {
+    use crate::assistant::approvals::path_grants::PendingPathGrantOutcome;
 
-    let app_state = deps.app.state::<crate::AppState>();
     let workspace_id = Some(deps.workspace_id.clone());
     let request_id = request.request_id.clone();
+
+    super::require_user(
+        deps,
+        context,
+        UserRequest::Approval(ApprovalRequest::PathGrant(&request)),
+    )?;
 
     // Supersede a stale orphaned request for the same run + path + access
     // (the model re-asked after a CLI transport drop). See the analogous
     // block in `await_ask_first` for the full rationale.
-    for stale in app_state
+    for stale in deps
+        .state
         .pending_path_grants
         .take_superseded(
             &context.run_id,
@@ -1487,25 +1518,32 @@ async fn await_path_grant_decision(
         )
         .await
     {
-        crate::commands::path_grants::emit_path_grant_resolved(&deps.app, &stale.request_id);
-        emit_attention(&deps.app, stale.workspace_id.clone(), stale.remaining);
+        publish_resolved(
+            deps.host.as_ref(),
+            ApprovalKind::PathGrant,
+            &stale.request_id,
+            stale.workspace_id.as_deref(),
+            stale.remaining,
+        );
     }
 
-    let (rx, count) = app_state
+    let (rx, count) = deps
+        .state
         .pending_path_grants
         .register(request.clone(), context.run_id.clone())
         .await;
 
-    if let Err(e) = deps.app.emit(PATH_GRANT_REQUEST_EVENT, &request) {
-        tracing::warn!("Failed to emit path-grant request event: {}", e);
-    }
-    emit_attention(&deps.app, workspace_id.clone(), count);
+    publish_requested(
+        deps.host.as_ref(),
+        ApprovalRequest::PathGrant(&request),
+        count,
+    );
 
     // See `AbandonedApprovalGuard`: clears the pending entry and drops the
     // card if this future is abandoned before a decision. Disarmed on a
     // normal decision and explicit supersede.
     let mut abandon_guard = AbandonedPathGrantGuard {
-        app: deps.app.clone(),
+        deps: deps.clone(),
         cancel_token: context.cancel_token.clone(),
         request_id: request_id.clone(),
         workspace_id: workspace_id.clone(),
@@ -1598,8 +1636,7 @@ async fn execute_net_request_access(
     context: &ToolExecutionContext,
     params: NetRequestAccessParams,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessRequest;
-    use tauri::Manager;
+    use crate::assistant::approvals::network_access::NetworkAccessRequest;
 
     let ask = requested_host(
         &context.run_context.execution,
@@ -1623,7 +1660,7 @@ async fn execute_net_request_access(
     };
 
     let request = NetworkAccessRequest::for_agent(
-        &deps.app.state::<crate::AppState>(),
+        &deps.state,
         Some(deps.workspace_id.clone()),
         context.run_context.automation_id.clone(),
         host.clone(),
@@ -1666,13 +1703,12 @@ async fn local_port_access(
     local: LocalAsk,
     reason: String,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessRequest;
-    use tauri::Manager;
+    use crate::assistant::approvals::network_access::NetworkAccessRequest;
 
     let inspector = crate::assistant::network::local_listener::host_inspector();
     request_local_port(context, inspector, local, |listener| async move {
         let request = NetworkAccessRequest::for_local_port(
-            &deps.app.state::<crate::AppState>(),
+            &deps.state,
             Some(deps.workspace_id.clone()),
             context.run_context.automation_id.clone(),
             local.port,
@@ -1916,9 +1952,9 @@ fn requested_local_port(
 fn apply_network_decision(
     context: &ToolExecutionContext,
     host: &str,
-    decision: crate::commands::network_access::NetworkAccessDecision,
+    decision: crate::assistant::approvals::network_access::NetworkAccessDecision,
 ) -> Result<serde_json::Value, String> {
-    use crate::commands::network_access::NetworkAccessDecision;
+    use crate::assistant::approvals::network_access::NetworkAccessDecision;
 
     let (entry, scope) = match decision {
         NetworkAccessDecision::AllowRun => (host.to_string(), "run"),
@@ -1985,51 +2021,68 @@ impl<C: FnOnce()> Drop for AbandonedNetworkRequestGuard<C> {
 
 /// Registers the request, shows the card and waits for the user, as
 /// [`await_path_grant_decision`] does for paths.
-async fn await_network_access_decision(
+pub(in crate::assistant) async fn await_network_access_decision(
     deps: &crate::assistant::engine::AssistantDeps,
     context: &ToolExecutionContext,
-    request: crate::commands::network_access::NetworkAccessRequest,
-) -> Result<crate::commands::network_access::NetworkAccessDecision, String> {
-    use crate::commands::network_access::{
-        emit_attention, emit_network_access_resolved, PendingNetworkOutcome,
-        NETWORK_ACCESS_REQUEST_EVENT,
-    };
-    use tauri::{Emitter, Manager};
+    request: crate::assistant::approvals::network_access::NetworkAccessRequest,
+) -> Result<crate::assistant::approvals::network_access::NetworkAccessDecision, String> {
+    use crate::assistant::approvals::network_access::PendingNetworkOutcome;
 
-    let app_state = deps.app.state::<crate::AppState>();
     let workspace_id = Some(deps.workspace_id.clone());
+
+    super::require_user(
+        deps,
+        context,
+        UserRequest::Approval(ApprovalRequest::NetworkAccess(&request)),
+    )?;
 
     // A request of this run for the same host still pending is an orphan of
     // a CLI transport drop; the fresh one replaces it and its card.
-    for stale in app_state
+    for stale in deps
+        .state
         .pending_network_requests
         .take_superseded(&context.run_id, &request.host, request.port)
         .await
     {
-        emit_network_access_resolved(&deps.app, &stale.request_id);
-        emit_attention(&deps.app, stale.workspace_id, stale.remaining);
+        publish_resolved(
+            deps.host.as_ref(),
+            ApprovalKind::NetworkAccess,
+            &stale.request_id,
+            stale.workspace_id.as_deref(),
+            stale.remaining,
+        );
     }
 
-    let (rx, count) = app_state
+    let (rx, count) = deps
+        .state
         .pending_network_requests
         .register(request.clone(), context.run_id.clone())
         .await;
-    if let Err(e) = deps.app.emit(NETWORK_ACCESS_REQUEST_EVENT, &request) {
-        tracing::warn!("Failed to emit network access request event: {}", e);
-    }
-    emit_attention(&deps.app, workspace_id.clone(), count);
+    publish_requested(
+        deps.host.as_ref(),
+        ApprovalRequest::NetworkAccess(&request),
+        count,
+    );
 
-    let app = deps.app.clone();
+    let guard_deps = deps.clone();
     let request_id = request.request_id;
     let mut abandon_guard = AbandonedNetworkRequestGuard {
         cancel_token: context.cancel_token.clone(),
         clear: Some(move || {
             tauri::async_runtime::spawn(async move {
-                let state = app.state::<crate::AppState>();
-                if let Some((_, remaining)) = state.pending_network_requests.take(&request_id).await
+                if let Some((_, remaining)) = guard_deps
+                    .state
+                    .pending_network_requests
+                    .take(&request_id)
+                    .await
                 {
-                    emit_network_access_resolved(&app, &request_id);
-                    emit_attention(&app, workspace_id, remaining);
+                    publish_resolved(
+                        guard_deps.host.as_ref(),
+                        ApprovalKind::NetworkAccess,
+                        &request_id,
+                        workspace_id.as_deref(),
+                        remaining,
+                    );
                 }
             });
         }),
@@ -3019,7 +3072,7 @@ mod tests {
 
     #[test]
     fn an_answer_widens_this_run_and_a_denial_carries_its_reason() {
-        use crate::commands::network_access::NetworkAccessDecision;
+        use crate::assistant::approvals::network_access::NetworkAccessDecision;
 
         let workspace = tempdir().unwrap();
         let mut context = context_with_grants(workspace.path(), Vec::new());
@@ -3087,8 +3140,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod local_port_requests {
         use super::*;
+        use crate::assistant::approvals::network_access::{
+            NetworkAccessRequest, PendingNetworkRequests,
+        };
         use crate::assistant::network::local_listener::{Holder, Program, RunOnly};
-        use crate::commands::network_access::{NetworkAccessRequest, PendingNetworkRequests};
         use crate::config::types::LocalPortGrant;
         use std::sync::{Arc, Mutex};
 

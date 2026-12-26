@@ -34,6 +34,7 @@ mod cli;
 mod commands;
 mod config;
 mod db;
+mod desktop_host;
 mod fs_removal;
 #[cfg(target_os = "linux")]
 mod linux_launchers;
@@ -42,6 +43,7 @@ mod linux_notifications;
 mod mcp;
 mod paths;
 mod providers;
+mod startup;
 mod system_apps;
 mod window_core;
 mod window_lifecycle;
@@ -76,7 +78,22 @@ pub mod runtime {
 /// This struct holds all the shared resources that commands need access to.
 /// It's registered with Tauri via `.manage()` and injected into commands
 /// via `State<'_, AppState>`.
-pub struct AppState {
+///
+/// Clones share the same resources, so the engine can hold the state without
+/// a Tauri handle.
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &AppStateInner {
+        &self.0
+    }
+}
+
+/// The fields of [`AppState`], reached through it.
+pub struct AppStateInner {
     /// Configuration manager for providers, automations, and MCP servers.
     pub config_manager: Arc<Mutex<ConfigManager>>,
     /// External MCP client registry.
@@ -88,11 +105,11 @@ pub struct AppState {
     /// Agent scheduler (manages agent instances)
     pub scheduler: SharedScheduler,
     /// In-flight shell-permission approval requests awaiting user decision.
-    pub pending_approvals: commands::permissions::PendingApprovals,
+    pub pending_approvals: assistant::approvals::permissions::PendingApprovals,
     /// In-flight filesystem path-grant requests awaiting user decision.
-    pub pending_path_grants: commands::path_grants::PendingPathGrants,
+    pub pending_path_grants: assistant::approvals::path_grants::PendingPathGrants,
     /// In-flight network access requests awaiting user decision.
-    pub pending_network_requests: commands::network_access::PendingNetworkRequests,
+    pub pending_network_requests: assistant::approvals::network_access::PendingNetworkRequests,
     /// File-backed workspace discovery index.
     pub workspace_index: Arc<RwLock<WorkspaceIndex>>,
     /// Live integrated-terminal sessions (Phase 1 spike).
@@ -103,31 +120,35 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Construct application state for integration tests that exercise helper
-    /// code without starting a Tauri app.
-    #[doc(hidden)]
-    pub fn new_for_tests(
-        config_manager: ConfigManager,
-        workspace_index: WorkspaceIndex,
-    ) -> Result<Self, String> {
-        let initial_config = config_manager.get();
+    /// Builds the state; opens no database and starts no task.
+    pub fn new(config_manager: ConfigManager, workspace_index: WorkspaceIndex) -> Self {
         let mut mcp_client_manager = mcp::client::McpClientManager::new();
-        mcp_client_manager.sync_from_config(&initial_config);
+        mcp_client_manager.sync_from_config(&config_manager.get());
 
-        Ok(Self {
+        Self(Arc::new(AppStateInner {
             config_manager: Arc::new(Mutex::new(config_manager)),
             mcp_discovery: mcp_client_manager.discovery_status(),
             mcp_client_manager: AsyncMutex::new(mcp_client_manager),
             pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
             scheduler: agents::create_shared_scheduler(),
-            pending_approvals: commands::permissions::PendingApprovals::new(),
-            pending_path_grants: commands::path_grants::PendingPathGrants::new(),
+            pending_approvals: assistant::approvals::permissions::PendingApprovals::new(),
+            pending_path_grants: assistant::approvals::path_grants::PendingPathGrants::new(),
             pending_network_requests: Default::default(),
             workspace_index: Arc::new(RwLock::new(workspace_index)),
             terminals: commands::terminal::TerminalRegistry::new(),
             app_updates: commands::app_updates::AppUpdateRuntime::new(),
             storage_ready: watch::channel(None).0,
-        })
+        }))
+    }
+
+    /// [`Self::new`] for integration tests that exercise helper code
+    /// without starting a Tauri app.
+    #[doc(hidden)]
+    pub fn new_for_tests(
+        config_manager: ConfigManager,
+        workspace_index: WorkspaceIndex,
+    ) -> Result<Self, String> {
+        Ok(Self::new(config_manager, workspace_index))
     }
 
     /// The workspace's stored configuration plus the roster it currently
@@ -305,63 +326,26 @@ pub fn run() {
 
     tracing::info!("CLAI starting up...");
 
-    // Install the process-wide rustls CryptoProvider before any TLS handshake.
-    // rmcp's HTTP MCP transport builds a reqwest 0.13 (rustls 0.23) client, and
-    // rustls 0.23 panics with "No provider set" if no default provider is
-    // installed — which crashed the worker the first time an HTTPS MCP server
-    // (e.g. Netdata Cloud) was contacted, hanging tool discovery. `ring` is the
-    // backend already in our dependency tree. Idempotent: ignore the Err that
-    // signals a provider was already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    // Initialize config manager (loads config from disk or creates default)
-    let config_manager = ConfigManager::new().unwrap_or_else(|error| {
+    let state = startup::load_state().unwrap_or_else(|error| {
         eprintln!("clai: {error}");
         std::process::exit(1);
     });
 
-    let initial_config = config_manager.get();
-    // Before anything saves a secret.
-    assistant::auth::secrets::set_mode(assistant::auth::secrets::resolve(
-        initial_config.credential_storage,
-        None,
-    ));
-    let workspace_index = WorkspaceIndex::scan(&initial_config);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let launch_request = cli::argv_request(&args, &initial_config, &workspace_index)
-        .unwrap_or_else(|error| {
-            eprintln!("{}", error.message);
-            std::process::exit(error.code);
-        });
+    let launch_request = {
+        let config = state.config_manager.lock().expect("config lock").get();
+        let index = state.workspace_index.read().expect("workspace index lock");
+        cli::argv_request(&args, &config, &index)
+    }
+    .unwrap_or_else(|error| {
+        eprintln!("{}", error.message);
+        std::process::exit(error.code);
+    });
 
-    // Initialize agent scheduler
-    let scheduler = agents::create_shared_scheduler();
-
-    // Register default automation definitions and restore enabled instances
-    agents::init::initialize_scheduler(&scheduler, &config_manager);
-
-    // Clone scheduler before moving into state (needed for runner and for
-    // post-DB population from workspace_agents).
-    let runner_scheduler = scheduler.clone();
-    let post_db_scheduler = scheduler.clone();
-
-    // Create the shared application state
-    let mut mcp_client_manager = mcp::client::McpClientManager::new();
-    mcp_client_manager.sync_from_config(&initial_config);
-    let state = AppState {
-        config_manager: Arc::new(Mutex::new(config_manager)),
-        mcp_discovery: mcp_client_manager.discovery_status(),
-        mcp_client_manager: AsyncMutex::new(mcp_client_manager),
-        pending_mcp_oauth: AsyncMutex::new(mcp::oauth::McpOAuthSessionRegistry::new()),
-        scheduler,
-        pending_approvals: commands::permissions::PendingApprovals::new(),
-        pending_path_grants: commands::path_grants::PendingPathGrants::new(),
-        pending_network_requests: Default::default(),
-        workspace_index: Arc::new(RwLock::new(workspace_index)),
-        terminals: commands::terminal::TerminalRegistry::new(),
-        app_updates: commands::app_updates::AppUpdateRuntime::new(),
-        storage_ready: watch::channel(None).0,
-    };
+    // Clone the scheduler before the state moves into Tauri (needed for the
+    // runner and for post-DB population from workspace_agents).
+    let runner_scheduler = state.scheduler.clone();
+    let post_db_scheduler = state.scheduler.clone();
 
     // Build and run the Tauri application
     tauri::Builder::default()
@@ -401,16 +385,7 @@ pub fn run() {
                     let _ = handle.emit("mcp-servers-changed", ());
                 }
             });
-            // The sandbox hides the agents' craft folders only once their
-            // directory exists, so it must exist before any run compiles a
-            // grant over it.
-            let agents_root = paths::clai_agents_root();
-            if let Err(e) = std::fs::create_dir_all(&agents_root) {
-                tracing::warn!(path = %agents_root.display(), "Failed to create agents directory: {}", e);
-            }
-            // Likewise the credentials directory, which no shell may reach.
-            #[cfg(unix)]
-            assistant::sandbox::filesystem::ensure_credentials_dir(&paths::clai_home());
+            startup::prepare_directories();
 
             use tauri_plugin_notification::NotificationExt;
             let click_app = app.handle().clone();
@@ -435,7 +410,7 @@ pub fn run() {
             // config.json. Runs before the default-workspace bootstrap below so
             // that the first workspace picks the connection up.
             match app.state::<AppState>().config_manager.lock() {
-                Ok(config_manager) => register_detected_providers(&config_manager),
+                Ok(config_manager) => startup::register_detected_providers(&config_manager),
                 Err(e) => tracing::warn!("Skipping provider auto-detection: {}", e),
             }
 
@@ -455,7 +430,7 @@ pub fn run() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(state) = app_handle.try_state::<AppState>() {
-                    let initialized = initialize_workspace_storage(&state).await;
+                    let initialized = startup::initialize_workspace_storage(&state).await;
                     if let Err(error) = &initialized {
                         tracing::warn!(%error, "Failed to initialize workspace storage");
                     }
@@ -498,7 +473,7 @@ pub fn run() {
                             }
                         }
                     }
-                    resume_open_workspaces(&app_handle, state.inner());
+                    startup::resume_open_workspaces(state.inner(), Arc::new(app_handle.clone()));
                     agents::init::populate_scheduler_from_workspace_agents(
                         &post_db_scheduler,
                         state.inner(),
@@ -671,48 +646,6 @@ pub fn run() {
         });
 }
 
-/// First-run convenience: if the user has no provider connections yet,
-/// registers a connection for each supported provider CLI found, so the app
-/// is usable without a manual trip to Settings. The model is left empty so
-/// the CLI uses its own configured default.
-fn register_detected_providers(config_manager: &ConfigManager) {
-    if config_manager.get().provider_connections.is_empty() {
-        for provider_id in providers::detect_supported_cli_providers() {
-            let now = chrono::Utc::now().timestamp_millis();
-            let id = uuid::Uuid::new_v4().to_string();
-            let name = crate::assistant::providers::registry::get_provider_descriptor(provider_id)
-                .map(|d| d.display_name)
-                .unwrap_or_else(|| provider_id.to_string());
-            let connection = crate::assistant::types::ProviderConnection {
-                secret_ref: format!("provider-connection::{}", id),
-                id,
-                name,
-                protocol_id: provider_id.to_string(),
-                provider_id: provider_id.to_string(),
-                auth_mode: crate::assistant::types::AuthMode::SubscriptionLogin,
-                base_url: None,
-                model_id: String::new(),
-                account_label: None,
-                enabled: true,
-                created_at: now,
-                updated_at: now,
-                env: Vec::new(),
-            };
-            match config_manager.add_provider_connection(connection) {
-                Ok(()) => tracing::info!(
-                    provider_id,
-                    "Auto-detected supported provider CLI; registered a connection"
-                ),
-                Err(e) => tracing::warn!(
-                    provider_id,
-                    error = %e,
-                    "Failed to register auto-detected provider connection"
-                ),
-            }
-        }
-    }
-}
-
 async fn dispatch_cli_handoff(app: tauri::AppHandle, args: Vec<String>) {
     let state = app.state::<AppState>();
     let config = match state.config_manager.lock() {
@@ -815,137 +748,6 @@ fn build_first_window(app: &tauri::AppHandle, launch: &cli::LaunchRequest) -> ta
     };
     if window.is_focused().unwrap_or(false) {
         registry.focused(window.label(), true);
-    }
-    Ok(())
-}
-
-async fn initialize_workspace_storage(state: &tauri::State<'_, AppState>) -> Result<(), String> {
-    {
-        let config = state
-            .config_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?
-            .get();
-        for dir in config.expanded_workspace_dirs() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("Failed to create workspace dir {}: {}", dir.display(), e))?;
-        }
-    }
-
-    let is_empty = state
-        .workspace_index
-        .read()
-        .map_err(|e| format!("Workspace index lock error: {}", e))?
-        .by_id
-        .is_empty();
-
-    if is_empty {
-        let id = uuid::Uuid::new_v4().to_string();
-        let manager_id = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().timestamp_millis();
-        let base = state.workspace_create_target(None)?;
-        let root = base.join(&id);
-        let mut config = config::workspace_config::WorkspaceConfig::new(
-            id.clone(),
-            "Default".to_string(),
-            now,
-            manager_id,
-        );
-        // Attach any existing (incl. just-auto-detected) provider so the very
-        // first workspace is usable out of the box.
-        let connections = state
-            .config_manager
-            .lock()
-            .map_err(|e| format!("Config lock error: {}", e))?
-            .get_provider_connections();
-        config.attach_default_provider(&connections, now);
-        config::workspace_config::save(&root, &config).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(root.join(".clai").join("memory").join("journal"))
-            .map_err(|e| format!("Failed to prepare default workspace: {}", e))?;
-        let pool = db::init_workspace_db(&root, &[]).await?;
-        let mut index = state
-            .workspace_index
-            .write()
-            .map_err(|e| format!("Workspace index lock error: {}", e))?;
-        index.insert_config(root, &config);
-        index.attach_pool(id, pool);
-        return Ok(());
-    }
-
-    let locators = state
-        .workspace_index
-        .read()
-        .map_err(|e| format!("Workspace index lock error: {}", e))?
-        .locators_sorted();
-
-    const MAX_WORKSPACE_DB_INIT_CONCURRENCY: usize = 8;
-    let mut pending = tokio::task::JoinSet::new();
-    for locator in locators {
-        let roster = assistant::workspace_agents::load_workspace_agent_rows(state, &locator.id)
-            .unwrap_or_default();
-        pending.spawn(async move {
-            let id = locator.id;
-            let root_path = locator.root_path;
-            let result = db::init_workspace_db(&root_path, &roster).await;
-            (id, root_path, result)
-        });
-
-        if pending.len() >= MAX_WORKSPACE_DB_INIT_CONCURRENCY {
-            let Some(joined) = pending.join_next().await else {
-                continue;
-            };
-            attach_workspace_db_result(state, joined)?;
-        }
-    }
-
-    while let Some(joined) = pending.join_next().await {
-        attach_workspace_db_result(state, joined)?;
-    }
-    Ok(())
-}
-
-/// Re-dispatches what restart recovery left pending in every open workspace.
-/// Workspaces opened later are new, or resume on their next kick.
-fn resume_open_workspaces(app: &tauri::AppHandle, state: &AppState) {
-    let Ok(index) = state.workspace_index.read() else {
-        return;
-    };
-    for locator in index.locators_sorted() {
-        let Some(pool) = index.pool(&locator.id) else {
-            continue;
-        };
-        let deps = assistant::engine::AssistantDeps {
-            workspace_id: locator.id,
-            pool,
-            app: app.clone(),
-        };
-        tauri::async_runtime::spawn(assistant::dispatcher::resume_workspace(deps));
-    }
-}
-
-fn attach_workspace_db_result(
-    state: &tauri::State<'_, AppState>,
-    joined: Result<
-        (String, std::path::PathBuf, Result<db::DbPool, String>),
-        tokio::task::JoinError,
-    >,
-) -> Result<(), String> {
-    let (id, root_path, result) =
-        joined.map_err(|e| format!("Workspace DB initialization task failed: {}", e))?;
-    match result {
-        Ok(pool) => state
-            .workspace_index
-            .write()
-            .map_err(|e| format!("Workspace index lock error: {}", e))?
-            .attach_pool(id, pool),
-        Err(error) => state
-            .workspace_index
-            .write()
-            .map_err(|e| format!("Workspace index lock error: {}", e))?
-            .record_failure(
-                root_path,
-                workspace_index::LoadFailureReason::DbCorrupt(error),
-            ),
     }
     Ok(())
 }

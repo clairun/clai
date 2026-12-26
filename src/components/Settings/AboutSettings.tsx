@@ -151,10 +151,10 @@ const AboutSettings = () => {
       {version && <span className={styles.version}>v{version}</span>}
 
       <p className={styles.tagline}>
-        Build, run, and supervise teams of AI agents on your desktop.
+        Claude Code, Codex and local models. One workspace.
       </p>
       <p className={styles.subtitle}>
-        Multi-agent orchestration, with MCP-native tools and a local execution sandbox.
+        Give each agent its own model and access. Start with one agent; build a team when you need one.
       </p>
 
       <div className={styles.pills}>

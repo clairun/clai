@@ -376,7 +376,7 @@ pub async fn run_session_turn(
         return Ok(());
     }
 
-    let mcp_runtime = local_mcp::ensure_started(&deps.app).await?;
+    let mcp_runtime = local_mcp::ensure_started().await?;
     let run_network = Arc::new(RunNetwork::new(
         &run_context.execution.sandbox.network_access,
     ));
@@ -387,9 +387,8 @@ pub async fn run_session_turn(
     // drop, including on panic or early return. Keep it alive until
     // after the CLI subprocess has finished making MCP calls.
     let binding_guard = mcp_runtime.bind_run(ToolBinding {
-        workspace_id: deps.workspace_id.clone(),
+        deps: deps.clone(),
         run_context: run_context.clone(),
-        pool: deps.pool.clone(),
         session_id: session.id.clone(),
         run_id: run_id.clone(),
         cancel_token: input.cancel_token.clone(),

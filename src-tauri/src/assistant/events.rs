@@ -1,9 +1,9 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 use ts_rs::TS;
 
 use crate::assistant::display;
+use crate::assistant::host::{EngineEvent, EngineHost};
 use crate::assistant::tools::ask_user::AskUserOption;
 use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantRun, AssistantSession, CompactionTrigger,
@@ -244,18 +244,12 @@ pub struct AssistantEventEnvelope {
 }
 
 pub fn emit_event(
-    app: &AppHandle,
+    host: &dyn EngineHost,
     workspace_id: &str,
     session: &AssistantSession,
     run_id: Option<&str>,
     event: AssistantUiEvent,
 ) -> Result<(), String> {
-    if matches!(
-        event,
-        AssistantUiEvent::AskUserRequested { .. } | AssistantUiEvent::AskUserResolved { .. }
-    ) {
-        crate::attention_notifications::AttentionNotifications::schedule_refresh(app, workspace_id);
-    }
     let envelope = AssistantEventEnvelope {
         session_id: session.id.clone(),
         run_id: run_id.map(str::to_string),
@@ -264,6 +258,5 @@ pub fn emit_event(
         event: display::event(event),
     };
 
-    app.emit(ASSISTANT_EVENT_NAME, envelope)
-        .map_err(|e| format!("Failed to emit assistant event: {}", e))
+    host.publish(EngineEvent::Conversation(&envelope))
 }

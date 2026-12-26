@@ -353,7 +353,7 @@ jobs:
             printf '%s\n' "Title=CLAI"
             printf '%s\n' "Url=$REPO_URL"
             printf '%s\n' "Homepage=https://github.com/clairun/clai"
-            printf '%s\n' "Description=Desktop app for building, running, and supervising teams of AI agents"
+            printf '%s\n' "Description=Claude Code, Codex and local models. One workspace."
             printf '%s\n' "GPGKey=$GPG_B64"
           } > clai.flatpakrepo
           aws s3 cp clai.flatpakrepo "s3://$BUCKET/flatpak/clai.flatpakrepo" \

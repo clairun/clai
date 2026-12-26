@@ -6,7 +6,6 @@
 
 use std::future::Future;
 
-use tauri::Manager;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -25,7 +24,6 @@ use crate::assistant::workspace_agents::{load_workspace_agent_rows, WorkspaceAge
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskRow};
 use crate::db::retry::Patience;
 use crate::db::DbPool;
-use crate::AppState;
 
 #[derive(Debug)]
 pub enum Kick {
@@ -100,13 +98,12 @@ async fn dispatch(
     let session = repository::get_session(&deps.pool, session_id)
         .await?
         .ok_or_else(|| format!("Assistant session not found: {}", session_id))?;
-    let app_state = deps.app.state::<AppState>();
     let outcome = claim(
         &deps.pool,
         &deps.workspace_id,
         session_id,
         |connection_id| {
-            app_state
+            deps.state
                 .config_manager
                 .lock()
                 .ok()?
@@ -289,10 +286,7 @@ pub(crate) async fn run_to_end(
         .ok()
         .flatten();
     let roster = match task_id {
-        Some(_) => {
-            load_workspace_agent_rows(deps.app.state::<AppState>().inner(), &deps.workspace_id)
-                .unwrap_or_default()
-        }
+        Some(_) => load_workspace_agent_rows(&deps.state, &deps.workspace_id).unwrap_or_default(),
         None => Vec::new(),
     };
     let finished = end_turn(

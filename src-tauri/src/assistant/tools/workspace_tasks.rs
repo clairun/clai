@@ -20,11 +20,9 @@ use crate::assistant::workspace_tasks_repo::{
 use crate::config::first_enabled_connection;
 use crate::db::retry::{retry_busy_with, Patience, TxError};
 use crate::db::{enum_text, DbPool};
-use crate::AppState;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use std::collections::HashMap;
-use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,8 +68,7 @@ pub async fn execute(
     tool_name: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let roster =
-        load_workspace_agent_rows(deps.app.state::<AppState>().inner(), &deps.workspace_id)?;
+    let roster = load_workspace_agent_rows(&deps.state, &deps.workspace_id)?;
     let caller = if tool_name == "workspace_sendTaskMessage" {
         context
             .run_context
@@ -110,10 +107,7 @@ pub async fn execute(
                 }
                 outcome => outcome.into_task(),
             };
-            let agent_names = workspace_agent_display_names(
-                deps.app.state::<AppState>().inner(),
-                &deps.workspace_id,
-            );
+            let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
             Ok(serde_json::json!({
                 "ok": true,
                 "task": task.into_response(&deps.workspace_id, &agent_names),
@@ -308,8 +302,7 @@ async fn get_task_result(
     deps: &AssistantDeps,
     params: GetWorkspaceTaskResultParams,
 ) -> Result<serde_json::Value, String> {
-    let agent_names =
-        workspace_agent_display_names(deps.app.state::<AppState>().inner(), &deps.workspace_id);
+    let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
     task_result(deps, &params.task_id, &agent_names).await
 }
 
@@ -336,8 +329,7 @@ pub(crate) async fn emit_task_updated(deps: &AssistantDeps, task: WorkspaceTaskR
         return;
     };
     let run_id = task.run_id.clone();
-    let agent_names =
-        workspace_agent_display_names(deps.app.state::<AppState>().inner(), &deps.workspace_id);
+    let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
     let _ = deps.emit(
         &session,
         run_id.as_deref(),
@@ -667,8 +659,7 @@ pub(crate) async fn send_task_message(
     let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
         .await?
         .ok_or_else(|| not_found(task_id))?;
-    let agent_names =
-        workspace_agent_display_names(deps.app.state::<AppState>().inner(), &deps.workspace_id);
+    let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
     Ok(WorkspaceTaskSendResponse {
         task: task.into_response(&deps.workspace_id, &agent_names),
         message,
@@ -738,9 +729,7 @@ pub(crate) async fn deliver_message(
 /// run's teardown finalizes it, `stopped` at once when no run is active.
 /// Returns the task's outcome; a subtask that fails to stop is only logged.
 pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<StopOutcome, String> {
-    let roster =
-        load_workspace_agent_rows(deps.app.state::<AppState>().inner(), &deps.workspace_id)
-            .unwrap_or_default();
+    let roster = load_workspace_agent_rows(&deps.state, &deps.workspace_id).unwrap_or_default();
     let outcome = request_stop(&deps.pool, &deps.workspace_id, task_id, &roster).await?;
     if matches!(outcome, StopOutcome::AlreadyTerminal(_)) {
         return Ok(outcome);
@@ -884,8 +873,7 @@ fn resolve_first_connection(
     agent: &WorkspaceAgentRow,
 ) -> Result<ProviderConnection, String> {
     let all = deps
-        .app
-        .state::<AppState>()
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?
