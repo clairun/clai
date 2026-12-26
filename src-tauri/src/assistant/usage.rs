@@ -104,6 +104,21 @@ pub(super) async fn context(
     })))
 }
 
+/// A scope with no owning task, built as dispatch builds it: without the
+/// lookup, so its 100 ms limit cannot empty the scope.
+#[cfg(test)]
+pub(super) async fn dispatched(
+    pool: &DbPool,
+    session: &str,
+    run: Option<&str>,
+    purpose: &'static str,
+    connection: &ProviderConnection,
+) -> Scope {
+    DISPATCH_TASK
+        .scope(None, context(pool, session, run, purpose, connection))
+        .await
+}
+
 pub(super) async fn summary_call<T>(
     deadline: tokio::time::Instant,
     work: impl Future<Output = T>,

@@ -804,7 +804,9 @@ mod tests {
     }
     async fn report_state() -> (tempfile::TempDir, AppState) {
         let (root, pool) = workspace_pool().await;
-        pool.close().await;
+        // A bare `Pool::close` can leave a connection open. It then closes
+        // on its own thread, holding the database locked against the report.
+        crate::db::close_pool(&pool).await;
         let missing = root.path().join("unavailable");
         let mut index = crate::WorkspaceIndex::default();
         for (id, path, updated) in [("A", root.path().to_owned(), 2), ("B", missing.clone(), 1)] {
