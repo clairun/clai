@@ -290,6 +290,16 @@ pub(crate) async fn list_recent_tasks(
     rows.iter().map(WorkspaceTaskRow::from_sql).collect()
 }
 
+/// Unfinished tasks in this workspace database.
+pub(crate) async fn open_task_ids(pool: &DbPool) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(
+        "SELECT id FROM workspace_tasks WHERE status IN ('queued', 'running', 'stopping')",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to list open workspace tasks: {}", e))
+}
+
 /// Up to `open_limit` unfinished tasks and the `finished_limit` most recently
 /// finished ones, newest first.
 pub(crate) async fn list_open_and_recent_tasks(

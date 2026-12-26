@@ -314,19 +314,11 @@ impl AppState {
     reason = "lint debt: 220 lines against a 100-line budget; split it, do not raise the budget"
 )]
 pub fn run() {
-    // Initialize tracing (structured logging)
-    // In development, this outputs to stderr with colors
-    // RUST_LOG env var can control log levels (e.g., RUST_LOG=debug)
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    startup::init_logging(std::io::stdout, "info");
 
     tracing::info!("CLAI starting up...");
 
-    let state = startup::load_state().unwrap_or_else(|error| {
+    let state = startup::load_state(None).unwrap_or_else(|error| {
         eprintln!("clai: {error}");
         std::process::exit(1);
     });

@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::assistant::compaction_budget::CompactionBudget;
 use crate::assistant::compaction_service::{AttemptOutcome, AttemptRoute, RunAttempts};
-use crate::assistant::dispatcher::{self, Kick};
+use crate::assistant::dispatcher;
 use crate::assistant::display;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::events::{emit_event, AssistantUiEvent};
@@ -439,40 +439,18 @@ pub async fn assistant_send_message(
     provider_connection(state.inner(), &connection_id)?;
     let mut content = vec![ContentPart::Text { text: message }];
     content.extend(images);
-    let assistant_message = repository::create_user_message_with_content(
-        &target_pool,
-        session.id.clone(),
-        content,
-        Some(connection_id.as_str()),
-    )
-    .await?;
-    emit_event(
-        &app,
-        &workspace_id,
-        &session,
-        None,
-        AssistantUiEvent::MessageCreated {
-            message: assistant_message.clone(),
-        },
-    )?;
-
     let deps = AssistantDeps {
         workspace_id,
-        pool: target_pool.clone(),
+        pool: target_pool,
         state: state.inner().clone(),
         host: Arc::new(app),
     };
-    let (run, queued) = match dispatcher::kick(&deps, &session.id).await? {
-        Kick::Started { run, .. } => (Some(run), false),
-        Kick::Busy { run_id } => (repository::get_run(&target_pool, &run_id).await?, true),
-        Kick::Idle | Kick::Deferred => (None, true),
-    };
-
+    let sent = dispatcher::send_message(&deps, &session, content, &connection_id).await?;
     Ok(AssistantSendMessageResult {
         session,
-        message: assistant_message,
-        run,
-        queued,
+        message: sent.message,
+        run: sent.run,
+        queued: sent.queued,
     })
 }
 
