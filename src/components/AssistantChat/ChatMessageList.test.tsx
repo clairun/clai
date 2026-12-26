@@ -173,6 +173,22 @@ describe('ChatMessageList', () => {
     expect(screen.getByText('Clai')).toBeInTheDocument();
   });
 
+  it('offers the previous typed message only in the workspace conversation, once one is loaded', () => {
+    const typed = msg({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'typed' }] });
+    const agent = { workspaceAgentId: 'wa-1', agentDefinitionId: 'def-1', displayName: 'Reviewer', isDefault: false, avatar: null };
+    const fromAgent = msg({ ...typed, id: 'm2', origin: { kind: 'agent', agent } });
+    const button = () => screen.queryByRole('button', { name: '↑ My previous message' });
+
+    const { rerender } = render(
+      <ChatMessageList workspaceId="ws-1" messages={[fromAgent]} isWorkspaceConversation />
+    );
+    expect(button()).toBeNull();
+    rerender(<ChatMessageList workspaceId="ws-1" messages={[fromAgent, typed]} isWorkspaceConversation />);
+    expect(button()).toBeInTheDocument();
+    rerender(<ChatMessageList workspaceId="ws-1" messages={[fromAgent, typed]} />);
+    expect(button()).toBeNull();
+  });
+
   it('names the user turn for screen readers only, and widens it while a queued message is edited', () => {
     render(
       <ChatMessageList

@@ -1,6 +1,7 @@
+import { createRef } from 'react';
 import { act, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import VirtualizedList from './VirtualizedList';
+import VirtualizedList, { type VirtualizedListHandle } from './VirtualizedList';
 
 type TestItem = {
   id: string;
@@ -176,6 +177,17 @@ const stubLayoutGeometry = () => {
       return Math.max(Number.isFinite(height) ? height : 0, VIEWPORT_HEIGHT);
     },
   });
+  // WebKit drops the fraction of scrollTop; jsdom does not.
+  const scrollTops = new WeakMap<HTMLElement, number>();
+  Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return scrollTops.get(this) ?? 0;
+    },
+    set(this: HTMLElement, top: number) {
+      scrollTops.set(this, Math.trunc(top));
+    },
+  });
   // jsdom doesn't implement scrollTo; the initial-scroll path goes through it.
   Object.defineProperty(HTMLElement.prototype, 'scrollTo', {
     configurable: true,
@@ -189,6 +201,7 @@ const stubLayoutGeometry = () => {
 const restoreLayoutGeometry = () => {
   Reflect.deleteProperty(HTMLElement.prototype, 'clientHeight');
   Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight');
+  Reflect.deleteProperty(HTMLElement.prototype, 'scrollTop');
   Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo');
 };
 
@@ -369,5 +382,59 @@ describe('VirtualizedList stick-to-bottom', () => {
     expect(rowTop(container, 17)).toBe(1650);
     expect(getSizer(container).style.height).toBe('2000px');
     expect(viewport.scrollTop).toBe(bottomOf(20));
+  });
+
+  it('goes to the last given row above the view, one further back each time, and stops following', () => {
+    const ref = createRef<VirtualizedListHandle>();
+    const list = (heights: number[]) => (
+      <VirtualizedList
+        ref={ref}
+        items={heights.map((height, index) => ({ id: `row-${index}`, height, label: `Row ${index}` }))}
+        itemKey={itemKey}
+        renderItem={renderItem}
+        className="virtual-list"
+        estimateSize={48}
+        overscan={1400}
+        initialScrollToBottom
+        scrollToBottomSignal={heights.length}
+      />
+    );
+    const rows = new Array<number>(119).fill(100.4);
+    const { container, rerender } = render(list(rows.slice(1)));
+    const viewport = getViewport(container);
+    // Each pass measures the rows the previous one brought into range.
+    const settle = () => {
+      for (let pass = 0; pass < 8; pass += 1) {
+        act(() => {
+          fireEvent.scroll(viewport);
+          vi.runAllTimers();
+        });
+      }
+    };
+    const goBack = () => act(() => ref.current?.scrollToLastAbove(['row-6', 'row-60', 'row-119']));
+    const distanceFromTop = (index: number) => Math.abs(rowTop(container, index) - viewport.scrollTop);
+    settle();
+
+    // Two rows arrive, the last taller than the view: the list pins to the
+    // bottom, and its scroll event and two queued bottom frames are still due
+    // at the first jump.
+    rerender(list(rows));
+    rerender(list([...rows, 350]));
+    expect(viewport.scrollTop).toBeGreaterThan(rowTop(container, 119));
+    goBack();
+    settle();
+    expect(distanceFromTop(119)).toBeLessThan(1);
+
+    // It landed close to the bottom, but new rows do not pull it down.
+    rerender(list([...rows, 350, 100]));
+    settle();
+    expect(distanceFromTop(119)).toBeLessThan(1);
+
+    // Row 60 was never measured. After row 6 there is none above.
+    for (const index of [60, 6, 6]) {
+      goBack();
+      settle();
+      expect(distanceFromTop(index)).toBeLessThan(1);
+    }
   });
 });
