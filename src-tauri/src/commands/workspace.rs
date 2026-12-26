@@ -5830,10 +5830,19 @@ mod tests {
             crate::ConfigManager::new_for_tests(app_config, temp.path().join("config.json"));
         let state = AppState::new_for_tests(config_manager, index).expect("app state");
 
+        // A count that fails on a database that did open must not hide the
+        // workspace either.
+        let healthy_pool = state.workspace_db(HEALTHY).await.expect("healthy db");
+        sqlx::query("DROP TABLE workspace_tasks")
+            .execute(&healthy_pool)
+            .await
+            .expect("break the task count");
+
         let entries = list_workspaces(&state).await.expect("the list itself");
 
         let healthy = entries.iter().find(|entry| entry.id == HEALTHY).unwrap();
         assert_eq!(healthy.unavailable, None);
+        assert_eq!(healthy.running_task_count, 0);
         let damaged = entries.iter().find(|entry| entry.id == DAMAGED).unwrap();
         assert_eq!(damaged.title, format!("title of {DAMAGED}"));
         let reason = damaged.unavailable.as_deref().expect("a reason");
