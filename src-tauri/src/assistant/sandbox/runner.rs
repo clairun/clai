@@ -401,8 +401,15 @@ mod tests {
         .await
         .expect("command should complete");
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(marker.exists(), "the background process was killed");
+        let ran = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert!(
+            timeout(Duration::from_secs(10), ran).await.is_ok(),
+            "the background process was killed"
+        );
     }
 
     /// The success path still returns the child's output unchanged.
