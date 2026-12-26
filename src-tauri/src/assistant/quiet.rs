@@ -20,8 +20,8 @@ pub struct PendingWork {
 
 impl PendingWork {
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no host waits for a workspace yet")
+        not(any(test, target_os = "linux")),
+        expect(dead_code, reason = "only `clai exec` waits for a workspace, on Linux")
     )]
     pub fn is_empty(&self) -> bool {
         self.run_ids.is_empty() && self.task_ids.is_empty() && self.session_ids.is_empty()
@@ -46,8 +46,8 @@ pub async fn pending_work(pool: &DbPool) -> Result<PendingWork, String> {
 /// other than the workspace's own runs starts about then, such as a user's
 /// send or the resume after a restart, can be reported as left behind.
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no host waits for a workspace yet")
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only `clai exec` waits for a workspace, on Linux")
 )]
 pub async fn run_until_quiet(workspace_id: &str, pool: &DbPool) -> Result<PendingWork, String> {
     loop {

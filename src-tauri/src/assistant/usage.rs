@@ -13,11 +13,67 @@ mod claude;
 mod codex;
 pub(crate) mod report;
 mod writer;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use writer::drain;
 #[cfg(windows)]
 pub(crate) use writer::{before_installer_exit, installer_failed};
 pub(crate) use writer::{close_writer, shutdown};
+
+/// What the usage rows saved after a given one add up to. A count is `None`
+/// when a row lacks it: the sum is then unknown, not smaller.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Totals {
+    pub input: Option<i64>,
+    pub output: Option<i64>,
+    pub cache_read: Option<i64>,
+    pub cache_write: Option<i64>,
+    pub reasoning: Option<i64>,
+    /// Every row was measured and none was lost on its way to the database.
+    pub complete: bool,
+}
+
+/// The workspace's newest usage row, for [`totals_after`]; 0 when it has none.
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only `clai exec` reads it, on Linux")
+)]
+pub(crate) async fn last_row(pool: &DbPool) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT coalesce(max(rowid), 0) FROM assistant_usage")
+        .fetch_one(pool)
+        .await
+        .map_err(|error| format!("Failed to read usage: {error}"))
+}
+
+/// The totals of the usage rows saved after `row`. Rows still queued are not
+/// in them: call [`drain`] first.
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only `clai exec` reads it, on Linux")
+)]
+pub(crate) async fn totals_after(pool: &DbPool, row: i64) -> Result<Totals, String> {
+    const SUM: &str = "SELECT
+            CASE WHEN count(input) = count(*) THEN coalesce(sum(input), 0) END,
+            CASE WHEN count(output) = count(*) THEN coalesce(sum(output), 0) END,
+            CASE WHEN count(cache_read) = count(*) THEN coalesce(sum(cache_read), 0) END,
+            CASE WHEN count(cache_write) = count(*) THEN coalesce(sum(cache_write), 0) END,
+            CASE WHEN count(reasoning) = count(*) THEN coalesce(sum(reasoning), 0) END,
+            count(gap)
+         FROM assistant_usage WHERE rowid > ?";
+    let (input, output, cache_read, cache_write, reasoning, gaps): (_, _, _, _, _, i64) =
+        sqlx::query_as(SUM)
+            .bind(row)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| format!("Failed to read usage: {error}"))?;
+    Ok(Totals {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        reasoning,
+        complete: gaps == 0 && !writer::loss(pool.connect_options().get_filename()),
+    })
+}
 
 #[cfg(test)]
 tokio::task_local! { pub(super) static TEST_TIME: i64; }
@@ -484,4 +540,56 @@ pub(super) fn finish(attempt: &mut Option<Attempt>, outcome: &'static str) {
 
 pub(super) fn cli_finished(attempt: &mut Option<Attempt>, success: bool) {
     finish(attempt, if success { "ok" } else { "error" });
+}
+
+#[cfg(test)]
+mod totals_tests {
+    use super::*;
+    use crate::db::test_support::workspace_pool;
+
+    #[tokio::test]
+    async fn totals_sum_later_rows_and_leave_unknown_counts_unknown() {
+        let (_tmp, pool) = workspace_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions (id, context_json, created_at, updated_at) VALUES ('s', '{}', 0, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let add = async |attempt: &str, gap: Option<&str>, counts: Option<[i64; 3]>| {
+            let [input, output, read] = counts.map_or([None; 3], |counts| counts.map(Some));
+            sqlx::query(
+                "INSERT INTO assistant_usage (attempt_id, unit_id, session_id, received_ms,
+                    purpose, transport, connection_id, protocol_id, origin, scope, outcome,
+                    gap, input, output, cache_read)
+                 VALUES (?, 'all', 's', 0, 'chat', 'api', 'c', 'openai', 'unknown', 'request',
+                    'ok', ?, ?, ?, ?)",
+            )
+            .bind(attempt)
+            .bind(gap)
+            .bind(input)
+            .bind(output)
+            .bind(read)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let totals = async |row| totals_after(&pool, row).await.unwrap();
+
+        add("earlier", None, Some([1000, 100, 10])).await;
+        let before = last_row(&pool).await.unwrap();
+        let none = totals(before).await;
+        assert_eq!((none.input, none.reasoning, none.complete), (Some(0), Some(0), true));
+
+        add("first", None, Some([5, 3, 2])).await;
+        add("second", None, Some([7, 1, 0])).await;
+        let measured = totals(before).await;
+        assert_eq!(measured.input, Some(12));
+        assert_eq!(measured.output, Some(4));
+        assert_eq!(measured.cache_read, Some(2));
+        assert_eq!(measured.reasoning, None, "no row reported it");
+        assert!(measured.complete);
+
+        add("gap", Some("absent"), None).await;
+        let unknown = totals(before).await;
+        assert_eq!((unknown.input, unknown.output, unknown.complete), (None, None, false));
+    }
 }

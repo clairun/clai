@@ -35,6 +35,8 @@ mod commands;
 mod config;
 mod db;
 mod desktop_host;
+#[cfg(target_os = "linux")]
+mod exec;
 mod fs_removal;
 #[cfg(target_os = "linux")]
 mod linux_launchers;
@@ -314,6 +316,18 @@ impl AppState {
     reason = "lint debt: 220 lines against a 100-line budget; split it, do not raise the budget"
 )]
 pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything the desktop starts: `exec` has its own log and state.
+    if args.first().is_some_and(|command| command == "exec") {
+        #[cfg(target_os = "linux")]
+        exec::run(&args[1..]);
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("clai exec is available on Linux only");
+            std::process::exit(2);
+        }
+    }
+
     startup::init_logging(std::io::stdout, "info");
 
     tracing::info!("CLAI starting up...");
@@ -323,7 +337,6 @@ pub fn run() {
         std::process::exit(1);
     });
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let launch_request = {
         let config = state.config_manager.lock().expect("config lock").get();
         let index = state.workspace_index.read().expect("workspace index lock");

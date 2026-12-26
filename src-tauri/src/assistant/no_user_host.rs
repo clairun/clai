@@ -1,6 +1,9 @@
 //! The host of a run nobody attends: every request that needs a person is
 //! refused at once and events go nowhere.
-#![cfg_attr(not(test), expect(dead_code, reason = "no host runs unattended yet"))]
+#![cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only `clai exec` runs unattended, on Linux")
+)]
 
 use crate::assistant::host::{ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest};
 
