@@ -2895,6 +2895,12 @@ pub struct WorkspaceListEntry {
     /// section. Derived from `WorkspaceConfig::starred_at > 0`.
     pub starred: bool,
     pub updated_at: i64,
+    /// Why the workspace's database could not be opened or read. The rail
+    /// still lists the workspace, so one damaged database does not hide the
+    /// others; its counts are zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unavailable: Option<String>,
 }
 
 /// Create a new general workspace with a UUID and filesystem root.
@@ -3109,6 +3115,10 @@ pub async fn workspace_fork(
 /// List all file-backed workspaces.
 #[tauri::command]
 pub async fn workspace_list(state: State<'_, AppState>) -> Result<Vec<WorkspaceListEntry>, String> {
+    list_workspaces(state.inner()).await
+}
+
+async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, String> {
     let mut entries = Vec::new();
     let locators = state
         .workspace_index
@@ -3131,13 +3141,21 @@ pub async fn workspace_list(state: State<'_, AppState>) -> Result<Vec<WorkspaceL
 
     for locator in locators {
         let id = locator.id.clone();
-        let workspace_pool = state.workspace_db(&id).await?;
         // No `config.json` access in this loop: everything a rail card needs
         // is already on the in-memory locator. Reaching for the config here
         // cost five full read+parse cycles per workspace on every 5s poll.
-        let message_count =
-            count_session_messages(&workspace_pool, &locator.default_agent_id).await;
-        let running_task_count = running_task_count(&workspace_pool).await?;
+        let counts = async {
+            let workspace_pool = state.workspace_db(&id).await?;
+            let message_count =
+                count_session_messages(&workspace_pool, &locator.default_agent_id).await;
+            let running_task_count = running_task_count(&workspace_pool).await?;
+            Ok::<_, String>((message_count, running_task_count))
+        }
+        .await;
+        let (message_count, running_task_count, unavailable) = match counts {
+            Ok((message_count, running_task_count)) => (message_count, running_task_count, None),
+            Err(error) => (0, 0, Some(error)),
+        };
         let unread = locator_is_unread(&locator);
         let schedule = locator.schedule;
         let next_run_in_seconds = schedule
@@ -3160,6 +3178,7 @@ pub async fn workspace_list(state: State<'_, AppState>) -> Result<Vec<WorkspaceL
             unread,
             starred: locator.starred_at > 0,
             updated_at: locator.updated_at,
+            unavailable,
         });
     }
 
@@ -5774,6 +5793,48 @@ mod tests {
         assert!(!details.assigned_agents.is_empty());
         assert!(!details.memories.is_empty());
         assert!(details.artifact_count > 0);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_whose_database_cannot_open_is_listed_with_the_others() {
+        const HEALTHY: &str = "55555555-5555-4555-8555-555555555555";
+        const DAMAGED: &str = "66666666-6666-4666-8666-666666666666";
+        let temp = tempfile::tempdir().expect("temp dir");
+        let parent = temp.path().join("workspaces");
+        let mut index = WorkspaceIndex::default();
+        for id in [HEALTHY, DAMAGED] {
+            let root = parent.join(id);
+            let config = WorkspaceConfig::new(
+                id.to_string(),
+                format!("title of {id}"),
+                1_000,
+                DETAILS_MANAGER_ID.to_string(),
+            );
+            workspace_config::save(&root, &config).expect("seed workspace");
+            index.insert_config(root, &config);
+        }
+        std::fs::write(
+            workspace_config::data_path(&parent.join(DAMAGED)),
+            "not a database",
+        )
+        .expect("damage the database");
+        let app_config = AppConfig {
+            workspace_dirs: vec![parent],
+            ..AppConfig::default()
+        };
+        let config_manager =
+            crate::ConfigManager::new_for_tests(app_config, temp.path().join("config.json"));
+        let state = AppState::new_for_tests(config_manager, index).expect("app state");
+
+        let entries = list_workspaces(&state).await.expect("the list itself");
+
+        let healthy = entries.iter().find(|entry| entry.id == HEALTHY).unwrap();
+        assert_eq!(healthy.unavailable, None);
+        let damaged = entries.iter().find(|entry| entry.id == DAMAGED).unwrap();
+        assert_eq!(damaged.title, format!("title of {DAMAGED}"));
+        let reason = damaged.unavailable.as_deref().expect("a reason");
+        assert!(reason.contains("not a database"), "{reason}");
+        assert_eq!(entries.len(), 2);
     }
 
     const DETAILS_WORKSPACE_ID: &str = "77777777-7777-4777-8777-777777777777";
