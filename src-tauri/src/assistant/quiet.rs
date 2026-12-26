@@ -13,7 +13,8 @@ pub struct PendingWork {
     pub run_ids: Vec<String>,
     /// Tasks that have not ended.
     pub task_ids: Vec<String>,
-    /// Sessions with input that a run can still be started for.
+    /// Sessions with input no run has taken, except what a stopped task
+    /// leaves unread.
     pub session_ids: Vec<String>,
 }
 

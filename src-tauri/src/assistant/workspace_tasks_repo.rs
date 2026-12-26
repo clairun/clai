@@ -426,9 +426,9 @@ pub(crate) async fn lineage_for_caller(
 const RESUMES_STOPPED_TASK: &str = "s.kind IN ('user_message', 'agent_message') \
      AND s.created_at > COALESCE(workspace_tasks.stop_requested_at, workspace_tasks.updated_at)";
 
-/// Sessions with pending input that a kick can start a run for. Input left
-/// on a stopped task that does not resume it is not: it waits there until a
-/// later message does.
+/// Sessions with input no run has taken, except input left on a stopped
+/// task that does not resume it: that waits there until a later message
+/// does.
 pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<String>, String> {
     sqlx::query_scalar(&format!(
         "SELECT DISTINCT s.target_session_id FROM session_signals s \
