@@ -259,6 +259,42 @@ describe('PDF preview', () => {
     expect(screen.getByText(refusal)).toBeInTheDocument();
   });
 
+  it.each([
+    { state: 'reading the file', shown: 'Loading PDF…', set: () => readBytes.mockReturnValue(new Promise(() => {})) },
+    { state: 'showing every page', shown: '1 page', set: () => openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] }) },
+    {
+      state: 'showing pages with content left out',
+      shown: /use a format the preview can’t show/,
+      set: () => openPdf.mockImplementation(async (_bytes, { onMissingData }) => {
+        onMissingData();
+        return { pageCount: 1, pages: [pageOf().page] };
+      }),
+    },
+    {
+      state: 'showing only the first pages',
+      shown: 'Only the first 1 of 1500 pages are shown.',
+      set: () => openPdf.mockResolvedValue({ pageCount: 1500, pages: [pageOf().page] }),
+    },
+    { state: 'refusing a file it cannot read', shown: /is too large to inline/, set: () => readBytes.mockRejectedValue('report.pdf is too large to inline') },
+    {
+      state: 'refusing a damaged file',
+      shown: /This file is damaged/,
+      set: () => openPdf.mockRejectedValue(Object.assign(new Error('Invalid PDF structure.'), { name: 'InvalidPDFException' })),
+    },
+    { state: 'unable to start', shown: /The PDF viewer didn’t start/, set: () => openPdf.mockRejectedValue(new Error('The PDF worker did not start')) },
+  ])('can be opened in the default app from the header while $state', async ({ shown, set }) => {
+    set();
+    openWorkspaceArtifact.mockResolvedValue('opened');
+    render(<Page />);
+    await screen.findByText(shown);
+
+    const button = screen.getByRole('button', { name: 'Open in default app' });
+    expect(button).toBeEnabled();
+    await userEvent.click(button);
+    expect(openWorkspaceArtifact.mock.calls).toEqual([['ws-1', 'out/report.pdf', 'manual']]);
+    expect(screen.getByText(shown)).toBeInTheDocument();
+  });
+
   it('offers no unchecked way to open a PDF: "Open in editor" can be the system app', async () => {
     openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
     readWorkspaceFile.mockResolvedValue({ content: 'notes', viewer: 'text' } as never);
