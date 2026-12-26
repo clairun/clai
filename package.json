@@ -2,7 +2,7 @@
   "name": "clai",
   "private": true,
   "version": "26.12.24",
-  "description": "Desktop multi-agent orchestration app with MCP-native tools",
+  "description": "Claude Code, Codex and local models. One workspace.",
   "author": "juacker",
   "license": "MIT",
   "repository": {

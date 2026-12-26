@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>run.clai.CLAI</id>
   <name>CLAI</name>
-  <summary>Desktop multi-agent orchestration app with MCP-native tools</summary>
+  <summary>Claude Code, Codex and local models in one workspace</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
 
@@ -12,8 +12,12 @@
 
   <description>
     <p>
-      CLAI is a desktop application for building, running, and supervising
-      small teams of AI agents. Work is organized into workspaces, each an
+      Claude Code, Codex, OpenCode, local models and API providers in one
+      open-source desktop workspace. Give each agent its own model and
+      access. Start with one agent; build a team when you need one.
+    </p>
+    <p>
+      Work is organized into workspaces, each an
       ongoing conversation with a main agent that can chat with you, use tools
       through attached MCP servers and a local filesystem and shell sandbox,
       delegate to helper agents, persist context as memories and artifacts,

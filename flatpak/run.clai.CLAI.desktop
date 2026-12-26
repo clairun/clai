@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=CLAI
-Comment=Desktop multi-agent orchestration app with MCP-native tools
+Comment=Claude Code, Codex and local models in one workspace
 Exec=clai
 Icon=run.clai.CLAI
 Terminal=false
