@@ -226,6 +226,10 @@ describe('FleetLayout unavailable workspace', () => {
       listWorkspaces.mockResolvedValue([entry('a', 'Alpha', { unavailable: REASON }), entry('b', 'Beta')]);
       const unavailable = renderFleet('/workspace/a');
       expect(await screen.findByText(MESSAGE)).toBeInTheDocument();
+      // It stays once shown: opening a healthy workspace from it must not
+      // take the rail away under the pointer.
+      await userEvent.click(screen.getByRole('button', { name: /^Beta/ }));
+      expect(screen.getByTestId('workspace')).toBeInTheDocument();
       expect(document.getElementById('workspace-rail')).not.toBeNull();
       unavailable.unmount();
 

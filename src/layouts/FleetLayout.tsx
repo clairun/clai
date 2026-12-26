@@ -102,7 +102,7 @@ const FleetLayout = () => {
   const navigate = useNavigate();
   const match = useMatch('/workspace/:workspaceId');
   const selectedId = match?.params.workspaceId ?? null;
-  const { railHidden: railHiddenByWindow, showRail, toggleRail } = useWindowUi();
+  const { railHidden, showRail, toggleRail } = useWindowUi();
   useComposerFocus(selectedId);
   const [attentionRequest, setAttentionRequest] = useState(0);
   const showAttention = useCallback(() => {
@@ -177,7 +177,9 @@ const FleetLayout = () => {
   const unavailable = workspaces.find((w) => w.id === selectedId)?.unavailable;
   // The button that brings a hidden rail back is in the workspace view,
   // which an unavailable workspace does not show.
-  const railHidden = railHiddenByWindow && !unavailable;
+  useEffect(() => {
+    if (unavailable) showRail();
+  }, [unavailable, showRail]);
 
   const [refreshWorkspaces] = useState(createSingleFlight);
   const loadWorkspaces = useCallback((source: RefreshSource = 'explicit') => refreshWorkspaces('rail', async () => {
