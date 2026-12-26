@@ -11,13 +11,15 @@ vi.mock('../common/VirtualizedList', () => ({
     renderItem,
     itemKey,
     footer,
+    forceScrollToBottomKey,
   }: {
     items: T[];
     renderItem: (item: T, index: number) => React.ReactNode;
     itemKey: (item: T) => string;
     footer?: React.ReactNode;
+    forceScrollToBottomKey?: string | null;
   }) => (
-    <div data-testid="virtual-list">
+    <div data-testid="virtual-list" data-force-scroll-key={forceScrollToBottomKey ?? undefined}>
       {items.map((item, index) => (
         <div key={itemKey(item)}>{renderItem(item, index)}</div>
       ))}
@@ -1482,6 +1484,16 @@ describe('ChatMessageList', () => {
       expect(screen.getByText('System')).toBeInTheDocument();
       expect(screen.queryByText('You')).toBeNull();
       expect(container.querySelector('[class*="userMessage"]')).toBeNull();
+    });
+
+    // The list goes to the bottom, even from far up, when this key changes to a new id.
+    it.each([
+      ['a message the user typed', msg({ id: 'new', role: 'user', content: [{ type: 'text', text: 'hi' }] }), 'new'],
+      ['a task result', fromTask('new', 'done'), null],
+      ['a message from another agent', fromAgent('new', 'fyi'), null],
+    ])('%s as the last message sets the scroll-to-bottom key to its id only if the user wrote it', (_, last, key) => {
+      list([msg({ id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'waiting' }] }), last]);
+      expect(screen.getByTestId('virtual-list').getAttribute('data-force-scroll-key')).toBe(key);
     });
 
     it('same sender shows avatar once', () => {
