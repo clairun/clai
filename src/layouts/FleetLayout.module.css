@@ -61,3 +61,19 @@
   display: flex;
   flex-direction: column;
 }
+
+/* The bottom padding keeps a long error clear of the floating composer. */
+.unavailable {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 40px 24px 160px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--color-text-primary);
+}
+
+.unavailableError {
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
