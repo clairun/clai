@@ -270,10 +270,10 @@ pub(crate) fn prepare_stdio(command: &mut Command) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Run the child as its own process-group leader (pgid == child pid) so a
-    // timeout can SIGKILL the whole tree — sandbox launcher, shell, and any
-    // build/test grandchildren — rather than only the direct child. See
-    // `kill_process_tree`. Windows has no equivalent spawn-time flag; there the
-    // tree is reaped at timeout via `taskkill /T` instead.
+    // timeout or a Stop can SIGKILL the whole tree — sandbox launcher, shell,
+    // and any build/test grandchildren — rather than only the direct child.
+    // See `kill_process_tree`. Windows has no equivalent spawn-time flag;
+    // there the tree is reaped via `taskkill /T` instead.
     #[cfg(unix)]
     command.process_group(0);
 }
@@ -373,6 +373,30 @@ mod tests {
             !grandchild_marker.exists(),
             "a child of the command outlived its run"
         );
+    }
+
+    /// A command that ended is no longer ours to kill: its pid may belong to
+    /// another process. What it left in the background keeps running.
+    #[tokio::test]
+    async fn a_finished_run_kills_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("background-ran");
+        let script = format!(
+            "( sleep 1; touch '{}' ) >/dev/null 2>&1 &",
+            marker.to_str().unwrap()
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        prepare_stdio(&mut cmd);
+        let child = cmd.spawn().expect("spawn /bin/sh");
+
+        run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command")
+            .await
+            .expect("command should complete");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(marker.exists(), "the background process was killed");
     }
 
     /// The success path still returns the child's output unchanged.
