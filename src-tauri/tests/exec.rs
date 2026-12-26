@@ -19,6 +19,7 @@ const CLAI: &str = env!("CARGO_BIN_EXE_clai");
 const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_WORKSPACE: &str = "33333333-3333-4333-8333-333333333333";
 const TEAMMATE: &str = "44444444-4444-4444-8444-444444444444";
+const NO_WORKSPACE: &str = "55555555-5555-4555-8555-555555555555";
 const ASKS_FIRST: &str = "git push origin main";
 const REFUSAL: &str =
     "No user is present in this run, so this request was refused without asking. \
@@ -205,9 +206,13 @@ impl Profile {
 
     /// `clai exec` for the profile's workspace, with no display.
     fn exec(&self) -> Command {
+        self.exec_in(WORKSPACE)
+    }
+
+    fn exec_in(&self, workspace_id: &str) -> Command {
         let mut command = Command::new(CLAI);
         command
-            .args(["exec", "--workspace-id", WORKSPACE])
+            .args(["exec", "--workspace-id", workspace_id])
             .env("HOME", self.user())
             .env("CLAI_HOME", self.home())
             .env_remove("DISPLAY")
@@ -293,6 +298,9 @@ async fn one_instruction_runs_to_its_end_with_nobody_present() {
         }
     });
     let profile = Profile::new(&server.url);
+    // The app's first load of a profile it never saved adds the bundled
+    // skill source to `config.json`. Nothing else may change it.
+    refused(profile.exec_in(NO_WORKSPACE), "go", "workspace_not_found");
     let config_before = std::fs::read(profile.config_path()).unwrap();
 
     let ended = run(profile.exec(), "go");
@@ -443,8 +451,8 @@ async fn a_task_given_to_a_teammate_is_waited_for() {
     assert_eq!(line["usage"]["complete"], true);
 }
 
-/// A teammate nobody can reach is no reason to wait: the assignment fails
-/// as a tool call, Main is told, and `exec` ends with Main's turn.
+/// A teammate nobody can reach is no reason to wait: its task fails when
+/// it is assigned, Main is told, and `exec` ends with Main's turn.
 #[tokio::test]
 async fn a_teammate_without_a_connection_is_not_waited_for() {
     let server = team_provider("true".to_string());
@@ -458,15 +466,13 @@ async fn a_teammate_without_a_connection_is_not_waited_for() {
     assert_eq!(line["status"], "completed", "{line}");
     assert_eq!(line["final_text"], "assigned");
     assert!(ended.took < Duration::from_secs(60), "{:?}", ended.took);
-    let errors: Vec<String> = profile
-        .rows("SELECT error FROM assistant_tool_calls WHERE status = 'failed'")
+    let tasks: Vec<String> = profile
+        .rows("SELECT status || ': ' || error FROM workspace_tasks")
         .await;
     assert_eq!(
-        errors,
-        ["Agent 'Teammate' has no active provider connection."]
+        tasks,
+        ["failed: Agent 'Teammate' has no active provider connection."]
     );
-    let tasks: Vec<String> = profile.rows("SELECT id FROM workspace_tasks").await;
-    assert!(tasks.is_empty());
 }
 
 /// Checks that `command` ends before anything starts: exit 2, the line says
@@ -527,12 +533,7 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
         0
     );
 
-    let unknown = [
-        "exec",
-        "--workspace-id",
-        "55555555-5555-4555-8555-555555555555",
-    ];
-    refused(with_args(&unknown), "go", "workspace_not_found");
+    refused(profile.exec_in(NO_WORKSPACE), "go", "workspace_not_found");
 
     let main = |edit: fn(&mut workspace_config::WorkspaceAgent)| {
         profile.edit_workspace(|config| edit(config.main_agent.as_mut().unwrap()));
@@ -566,10 +567,11 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
 fn a_workspace_outside_the_profile_is_refused_unopened() {
     let server = provider(|_| says("done"));
     let profile = Profile::new(&server.url);
-    let elsewhere = tempfile::tempdir().unwrap();
-    let root = elsewhere.path().join(WORKSPACE);
+    let elsewhere = profile.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let root = elsewhere.join(WORKSPACE);
     std::fs::rename(profile.root(WORKSPACE), &root).unwrap();
-    profile.edit_config(|config| config["workspaceDirs"] = json!([elsewhere.path()]));
+    profile.edit_config(|config| config["workspaceDirs"] = json!([elsewhere]));
 
     refused(profile.exec(), "go", "workspace_outside_home");
 
