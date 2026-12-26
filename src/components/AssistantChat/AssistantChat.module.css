@@ -163,6 +163,16 @@
   opacity: 0.65;
 }
 
+/* A row of its own under the list, in line with the list's side padding. The
+   margin below leaves room for the focus ring, which the conversation clips. */
+.previousMessage {
+  flex-shrink: 0;
+  align-self: flex-end;
+  margin: 0 16px 4px;
+  padding-block: 3px;
+  white-space: nowrap;
+}
+
 /* Empty State */
 .emptyState {
   display: flex;

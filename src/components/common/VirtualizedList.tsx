@@ -2,6 +2,7 @@ import React, {
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -162,7 +163,16 @@ interface LayoutResult {
   footerTop: number;
 }
 
+export interface VirtualizedListHandle {
+  /**
+   * Put the last of these rows (keys in list order) that starts above the view
+   * at its top, and stop following the bottom. Does nothing when none does.
+   */
+  scrollToLastAbove: (keys: string[]) => void;
+}
+
 interface VirtualizedListProps<T> {
+  ref?: React.Ref<VirtualizedListHandle>;
   items: T[];
   itemKey: (item: T, index?: number) => string;
   renderItem: (item: T, index: number) => React.ReactNode;
@@ -198,6 +208,7 @@ interface VirtualizedListProps<T> {
 }
 
 const VirtualizedListInner = <T,>({
+  ref,
   items,
   itemKey,
   renderItem,
@@ -218,6 +229,7 @@ const VirtualizedListInner = <T,>({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
   const rafRef = useRef<number | null>(null);
+  const bottomFrameRef = useRef(0);
   const didInitialScrollRef = useRef(false);
   const prevLayoutRef = useRef<LayoutResult | null>(null);
   // Synchronous mirror of "should new content pull the view down", updated on
@@ -252,7 +264,8 @@ const VirtualizedListInner = <T,>({
     const node = scrollRef.current;
     if (!node) return;
 
-    window.requestAnimationFrame(() => {
+    window.cancelAnimationFrame(bottomFrameRef.current);
+    bottomFrameRef.current = window.requestAnimationFrame(() => {
       const current = scrollRef.current;
       if (!current) return;
       const top = Math.max(0, current.scrollHeight - current.clientHeight);
@@ -560,6 +573,29 @@ const VirtualizedListInner = <T,>({
     nearBottomRef.current = true;
     scrollToBottom(scrollToBottomBehavior);
   }, [forceScrollToBottomKey, scrollToBottom, scrollToBottomBehavior]);
+
+  useImperativeHandle(ref, () => ({
+    scrollToLastAbove: (keys) => {
+      const node = scrollRef.current;
+      if (!node) return;
+      // Less 1: a row this put at the top starts up to a pixel above the view.
+      const top = keys
+        .map((key) => layout.positionsByKey.get(key)?.top ?? Infinity)
+        .filter((rowTop) => rowTop < node.scrollTop - 1)
+        .at(-1);
+      if (top === undefined) return;
+
+      nearBottomRef.current = false;
+      window.cancelAnimationFrame(bottomFrameRef.current);
+      // Rounded up: WebKit drops the fraction, and the scroll anchor would then
+      // hold the row before this one, whose first measurement moves this one.
+      node.scrollTop = Math.ceil(top);
+      // A pin whose scroll event is still due must not make this scroll's event
+      // read as a move to the bottom, which would resume following.
+      lastScrollTopRef.current = node.scrollTop;
+      programmaticScrollRef.current = false;
+    },
+  }), [layout]);
 
   const visibleItems: { item: T; index: number; position: Position }[] = [];
   for (let index = layout.start; index <= layout.end; index += 1) {

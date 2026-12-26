@@ -1543,6 +1543,7 @@ const ChatFirstLayout = ({
             onOpenTask={onOpenTask}
             onActivateFile={onActivateFile}
             owner={owner}
+            isWorkspaceConversation
           />
           {sessionId && (
             <CompactionStatus

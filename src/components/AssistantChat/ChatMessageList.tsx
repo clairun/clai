@@ -5,11 +5,11 @@
  * Handles markdown rendering, tool call display, and auto-scrolling.
  */
 
-import React, { useState, useCallback, useEffect, useMemo, memo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef, memo } from 'react';
 import MarkdownMessage from '../Chat/MarkdownMessage';
 import StreamingMarkdown from '../Chat/StreamingMarkdown';
 import { WorkspaceFileContext, useDocumentLocation, type ActivateFile } from '../Chat/WorkspaceFileContext';
-import VirtualizedList from '../common/VirtualizedList';
+import VirtualizedList, { type VirtualizedListHandle } from '../common/VirtualizedList';
 import { isRunMarkerText } from '../../assistant/runMarker';
 import type { RunFailure } from '../../assistant/runErrors';
 import type { RunRetry } from '../../assistant/sessionStore';
@@ -553,6 +553,9 @@ interface ChatMessageListProps {
   // The agent `assistant` messages are signed with, resolved against
   // `taskRoster`. Omit for sessions no workspace agent owns ("Clai").
   owner?: SessionOwner;
+  // The workspace's own conversation, not a task log: offers "My previous
+  // message".
+  isWorkspaceConversation?: boolean;
 }
 
 const ChatMessageList = ({
@@ -576,7 +579,9 @@ const ChatMessageList = ({
   onOpenTask,
   onActivateFile,
   owner = null,
+  isWorkspaceConversation = false,
 }: ChatMessageListProps) => {
+  const listRef = useRef<VirtualizedListHandle>(null);
   const ownerAgent = useMemo(
     () => (owner ? resolveAgent(owner, taskRoster) : null),
     [owner, taskRoster]
@@ -676,6 +681,10 @@ const ChatMessageList = ({
     []
   );
 
+  const typedKeys = (isWorkspaceConversation ? grouped : []).flatMap((item) =>
+    item.type === 'message' && senders.get(item.message.id)?.kind === 'user' ? [itemKey(item)] : []
+  );
+
   const throttledMeasureKeys = useMemo(() => {
     if (!isStreaming) return undefined;
     const streamingMessageIds = Object.keys(streamingText).filter((id) => streamingText[id]);
@@ -771,6 +780,7 @@ const ChatMessageList = ({
     <WorkspaceFileContext.Provider value={fileLocation}>
       <TaskCardContext.Provider value={taskCardSurface}>
         <VirtualizedList
+          ref={listRef}
           items={grouped}
           itemKey={itemKey}
           renderItem={renderItem}
@@ -794,6 +804,17 @@ const ChatMessageList = ({
           throttledMeasureKeys={throttledMeasureKeys}
           onApproachTop={handleApproachTop}
         />
+        {/* Here rather than beside the list, so it shows in the same commit as
+            the message that brings it and the list pins to its new height. */}
+        {typedKeys.length > 0 && (
+          <button
+            type="button"
+            className={`${styles.loadEarlierButton} ${styles.previousMessage}`}
+            onClick={() => listRef.current?.scrollToLastAbove(typedKeys)}
+          >
+            ↑ My previous message
+          </button>
+        )}
       </TaskCardContext.Provider>
     </WorkspaceFileContext.Provider>
   );
