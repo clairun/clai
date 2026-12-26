@@ -3,7 +3,6 @@
 
 use crate::assistant::repository;
 use crate::assistant::runtime;
-use crate::assistant::signals;
 use crate::assistant::workspace_tasks_repo;
 use crate::db::DbPool;
 
@@ -14,7 +13,7 @@ pub struct PendingWork {
     pub run_ids: Vec<String>,
     /// Tasks that have not ended.
     pub task_ids: Vec<String>,
-    /// Sessions with input no run has taken yet.
+    /// Sessions with input that a run can still be started for.
     pub session_ids: Vec<String>,
 }
 
@@ -28,18 +27,19 @@ pub async fn pending_work(pool: &DbPool) -> Result<PendingWork, String> {
     Ok(PendingWork {
         run_ids: repository::workspace_active_run_ids(pool).await?,
         task_ids: workspace_tasks_repo::open_task_ids(pool).await?,
-        session_ids: signals::sessions_with_pending(pool).await?,
+        session_ids: workspace_tasks_repo::sessions_with_startable_input(pool).await?,
     })
 }
 
 /// Waits until the workspace is quiet: this process has no live run in it
 /// and its database has no pending work. Returns the pending work instead
-/// when no run is live to do it, so the wait would never end: a signal whose
+/// when no run is live to do it, so the wait would never end: input whose
 /// connection is gone, or what a failed dispatch left behind. Nothing is
 /// stopped or cleaned up then.
 ///
-/// Work started by something other than the workspace's own runs while this
-/// reads the database, such as a user's send, can be reported as left behind.
+/// The answer describes a moment with no live run. Work that something
+/// other than the workspace's own runs starts about then, such as a user's
+/// send or the resume after a restart, can be reported as left behind.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "no host waits for a workspace yet")
@@ -48,7 +48,8 @@ pub async fn run_until_quiet(workspace_id: &str, pool: &DbPool) -> Result<Pendin
     loop {
         runtime::wait_idle(workspace_id).await;
         let pending = pending_work(pool).await?;
-        if pending.is_empty() || runtime::is_idle(workspace_id) {
+        // A run that started during the read may not be in it.
+        if runtime::is_idle(workspace_id) {
             return Ok(pending);
         }
     }
@@ -58,6 +59,8 @@ pub async fn run_until_quiet(workspace_id: &str, pool: &DbPool) -> Result<Pendin
 mod tests {
     use super::*;
     use crate::assistant::host_tests::deps_without_user;
+    use crate::assistant::runtime::LiveRunKey;
+    use crate::assistant::signals::{self, NewEvent, SignalKind};
     use crate::assistant::types::{ContentPart, RunStatus, RunTrigger};
     use crate::assistant::{dispatcher, repository};
     use crate::db::test_support::{insert_task, workspace_pool};
@@ -109,6 +112,68 @@ mod tests {
                 session_ids: vec![waiting.id],
             }
         );
+    }
+
+    /// A stopped task keeps the results of its own subtasks unread; only a
+    /// message sent after the stop resumes it.
+    #[tokio::test]
+    async fn input_left_on_a_stopped_task_is_not_pending_work() {
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        insert_task(&pool, "task", "stopped", Some(&session.id), None).await;
+        let signal = async |kind| {
+            let event = NewEvent {
+                session_id: &session.id,
+                kind,
+                text: "text".to_string(),
+                origin: Default::default(),
+                delivery_key: None,
+                connection_id: None,
+            };
+            let mut conn = pool.acquire().await.unwrap();
+            signals::insert_event(&mut conn, event).await.unwrap();
+        };
+
+        signal(SignalKind::TaskResult).await;
+        assert!(pending_work(&pool).await.unwrap().is_empty());
+
+        signal(SignalKind::AgentMessage).await;
+        let pending = pending_work(&pool).await.unwrap();
+        assert_eq!(pending.session_ids, [session.id.clone()]);
+    }
+
+    /// A run that starts while the database is read is waited for.
+    #[tokio::test]
+    async fn a_run_that_starts_during_the_read_is_waited_for() {
+        const WS: &str = "ws-quiet-read";
+        let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let text = ContentPart::Text { text: "go".into() };
+        repository::create_user_message_with_content(&pool, session.id, vec![text], Some("conn"))
+            .await
+            .unwrap();
+        let first = runtime::register_run(LiveRunKey::new(WS, "first"), "run-1");
+        let wait = tokio::spawn({
+            let pool = pool.clone();
+            async move { run_until_quiet(WS, &pool).await }
+        });
+
+        // On this one thread the wait runs only while the test yields: once
+        // to start waiting, then as far as its first read.
+        tokio::task::yield_now().await;
+        drop(first);
+        tokio::task::yield_now().await;
+        let second = runtime::register_run(LiveRunKey::new(WS, "second"), "run-2");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!wait.is_finished(), "the second run is live");
+
+        drop(second);
+        let left = tokio::time::timeout(std::time::Duration::from_secs(20), wait).await;
+        assert!(!left.unwrap().unwrap().unwrap().is_empty());
     }
 
     /// A message for a connection that is gone can never start a run: the

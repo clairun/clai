@@ -93,11 +93,9 @@ pub fn is_idle(workspace_id: &str) -> bool {
 /// its own registration is dropped, so a chain of runs is one busy period.
 pub async fn wait_idle(workspace_id: &str) {
     loop {
-        // Listening before the check, so a run that ends between the check
+        // Created before the check, so a run that ends between the check
         // and the wait still wakes this.
         let ended = RUN_ENDED.notified();
-        tokio::pin!(ended);
-        ended.as_mut().enable();
         if is_idle(workspace_id) {
             return;
         }
@@ -227,7 +225,7 @@ mod tests {
         let in_workspace = |session_id: &str| LiveRunKey::new("runtime-idle-ws", session_id);
         let _other = register_run(LiveRunKey::new("runtime-idle-other-ws", "s"), "run-o");
         // No run here: at once, whatever another workspace runs.
-        wait_idle("runtime-idle-ws").await;
+        assert!(futures::poll!(std::pin::pin!(wait_idle("runtime-idle-ws"))).is_ready());
 
         let first = register_run(in_workspace("first"), "run-1");
         let mut idle = std::pin::pin!(wait_idle("runtime-idle-ws"));

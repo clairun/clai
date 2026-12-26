@@ -421,6 +421,28 @@ pub(crate) async fn lineage_for_caller(
     })
 }
 
+/// Whether signal `s` resumes the stopped task of its session: only a
+/// message sent after the stop does.
+const RESUMES_STOPPED_TASK: &str = "s.kind IN ('user_message', 'agent_message') \
+     AND s.created_at > COALESCE(workspace_tasks.stop_requested_at, workspace_tasks.updated_at)";
+
+/// Sessions with pending input that a kick can start a run for. Input left
+/// on a stopped task that does not resume it is not: it waits there until a
+/// later message does.
+pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(&format!(
+        "SELECT DISTINCT s.target_session_id FROM session_signals s \
+         LEFT JOIN workspace_tasks ON workspace_tasks.session_id = s.target_session_id \
+         WHERE s.status = 'pending' \
+           AND (workspace_tasks.status IS NULL OR workspace_tasks.status != 'stopped' \
+                OR ({RESUMES_STOPPED_TASK})) \
+         ORDER BY s.target_session_id"
+    ))
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to list sessions with input to run: {}", e))
+}
+
 /// Opens the next cycle of the task owning `session_id` for `run_id`, the
 /// run the dispatcher just claimed its input for. Only a finished task opens
 /// one: a new task, a completed or failed one, or a stopped one that `run_id`
@@ -446,8 +468,7 @@ pub(crate) async fn open_cycle(
                OR (status IN ('queued', 'running') AND run_id IS NULL)
                OR (status = 'stopped' AND EXISTS (
                    SELECT 1 FROM session_signals s
-                   WHERE s.claimed_run_id = ? AND s.kind IN ('user_message', 'agent_message')
-                     AND s.created_at > COALESCE(workspace_tasks.stop_requested_at, workspace_tasks.updated_at))))
+                   WHERE s.claimed_run_id = ? AND {RESUMES_STOPPED_TASK})))
         RETURNING {TASK_COLUMNS}
         "#
     ))
