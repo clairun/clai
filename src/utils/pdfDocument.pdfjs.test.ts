@@ -30,20 +30,25 @@ it('the shipped pdf.js worker logs the sentence that openPdf looks for', () => {
 
 // Node has no Worker, so pdf.js loads the worker text that openPdf built into
 // this thread, and openPdf refuses to go on.
-it('the worker that openPdf starts posts a message for an image over the limit only', async () => {
-  vi.spyOn(console, 'warn').mockImplementation(() => {});
+it('the worker text reports an image over the limit only, and does nothing outside a worker', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const postMessage = vi.fn();
   vi.stubGlobal('postMessage', postMessage);
   vi.stubGlobal('Worker', class {});
   vi.stubGlobal('Blob', class {
     constructor(readonly parts: string[]) {}
   });
-  vi.spyOn(URL, 'createObjectURL').mockImplementation(
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockImplementation(
     (blob) => `data:text/javascript,${encodeURIComponent((blob as unknown as { parts: string[] }).parts.join(''))}`,
   );
   await expect(openPdf(pdfBytes(), { signal: new AbortController().signal, onMissingData() {} }))
     .rejects.toThrow('The PDF worker did not start');
+  expect(globalThis).toHaveProperty('pdfjsWorker');
+  expect(console.warn).toBe(warn);
 
+  // The same text in a worker's scope; the fragment makes Node run it again.
+  vi.stubGlobal('WorkerGlobalScope', class {});
+  await import(/* @vite-ignore */ `${createUrl.mock.results[0]?.value}#worker`);
   const parse = async (maxImageSize: number) => {
     const task = getDocument({ data: pdfBytes(), maxImageSize, isOffscreenCanvasSupported: false });
     await (await (await task.promise).getPage(1)).getOperatorList();

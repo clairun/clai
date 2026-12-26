@@ -10,9 +10,10 @@ export const MAX_PDF_PAGES = 1_000;
 const MAX_IMAGE_PIXELS = 40_000_000;
 
 // Runs in the worker before pdf.js, which only logs that it left an image out.
-// In a block, because pdf.js declares its own `warn`. pdf.js ignores messages
-// that aren't addressed to it.
-const REPORT_LEFT_OUT_IMAGES = `{
+// pdf.js ignores messages that aren't addressed to it. When the worker doesn't
+// start, pdf.js runs this text on the app's own thread, where it must leave the
+// console alone.
+const REPORT_LEFT_OUT_IMAGES = `if (typeof WorkerGlobalScope !== 'undefined') {
   const { warn } = console;
   console.warn = (...args) => {
     warn(...args);
