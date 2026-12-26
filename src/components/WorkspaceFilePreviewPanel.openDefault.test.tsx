@@ -87,6 +87,13 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     expect(screen.getByRole('button', { name: 'Open in editor' })).toBeInTheDocument();
   });
 
+  it('is not offered for a memory PDF, in the header or in its preview', async () => {
+    renderPanel('memory', '.clai/memory/scan.pdf');
+    await screen.findByText('This PDF can’t be shown here.', { exact: false });
+
+    expect(screen.queryByRole('button', { name: /default app|system app/ })).not.toBeInTheDocument();
+  });
+
   it('opens the artifact once in manual mode and keeps the preview', async () => {
     const user = userEvent.setup();
     openWorkspaceArtifact.mockResolvedValue('opened');

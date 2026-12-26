@@ -656,7 +656,7 @@ export default function WorkspaceFilePreviewPanel({
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
 
   // Shared by the header button and the PDF preview's.
-  const openInDefaultAppProps: OpenInDefaultAppProps | undefined = onOpenInDefaultApp && {
+  const openInDefaultAppProps: OpenInDefaultAppProps | undefined = kind === 'artifact' && onOpenInDefaultApp ? {
     onClick: (event) => {
       // The later clicks of a double click are not new requests: the first
       // launch may already have returned. Keyboard activation reports 0.
@@ -669,7 +669,7 @@ export default function WorkspaceFilePreviewPanel({
       if (event.key === 'Enter' && event.repeat) event.preventDefault();
     },
     disabled: !entry.path || openingDefaultApp,
-  };
+  } : undefined;
 
   return (
     <aside
@@ -710,7 +710,7 @@ export default function WorkspaceFilePreviewPanel({
               </svg>
             </button>
           )}
-          {kind === 'artifact' && openInDefaultAppProps && (
+          {openInDefaultAppProps && (
             <button
               type="button"
               className={styles.iconButton}
