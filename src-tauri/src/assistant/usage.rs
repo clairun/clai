@@ -551,14 +551,15 @@ mod totals_tests {
     use super::*;
     use crate::db::test_support::workspace_pool;
 
-    #[tokio::test]
-    async fn totals_sum_later_rows_and_leave_unknown_counts_unknown() {
-        let (_tmp, pool) = workspace_pool().await;
+    /// A workspace with one usage row per element of `rows`: its gap and
+    /// its input, output and cache-read counts.
+    async fn pool_with(rows: &[(Option<&str>, Option<[i64; 3]>)]) -> (tempfile::TempDir, DbPool) {
+        let (tmp, pool) = workspace_pool().await;
         sqlx::query("INSERT INTO assistant_sessions (id, context_json, created_at, updated_at) VALUES ('s', '{}', 0, 0)")
             .execute(&pool)
             .await
             .unwrap();
-        let add = async |attempt: &str, gap: Option<&str>, counts: Option<[i64; 3]>| {
+        for (attempt, (gap, counts)) in rows.iter().enumerate() {
             let [input, output, read] = counts.map_or([None; 3], |counts| counts.map(Some));
             sqlx::query(
                 "INSERT INTO assistant_usage (attempt_id, unit_id, session_id, received_ms,
@@ -567,7 +568,7 @@ mod totals_tests {
                  VALUES (?, 'all', 's', 0, 'chat', 'api', 'c', 'openai', 'unknown', 'request',
                     'ok', ?, ?, ?, ?)",
             )
-            .bind(attempt)
+            .bind(attempt.to_string())
             .bind(gap)
             .bind(input)
             .bind(output)
@@ -575,28 +576,34 @@ mod totals_tests {
             .execute(&pool)
             .await
             .unwrap();
-        };
-        let totals = async |row| totals_after(&pool, row).await.unwrap();
+        }
+        (tmp, pool)
+    }
 
-        add("earlier", None, Some([1000, 100, 10])).await;
-        let before = last_row(&pool).await.unwrap();
-        let none = totals(before).await;
+    #[tokio::test]
+    async fn totals_sum_later_rows_and_leave_unknown_counts_unknown() {
+        let measured = [
+            (None, Some([1000, 100, 10])),
+            (None, Some([5, 3, 2])),
+            (None, Some([7, 1, 0])),
+        ];
+        let (_tmp, pool) = pool_with(&measured).await;
+        let last = last_row(&pool).await.unwrap();
+
+        let none = totals_after(&pool, last).await.unwrap();
         assert_eq!(
             (none.input, none.reasoning, none.complete),
             (Some(0), Some(0), true)
         );
+        let later = totals_after(&pool, 1).await.unwrap();
+        assert_eq!(later.input, Some(12));
+        assert_eq!(later.output, Some(4));
+        assert_eq!(later.cache_read, Some(2));
+        assert_eq!(later.reasoning, None, "no row reported it");
+        assert!(later.complete);
 
-        add("first", None, Some([5, 3, 2])).await;
-        add("second", None, Some([7, 1, 0])).await;
-        let measured = totals(before).await;
-        assert_eq!(measured.input, Some(12));
-        assert_eq!(measured.output, Some(4));
-        assert_eq!(measured.cache_read, Some(2));
-        assert_eq!(measured.reasoning, None, "no row reported it");
-        assert!(measured.complete);
-
-        add("gap", Some("absent"), None).await;
-        let unknown = totals(before).await;
+        let (_tmp, pool) = pool_with(&[(None, Some([5, 3, 2])), (Some("absent"), None)]).await;
+        let unknown = totals_after(&pool, 0).await.unwrap();
         assert_eq!(
             (unknown.input, unknown.output, unknown.complete),
             (None, None, false)
@@ -605,9 +612,8 @@ mod totals_tests {
 
     #[tokio::test]
     async fn totals_are_unknown_once_a_row_was_lost() {
-        let (_tmp, pool) = workspace_pool().await;
-        let nothing_used = totals_after(&pool, 0).await.unwrap();
-        assert_eq!((nothing_used.input, nothing_used.complete), (Some(0), true));
+        let (_tmp, pool) = pool_with(&[(None, Some([5, 3, 2]))]).await;
+        assert_eq!(totals_after(&pool, 0).await.unwrap().input, Some(5));
 
         writer::lost(&pool, "test", 1);
 

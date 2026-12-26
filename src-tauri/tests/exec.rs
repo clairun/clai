@@ -447,8 +447,12 @@ async fn a_task_given_to_a_teammate_is_waited_for() {
         .rows("SELECT id FROM assistant_runs WHERE status NOT LIKE 'completed%'")
         .await;
     assert!(unfinished.is_empty());
+    let session = line["session_id"].as_str().unwrap();
     let last_run: Vec<String> = profile
-        .rows("SELECT id FROM assistant_runs ORDER BY started_at DESC, id DESC LIMIT 1")
+        .rows(&format!(
+            "SELECT id FROM assistant_runs WHERE session_id = '{session}' \
+             ORDER BY started_at DESC, id DESC LIMIT 1"
+        ))
         .await;
     assert_eq!(line["run_id"], last_run[0], "not Main's last run");
 
@@ -596,35 +600,22 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
     connection("protocolId", json!("claude-code"));
     refused(profile.exec(), "go", "cli_provider_unsupported");
     connection("protocolId", json!("openai"));
+    // Nor may the profile hold one that Main does not use, even switched off.
+    profile.edit_config(|config| {
+        let mut cli = config["providerConnections"][0].clone();
+        cli["id"] = json!("cli");
+        cli["protocolId"] = json!("codex");
+        cli["enabled"] = json!(false);
+        let connections = config["providerConnections"].as_array_mut().unwrap();
+        connections.push(cli);
+    });
+    refused(profile.exec(), "go", "cli_provider_unsupported");
 
     assert!(
         !profile.database(WORKSPACE).exists(),
         "a refused start opened the database"
     );
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
-}
-
-/// A teammate Main could give a task to may not run on a provider's CLI
-/// either; one that is switched off gets no task.
-#[test]
-fn a_teammate_on_a_cli_provider_is_refused_while_enabled() {
-    let server = provider(|_| says("done"));
-    let profile = Profile::new(&server.url);
-    profile.edit_config(|config| {
-        let mut cli = config["providerConnections"][0].clone();
-        cli["id"] = json!("cli");
-        cli["protocolId"] = json!("claude-code");
-        let connections = config["providerConnections"].as_array_mut().unwrap();
-        connections.push(cli);
-    });
-    add_teammate(&profile, "cli");
-
-    refused(profile.exec(), "go", "cli_provider_unsupported");
-    assert!(!profile.database(WORKSPACE).exists());
-
-    profile.edit_workspace(|config| config.assignments[0].enabled = false);
-    let ended = run(profile.exec(), "go");
-    assert_eq!(ended.code, 0, "{}", ended.line);
 }
 
 #[test]
@@ -640,32 +631,6 @@ fn a_workspace_outside_the_profile_is_refused_unopened() {
     refused(profile.exec(), "go", "workspace_outside_home");
 
     assert!(!workspace_config::data_path(&root).exists());
-}
-
-/// A link inside the workspace must not take its database out of the
-/// profile either.
-#[test]
-fn a_database_linked_out_of_the_profile_is_refused_unopened() {
-    use std::os::unix::fs::symlink;
-
-    let server = provider(|_| says("done"));
-    let profile = Profile::new(&server.url);
-    let elsewhere = profile.dir.path().join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-
-    let database = profile.database(WORKSPACE);
-    symlink(elsewhere.join("data.sqlite"), &database).unwrap();
-    refused(profile.exec(), "go", "workspace_outside_home");
-    std::fs::remove_file(&database).unwrap();
-
-    let metadata = profile.root(WORKSPACE).join(".clai");
-    std::fs::rename(&metadata, elsewhere.join("metadata")).unwrap();
-    symlink(elsewhere.join("metadata"), &metadata).unwrap();
-    refused(profile.exec(), "go", "workspace_outside_home");
-
-    assert!(!elsewhere.join("data.sqlite").exists());
-    assert!(!elsewhere.join("metadata/data.sqlite").exists());
-    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }
 
 /// Work an earlier process left behind is not this instruction's: `exec`

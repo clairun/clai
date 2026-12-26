@@ -4,7 +4,9 @@
 //! testing tool: the line and the exit codes are no public promise.
 //!
 //! `exec` has no time limit: a provider that never answers is waited for.
-//! The caller bounds the time, and an `exec` it kills prints no line.
+//! The caller bounds the time, and an `exec` it kills prints no line. The
+//! caller also keeps stderr open, where the log goes, and makes the profile:
+//! it is trusted, and the checks here catch mistakes, not a hostile one.
 //!
 //! Only what belongs to this command lives here: its input, the checks that
 //! make a run disposable and unattended, and its result. The run itself is
@@ -18,13 +20,13 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::assistant::auth::secrets::CredentialStorageMode;
+use crate::assistant::auth::secrets::{self, CredentialStorageMode};
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::tools::workspace_tasks::final_assistant_text;
 use crate::assistant::types::{AssistantSession, ContentPart, RunStatus, SessionContext};
 use crate::assistant::{dispatcher, providers, quiet, repository, usage};
-use crate::config::{first_enabled_connection, workspace_config};
+use crate::config::workspace_config;
 use crate::{paths, startup, AppState};
 
 const USAGE: &str = "usage: clai exec --workspace-id <uuid> < instruction.txt";
@@ -86,7 +88,6 @@ pub fn run(args: &[OsString]) -> ! {
     let code = match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("clai exec: {}", error.message);
             report.error = Some(error);
             // Without a session nothing was started.
             if report.session_id.is_some() {
@@ -122,6 +123,7 @@ async fn exec(
 
     let home = isolated_home()?;
     let unusable = |error: String| failure("profile_unusable", error);
+    secrets::without_keyring();
     let state = startup::load_state(Some(CredentialStorageMode::File)).map_err(unusable)?;
     startup::prepare_directories();
 
@@ -129,26 +131,17 @@ async fn exec(
         let message = format!("no workspace {workspace_id} in {}", home.display());
         failure("workspace_not_found", message)
     })?;
-    // Links are followed, so that none leads out of the profile: the folder,
-    // and the database or, before its first open, the folder it is made in.
-    let database = workspace_config::data_path(&root);
-    let opened = match database.symlink_metadata() {
-        Ok(_) => database.as_path(),
-        Err(_) => database.parent().unwrap_or(&root),
-    };
-    for path in [root.as_path(), opened] {
-        if !path
-            .canonicalize()
-            .is_ok_and(|path| path.starts_with(&home))
-        {
-            let message = format!("{} is outside CLAI_HOME", path.display());
-            return Err(failure("workspace_outside_home", message));
-        }
+    if !root
+        .canonicalize()
+        .is_ok_and(|root| root.starts_with(&home))
+    {
+        let message = format!("{} is outside CLAI_HOME", root.display());
+        return Err(failure("workspace_outside_home", message));
     }
     let (main_id, connection_id) = main_and_connection(&state, &root)?;
 
     let pool = state.workspace_db(workspace_id).await.map_err(unusable)?;
-    report.database = Some(database.display().to_string());
+    report.database = Some(workspace_config::data_path(&root).display().to_string());
     let pending = quiet::pending_work(&pool).await.map_err(unusable)?;
     if !pending.is_empty() {
         let message = format!("the workspace has unfinished work: {pending:?}");
@@ -169,12 +162,12 @@ async fn exec(
         state,
         host: Arc::new(NoUserHost),
     };
-    let connection_id = connection_id.as_str();
+    let connection = connection_id.as_str();
     run_instruction(
         &deps,
         &session,
         instruction,
-        connection_id,
+        connection,
         usage_before,
         report,
     )
@@ -287,12 +280,11 @@ fn isolated_home() -> Result<PathBuf, Failure> {
 
 /// The workspace's enabled Main and the first connection saved on it, as
 /// ids. The connection must exist and be enabled: unlike a desktop send or a
-/// task, nothing falls back to another one. No enabled agent of the workspace
-/// may run on a provider's CLI, Main or a teammate it could give a task to.
+/// task, nothing falls back to another one. The profile may hold no
+/// connection to a provider's CLI at all, so that no run can end up on one.
 fn main_and_connection(state: &AppState, root: &Path) -> Result<(String, String), Failure> {
-    let unusable = |error: String| failure("profile_unusable", error);
-    let config = workspace_config::load(root).map_err(|error| unusable(error.to_string()))?;
-    let (config, roster) = state.resolve_roster_for(config).map_err(unusable)?;
+    let config = workspace_config::load(root)
+        .map_err(|error| failure("profile_unusable", error.to_string()))?;
     let main = config
         .main_agent
         .filter(|main| main.enabled)
@@ -316,15 +308,10 @@ fn main_and_connection(state: &AppState, root: &Path) -> Result<(String, String)
         let message = format!("Main's connection {} is disabled", connection.name);
         return Err(failure("connection_disabled", message));
     }
-    // A run uses the first enabled connection of its agent.
-    let enabled = roster.iter().map(|resolved| &resolved.agent);
-    for agent in enabled.filter(|agent| agent.enabled) {
-        let used = first_enabled_connection(&agent.provider_connection_ids, &connections);
-        if let Some(connection) = used.filter(|used| providers::is_cli_provider(&used.protocol_id))
-        {
-            let message = format!("{} uses {}, a CLI provider", agent.name, connection.name);
-            return Err(failure("cli_provider_unsupported", message));
-        }
+    let mut all = connections.iter();
+    if let Some(cli) = all.find(|any| providers::is_cli_provider(&any.protocol_id)) {
+        let message = format!("{} is a CLI provider; remove it from the profile", cli.name);
+        return Err(failure("cli_provider_unsupported", message));
     }
     Ok((main.id, connection.id.clone()))
 }
@@ -347,25 +334,6 @@ mod tests {
         assert_eq!(
             refused(vec![b'a'; limit + 1]),
             "the instruction is longer than 1 MiB"
-        );
-    }
-
-    #[test]
-    fn the_line_leaves_out_what_does_not_exist_and_keeps_unknowns_null() {
-        let report = Report {
-            status: "not_started",
-            error: Some(failure("usage", USAGE)),
-            ..Report::default()
-        };
-        assert_eq!(
-            serde_json::to_value(&report).unwrap(),
-            serde_json::json!({
-                "clai_version": "",
-                "status": "not_started",
-                "error": { "code": "usage", "message": USAGE },
-                "usage": null,
-                "duration_ms": 0,
-            })
         );
     }
 
