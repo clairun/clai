@@ -38,6 +38,12 @@ type LiveRuns = HashMap<LiveRunKey, LiveRun>;
 
 static LIVE_RUNS: OnceLock<Mutex<LiveRuns>> = OnceLock::new();
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Notified each time a run's registration is dropped, for [`wait_idle`].
+static RUN_ENDED: Notify = Notify::const_new();
+
+/// Each workspace left with no live run by a dropped registration, in order.
+#[cfg(test)]
+static IDLE_MOMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn live_runs() -> &'static Mutex<LiveRuns> {
     LIVE_RUNS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -63,8 +69,45 @@ impl Drop for RunRegistration {
             .is_some_and(|run| run.generation == self.generation)
         {
             live.remove(&self.key);
+            #[cfg(test)]
+            if !has_live_run(&live, &self.key.workspace_id) {
+                let mut moments = IDLE_MOMENTS.lock().unwrap();
+                moments.push(self.key.workspace_id.clone());
+            }
+            RUN_ENDED.notify_waiters();
         }
     }
+}
+
+fn has_live_run(live: &LiveRuns, workspace_id: &str) -> bool {
+    live.keys().any(|key| key.workspace_id == workspace_id)
+}
+
+/// Whether this process has no live run in the workspace.
+pub fn is_idle(workspace_id: &str) -> bool {
+    !has_live_run(&live_runs().lock().unwrap(), workspace_id)
+}
+
+/// Completes when this process has no live run in the workspace, at once
+/// when it has none now. A run that ends registers the run it starts before
+/// its own registration is dropped, so a chain of runs is one busy period.
+pub async fn wait_idle(workspace_id: &str) {
+    loop {
+        // Created before the check, so a run that ends between the check
+        // and the wait still wakes this.
+        let ended = RUN_ENDED.notified();
+        if is_idle(workspace_id) {
+            return;
+        }
+        ended.await;
+    }
+}
+
+/// How many times a dropped registration left the workspace with no live run.
+#[cfg(test)]
+pub(crate) fn idle_moments(workspace_id: &str) -> usize {
+    let moments = IDLE_MOMENTS.lock().unwrap();
+    moments.iter().filter(|id| *id == workspace_id).count()
 }
 
 pub fn register_run(key: LiveRunKey, run_id: &str) -> RunRegistration {
@@ -175,6 +218,32 @@ mod tests {
         assert!(midrun(&key("runtime-reregister"), "run-1").is_none());
         drop(second);
         assert!(!cancel_session(&key("runtime-reregister")));
+    }
+
+    #[tokio::test]
+    async fn wait_idle_is_per_workspace_and_spans_overlapping_runs() {
+        let in_workspace = |session_id: &str| LiveRunKey::new("runtime-idle-ws", session_id);
+        let _other = register_run(LiveRunKey::new("runtime-idle-other-ws", "s"), "run-o");
+        // No run here: at once, whatever another workspace runs.
+        assert!(futures::poll!(std::pin::pin!(wait_idle("runtime-idle-ws"))).is_ready());
+
+        let first = register_run(in_workspace("first"), "run-1");
+        let mut idle = std::pin::pin!(wait_idle("runtime-idle-ws"));
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+
+        // The next run registers before the first is dropped, as a run that
+        // ends does with the one it starts.
+        let second = register_run(in_workspace("second"), "run-2");
+        drop(first);
+        assert!(futures::poll!(idle.as_mut()).is_pending());
+        assert_eq!(idle_moments("runtime-idle-ws"), 0);
+
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_secs(5), idle)
+            .await
+            .expect("the workspace is idle once its last run is dropped");
+        assert_eq!(idle_moments("runtime-idle-ws"), 1);
+        assert!(!is_idle("runtime-idle-other-ws"));
     }
 
     #[tokio::test]

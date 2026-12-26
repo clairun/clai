@@ -18,7 +18,8 @@ use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
 use crate::assistant::tools::workspace_tasks::{self, FinishedCycle};
 use crate::assistant::types::{
-    AssistantRun, MessageId, ProviderConnection, RunId, RunStatus, RunTrigger,
+    AssistantMessage, AssistantRun, AssistantSession, ContentPart, MessageId, ProviderConnection,
+    RunId, RunStatus, RunTrigger,
 };
 use crate::assistant::workspace_agents::{load_workspace_agent_rows, WorkspaceAgentRow};
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskRow};
@@ -49,6 +50,50 @@ static STARTUP_RESUME_BUDGET: Semaphore = Semaphore::const_new(3);
 /// Starts a run for the session's pending signals when it has no active run.
 pub async fn kick(deps: &AssistantDeps, session_id: &str) -> Result<Kick, String> {
     dispatch(deps, session_id, None).await
+}
+
+/// What [`send_message`] did.
+pub struct Sent {
+    pub message: AssistantMessage,
+    /// The run that takes the message: started for it, or already active.
+    pub run: Option<AssistantRun>,
+    /// The message waits: for the active run, or for a run that could not
+    /// start.
+    pub queued: bool,
+}
+
+/// A user's send, for every host: saves the message, publishes it and kicks
+/// the session.
+pub async fn send_message(
+    deps: &AssistantDeps,
+    session: &AssistantSession,
+    content: Vec<ContentPart>,
+    connection_id: &str,
+) -> Result<Sent, String> {
+    let message = repository::create_user_message_with_content(
+        &deps.pool,
+        session.id.clone(),
+        content,
+        Some(connection_id),
+    )
+    .await?;
+    deps.emit(
+        session,
+        None,
+        AssistantUiEvent::MessageCreated {
+            message: message.clone(),
+        },
+    )?;
+    let (run, queued) = match kick(deps, &session.id).await? {
+        Kick::Started { run, .. } => (Some(run), false),
+        Kick::Busy { run_id } => (repository::get_run(&deps.pool, &run_id).await?, true),
+        Kick::Idle | Kick::Deferred => (None, true),
+    };
+    Ok(Sent {
+        message,
+        run,
+        queued,
+    })
 }
 
 /// Restart: kicks every session restart recovery left with pending signals.
