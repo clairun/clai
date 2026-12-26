@@ -11,6 +11,7 @@ import { WorkspaceFileContext, useDocumentLocation, type WorkspaceFileLocation }
 import { downloadWorkspaceFile, openWorkspacePath, readWorkspaceFile } from '../workspace/client';
 import type { DefaultAppOpen } from '../hooks/useDefaultAppOpens';
 import { joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
+import PdfPreview, { type OpenInDefaultAppProps } from './PdfPreview';
 import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
@@ -397,6 +398,9 @@ export default function WorkspaceFilePreviewPanel({
   // images read, in the new workspace.
   const readKey = entry?.path ? JSON.stringify([workspaceId, entry.path, navigationId ?? null]) : null;
   const imagePath = entry?.path && /\.png$/i.test(entry.path) ? entry.path : null;
+  const pdfPath = entry?.path && (entry.viewer === 'pdf' || /\.pdf$/i.test(entry.path)) ? entry.path : null;
+  // Images and PDFs read their own bytes, not the text read below.
+  const readsOwnBytes = Boolean(imagePath || pdfPath);
   const [loadKey, setLoadKey] = useState<string | null>(readKey);
   const current = loadKey === readKey;
   const file = current ? loadedFile : null;
@@ -480,7 +484,7 @@ export default function WorkspaceFilePreviewPanel({
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Async file-content bootstrap: fetch on workspaceId/path/viewer change or a new activation, with cancellation guard; setLoadKey/setLoading/setError/setFile is outside the lint's set-state model.
     setLoadKey(readKey);
-    if (!entry?.path || imagePath) {
+    if (!entry?.path || readsOwnBytes) {
       setFile(null);
       setError('');
       setLoading(false);
@@ -525,7 +529,7 @@ export default function WorkspaceFilePreviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [readKey, workspaceId, entry?.path, entry?.viewer, imagePath]);
+  }, [readKey, workspaceId, entry?.path, entry?.viewer, readsOwnBytes]);
 
   useEffect(() => {
 // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset copy feedback when navigating to another file or source line.
@@ -651,6 +655,22 @@ export default function WorkspaceFilePreviewPanel({
   const path = file?.path || entry.path;
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
 
+  // Shared by the header button and the PDF preview's.
+  const openInDefaultAppProps: OpenInDefaultAppProps | undefined = kind === 'artifact' && onOpenInDefaultApp ? {
+    onClick: (event) => {
+      // The later clicks of a double click are not new requests: the first
+      // launch may already have returned. Keyboard activation reports 0.
+      if (event.detail <= 1) onOpenInDefaultApp();
+    },
+    onKeyDown: (event) => {
+      // A held Enter repeats its keydown, and the browser clicks the button on
+      // each one once the launch settled. A press is one request, so the
+      // repeats do nothing.
+      if (event.key === 'Enter' && event.repeat) event.preventDefault();
+    },
+    disabled: !entry.path || openingDefaultApp,
+  } : undefined;
+
   return (
     <aside
       className={`${styles.panel} ${fullscreen ? styles.panelFullscreen : ''}`}
@@ -673,36 +693,28 @@ export default function WorkspaceFilePreviewPanel({
           <span className={styles.kindPill}>{kindLabel}</span>
         </div>
         <div className={styles.headerActions}>
-          <button
-            type="button"
-            className={styles.iconButton}
-            onClick={handleOpenInEditor}
-            disabled={!entry?.path}
-            title="Open in editor"
-            aria-label="Open in editor"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-            </svg>
-          </button>
-          {kind === 'artifact' && onOpenInDefaultApp && (
+          {/* The editor route doesn't refuse a program renamed to .pdf, and
+              with no editor set it is the system app. */}
+          {!pdfPath && (
             <button
               type="button"
               className={styles.iconButton}
-              onClick={(event) => {
-                // The later clicks of a double click are not new requests:
-                // the first launch may already have returned. Keyboard
-                // activation reports 0.
-                if (event.detail <= 1) onOpenInDefaultApp();
-              }}
-              onKeyDown={(event) => {
-                // A held Enter repeats its keydown, and the browser clicks the
-                // button on each one once the launch settled. A press is one
-                // request, so the repeats do nothing.
-                if (event.key === 'Enter' && event.repeat) event.preventDefault();
-              }}
-              disabled={!entry?.path || openingDefaultApp}
+              onClick={handleOpenInEditor}
+              disabled={!entry?.path}
+              title="Open in editor"
+              aria-label="Open in editor"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+              </svg>
+            </button>
+          )}
+          {openInDefaultAppProps && (
+            <button
+              type="button"
+              className={styles.iconButton}
+              {...openInDefaultAppProps}
               title={openingDefaultApp ? 'Opening…' : 'Open in default app'}
               aria-label="Open in default app"
             >
@@ -860,7 +872,10 @@ export default function WorkspaceFilePreviewPanel({
         {imagePath && (
           <ResolvedWorkspaceImage key={readKey} workspaceId={workspaceId} resolvedPath={imagePath} path={imagePath} alt={`Zoom ${entry.name}`} />
         )}
-        {!imagePath && loading && <div className={styles.empty}>Loading…</div>}
+        {pdfPath && (
+          <PdfPreview key={readKey} workspaceId={workspaceId} path={pdfPath} openInDefaultAppProps={openInDefaultAppProps} />
+        )}
+        {!readsOwnBytes && loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
         {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
       </div>

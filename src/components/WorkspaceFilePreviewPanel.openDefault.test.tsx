@@ -9,6 +9,7 @@ import type { WorkspaceFileEntry } from '../generated/bindings';
 vi.mock('../workspace/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../workspace/client')>()),
   readWorkspaceFile: vi.fn(),
+  readWorkspaceFileBase64: vi.fn(async () => { throw new Error('unreadable'); }),
   openWorkspaceArtifact: vi.fn(),
   openWorkspacePath: vi.fn(),
 }));
@@ -55,6 +56,12 @@ const panelIn = (workspaceId: string) => <Page workspaceId={workspaceId} />;
 const renderPanel = (kind: 'artifact' | 'memory' = 'artifact', path = 'notes/raw data.txt') =>
   render(<Page kind={kind} path={path} />);
 
+// The header button, and the one a PDF preview shows, here with its error.
+const openButtons = [
+  { name: 'Open in default app', path: 'notes/raw data.txt', shown: 'marker-text' },
+  { name: 'Open with the system app', path: 'out/report.pdf', shown: 'This PDF can’t be shown here.' },
+];
+
 describe('WorkspaceFilePreviewPanel — Open in default app', () => {
   beforeEach(() => {
     readWorkspaceFile.mockReset();
@@ -78,6 +85,13 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
 
     expect(screen.queryByRole('button', { name: 'Open in default app' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Open in editor' })).toBeInTheDocument();
+  });
+
+  it('is not offered for a memory PDF, in the header or in its preview', async () => {
+    renderPanel('memory', '.clai/memory/scan.pdf');
+    await screen.findByText('This PDF can’t be shown here.', { exact: false });
+
+    expect(screen.queryByRole('button', { name: /default app|system app/ })).not.toBeInTheDocument();
   });
 
   it('opens the artifact once in manual mode and keeps the preview', async () => {
@@ -175,12 +189,12 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     expect(openWorkspaceArtifact).not.toHaveBeenCalled();
   });
 
-  it('opens once for the second click of a double click that lands after the first open settled', async () => {
+  it.each(openButtons)('opens once for the second click of a double click that lands after the first open settled: $name', async ({ name, path, shown }) => {
     const user = userEvent.setup();
     openWorkspaceArtifact.mockResolvedValue('opened');
-    renderPanel();
-    await screen.findByText('marker-text', { exact: false });
-    const button = screen.getByRole('button', { name: 'Open in default app' });
+    renderPanel('artifact', path);
+    await screen.findByText(shown, { exact: false });
+    const button = screen.getByRole('button', { name });
 
     await user.click(button);
     await act(async () => {});
@@ -203,11 +217,11 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     return keydown;
   };
 
-  it('opens once while Enter is held, even after the first open settled', async () => {
+  it.each(openButtons)('opens once while Enter is held, even after the first open settled: $name', async ({ name, path, shown }) => {
     openWorkspaceArtifact.mockResolvedValue('opened');
-    renderPanel();
-    await screen.findByText('marker-text', { exact: false });
-    const button = screen.getByRole('button', { name: 'Open in default app' });
+    renderPanel('artifact', path);
+    await screen.findByText(shown, { exact: false });
+    const button = screen.getByRole('button', { name });
     button.focus();
 
     expect(pressKey(button, 'Enter', false).defaultPrevented).toBe(false);
