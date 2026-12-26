@@ -6,7 +6,8 @@
 //! `exec` has no time limit: a provider that never answers is waited for.
 //! The caller bounds the time with SIGINT or SIGTERM: `exec` then stops the
 //! workspace's tasks and runs, prints its line with `cancelled` and exits
-//! with 130 or 143. A second signal, or SIGKILL, ends it with no line. The
+//! with 130 or 143; further signals change nothing, since `timeout` sends
+//! its own twice. Only SIGKILL ends it at once, with no line. The
 //! caller also keeps stderr open, where the log goes, and makes the profile:
 //! it is trusted, and the checks here catch mistakes, not a hostile one.
 //!
@@ -98,15 +99,17 @@ pub fn run(args: &[OsString]) -> ! {
     let mut started = Instant::now();
     let mut report = Report::default();
     let result = tauri::async_runtime::block_on(exec(args, &mut started, &mut report));
-    let code = match result {
-        Ok(()) => 0,
-        Err(error) => {
+    let code = match (report.signal_exit, result) {
+        (Some(code), _) => {
+            report.status = "cancelled";
+            report.error = Some(failure("interrupted", "stopped by a signal"));
+            code
+        }
+        (None, Ok(())) => 0,
+        (None, Err(error)) => {
             report.error = Some(error);
-            if let Some(code) = report.signal_exit {
-                report.status = "cancelled";
-                code
             // Without a session nothing was started.
-            } else if report.session_id.is_some() {
+            if report.session_id.is_some() {
                 report.status = "failed";
                 1
             } else {
@@ -214,12 +217,11 @@ async fn run_instruction(
         left = quiet::run_until_quiet(&deps.workspace_id, pool) => left,
         code = signalled(&mut signals) => {
             report.signal_exit = Some(code);
-            tokio::select! {
-                _ = tokio::time::timeout(CLEANUP_LIMIT, stop_until_quiet(deps)) => {}
-                // A second signal: at once, with no line.
-                code = signalled(&mut signals) => std::process::exit(code),
+            let stop = quiet::stop_until_quiet(deps);
+            if let Ok(Err(error)) = tokio::time::timeout(CLEANUP_LIMIT, stop).await {
+                tracing::warn!(error, "Failed to stop the workspace");
             }
-            quiet::pending_work(pool).await
+            Ok(quiet::PendingWork::default())
         }
     };
     // The rows of the last run may still be queued.
@@ -239,9 +241,6 @@ async fn run_instruction(
     let totals = usage::totals_after(pool, usage_before).await;
     report.usage = Some(totals.map_err(unreadable)?);
 
-    if report.signal_exit.is_some() {
-        return Err(failure("interrupted", "stopped by a signal"));
-    }
     sent.map_err(|error| failure("run_failed", error))?;
     let left = left.map_err(unreadable)?;
     if !left.is_empty() {
@@ -264,23 +263,11 @@ async fn run_instruction(
     Ok(())
 }
 
-/// The exit code for the next SIGINT or SIGTERM: 128 plus its number.
+/// The exit code for the first SIGINT or SIGTERM: 128 plus its number.
 async fn signalled([interrupt, terminate]: &mut [Signal; 2]) -> i32 {
     tokio::select! {
         _ = interrupt.recv() => 130,
         _ = terminate.recv() => 143,
-    }
-}
-
-/// Stops the workspace's tasks and runs, pass after pass, until it is quiet.
-async fn stop_until_quiet(deps: &AssistantDeps) {
-    loop {
-        match quiet::stop_workspace(deps).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => tracing::warn!(error, "Failed to stop the workspace"),
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

@@ -9,7 +9,7 @@ use crate::assistant::workspace_tasks_repo;
 use crate::db::DbPool;
 
 /// What a workspace database still holds to be done.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct PendingWork {
     /// Runs that have not ended.
     pub run_ids: Vec<String>,
@@ -62,29 +62,31 @@ pub async fn run_until_quiet(workspace_id: &str, pool: &DbPool) -> Result<Pendin
     }
 }
 
-/// One pass of stopping a workspace: asks every open task to stop, as its
-/// Stop button does, and cancels every run that has not ended. `true` when
-/// the workspace was already quiet, so nothing was left to stop.
-///
-/// A caller repeats the pass until then, a moment apart. One pass is not
-/// enough: a stopped task reports to the session that assigned it, which
-/// starts a run for the report, and that run is live before the task's own
-/// run has gone.
+/// Stops the workspace until it is quiet: asks every open task to stop, as
+/// its Stop button does, cancels every run that has not ended, and looks
+/// again a moment later. Once is not enough: a stopped task reports to the
+/// session that assigned it, which starts a run for the report, and that
+/// run is live before the task's own run has gone.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
     expect(dead_code, reason = "only `clai exec` stops a workspace, on Linux")
 )]
-pub async fn stop_workspace(deps: &AssistantDeps) -> Result<bool, String> {
-    let pending = pending_work(&deps.pool).await?;
-    for task_id in &pending.task_ids {
-        if let Err(error) = workspace_tasks::stop_task(deps, task_id).await {
-            tracing::warn!(task_id, error, "Failed to stop task");
+pub async fn stop_until_quiet(deps: &AssistantDeps) -> Result<(), String> {
+    loop {
+        let pending = pending_work(&deps.pool).await?;
+        if pending.is_empty() && runtime::is_idle(&deps.workspace_id) {
+            return Ok(());
         }
+        for task_id in &pending.task_ids {
+            if let Err(error) = workspace_tasks::stop_task(deps, task_id).await {
+                tracing::warn!(task_id, error, "Failed to stop task");
+            }
+        }
+        for run_id in &pending.run_ids {
+            runtime::cancel_run(run_id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    for run_id in &pending.run_ids {
-        runtime::cancel_run(run_id);
-    }
-    Ok(pending.is_empty() && runtime::is_idle(&deps.workspace_id))
 }
 
 #[cfg(test)]
@@ -204,10 +206,10 @@ mod tests {
         assert!(left.unwrap().unwrap().is_empty());
     }
 
-    /// A pass stops the open task and cancels the run that has not ended;
-    /// the workspace is quiet once that run has ended too.
+    /// Stopping stops the open task and cancels the run that has not ended,
+    /// and ends once that run has gone too.
     #[tokio::test]
-    async fn a_pass_stops_open_tasks_and_cancels_active_runs() {
+    async fn stopping_stops_open_tasks_and_cancels_runs_until_none_is_live() {
         let (_tmp, pool) = workspace_pool().await;
         let mut deps = deps_without_user(pool.clone());
         deps.workspace_id = "ws-quiet-stop".to_string();
@@ -232,7 +234,9 @@ mod tests {
         let registration = runtime::register_run(key, &run.id);
         insert_task(&pool, "task", "queued", None, None).await;
 
-        assert!(!stop_workspace(&deps).await.unwrap());
+        let mut stop = std::pin::pin!(stop_until_quiet(&deps));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), stop.as_mut());
+        assert!(early.await.is_err(), "the run has not ended");
         assert!(registration.token().is_cancelled());
         let left = pending_work(&pool).await.unwrap();
         assert!(left.task_ids.is_empty(), "the task is stopped");
@@ -240,9 +244,11 @@ mod tests {
         repository::complete_run(&pool, &run.id, RunStatus::Cancelled, None, None)
             .await
             .unwrap();
-        assert!(!stop_workspace(&deps).await.unwrap(), "the run is live");
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), stop.as_mut());
+        assert!(early.await.is_err(), "the run is live");
         drop(registration);
-        assert!(stop_workspace(&deps).await.unwrap());
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(20), stop).await;
+        stopped.unwrap().unwrap();
     }
 
     /// A message for a connection that is gone can never start a run: the

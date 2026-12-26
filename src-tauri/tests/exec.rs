@@ -694,7 +694,8 @@ fn is_running(marker: &str) -> bool {
     command_lines.any(|line| String::from_utf8_lossy(&line).contains(marker))
 }
 
-/// Sends `signal` to `exec` once the command with `marker` runs.
+/// Sends `signal` to `exec` twice, as `timeout` does, once the command with
+/// `marker` runs.
 fn interrupt(signal: &str, pid: u32, marker: &str) {
     let started = Instant::now();
     while !is_running(marker) {
@@ -704,10 +705,14 @@ fn interrupt(signal: &str, pid: u32, marker: &str) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let sent = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status();
-    assert!(sent.unwrap().success());
+    let kill = || {
+        Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status()
+    };
+    assert!(kill().unwrap().success());
+    // `exec` may have ended already.
+    let _ = kill();
 }
 
 /// What every interrupted `exec` leaves: its line and exit code, no run
