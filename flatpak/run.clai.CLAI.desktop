@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=CLAI
-Comment=Claude Code, Codex and local models in one workspace
+Comment=Claude Code, Codex and local models. One workspace.
 Exec=clai
 Icon=run.clai.CLAI
 Terminal=false
