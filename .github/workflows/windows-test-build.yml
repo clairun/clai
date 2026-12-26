@@ -1,0 +1,38 @@
+# Throwaway: builds the Windows app from this branch for a manual test.
+# Never merged; delete the branch when the test is done.
+name: Windows test build
+
+on:
+  push:
+    branches:
+      - test/windows-build-43fa5cc
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: npm ci
+
+      # No signing key here, so updater artifacts are turned off.
+      - name: Build
+        shell: bash
+        run: npm run tauri -- build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clai-windows-test-43fa5cc
+          if-no-files-found: error
+          path: |
+            src-tauri/target/release/clai.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe
