@@ -3147,20 +3147,19 @@ async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, St
         // Only a database that cannot be opened makes the workspace
         // unavailable. A count that fails on an open database reads as zero,
         // so a passing read error does not take an open workspace off screen.
-        let (message_count, running_task_count, unavailable) =
-            match state.workspace_db(&id).await {
-                Ok(workspace_pool) => (
-                    count_session_messages(&workspace_pool, &locator.default_agent_id).await,
-                    running_task_count(&workspace_pool)
-                        .await
-                        .unwrap_or_else(|error| {
-                            tracing::warn!(workspace_id = %id, error = %error, "Workspace list");
-                            0
-                        }),
-                    None,
-                ),
-                Err(error) => (0, 0, Some(error)),
-            };
+        let (message_count, running_task_count, unavailable) = match state.workspace_db(&id).await {
+            Ok(workspace_pool) => (
+                count_session_messages(&workspace_pool, &locator.default_agent_id).await,
+                running_task_count(&workspace_pool)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(workspace_id = %id, error = %error, "Workspace list");
+                        0
+                    }),
+                None,
+            ),
+            Err(error) => (0, 0, Some(error)),
+        };
         let unread = locator_is_unread(&locator);
         let schedule = locator.schedule;
         let next_run_in_seconds = schedule
