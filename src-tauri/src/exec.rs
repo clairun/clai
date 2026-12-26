@@ -49,6 +49,7 @@ struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
     error: Option<Failure>,
+    /// The last text of that run, which need not be a final answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     final_text: Option<String>,
     /// Every run of the workspace during this `exec`; `null` when not read.

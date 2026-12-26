@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -262,7 +263,8 @@ fn run(mut command: Command, instruction: &str) -> Ended {
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(instruction.as_bytes()).unwrap();
+    // A start refused for its arguments ends without reading it.
+    let _ = stdin.write_all(instruction.as_bytes());
     drop(stdin);
     while child.try_wait().unwrap().is_none() {
         if started.elapsed() > DEADLINE {
@@ -469,8 +471,16 @@ async fn a_task_given_to_a_teammate_is_waited_for() {
 async fn a_run_that_fails_is_reported_as_failed() {
     let server = provider(|_| json!({ "error": { "message": "no such model" } }).to_string());
     let profile = Profile::new(&server.url);
+    // The connection's key is not in the profile; the user's keyring, which
+    // would be asked for it over this bus, is not asked.
+    let bus = UnixListener::bind(profile.dir.path().join("bus")).unwrap();
+    bus.set_nonblocking(true).unwrap();
+    let mut exec = profile.exec();
+    let address = format!("unix:path={}", profile.dir.path().join("bus").display());
+    exec.env("DBUS_SESSION_BUS_ADDRESS", address);
 
-    let ended = run(profile.exec(), "go");
+    let ended = run(exec, "go");
+    assert!(bus.accept().is_err(), "exec asked the keyring");
 
     let line = &ended.line;
     assert_eq!(ended.code, 1, "{line}");
@@ -642,7 +652,14 @@ async fn a_workspace_with_work_left_behind_is_refused() {
     let first = run(profile.exec(), "go");
     assert_eq!(first.code, 0, "{}", first.line);
     assert_eq!(first.line["status"], "completed");
-    let session = first.line["session_id"].as_str().unwrap();
+    // A second one counts its own tokens only.
+    let second = run(profile.exec(), "go");
+    assert_eq!(
+        second.line["usage"]["input"], INPUT_TOKENS,
+        "{}",
+        second.line
+    );
+    let session = second.line["session_id"].as_str().unwrap();
     let _: Vec<i64> = profile
         .rows(&format!(
             "INSERT INTO session_signals (id, target_session_id, kind, status, created_at) \
@@ -653,6 +670,6 @@ async fn a_workspace_with_work_left_behind_is_refused() {
     refused(profile.exec(), "go", "workspace_not_quiet");
 
     let sessions: Vec<String> = profile.rows("SELECT id FROM assistant_sessions").await;
-    assert_eq!(sessions, [session]);
-    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
 }
