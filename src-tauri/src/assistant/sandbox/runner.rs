@@ -391,9 +391,15 @@ mod tests {
         prepare_stdio(&mut cmd);
         let child = cmd.spawn().expect("spawn /bin/sh");
 
-        run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command")
-            .await
-            .expect("command should complete");
+        run_spawned_child(
+            child,
+            dir.path().to_path_buf(),
+            30_000,
+            1_000,
+            "Test command",
+        )
+        .await
+        .expect("command should complete");
 
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(marker.exists(), "the background process was killed");
