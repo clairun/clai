@@ -655,7 +655,7 @@ export default function WorkspaceFilePreviewPanel({
   const path = file?.path || entry.path;
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
 
-  // Shared by every button that opens the file in its default app.
+  // Shared by the header button and the PDF preview's.
   const openInDefaultAppProps: OpenInDefaultAppProps | undefined = onOpenInDefaultApp && {
     onClick: (event) => {
       // The later clicks of a double click are not new requests: the first
