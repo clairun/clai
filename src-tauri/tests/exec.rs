@@ -339,8 +339,7 @@ async fn one_instruction_runs_to_its_end_with_nobody_present() {
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
     assert!(ended.took < Duration::from_secs(60), "{:?}", ended.took);
 
-    let proof = std::fs::read_to_string(profile.root(WORKSPACE).join("proof.txt"));
-    assert_eq!(proof.unwrap().trim(), value, "the command did not run");
+    // First what the database says of each command: it names a failure.
     let tool_calls: Vec<String> = profile
         .rows(
             "SELECT status || ':' || coalesce(error, '') FROM assistant_tool_calls \
@@ -351,6 +350,8 @@ async fn one_instruction_runs_to_its_end_with_nobody_present() {
         tool_calls,
         ["completed:".into(), format!("failed:{REFUSAL}")]
     );
+    let proof = std::fs::read_to_string(profile.root(WORKSPACE).join("proof.txt"));
+    assert_eq!(proof.unwrap().trim(), value, "the command did not run");
     let runs: Vec<String> = profile
         .rows("SELECT id || ':' || session_id || ':' || status FROM assistant_runs")
         .await;
