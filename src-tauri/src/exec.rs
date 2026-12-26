@@ -8,7 +8,7 @@
 //! the core's, as for the desktop.
 
 use std::io::{IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,8 +31,7 @@ const MAX_INSTRUCTION: u64 = 1024 * 1024;
 #[derive(Default, Serialize)]
 struct Report {
     clai_version: &'static str,
-    /// `completed`, `completed_with_warnings`, `failed`, `cancelled` or
-    /// `not_started`.
+    /// `completed`, `completed_with_warnings`, `failed` or `not_started`.
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
@@ -229,7 +228,7 @@ fn checked_instruction(bytes: Vec<u8>) -> Result<String, Failure> {
 
 /// `CLAI_HOME`, resolved: set by the caller, an existing directory, and not
 /// the profile the user works in every day.
-fn isolated_home() -> Result<std::path::PathBuf, Failure> {
+fn isolated_home() -> Result<PathBuf, Failure> {
     if std::env::var_os("CLAI_HOME").is_none_or(|home| home.is_empty()) {
         return Err(failure("clai_home_missing", "CLAI_HOME must be set"));
     }
