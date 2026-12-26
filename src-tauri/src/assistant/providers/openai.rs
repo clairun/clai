@@ -1277,7 +1277,7 @@ mod tests {
         async fn arm(pool: &DbPool, summary: bool) -> Option<usage::Attempt> {
             let purpose = if summary { "manual" } else { "chat" };
             let connection = conn_with_brand("openai");
-            let scope = usage::context(pool, "s", None, purpose, &connection).await;
+            let scope = usage::dispatched(pool, "s", None, purpose, &connection).await;
             scope
                 .run(async move { usage::Attempt::arm("api", Some("requested"), true) })
                 .await

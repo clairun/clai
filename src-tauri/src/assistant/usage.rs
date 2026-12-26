@@ -45,11 +45,6 @@ tokio::task_local! {
  static EXIT: Exit;
 }
 
-/// Accounting must not hold up a send. A loaded test machine can stall a
-/// trivial query for longer than that, and no test is about this limit.
-const TASK_LOOKUP: std::time::Duration =
-    std::time::Duration::from_millis(if cfg!(test) { 5_000 } else { 100 });
-
 fn valid(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.contains('\0')
 }
@@ -80,7 +75,7 @@ pub(super) async fn context(
         )
         .bind(session)
         .fetch_all(pool);
-        match tokio::time::timeout(TASK_LOOKUP, lookup).await {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), lookup).await {
             Ok(Ok(tasks)) if tasks.len() <= 1 => tasks.into_iter().next(),
             _ => {
                 writer::lost(pool, "context", 1);
@@ -107,6 +102,21 @@ pub(super) async fn context(
         protocol: connection.protocol_id.clone(),
         model: connection.model_id.clone(),
     })))
+}
+
+/// The scope of a dispatched turn that no task owns. Dispatch knows the
+/// owner, so nothing is looked up and the 100 ms limit cannot empty the scope.
+#[cfg(test)]
+pub(super) async fn dispatched(
+    pool: &DbPool,
+    session: &str,
+    run: Option<&str>,
+    purpose: &'static str,
+    connection: &ProviderConnection,
+) -> Scope {
+    DISPATCH_TASK
+        .scope(None, context(pool, session, run, purpose, connection))
+        .await
 }
 
 pub(super) async fn summary_call<T>(

@@ -355,7 +355,7 @@ mod claude {
         };
         let pending = enqueue("pending").await.unwrap();
         let queued = enqueue("queued").await.unwrap();
-        let scope = usage::context(
+        let scope = usage::dispatched(
             pool,
             &session.id,
             Some(&run.id),
@@ -710,7 +710,7 @@ async fn usage_codex_broken_steer_preserves_queue_and_buffered_completion() {
         repository::create_user_message(pool, session.id.clone(), "queued".into(), Some("conn"))
             .await
             .unwrap();
-    let scope = usage::context(pool, &session.id, Some(&run.id), "chat", &conn).await;
+    let scope = usage::dispatched(pool, &session.id, Some(&run.id), "chat", &conn).await;
     let mut observation = scope.cli();
     let mut transport = codex_with_closed_stdin().await;
     let mut interval =

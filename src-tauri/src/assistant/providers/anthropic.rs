@@ -1181,7 +1181,7 @@ data: {"type":"message_stop"}
             ("chat", MalformedFrames::Skip),
             ("manual", MalformedFrames::Fail),
         ] {
-            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            let scope = usage::dispatched(&pool, "s", None, purpose, &connection).await;
             let stream = scope
                 .run(stream_messages(
                     &connection,
@@ -1326,7 +1326,7 @@ data: {"type":"message_stop"}
         use tokio_util::sync::CancellationToken;
         let (_tmp, pool) = usage_pool().await;
         let connection = connection_at("anthropic", None);
-        let scope = usage::context(&pool, "s", None, "manual", &connection).await;
+        let scope = usage::dispatched(&pool, "s", None, "manual", &connection).await;
         for stop in [true, false] {
             let token = CancellationToken::new();
             let hooks = RetryHooks::silent(&token);
