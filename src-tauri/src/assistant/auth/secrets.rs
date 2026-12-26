@@ -230,7 +230,7 @@ impl Store {
                     return fallback(failure);
                 }
                 let stored = self
-                    .keyring
+                    .keyring()
                     .get(service, secret_ref)
                     .map_err(|failure| SecretError::Keyring(failure_reason(failure)))?;
                 if stored.as_ref() != Some(&previous) {
@@ -561,6 +561,16 @@ mod tests {
 
         assert_eq!(store.get(SVC, "ref").unwrap(), None);
         assert_eq!(store.location(SVC, "ref").unwrap(), None);
+        assert!(matches!(
+            store.keyring_state(),
+            KeyringState::Unavailable { .. }
+        ));
+        let moved = store.move_one(SVC, "ref", Location::File);
+        let not_used = |reason: &str| reason.contains("not used by this process");
+        assert!(
+            matches!(&moved, MoveOutcome::Failed { reason } if not_used(reason)),
+            "{moved:?}"
+        );
         store.set(SVC, "new", "secret").unwrap();
         store.clear(SVC, "ref").unwrap();
 

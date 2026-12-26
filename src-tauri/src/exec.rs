@@ -162,12 +162,11 @@ async fn exec(
         state,
         host: Arc::new(NoUserHost),
     };
-    let connection = connection_id.as_str();
     run_instruction(
         &deps,
         &session,
         instruction,
-        connection,
+        &connection_id,
         usage_before,
         report,
     )
@@ -299,6 +298,13 @@ fn main_and_connection(state: &AppState, root: &Path) -> Result<(String, String)
         .lock()
         .map_err(|error| failure("profile_unusable", error.to_string()))?
         .get_provider_connections();
+    let cli = connections
+        .iter()
+        .find(|any| providers::is_cli_provider(&any.protocol_id));
+    if let Some(cli) = cli {
+        let message = format!("{} is a CLI provider; remove it from the profile", cli.name);
+        return Err(failure("cli_provider_unsupported", message));
+    }
     let connection = main
         .provider_connection_ids
         .first()
@@ -307,11 +313,6 @@ fn main_and_connection(state: &AppState, root: &Path) -> Result<(String, String)
     if !connection.enabled {
         let message = format!("Main's connection {} is disabled", connection.name);
         return Err(failure("connection_disabled", message));
-    }
-    let mut all = connections.iter();
-    if let Some(cli) = all.find(|any| providers::is_cli_provider(&any.protocol_id)) {
-        let message = format!("{} is a CLI provider; remove it from the profile", cli.name);
-        return Err(failure("cli_provider_unsupported", message));
     }
     Ok((main.id, connection.id.clone()))
 }
