@@ -79,7 +79,6 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "dompurify": "3.4.17",
     "minimatch": "^11.0.1"
   }
 }
