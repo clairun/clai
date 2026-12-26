@@ -67,8 +67,8 @@ const loadLibrary = (): Promise<PdfLibrary> => {
  * The memory a document takes has no limit: one with many huge images can
  * exhaust it.
  *
- * Aborting `signal` ends the document's worker. If it has to be killed, the
- * document's fonts stay in the app's page.
+ * Aborting `signal` ends the document's worker. If it has to be killed, those
+ * fonts and that element stay in the app's page.
  */
 export async function openPdf(
   bytes: Uint8Array,

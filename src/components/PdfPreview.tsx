@@ -29,7 +29,7 @@ interface PdfPageProps {
   /** CSS pixels. */
   width: number;
   scrollerRef: RefObject<HTMLElement | null>;
-  /** Settles when the pages asked to draw have: they draw one at a time, to hold one page's images. */
+  /** Settles when the pages asked to draw have: they draw one at a time, to decode one page's images at a time. */
   queueRef: RefObject<Promise<void>>;
 }
 
@@ -81,7 +81,8 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
         if (!outdated) setFailed(true);
       } finally {
         if (canvas.parentNode !== host) canvas.width = 0;
-        // Frees the decoded images; drawing the page again decodes them again.
+        // Frees the images only this page uses; drawing it again decodes them
+        // again. pdf.js keeps images that several pages share.
         page.cleanup();
       }
     };

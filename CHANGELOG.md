@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PDFs open inside CLAI.** A PDF from the artifacts panel or a chat link opens
   in the file preview, with scrolling and zoom, instead of in another app. Its
   scripts never run, and there is no text selection, search, links or printing.
-  Files over 10 MB, damaged files and password-protected files show the reason
+  Files that are over 10 MB, password-protected or unreadable show the reason
   and an *Open with the system app* button. Some content is left out, with a
   notice: images over 40 megapixels, JPEG 2000, JBIG2 and CCITT (fax) images,
   and some Chinese, Japanese or Korean text. Files of more than 1,000 pages show

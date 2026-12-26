@@ -130,7 +130,7 @@ describe('PDF preview', () => {
     expect(first.cleanup).toHaveBeenCalled();
   });
 
-  it('draws one page at a time and frees its images before the next', async () => {
+  it('draws one page at a time and cleans it up before the next', async () => {
     let finish = () => {};
     const first = pageOf(200, 300, () => new Promise((resolve) => { finish = resolve; }));
     const [second, third] = [pageOf(), pageOf()];
