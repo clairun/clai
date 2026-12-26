@@ -247,7 +247,12 @@ struct Ended {
 
 /// Runs `command` with `instruction` on stdin, within the test's own
 /// deadline, and checks that stdout is exactly one line of JSON.
-fn run(mut command: Command, instruction: &str) -> Ended {
+fn run(command: Command, instruction: &str) -> Ended {
+    run_and(command, instruction, |_| {})
+}
+
+/// [`run`], calling `during` with the process id once it has its input.
+fn run_and(mut command: Command, instruction: &str, during: impl FnOnce(u32)) -> Ended {
     const DEADLINE: Duration = Duration::from_secs(120);
 
     let started = Instant::now();
@@ -262,6 +267,7 @@ fn run(mut command: Command, instruction: &str) -> Ended {
     // A start refused for its arguments ends without reading it.
     let _ = stdin.write_all(instruction.as_bytes());
     drop(stdin);
+    during(child.id());
     while child.try_wait().unwrap().is_none() {
         if started.elapsed() > DEADLINE {
             child.kill().unwrap();
@@ -671,4 +677,116 @@ async fn a_workspace_with_work_left_behind_is_refused() {
     let sessions: Vec<String> = profile.rows("SELECT id FROM assistant_sessions").await;
     assert_eq!(sessions.len(), 2);
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+}
+
+/// A command that runs until it is killed, and the text that finds it among
+/// this computer's processes.
+fn endless_command() -> (String, String) {
+    let marker = (uuid::Uuid::new_v4().as_u128() % 1_000_000_000 + 1_000_000_000).to_string();
+    (format!("sleep {marker}"), marker)
+}
+
+/// Whether a process with `marker` on its command line exists.
+fn is_running(marker: &str) -> bool {
+    let processes = std::fs::read_dir("/proc").unwrap().flatten();
+    let command_lines = processes.filter_map(|process| std::fs::read(process.path().join("cmdline")).ok());
+    command_lines.into_iter().any(|line| String::from_utf8_lossy(&line).contains(marker))
+}
+
+/// Sends `signal` to `exec` once the command with `marker` runs.
+fn interrupt(signal: &str, pid: u32, marker: &str) {
+    let started = Instant::now();
+    while !is_running(marker) {
+        assert!(started.elapsed() < Duration::from_secs(60), "the command never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent = Command::new("kill").args([signal, &pid.to_string()]).status();
+    assert!(sent.unwrap().success());
+}
+
+/// What every interrupted `exec` leaves: its line and exit code, no run
+/// that has not ended, and no command still running.
+async fn assert_stopped(profile: &Profile, ended: &Ended, code: i32, marker: &str) {
+    let line = &ended.line;
+    assert_eq!(ended.code, code, "{line}");
+    assert_eq!(line["status"], "cancelled", "{line}");
+    assert_eq!(line["error"]["code"], "interrupted", "{line}");
+    let unfinished: Vec<String> = profile
+        .rows("SELECT status FROM assistant_runs WHERE status NOT IN ('completed', 'cancelled')")
+        .await;
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!is_running(marker), "the command outlived exec");
+}
+
+/// SIGTERM while a command runs: the run is cancelled, the command is gone
+/// and the workspace takes the next instruction.
+#[tokio::test]
+async fn a_signal_stops_the_run_and_its_command() {
+    let (command, marker) = endless_command();
+    let server = provider(move |body| {
+        if body.contains("next-instruction") {
+            says("done")
+        } else {
+            calls("bash_exec", &[json!({ "command": command })])
+        }
+    });
+    let profile = Profile::new(&server.url);
+
+    let ended = run_and(profile.exec(), "first-instruction", |pid| {
+        interrupt("-TERM", pid, &marker);
+    });
+
+    assert_stopped(&profile, &ended, 143, &marker).await;
+    let runs: Vec<String> = profile.rows("SELECT status FROM assistant_runs").await;
+    assert_eq!(runs, ["cancelled"]);
+    let next = run(profile.exec(), "next-instruction");
+    assert_eq!(next.code, 0, "{}", next.line);
+}
+
+/// SIGINT while a teammate works: its task is stopped, and the run in which
+/// Main would read that is cancelled, not left to take its turn.
+#[tokio::test]
+async fn a_signal_stops_a_team_and_the_run_the_stop_wakes() {
+    let (command, marker) = endless_command();
+    let main_requests = AtomicUsize::new(0);
+    let server = provider(move |body| {
+        if !body.contains(MAIN_INSTRUCTION) {
+            return calls("bash_exec", &[json!({ "command": command })]);
+        }
+        match main_requests.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let task = json!({
+                    "workspaceAgentId": TEAMMATE,
+                    "title": "task",
+                    "instructions": "teammate-instruction",
+                });
+                calls("workspace_assignTask", &[task])
+            }
+            1 => says("assigned"),
+            // Main, woken by the stop: slower than the cleanup limit.
+            _ => {
+                std::thread::sleep(Duration::from_secs(30));
+                says("too late")
+            }
+        }
+    });
+    let profile = Profile::new(&server.url);
+    add_teammate(&profile, "conn");
+
+    let ended = run_and(profile.exec(), MAIN_INSTRUCTION, |pid| {
+        interrupt("-INT", pid, &marker);
+    });
+
+    assert_stopped(&profile, &ended, 130, &marker).await;
+    let tasks: Vec<String> = profile.rows("SELECT status FROM workspace_tasks").await;
+    assert_eq!(tasks, ["stopped"]);
+    let session = ended.line["session_id"].as_str().unwrap();
+    let last_run: Vec<String> = profile
+        .rows(&format!(
+            "SELECT status FROM assistant_runs WHERE session_id = '{session}' \
+             ORDER BY started_at DESC, id DESC LIMIT 1"
+        ))
+        .await;
+    assert_eq!(last_run, ["cancelled"], "Main's last run");
 }

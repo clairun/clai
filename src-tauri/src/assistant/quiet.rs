@@ -1,8 +1,10 @@
 //! Whether a workspace has finished: no live run, and nothing in its
 //! database that a run would still pick up.
 
+use crate::assistant::engine::AssistantDeps;
 use crate::assistant::repository;
 use crate::assistant::runtime;
+use crate::assistant::tools::workspace_tasks;
 use crate::assistant::workspace_tasks_repo;
 use crate::db::DbPool;
 
@@ -58,6 +60,31 @@ pub async fn run_until_quiet(workspace_id: &str, pool: &DbPool) -> Result<Pendin
             return Ok(pending);
         }
     }
+}
+
+/// One pass of stopping a workspace: asks every open task to stop, as its
+/// Stop button does, and cancels every run that has not ended. `true` when
+/// the workspace was already quiet, so nothing was left to stop.
+///
+/// A caller repeats the pass until then, a moment apart. One pass is not
+/// enough: a stopped task reports to the session that assigned it, which
+/// starts a run for the report, and that run is live before the task's own
+/// run has gone.
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only `clai exec` stops a workspace, on Linux")
+)]
+pub async fn stop_workspace(deps: &AssistantDeps) -> Result<bool, String> {
+    let pending = pending_work(&deps.pool).await?;
+    for task_id in &pending.task_ids {
+        if let Err(error) = workspace_tasks::stop_task(deps, task_id).await {
+            tracing::warn!(task_id, error, "Failed to stop task");
+        }
+    }
+    for run_id in &pending.run_ids {
+        runtime::cancel_run(run_id);
+    }
+    Ok(pending.is_empty() && runtime::is_idle(&deps.workspace_id))
 }
 
 #[cfg(test)]
@@ -175,6 +202,47 @@ mod tests {
         drop(second);
         let left = tokio::time::timeout(std::time::Duration::from_secs(20), wait).await;
         assert!(left.unwrap().unwrap().is_empty());
+    }
+
+    /// A pass stops the open task and cancels the run that has not ended;
+    /// the workspace is quiet once that run has ended too.
+    #[tokio::test]
+    async fn a_pass_stops_open_tasks_and_cancels_active_runs() {
+        let (_tmp, pool) = workspace_pool().await;
+        let mut deps = deps_without_user(pool.clone());
+        deps.workspace_id = "ws-quiet-stop".to_string();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let run = repository::create_run(
+            &pool,
+            repository::CreateRunParams {
+                session_id: session.id.clone(),
+                status: RunStatus::Running,
+                trigger: RunTrigger::UserMessage,
+                connection_id: "conn".into(),
+                protocol_id: "openai".into(),
+                model_id: "model".into(),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        let key = LiveRunKey::new(&deps.workspace_id, &session.id);
+        let registration = runtime::register_run(key, &run.id);
+        insert_task(&pool, "task", "queued", None, None).await;
+
+        assert!(!stop_workspace(&deps).await.unwrap());
+        assert!(registration.token().is_cancelled());
+        let left = pending_work(&pool).await.unwrap();
+        assert!(left.task_ids.is_empty(), "the task is stopped");
+
+        repository::complete_run(&pool, &run.id, RunStatus::Cancelled, None, None)
+            .await
+            .unwrap();
+        assert!(!stop_workspace(&deps).await.unwrap(), "the run is live");
+        drop(registration);
+        assert!(stop_workspace(&deps).await.unwrap());
     }
 
     /// A message for a connection that is gone can never start a run: the
