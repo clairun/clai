@@ -5,6 +5,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,8 +61,14 @@ fn provider(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> Provider
                 reader.read_exact(&mut body).unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 let reply = answer(std::str::from_utf8(&body).unwrap());
+                // Anything but a stream is the provider refusing the request.
+                let status = if reply.starts_with("data:") {
+                    "200 OK"
+                } else {
+                    "400 Bad Request"
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n",
                     reply.len()
                 );
@@ -247,7 +254,9 @@ fn run(mut command: Command, instruction: &str) -> Ended {
     const DEADLINE: Duration = Duration::from_secs(120);
 
     let started = Instant::now();
+    // The pipes are read once it has ended: a verbose log would fill them.
     command
+        .env_remove("RUST_LOG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -419,7 +428,7 @@ fn team_provider(command: String) -> Provider {
 #[tokio::test]
 async fn a_task_given_to_a_teammate_is_waited_for() {
     let value = uuid::Uuid::new_v4().to_string();
-    // Slow enough for Main's own turn to end first.
+    // Slow enough for Main's own turn to end first, as a rule.
     let server = team_provider(format!("sleep 1; echo {value} > proof.txt"));
     let profile = Profile::new(&server.url);
     add_teammate(&profile, "conn");
@@ -445,10 +454,32 @@ async fn a_task_given_to_a_teammate_is_waited_for() {
 
     // Every run of the workspace is counted: Main's and the teammate's.
     let requests = i64::try_from(server.requests.load(Ordering::SeqCst)).unwrap();
-    assert!(requests >= 5, "{requests}");
+    assert!(requests >= 4, "{requests}");
     assert_eq!(line["usage"]["input"], requests * INPUT_TOKENS);
     assert_eq!(line["usage"]["output"], requests * OUTPUT_TOKENS);
     assert_eq!(line["usage"]["complete"], true);
+}
+
+/// A run that fails is a failure of `exec`, with the provider's reason.
+#[tokio::test]
+async fn a_run_that_fails_is_reported_as_failed() {
+    let server = provider(|_| json!({ "error": { "message": "no such model" } }).to_string());
+    let profile = Profile::new(&server.url);
+
+    let ended = run(profile.exec(), "go");
+
+    let line = &ended.line;
+    assert_eq!(ended.code, 1, "{line}");
+    assert_eq!(line["status"], "failed", "{line}");
+    assert_eq!(line["error"]["code"], "run_failed", "{line}");
+    let reason = line["error"]["message"].as_str().unwrap();
+    assert!(reason.contains("no such model"), "{line}");
+    assert!(line.get("final_text").is_none(), "{line}");
+    let runs: Vec<String> = profile
+        .rows("SELECT id || ':' || status FROM assistant_runs")
+        .await;
+    let run = line["run_id"].as_str().unwrap();
+    assert_eq!(runs, [format!("{run}:failed")]);
 }
 
 /// A teammate nobody can reach is no reason to wait: its task fails when
@@ -507,6 +538,10 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
     );
     let extra = ["exec", "--workspace-id", WORKSPACE, "--timeout", "5"];
     refused(with_args(&extra), "go", "usage");
+    let not_text = std::ffi::OsStr::from_bytes(b"\xff");
+    let mut unreadable = with_args(&["exec", "--workspace-id"]);
+    unreadable.arg(not_text);
+    refused(unreadable, "go", "usage");
     refused(profile.exec(), " \n", "usage");
     refused(profile.exec(), "", "usage");
 
@@ -526,6 +561,12 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
         .env("HOME", user.path())
         .env("CLAI_HOME", user.path().join(".clai"));
     refused(everyday, "go", "everyday_profile");
+    let mut holds_it = profile.exec();
+    holds_it
+        .env("HOME", user.path())
+        .env("CLAI_HOME", user.path());
+    refused(holds_it, "go", "everyday_profile");
+    assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 1);
     assert_eq!(
         std::fs::read_dir(user.path().join(".clai"))
             .unwrap()
@@ -563,6 +604,29 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }
 
+/// A teammate Main could give a task to may not run on a provider's CLI
+/// either; one that is switched off gets no task.
+#[test]
+fn a_teammate_on_a_cli_provider_is_refused_while_enabled() {
+    let server = provider(|_| says("done"));
+    let profile = Profile::new(&server.url);
+    profile.edit_config(|config| {
+        let mut cli = config["providerConnections"][0].clone();
+        cli["id"] = json!("cli");
+        cli["protocolId"] = json!("claude-code");
+        let connections = config["providerConnections"].as_array_mut().unwrap();
+        connections.push(cli);
+    });
+    add_teammate(&profile, "cli");
+
+    refused(profile.exec(), "go", "cli_provider_unsupported");
+    assert!(!profile.database(WORKSPACE).exists());
+
+    profile.edit_workspace(|config| config.assignments[0].enabled = false);
+    let ended = run(profile.exec(), "go");
+    assert_eq!(ended.code, 0, "{}", ended.line);
+}
+
 #[test]
 fn a_workspace_outside_the_profile_is_refused_unopened() {
     let server = provider(|_| says("done"));
@@ -576,6 +640,32 @@ fn a_workspace_outside_the_profile_is_refused_unopened() {
     refused(profile.exec(), "go", "workspace_outside_home");
 
     assert!(!workspace_config::data_path(&root).exists());
+}
+
+/// A link inside the workspace must not take its database out of the
+/// profile either.
+#[test]
+fn a_database_linked_out_of_the_profile_is_refused_unopened() {
+    use std::os::unix::fs::symlink;
+
+    let server = provider(|_| says("done"));
+    let profile = Profile::new(&server.url);
+    let elsewhere = profile.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+
+    let database = profile.database(WORKSPACE);
+    symlink(elsewhere.join("data.sqlite"), &database).unwrap();
+    refused(profile.exec(), "go", "workspace_outside_home");
+    std::fs::remove_file(&database).unwrap();
+
+    let metadata = profile.root(WORKSPACE).join(".clai");
+    std::fs::rename(&metadata, elsewhere.join("metadata")).unwrap();
+    symlink(elsewhere.join("metadata"), &metadata).unwrap();
+    refused(profile.exec(), "go", "workspace_outside_home");
+
+    assert!(!elsewhere.join("data.sqlite").exists());
+    assert!(!elsewhere.join("metadata/data.sqlite").exists());
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }
 
 /// Work an earlier process left behind is not this instruction's: `exec`

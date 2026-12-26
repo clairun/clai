@@ -20,8 +20,9 @@ pub(crate) use writer::{before_installer_exit, installer_failed};
 pub(crate) use writer::{close_writer, shutdown};
 
 /// What the usage rows saved after a given one add up to. A count is `None`
-/// when a row lacks it: the sum is then unknown, not smaller.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+/// when a row lacks it or a row was lost on its way to the database: the sum
+/// is then unknown, not smaller.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Totals {
     pub input: Option<i64>,
     pub output: Option<i64>,
@@ -51,6 +52,9 @@ pub(crate) async fn last_row(pool: &DbPool) -> Result<i64, String> {
     expect(dead_code, reason = "only `clai exec` reads it, on Linux")
 )]
 pub(crate) async fn totals_after(pool: &DbPool, row: i64) -> Result<Totals, String> {
+    if writer::loss(pool.connect_options().get_filename()) {
+        return Ok(Totals::default());
+    }
     const SUM: &str = "SELECT
             CASE WHEN count(input) = count(*) THEN coalesce(sum(input), 0) END,
             CASE WHEN count(output) = count(*) THEN coalesce(sum(output), 0) END,
@@ -71,7 +75,7 @@ pub(crate) async fn totals_after(pool: &DbPool, row: i64) -> Result<Totals, Stri
         cache_read,
         cache_write,
         reasoning,
-        complete: gaps == 0 && !writer::loss(pool.connect_options().get_filename()),
+        complete: gaps == 0,
     })
 }
 
@@ -597,5 +601,16 @@ mod totals_tests {
             (unknown.input, unknown.output, unknown.complete),
             (None, None, false)
         );
+    }
+
+    #[tokio::test]
+    async fn totals_are_unknown_once_a_row_was_lost() {
+        let (_tmp, pool) = workspace_pool().await;
+        let nothing_used = totals_after(&pool, 0).await.unwrap();
+        assert_eq!((nothing_used.input, nothing_used.complete), (Some(0), true));
+
+        writer::lost(&pool, "test", 1);
+
+        assert_eq!(totals_after(&pool, 0).await.unwrap(), Totals::default());
     }
 }
