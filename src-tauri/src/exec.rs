@@ -4,7 +4,10 @@
 //! testing tool: the line and the exit codes are no public promise.
 //!
 //! `exec` has no time limit: a provider that never answers is waited for.
-//! The caller bounds the time, and an `exec` it kills prints no line. The
+//! The caller bounds the time with SIGINT or SIGTERM: `exec` then stops the
+//! workspace's tasks and runs, prints its line with `cancelled` and exits
+//! with 130 or 143; further signals change nothing, since `timeout` sends
+//! its own twice. Only SIGKILL ends it at once, with no line. The
 //! caller also keeps stderr open, where the log goes, and makes the profile:
 //! it is trusted, and the checks here catch mistakes, not a hostile one.
 //!
@@ -16,9 +19,10 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::assistant::auth::secrets::{self, CredentialStorageMode};
 use crate::assistant::engine::AssistantDeps;
@@ -32,12 +36,17 @@ use crate::{paths, startup, AppState};
 const USAGE: &str = "usage: clai exec --workspace-id <uuid> < instruction.txt";
 /// The longest instruction, in bytes.
 const MAX_INSTRUCTION: u64 = 1024 * 1024;
+/// How long stopping the workspace may take after a signal. What is still
+/// running then dies with `exec`, and the next start of the profile closes
+/// its rows, as after a crash.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
 
 /// The one line `exec` prints. Fields that do not exist are left out.
 #[derive(Default, Serialize)]
 struct Report {
     clai_version: &'static str,
-    /// `completed`, `completed_with_warnings`, `failed` or `not_started`.
+    /// `completed`, `completed_with_warnings`, `failed`, `cancelled` or
+    /// `not_started`.
     /// A success is the status of the session's last run: an earlier run of
     /// the session or a teammate's task may have failed.
     status: &'static str,
@@ -57,6 +66,9 @@ struct Report {
     duration_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
+    /// The exit code for the signal that stopped the instruction.
+    #[serde(skip)]
+    signal_exit: Option<i32>,
 }
 
 /// Why `exec` did not end well. The codes are a closed list:
@@ -66,7 +78,8 @@ struct Report {
 ///   `workspace_outside_home`, `no_connection`, `connection_disabled`,
 ///   `cli_provider_unsupported`, `workspace_not_quiet`;
 /// - the instruction was sent, exit 1: `run_failed`, `not_quiet` (work is
-///   left that no run will do), `result_unreadable`.
+///   left that no run will do), `result_unreadable`;
+/// - a signal stopped it, exit 130 or 143: `interrupted`.
 #[derive(Debug, Serialize)]
 struct Failure {
     code: &'static str,
@@ -86,9 +99,14 @@ pub fn run(args: &[OsString]) -> ! {
     let mut started = Instant::now();
     let mut report = Report::default();
     let result = tauri::async_runtime::block_on(exec(args, &mut started, &mut report));
-    let code = match result {
-        Ok(()) => 0,
-        Err(error) => {
+    let code = match (report.signal_exit, result) {
+        (Some(code), _) => {
+            report.status = "cancelled";
+            report.error = Some(failure("interrupted", "stopped by a signal"));
+            code
+        }
+        (None, Ok(())) => 0,
+        (None, Err(error)) => {
             report.error = Some(error);
             // Without a session nothing was started.
             if report.session_id.is_some() {
@@ -188,8 +206,24 @@ async fn run_instruction(
     let pool = &deps.pool;
     let unreadable = |error: String| failure("result_unreadable", error);
     let content = vec![ContentPart::Text { text: instruction }];
+    // From here a signal is answered by stopping, not by dying.
+    let listen = |kind| signal(kind).expect("the runtime listens for signals");
+    let mut signals = [
+        listen(SignalKind::interrupt()),
+        listen(SignalKind::terminate()),
+    ];
     let sent = dispatcher::send_message(deps, session, content, connection_id).await;
-    let left = quiet::run_until_quiet(&deps.workspace_id, pool).await;
+    let left = tokio::select! {
+        left = quiet::run_until_quiet(&deps.workspace_id, pool) => left,
+        code = signalled(&mut signals) => {
+            report.signal_exit = Some(code);
+            let stop = quiet::stop_until_quiet(deps);
+            if let Ok(Err(error)) = tokio::time::timeout(CLEANUP_LIMIT, stop).await {
+                tracing::warn!(error, "Failed to stop the workspace");
+            }
+            Ok(quiet::PendingWork::default())
+        }
+    };
     // The rows of the last run may still be queued.
     usage::drain(pool).await;
 
@@ -227,6 +261,15 @@ async fn run_instruction(
         }
     };
     Ok(())
+}
+
+/// The exit code for the first SIGINT or SIGTERM seen, 128 plus its number;
+/// either one when both have arrived.
+async fn signalled([interrupt, terminate]: &mut [Signal; 2]) -> i32 {
+    tokio::select! {
+        _ = interrupt.recv() => 130,
+        _ = terminate.recv() => 143,
+    }
 }
 
 /// The instruction on stdin, unchanged.
