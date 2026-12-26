@@ -1,10 +1,11 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
   getMcpServers: vi.fn(),
   getMcpServerCatalog: vi.fn(),
+  getMcpServerIcon: vi.fn(async (): Promise<string | null> => null),
   startMcpOAuthLogin: vi.fn(),
 }));
 vi.mock('../../api/client', () => api);
@@ -60,6 +61,17 @@ describe('McpServersSettings cross-window updates', () => {
     expect(await screen.findByText('Sign in required')).toBeVisible();
     await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     expect(screen.getByRole('button', { name: 'Connect with OAuth' })).toBeEnabled();
+  });
+
+  it('shows the icon of a configured server', async () => {
+    const icon = 'data:image/png;base64,iVBORw0KGgo=';
+    api.getMcpServerCatalog.mockResolvedValue([]);
+    api.getMcpServers.mockResolvedValue([{
+      ...server('with-icon', 'Alpha'), transport: { type: 'http', url: 'https://example.com/mcp' },
+    }]);
+    api.getMcpServerIcon.mockResolvedValueOnce(icon);
+    const { container } = render(<McpServersSettings />);
+    await waitFor(() => expect(container.querySelector('img')).toHaveAttribute('src', icon));
   });
 
   it('identifies a successful observation as the last check', async () => {

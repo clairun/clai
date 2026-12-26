@@ -1,19 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { getMcpServerIcon } from '../../api/client';
 import type { McpServerResponse } from '../../generated/bindings';
 import styles from './McpServerAvatar.module.css';
 
-const getOriginFaviconUrl = (server?: McpServerResponse | null): string | null => {
-  const transport = server?.transport;
-  if (!transport || transport.type !== 'http' || !transport.url) {
-    return null;
-  }
+// One request per server and URL for the whole app run, "no icon" included.
+const icons = new Map<string, Promise<string | null>>();
 
-  try {
-    const url = new URL(transport.url);
-    return `${url.origin}/favicon.ico`;
-  } catch {
-    return null;
+const loadIcon = (id: string, url: string): Promise<string | null> => {
+  const key = `${id} ${url}`;
+  let icon = icons.get(key);
+  if (!icon) {
+    icon = getMcpServerIcon(id).catch(() => null);
+    icons.set(key, icon);
   }
+  return icon;
 };
 
 const getFallbackLabel = (server?: McpServerResponse | null): string => {
@@ -33,25 +33,33 @@ interface McpServerAvatarProps {
 }
 
 const McpServerAvatar = ({ server, disabled = false }: McpServerAvatarProps) => {
-  const faviconUrl = useMemo(() => getOriginFaviconUrl(server), [server]);
+  const id = server?.id;
+  const url = server?.transport?.type === 'http' ? server.transport.url : undefined;
   const fallbackLabel = useMemo(() => getFallbackLabel(server), [server]);
-  const [imageFailed, setImageFailed] = useState(false);
+  const [icon, setIcon] = useState<string | null>(null);
 
-  if (faviconUrl && !imageFailed) {
+  useEffect(() => {
+    if (!id || !url) return undefined;
+    let current = true;
+    void loadIcon(id, url).then((loaded) => {
+      if (current) setIcon(loaded);
+    });
+    return () => {
+      current = false;
+    };
+  }, [id, url]);
+
+  if (url && icon) {
     return (
       <span className={styles.avatar}>
-        <img
-          src={faviconUrl}
-          alt=""
-          className={styles.image}
-          onError={() => setImageFailed(true)}
-        />
+        <img src={icon} alt="" className={styles.image} onError={() => setIcon(null)} />
       </span>
     );
   }
 
+  // Hidden from screen readers: the server's name is always next to it.
   return (
-    <span className={`${styles.avatar} ${disabled ? styles.fallbackDisabled : ''}`}>
+    <span aria-hidden="true" className={`${styles.avatar} ${disabled ? styles.fallbackDisabled : ''}`}>
       {fallbackLabel}
     </span>
   );
