@@ -181,6 +181,68 @@ describe('FleetLayout new window action', () => {
   });
 });
 
+describe('FleetLayout unavailable workspace', () => {
+  const MESSAGE = "This workspace's database could not be opened.";
+  const REASON = 'Failed to open database: file is not a database';
+
+  it('shows the reason in place of the workspace view, and still opens a healthy one', async () => {
+    listWorkspaces.mockResolvedValue([entry('a', 'Alpha', { unavailable: REASON }), entry('b', 'Beta')]);
+    getSchedulerPaused.mockResolvedValue(false);
+    renderFleet('/workspace/b');
+
+    await userEvent.click(await screen.findByRole('button', { name: /^Alpha/ }));
+    expect(screen.getByText(MESSAGE)).toBeInTheDocument();
+    expect(screen.getByText(REASON)).toBeInTheDocument();
+    expect(screen.queryByTestId('workspace')).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: /^Beta/ }));
+    expect(screen.getByTestId('workspace')).toBeInTheDocument();
+    expect(screen.queryByText(MESSAGE)).toBeNull();
+  });
+
+  it('returns to the workspace view when a list refresh finds the database open', async () => {
+    vi.useFakeTimers();
+    try {
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha', { unavailable: REASON })]);
+      getSchedulerPaused.mockResolvedValue(false);
+      renderFleet();
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.getByText(MESSAGE)).toBeInTheDocument();
+
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.queryByText(MESSAGE)).toBeNull();
+      expect(screen.getByTestId('workspace')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the rail in a window opened on an unavailable workspace, and only there', async () => {
+    const url = window.location.href;
+    window.history.replaceState(window.history.state, '', '/?workspace=a');
+    try {
+      getSchedulerPaused.mockResolvedValue(false);
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha', { unavailable: REASON }), entry('b', 'Beta')]);
+      const unavailable = renderFleet('/workspace/a');
+      expect(await screen.findByText(MESSAGE)).toBeInTheDocument();
+      // It stays once shown: opening a healthy workspace from it must not
+      // take the rail away under the pointer.
+      await userEvent.click(screen.getByRole('button', { name: /^Beta/ }));
+      expect(screen.getByTestId('workspace')).toBeInTheDocument();
+      expect(document.getElementById('workspace-rail')).not.toBeNull();
+      unavailable.unmount();
+
+      listWorkspaces.mockResolvedValue([entry('a', 'Alpha'), entry('b', 'Beta')]);
+      renderFleet('/workspace/a');
+      expect(await screen.findByTestId('workspace')).toBeInTheDocument();
+      expect(document.getElementById('workspace-rail')).toBeNull();
+    } finally {
+      window.history.replaceState(window.history.state, '', url);
+    }
+  });
+});
+
 describe('FleetLayout global scheduler pause', () => {
   it('offers safe retries after failed reads and toggles only after a current read succeeds', async () => {
     listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
