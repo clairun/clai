@@ -357,8 +357,13 @@ mod tests {
         prepare_stdio(&mut cmd);
         let child = cmd.spawn().expect("spawn /bin/sh");
 
-        let run =
-            run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command");
+        let run = run_spawned_child(
+            child,
+            dir.path().to_path_buf(),
+            30_000,
+            1_000,
+            "Test command",
+        );
         let stopped = timeout(Duration::from_millis(300), run).await;
         assert!(stopped.is_err(), "the command should still be running");
 
