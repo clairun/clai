@@ -4,14 +4,31 @@
 
 use std::sync::Arc;
 
+use crate::assistant::auth::secrets::CredentialStorageMode;
 use crate::assistant::host::EngineHost;
 use crate::config::workspace_config;
 use crate::{assistant, db, paths, providers, workspace_index};
 use crate::{AppState, ConfigManager, WorkspaceIndex};
 
+/// Sets up the process's log: `RUST_LOG` chooses what is logged, and
+/// `default_level` does when it is unset or invalid.
+pub fn init_logging<W>(writer: W, default_level: &str)
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
+        )
+        .with_writer(writer)
+        .init();
+}
+
 /// Loads the configuration and finds the workspaces. Writes only when it
-/// migrates `config.json`.
-pub fn load_state() -> Result<AppState, String> {
+/// migrates `config.json`. `credential_storage` replaces the configured
+/// mode for this process, without saving it.
+pub fn load_state(credential_storage: Option<CredentialStorageMode>) -> Result<AppState, String> {
     // Install the process-wide rustls CryptoProvider before any TLS handshake.
     // rmcp's HTTP MCP transport builds a reqwest 0.13 (rustls 0.23) client, and
     // rustls 0.23 panics with "No provider set" if no default provider is
@@ -26,7 +43,7 @@ pub fn load_state() -> Result<AppState, String> {
     // Before anything saves a secret.
     assistant::auth::secrets::set_mode(assistant::auth::secrets::resolve(
         config.credential_storage,
-        None,
+        credential_storage,
     ));
     Ok(AppState::new(config_manager, WorkspaceIndex::scan(&config)))
 }

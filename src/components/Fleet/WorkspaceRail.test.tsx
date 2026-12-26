@@ -563,6 +563,36 @@ describe('WorkspaceRail navigation', () => {
 describe('WorkspaceRail rows', () => {
   const row = (title: string) => screen.getByText(title).closest('[role="button"]') as HTMLElement;
 
+  it('dims and labels an unavailable workspace, which stays selectable among the healthy ones', async () => {
+    const onSelect = vi.fn();
+    renderRail(
+      [
+        entry('a', 'Alpha', { updatedAt: 2n, unavailable: 'file is not a database' }),
+        entry('b', 'Beta', { updatedAt: 1n }),
+      ],
+      { onSelect },
+    );
+    expect(within(row('Alpha')).getByText('Unavailable')).toBeInTheDocument();
+    expect(row('Alpha').className).toMatch(/rowUnavailable/);
+    expect(within(row('Beta')).queryByText('Unavailable')).toBeNull();
+    expect(row('Beta').className).not.toMatch(/rowUnavailable/);
+
+    await userEvent.click(row('Alpha'));
+    expect(onSelect).toHaveBeenCalledWith('a');
+  });
+
+  it('names an unavailable workspace in the tooltip of the collapsed rail', () => {
+    renderRail(
+      [
+        entry('a', 'Alpha', { updatedAt: 2n, unavailable: 'file is not a database' }),
+        entry('b', 'Beta', { updatedAt: 1n }),
+      ],
+      { collapsed: true },
+    );
+    expect(screen.getByTitle('Alpha · Unavailable')).toBeInTheDocument();
+    expect(screen.getByTitle('Beta')).toBeInTheDocument();
+  });
+
   it('shows the cadence at the end of the line and the full schedule to screen readers', () => {
     renderRail([
       entry('a', 'Alpha', { updatedAt: 2n, scheduleEnabled: true, scheduleKind: { type: 'interval', intervalMinutes: 120 } }),

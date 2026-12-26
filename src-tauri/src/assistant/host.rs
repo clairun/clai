@@ -23,22 +23,20 @@ pub enum RequestRoute {
     /// Register the request, publish it and wait for the answer.
     AskUser,
     /// Nobody can answer. The reason is the tool error the agent reads.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the desktop always has a user to ask")
-    )]
     Refuse(String),
 }
 
 /// A request that needs a human.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the desktop forwards every request unread")
-)]
 pub enum UserRequest<'a> {
     Approval(ApprovalRequest<'a>),
-    Question(&'a PendingAsk),
+    Question(
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "no host reads the question yet")
+        )]
+        &'a PendingAsk,
+    ),
 }
 
 #[derive(Debug, Clone, Copy)]

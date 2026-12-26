@@ -64,9 +64,8 @@ impl CredentialStorageMode {
     }
 }
 
-/// The mode in effect: the configured one unless something overrides it.
-/// Nothing overrides it yet; a headless override would be the second
-/// argument.
+/// The mode in effect: the configured one unless the process overrides it.
+/// The desktop does not.
 pub fn resolve(
     configured: CredentialStorageMode,
     override_mode: Option<CredentialStorageMode>,

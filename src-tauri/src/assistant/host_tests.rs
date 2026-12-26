@@ -1,6 +1,7 @@
 //! The engine on a host that is not the desktop.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,16 +10,22 @@ use tokio_util::sync::CancellationToken;
 
 use crate::assistant::approvals::network_access::{self, NetworkAccessDecision};
 use crate::assistant::approvals::path_grants::{PathGrantDecision, PendingPathGrantOutcome};
+use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::host::{
     ApprovalKind, ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest,
 };
+use crate::assistant::no_user_host::NoUserHost;
+use crate::assistant::quiet::{run_until_quiet, PendingWork};
 use crate::assistant::repository;
 use crate::assistant::run_context::RunContext;
+use crate::assistant::runtime;
 use crate::assistant::tools::ask_user::{self, AskUserAnswer};
 use crate::assistant::tools::local::{await_ask_first, await_network_access_decision};
 use crate::assistant::tools::{execute_tool, ToolExecutionContext};
+use crate::assistant::types::{AssistantSession, ContentPart, RunStatus};
+use crate::assistant::workspace_tasks_repo::{self, TaskStatus};
 use crate::config::FilesystemPathAccess;
 use crate::db::test_support::workspace_pool;
 use crate::db::DbPool;
@@ -34,6 +41,8 @@ struct TestHost {
     route: RequestRoute,
     routed: Mutex<Vec<Routed>>,
     published: Mutex<Vec<Published>>,
+    /// The ids of the messages published as created.
+    messages: Mutex<Vec<String>>,
 }
 
 /// A request the host was asked to route.
@@ -77,6 +86,7 @@ impl TestHost {
             route,
             routed: Mutex::default(),
             published: Mutex::default(),
+            messages: Mutex::default(),
         })
     }
 
@@ -109,6 +119,10 @@ impl EngineHost for TestHost {
             EngineEvent::Conversation(envelope) => match &envelope.event {
                 AssistantUiEvent::AskUserRequested { .. } => Published::Asked,
                 AssistantUiEvent::AskUserResolved { .. } => Published::Answered,
+                AssistantUiEvent::MessageCreated { message } => {
+                    self.messages.lock().unwrap().push(message.id.clone());
+                    return Ok(());
+                }
                 _ => return Ok(()),
             },
         };
@@ -280,6 +294,53 @@ async fn a_request_the_host_refuses_fails_at_once_and_leaves_nothing_waiting() {
     assert!(!context.cancel_token.is_cancelled(), "the run goes on");
 }
 
+/// The host of an unattended run gives each kind of request its own text,
+/// and answers none: nothing was ever waiting.
+#[tokio::test]
+async fn the_no_user_host_refuses_each_request_with_its_text() {
+    const NO_USER: &str =
+        "No user is present in this run, so this request was refused without asking.";
+    let mut fixture = Fixture::new(TestHost::without_user()).await;
+    fixture.deps.host = Arc::new(NoUserHost);
+    let context = fixture.context();
+
+    assert_eq!(
+        fixture.ask_first(&context).await.unwrap_err(),
+        format!(
+            "{NO_USER} The command was not run. Continue without it, \
+             or end your turn and say what is blocked."
+        )
+    );
+    assert_eq!(
+        fixture.request_grant(&context).await.unwrap_err(),
+        format!(
+            "{NO_USER} Access to this path was not granted. Work inside the paths you \
+             already have, or end your turn and say what is blocked."
+        )
+    );
+    assert_eq!(
+        fixture.request_host(&context).await.unwrap_err(),
+        format!(
+            "{NO_USER} Access to this host was not granted. Use the hosts you can \
+             already reach, or end your turn and say what is blocked."
+        )
+    );
+    assert_eq!(
+        fixture.ask(&context).await.unwrap_err(),
+        format!(
+            "{NO_USER} Nobody can answer. Decide with what you know and state the \
+             assumption in your final message, or end your turn and say what is blocked."
+        )
+    );
+
+    let state = &fixture.deps.state;
+    assert!(state.pending_approvals.counts_snapshot().await.is_empty());
+    assert!(state.pending_path_grants.counts_snapshot().await.is_empty());
+    let hosts = &state.pending_network_requests;
+    assert!(hosts.counts_snapshot().await.is_empty());
+    assert!(!ask_user::session_has_pending_ask(&fixture.session_id));
+}
+
 /// The older question's own call may still be waiting for its answer.
 #[tokio::test]
 async fn a_refused_question_leaves_an_older_one_waiting() {
@@ -396,21 +457,18 @@ async fn dropping_a_waiting_request_withdraws_it_and_cancels_the_run() {
     }
 }
 
-/// One whole turn against a local provider: a permitted command runs, and
-/// one that needs the user is refused without stopping the run.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_turn_runs_to_its_end_without_a_user() {
-    use crate::assistant::dispatcher::{self, Kick};
-    use crate::assistant::types::{ContentPart, RunStatus, ToolCallStatus};
+/// A workspace whose Main, the agent `main`, uses the provider at `url`,
+/// with Main's session and a host that has no user.
+async fn workspace_with_main(
+    workspace_id: &str,
+    url: String,
+) -> (
+    tempfile::TempDir,
+    AssistantDeps,
+    Arc<TestHost>,
+    AssistantSession,
+) {
     use crate::config::{workspace_config, NetworkMode, SandboxSessionBusConfig, WorkspaceConfig};
-
-    const ALLOWED: &str = "echo permitted";
-    const ASKS_FIRST: &str = "git push origin main";
-
-    if !crate::assistant::sandbox::status().available {
-        return crate::assistant::sandbox::skip_without_bwrap("no sandbox");
-    }
 
     let connection: crate::assistant::types::ProviderConnection = serde_json::from_value(json!({
         "id": "conn",
@@ -418,7 +476,7 @@ async fn a_turn_runs_to_its_end_without_a_user() {
         "protocolId": "openai",
         "providerId": "ollama",
         "authMode": "developer_api_key",
-        "baseUrl": provider_calling(&[ALLOWED, ASKS_FIRST]).await,
+        "baseUrl": url,
         "secretRef": "provider-connection::conn",
         "modelId": "model",
         "enabled": true,
@@ -429,7 +487,7 @@ async fn a_turn_runs_to_its_end_without_a_user() {
 
     let (workspace, pool) = workspace_pool().await;
     let mut config = WorkspaceConfig::new(
-        WORKSPACE.to_string(),
+        workspace_id.to_string(),
         "Workspace".to_string(),
         1,
         "main".to_string(),
@@ -449,7 +507,7 @@ async fn a_turn_runs_to_its_end_without_a_user() {
     };
     let host = TestHost::without_user();
     let deps = AssistantDeps {
-        workspace_id: WORKSPACE.to_string(),
+        workspace_id: workspace_id.to_string(),
         pool: pool.clone(),
         state: AppState::new(
             ConfigManager::new_for_tests(app_config, workspace.path().join("app.json")),
@@ -460,21 +518,28 @@ async fn a_turn_runs_to_its_end_without_a_user() {
     let session = repository::find_or_create_manager_session(&pool, "main")
         .await
         .unwrap();
-    let text = ContentPart::Text {
-        text: "go".to_string(),
-    };
-    repository::create_user_message_with_content(
-        &pool,
-        session.id.clone(),
-        vec![text],
-        Some("conn"),
-    )
-    .await
-    .unwrap();
+    (workspace, deps, host, session)
+}
 
-    let Kick::Started { run, .. } = dispatcher::kick(&deps, &session.id).await.unwrap() else {
-        panic!("the run did not start");
-    };
+/// One whole turn against a local provider: a permitted command runs, and
+/// one that needs the user is refused without stopping the run.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_turn_runs_to_its_end_without_a_user() {
+    use crate::assistant::types::ToolCallStatus;
+
+    const ALLOWED: &str = "echo permitted";
+    const ASKS_FIRST: &str = "git push origin main";
+
+    if !crate::assistant::sandbox::status().available {
+        return crate::assistant::sandbox::skip_without_bwrap("no sandbox");
+    }
+
+    let url = provider_calling(&[ALLOWED, ASKS_FIRST]).await;
+    let (_workspace, deps, host, session) = workspace_with_main(WORKSPACE, url).await;
+    let pool = deps.pool.clone();
+    let sent = dispatcher::send_message(&deps, &session, text("go"), "conn").await;
+    let run = sent.unwrap().run.expect("the run did not start");
     let run = eventually(async || {
         let run = repository::get_run(&pool, &run.id).await.unwrap().unwrap();
         run.status.is_terminal().then_some(run)
@@ -516,55 +581,251 @@ async fn tool_calls(pool: &DbPool, run_id: &str) -> Vec<crate::assistant::types:
         .unwrap()
 }
 
-/// The URL of an OpenAI-compatible server on this computer whose first
-/// reply calls `bash_exec` once per command and whose later ones end the
-/// turn.
-#[cfg(target_os = "linux")]
-async fn provider_calling(commands: &[&str]) -> String {
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// One reply of an OpenAI-compatible server: a stream of one chunk.
+fn reply(delta: serde_json::Value, finish: &str) -> String {
+    let chunk = json!({
+        "id": "reply",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "model",
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
 
-    let chunk = |delta: serde_json::Value, finish: &str| {
-        let chunk = json!({
-            "id": "reply",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "model",
-            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
-        });
-        format!("data: {chunk}\n\ndata: [DONE]\n\n")
-    };
-    let calls: Vec<_> = commands
+/// A reply that ends the turn.
+fn done() -> String {
+    reply(json!({ "role": "assistant", "content": "done" }), "stop")
+}
+
+/// A reply that calls `tool` once per element of `arguments`.
+fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
+    let calls: Vec<_> = arguments
         .iter()
         .enumerate()
-        .map(|(index, command)| {
+        .map(|(index, arguments)| {
             json!({
                 "index": index,
                 "id": format!("call-{index}"),
                 "type": "function",
-                "function": {
-                    "name": "bash_exec",
-                    "arguments": json!({ "command": command }).to_string(),
-                },
+                "function": { "name": tool, "arguments": arguments.to_string() },
             })
         })
         .collect();
-    let first = chunk(
+    reply(
         json!({ "role": "assistant", "tool_calls": calls }),
         "tool_calls",
-    );
-    let last = chunk(json!({ "role": "assistant", "content": "done" }), "stop");
-    let called = Arc::new(AtomicBool::new(false));
-    let reply = move || {
-        let body = if called.swap(true, Ordering::SeqCst) {
-            last.clone()
-        } else {
-            first.clone()
-        };
-        async move { ([("content-type", "text/event-stream")], body) }
+    )
+}
+
+/// The URL of an OpenAI-compatible server on this computer that answers
+/// each request, given its body, with what `answer` returns.
+async fn provider<F, Fut>(answer: F) -> String
+where
+    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = String> + Send,
+{
+    let handler = move |body: String| {
+        let answer = answer(body);
+        async move { ([("content-type", "text/event-stream")], answer.await) }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let router = axum::Router::new().fallback(axum::routing::post(reply));
+    let router = axum::Router::new().fallback(axum::routing::post(handler));
     tokio::spawn(async move { axum::serve(listener, router).await });
     url
+}
+
+/// A provider whose first reply calls `bash_exec` once per command and
+/// whose later ones end the turn.
+#[cfg(target_os = "linux")]
+async fn provider_calling(commands: &[&str]) -> String {
+    let commands: Vec<_> = commands
+        .iter()
+        .map(|command| json!({ "command": command }))
+        .collect();
+    let first = calling("bash_exec", &commands);
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    provider(move |_| {
+        let first = (!called.swap(true, Ordering::SeqCst)).then(|| first.clone());
+        async move { first.unwrap_or_else(done) }
+    })
+    .await
+}
+
+fn text(text: &str) -> Vec<ContentPart> {
+    vec![ContentPart::Text {
+        text: text.to_string(),
+    }]
+}
+
+/// Waits until the workspace is quiet; what is left when it cannot be.
+async fn until_quiet(deps: &AssistantDeps) -> PendingWork {
+    bounded(run_until_quiet(&deps.workspace_id, &deps.pool))
+        .await
+        .unwrap()
+}
+
+/// The status of each run of the session, oldest first.
+async fn run_statuses(pool: &DbPool, session_id: &str) -> Vec<RunStatus> {
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM assistant_runs WHERE session_id = ? ORDER BY rowid")
+            .bind(session_id)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut statuses = Vec::new();
+    for id in ids {
+        let run = repository::get_run(pool, &id).await.unwrap().unwrap();
+        statuses.push(run.status);
+    }
+    statuses
+}
+
+/// What the desktop's send button does: the message is saved and published,
+/// and a run starts.
+#[tokio::test]
+async fn a_send_saves_the_message_publishes_it_and_starts_a_run() {
+    let url = provider(|_| async { done() }).await;
+    let (_workspace, deps, host, session) = workspace_with_main("ws-send", url).await;
+
+    let sent = bounded(dispatcher::send_message(
+        &deps,
+        &session,
+        text("go"),
+        "conn",
+    ))
+    .await
+    .unwrap();
+
+    assert!(!sent.queued);
+    let run = sent.run.expect("the send starts a run");
+    assert!(run.status.is_active(), "{run:?}");
+    assert_eq!(host.messages.lock().unwrap()[0], sent.message.id);
+    let saved = repository::list_messages(&deps.pool, &session.id).await;
+    assert_eq!(saved.unwrap()[0].id, sent.message.id);
+
+    assert!(until_quiet(&deps).await.is_empty());
+    let run = repository::get_run(&deps.pool, &run.id).await.unwrap();
+    assert!(matches!(run.unwrap().status, RunStatus::Completed));
+}
+
+/// A run starts its session's next input before it stops being live, so
+/// the wait for a quiet workspace cannot end between the two.
+#[tokio::test]
+async fn a_message_sent_during_a_run_is_answered_before_the_workspace_is_idle() {
+    const WS: &str = "ws-follow-up";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let url = provider({
+        let (requests, release) = (requests.clone(), release.clone());
+        move |_| {
+            let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
+            let release = release.clone();
+            async move {
+                if first {
+                    release.notified().await;
+                }
+                done()
+            }
+        }
+    })
+    .await;
+    let (_workspace, deps, _host, session) = workspace_with_main(WS, url).await;
+    let send = async |message| {
+        bounded(dispatcher::send_message(
+            &deps,
+            &session,
+            text(message),
+            "conn",
+        ))
+        .await
+        .unwrap()
+    };
+
+    let first = send("one").await;
+    eventually(async || (requests.load(Ordering::SeqCst) == 1).then_some(())).await;
+    let second = send("two").await;
+    assert!(
+        second.queued,
+        "the first run is still waiting for its reply"
+    );
+    assert_eq!(second.run.unwrap().id, first.run.unwrap().id);
+    release.notify_one();
+
+    assert!(until_quiet(&deps).await.is_empty());
+    let statuses = run_statuses(&deps.pool, &session.id).await;
+    assert!(
+        matches!(statuses[..], [RunStatus::Completed, RunStatus::Completed]),
+        "{statuses:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime::idle_moments(WS), 1, "idle only at the end");
+}
+
+/// A task that ends wakes the session that assigned it before the task's
+/// run stops being live, so the wait cannot end between the two.
+#[tokio::test]
+async fn a_task_and_the_wake_of_its_parent_are_one_busy_period() {
+    const WS: &str = "ws-task";
+    let requests = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let assign = json!({ "workspaceAgentId": "main", "title": "Task", "instructions": "Do it" });
+    let url = provider({
+        let (requests, release) = (requests.clone(), release.clone());
+        move |body: String| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            let (release, assign) = (release.clone(), assign.clone());
+            async move {
+                if body.contains(r#""role":"tool""#) {
+                    // Main, once it has assigned the task.
+                    done()
+                } else if body.contains("You have been assigned") {
+                    // The worker, held until Main's first run has ended.
+                    release.notified().await;
+                    done()
+                } else {
+                    calling("workspace_assignTask", &[assign])
+                }
+            }
+        }
+    })
+    .await;
+    let (_workspace, deps, _host, session) = workspace_with_main(WS, url).await;
+    let pool = &deps.pool;
+
+    let sent = bounded(dispatcher::send_message(
+        &deps,
+        &session,
+        text("go"),
+        "conn",
+    ))
+    .await
+    .unwrap();
+    let assigning = sent.run.unwrap().id;
+    eventually(async || {
+        let run = repository::get_run(pool, &assigning)
+            .await
+            .unwrap()
+            .unwrap();
+        run.status.is_terminal().then_some(())
+    })
+    .await;
+    release.notify_one();
+
+    assert!(until_quiet(&deps).await.is_empty());
+    let tasks = workspace_tasks_repo::list_recent_tasks(pool, 10)
+        .await
+        .unwrap();
+    let [task] = &tasks[..] else {
+        panic!("one task was assigned: {tasks:?}");
+    };
+    assert_eq!(task.status, TaskStatus::Completed);
+    let statuses = run_statuses(pool, &session.id).await;
+    assert!(
+        matches!(statuses[..], [RunStatus::Completed, RunStatus::Completed]),
+        "Main ran again for the task's result: {statuses:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    assert_eq!(runtime::idle_moments(WS), 1, "idle only at the end");
 }
