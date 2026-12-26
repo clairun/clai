@@ -27,6 +27,19 @@ pub(crate) async fn kill_and_reap(child: &mut Child) {
     }
 }
 
+/// Kills a child's process group if the future running it is dropped before
+/// the child ended, as a Stop or an expired deadline does: `kill_on_drop`
+/// reaches only the direct child. Disarm it (`.0 = None`) as soon as the
+/// child has been waited for; from then on its pid can belong to another
+/// process.
+pub(crate) struct GroupKillOnDrop(pub(crate) Option<u32>);
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        kill_process_tree(self.0.take());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxCommand {
     pub argv: Vec<OsString>,
@@ -106,8 +119,13 @@ pub(crate) async fn run_spawned_child(
     // group (it was spawned as a group leader, see `prepare_stdio`), and
     // `child.id()` returns `None` once the child has been awaited/reaped.
     let child_pid = child.id();
+    let mut abandoned = GroupKillOnDrop(child_pid);
 
-    let status = match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+    let waited = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    // Ended or timed out: no longer abandoned. The timeout arm below kills
+    // the group itself, while the child is still unreaped.
+    abandoned.0 = None;
+    let status = match waited {
         Ok(result) => result.map_err(|e| format!("Shell command failed: {}", e))?,
         Err(_) => {
             // Timed out. Kill the entire process tree so descendants
@@ -339,7 +357,8 @@ mod tests {
         prepare_stdio(&mut cmd);
         let child = cmd.spawn().expect("spawn /bin/sh");
 
-        let run = run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command");
+        let run =
+            run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command");
         let stopped = timeout(Duration::from_millis(300), run).await;
         assert!(stopped.is_err(), "the command should still be running");
 
