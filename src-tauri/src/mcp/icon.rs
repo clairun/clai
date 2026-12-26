@@ -17,10 +17,8 @@ use crate::config::{ConfigManager, McpServerTransport};
 
 const MAX_ICON_BYTES: usize = 512 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
+const MAX_REDIRECTS: usize = 3;
 const ASK_AGAIN_AFTER: chrono::Duration = chrono::Duration::days(7);
-
-/// Held while an icon is fetched, so concurrent callers make one fetch.
-static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What one address gave: an image as a `data:` URL, or `None` when it
 /// answered without a usable one. An error means it gave no answer to keep.
@@ -37,7 +35,8 @@ pub fn cache_dir() -> PathBuf {
     crate::paths::clai_cache_root().join("mcp-icons")
 }
 
-/// The server's icon as a `data:` URL, or `None` when it has none to show.
+/// The server's icon as a `data:` URL, or `None` when it has none to show. An
+/// error means that is not known yet, and a later call may find one.
 pub async fn server_icon(
     cache_dir: &Path,
     config: &Mutex<ConfigManager>,
@@ -55,11 +54,6 @@ pub async fn server_icon(
     let origin = url.origin().ascii_serialization();
     let file = cache_file(cache_dir, id)?;
 
-    // Read before waiting too: a slow server must not hold back known icons.
-    if let Some(icon) = read_cached(&file, &origin) {
-        return Ok(icon);
-    }
-    let _fetching = FETCHING.lock().await;
     if let Some(icon) = read_cached(&file, &origin) {
         return Ok(icon);
     }
@@ -70,19 +64,26 @@ pub async fn server_icon(
         parent.as_deref().map(fetch_from_parent),
     )
     .await;
-    if settled {
-        // Under the config lock, so that a server deleted during the fetch
-        // does not get its file back.
-        let config = config.lock().map_err(|e| format!("Lock error: {}", e))?;
-        if config.get_mcp_server(id).is_some() {
-            let cached = CachedIcon {
-                origin,
-                fetched_at: Utc::now(),
-                icon: icon.clone(),
-            };
-            if let Err(error) = write_cached(&file, &cached) {
-                tracing::warn!(%error, file = %file.display(), "Failed to cache MCP server icon");
-            }
+    if !settled {
+        return icon
+            .map(Some)
+            .ok_or_else(|| "No answer for the MCP server icon".to_string());
+    }
+
+    // Under the config lock, so that a server deleted or moved to another
+    // origin during the fetch does not get a file for the old one.
+    let config = config.lock().map_err(|e| format!("Lock error: {}", e))?;
+    let current = config
+        .get_mcp_server(id)
+        .and_then(|server| http_url(&server.transport));
+    if current.is_some_and(|url| url.origin().ascii_serialization() == origin) {
+        let cached = CachedIcon {
+            origin,
+            fetched_at: Utc::now(),
+            icon: icon.clone(),
+        };
+        if let Err(error) = write_cached(&file, &cached) {
+            tracing::warn!(%error, file = %file.display(), "Failed to cache MCP server icon");
         }
     }
     Ok(icon)
@@ -138,11 +139,23 @@ async fn first_icon(
 }
 
 /// Asks the MCP server's own origin, which may be a private address as the
-/// server itself may be. Redirects are not followed: they could lead anywhere.
+/// server itself may be. Only redirects within that origin are followed: the
+/// user named no other site, and another one may be a private address.
 async fn fetch_from_origin(origin: &str) -> Answer {
     within_time_limit(async {
+        let same_origin = reqwest::redirect::Policy::custom(|attempt| {
+            // `previous` starts with the address first asked.
+            let previous = attempt.previous();
+            let stays = attempt.url().origin() == previous[0].origin();
+            if stays && previous.len() <= MAX_REDIRECTS {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(same_origin)
+            .referer(false)
             .build()
             .map_err(|e| e.to_string())?;
         let response = client
@@ -239,15 +252,14 @@ mod tests {
     use super::*;
     use crate::config::{McpEnvVar, McpServerConfig};
     use axum::body::Bytes;
-    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::http::{header, HeaderMap, StatusCode, Uri};
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
     const PNG_URL: &str = "data:image/png;base64,iVBORw0KGgpyZXN0";
 
-    /// A local site that gives every request the same reply and keeps the
-    /// headers it was sent.
+    /// A local site that keeps the headers it was sent.
     struct Site {
         origin: String,
         requests: Arc<Mutex<Vec<HeaderMap>>>,
@@ -256,20 +268,39 @@ mod tests {
     }
 
     impl Site {
+        /// Gives every request the same reply.
         async fn start(status: u16, body: impl Into<Bytes>) -> Self {
+            let body = body.into();
+            Self::serve(move |_| (status, "/icon.png".into(), body.clone())).await
+        }
+
+        /// Has its icon at `/icon.png` and redirects `/favicon.ico`.
+        async fn redirecting_to(location: String) -> Self {
+            Self::serve(move |path| match path {
+                "/icon.png" => (200, String::new(), PNG.into()),
+                _ => (302, location.clone(), Bytes::new()),
+            })
+            .await
+        }
+
+        /// `reply` gives the status, the Location header and the body for a path.
+        async fn serve(
+            reply: impl Fn(&str) -> (u16, String, Bytes) + Clone + Send + Sync + 'static,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
             let replies = Arc::new(Semaphore::new(100));
-            let (seen, permits, body) = (requests.clone(), replies.clone(), body.into());
-            let reply = move |headers: HeaderMap| async move {
+            let (seen, permits) = (requests.clone(), replies.clone());
+            let handler = move |uri: Uri, headers: HeaderMap| async move {
                 seen.lock().unwrap().push(headers);
                 permits.acquire().await.unwrap().forget();
+                let (status, location, body) = reply(uri.path());
                 // Only a redirect status makes the client look at Location.
-                let location = [(header::LOCATION, "/icon.png")];
+                let location = [(header::LOCATION, location)];
                 (StatusCode::from_u16(status).unwrap(), location, body)
             };
-            let router = axum::Router::new().fallback(reply);
+            let router = axum::Router::new().fallback(handler);
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             Self {
                 origin,
@@ -313,6 +344,28 @@ mod tests {
             server_icon(self.dir.path(), &self.config, "srv")
                 .await
                 .unwrap()
+        }
+
+        fn move_to(&self, origin: &str) {
+            self.config
+                .lock()
+                .unwrap()
+                .update_mcp_server("srv", |server| server.transport = http(origin))
+                .unwrap();
+        }
+
+        /// Makes `change` while the icon is on its way from `site`.
+        async fn change_during_fetch(&self, site: &Site, change: impl FnOnce()) {
+            let asked_before = site.request_count();
+            site.replies.forget_permits(usize::MAX);
+            let change = async {
+                while site.request_count() == asked_before {
+                    tokio::task::yield_now().await;
+                }
+                change();
+                site.replies.add_permits(1);
+            };
+            tokio::join!(self.icon(), change);
         }
 
         fn file(&self) -> PathBuf {
@@ -427,7 +480,6 @@ mod tests {
         too_big.resize(MAX_ICON_BYTES + 1, 0);
         for (status, body) in [
             (404, PNG.to_vec()),
-            (302, PNG.to_vec()),
             (200, b"<!doctype html>".to_vec()),
             (200, too_big),
         ] {
@@ -463,7 +515,8 @@ mod tests {
 
         for origin in [&failing.origin, &closed] {
             let fixture = Fixture::http(origin);
-            assert_eq!(fixture.icon().await, None);
+            let icon = server_icon(fixture.dir.path(), &fixture.config, "srv").await;
+            assert!(icon.is_err(), "{origin}: {icon:?}");
             assert!(!fixture.file().exists(), "{origin}");
         }
     }
@@ -481,25 +534,44 @@ mod tests {
         let fixture = Fixture::http(&old.origin);
         assert_eq!(fixture.icon().await, None);
 
-        fixture
-            .config
-            .lock()
-            .unwrap()
-            .update_mcp_server("srv", |server| server.transport = http(&new.origin))
-            .unwrap();
+        fixture.move_to(&new.origin);
         assert_eq!(fixture.icon().await.as_deref(), Some(PNG_URL));
         assert_eq!(fixture.icon().await.as_deref(), Some(PNG_URL));
         assert_eq!((old.request_count(), new.request_count()), (1, 1));
     }
 
     #[tokio::test]
-    async fn concurrent_callers_share_one_fetch() {
+    async fn a_redirect_is_followed_only_within_the_origin() {
+        let site = Site::redirecting_to("/icon.png".into()).await;
+        let fixture = Fixture::http(&site.origin);
+        assert_eq!(fixture.icon().await.as_deref(), Some(PNG_URL));
+        let sent = site.requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[1].contains_key(header::REFERER));
+
+        let other = Site::start(200, PNG).await;
+        let site = Site::redirecting_to(format!("{}/icon.png", other.origin)).await;
+        let fixture = Fixture::http(&site.origin);
+        assert_eq!(fixture.icon().await, None);
+        assert_eq!((site.request_count(), other.request_count()), (1, 0));
+        assert!(fixture.file().exists());
+    }
+
+    #[tokio::test]
+    async fn endless_redirects_are_given_up() {
+        let site = Site::redirecting_to("/again".into()).await;
+        assert_eq!(Fixture::http(&site.origin).icon().await, None);
+        assert_eq!(site.request_count(), 1 + MAX_REDIRECTS);
+    }
+
+    #[tokio::test]
+    async fn an_origin_left_during_the_fetch_gets_no_file() {
         let site = Site::start(200, PNG).await;
         let fixture = Fixture::http(&site.origin);
-        let (first, second) = tokio::join!(fixture.icon(), fixture.icon());
-        assert_eq!(first.as_deref(), Some(PNG_URL));
-        assert_eq!(second, first);
-        assert_eq!(site.request_count(), 1);
+        fixture
+            .change_during_fetch(&site, || fixture.move_to("http://127.0.0.1:9"))
+            .await;
+        assert!(!fixture.file().exists());
     }
 
     #[tokio::test]
@@ -511,18 +583,12 @@ mod tests {
         remove_cached(fixture.dir.path(), "srv");
         assert!(!fixture.file().exists());
 
-        // Deleted while its icon is on the way.
-        site.replies.forget_permits(usize::MAX);
-        let delete = async {
-            while site.request_count() < 2 {
-                tokio::task::yield_now().await;
-            }
+        let delete = || {
             let removed = fixture.config.lock().unwrap().remove_mcp_server("srv");
             assert!(removed.unwrap());
             remove_cached(fixture.dir.path(), "srv");
-            site.replies.add_permits(1);
         };
-        tokio::join!(fixture.icon(), delete);
+        fixture.change_during_fetch(&site, delete).await;
         assert!(!fixture.file().exists());
     }
 

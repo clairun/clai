@@ -9,7 +9,7 @@ import type { McpServerResponse } from '../../generated/bindings';
 
 const ICON = 'data:image/png;base64,iVBORw0KGgo=';
 
-// Answers are remembered per server for the app run, so each test uses its own id.
+// Answers are remembered per server and URL for the app run, so each test uses its own id.
 const server = (id: string, url = 'https://mcp.example.com/mcp') =>
   ({ id, name: 'Alpha Beta', transport: { type: 'http', url, headers: [] } }) as unknown as McpServerResponse;
 
@@ -27,27 +27,42 @@ describe('McpServerAvatar', () => {
     expect(api.getMcpServerIcon.mock.calls).toEqual([['icon']]);
   });
 
-  it.each([
-    ['none', () => Promise.resolve(null)],
-    ['failed', () => Promise.reject(new Error('failed'))],
-  ])('shows letters and does not ask again when the answer is %s', async (id, answer) => {
-    api.getMcpServerIcon.mockImplementation(answer);
-    const first = render(<McpServerAvatar server={server(id)} />);
+  it('shows letters and does not ask again when there is no icon', async () => {
+    api.getMcpServerIcon.mockResolvedValue(null);
+    const first = render(<McpServerAvatar server={server('none')} />);
     await act(async () => {});
     first.unmount();
-    render(<McpServerAvatar server={server(id)} />);
+    render(<McpServerAvatar server={server('none')} />);
     await act(async () => {});
     expect(screen.getByText('AB')).toBeInTheDocument();
     expect(images()).toEqual([]);
     expect(api.getMcpServerIcon).toHaveBeenCalledTimes(1);
   });
 
-  it('asks again when the URL changes', async () => {
-    api.getMcpServerIcon.mockResolvedValueOnce(null).mockResolvedValueOnce(ICON);
-    const { rerender } = render(<McpServerAvatar server={server('moved')} />);
+  it('shows letters after a failed request and asks again on the next mount', async () => {
+    api.getMcpServerIcon.mockRejectedValueOnce(new Error('no answer')).mockResolvedValueOnce(ICON);
+    const first = render(<McpServerAvatar server={server('late')} />);
     await act(async () => {});
-    rerender(<McpServerAvatar server={server('moved', 'https://other.example.com/mcp')} />);
+    expect(screen.getByText('AB')).toBeInTheDocument();
+    first.unmount();
+    render(<McpServerAvatar server={server('late')} />);
     await waitFor(() => expect(images()).toEqual([ICON]));
+  });
+
+  it('shows letters, not the old icon, until the icon for a new URL arrives', async () => {
+    const newIcon = 'data:image/png;base64,bmV3';
+    let answer: (icon: string) => void = () => {};
+    api.getMcpServerIcon
+      .mockResolvedValueOnce(ICON)
+      .mockReturnValueOnce(new Promise<string>((resolve) => { answer = resolve; }));
+    const { rerender } = render(<McpServerAvatar server={server('moved')} />);
+    await waitFor(() => expect(images()).toEqual([ICON]));
+
+    rerender(<McpServerAvatar server={server('moved', 'https://other.example.com/mcp')} />);
+    expect(images()).toEqual([]);
+    expect(screen.getByText('AB')).toBeInTheDocument();
+    await act(async () => answer(newIcon));
+    expect(images()).toEqual([newIcon]);
   });
 
   it('shows letters when the image cannot be drawn', async () => {

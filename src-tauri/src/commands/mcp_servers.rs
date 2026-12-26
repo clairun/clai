@@ -676,7 +676,8 @@ pub async fn update_mcp_server(
     Ok(response)
 }
 
-/// The server's icon as a `data:` URL, or nothing when it has none to show.
+/// The server's icon as a `data:` URL, or nothing when it has none to show. An
+/// error means that is not known yet, so the window asks again later.
 #[tauri::command]
 pub async fn get_mcp_server_icon(
     id: String,

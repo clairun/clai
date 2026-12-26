@@ -3,14 +3,17 @@ import { getMcpServerIcon } from '../../api/client';
 import type { McpServerResponse } from '../../generated/bindings';
 import styles from './McpServerAvatar.module.css';
 
-// One request per server and URL for the whole app run, "no icon" included.
+// One request per server and URL for the whole app run, "no icon" included. A
+// failed one is forgotten, so the next avatar to mount asks again.
 const icons = new Map<string, Promise<string | null>>();
 
-const loadIcon = (id: string, url: string): Promise<string | null> => {
-  const key = `${id} ${url}`;
+const loadIcon = (id: string, key: string): Promise<string | null> => {
   let icon = icons.get(key);
   if (!icon) {
-    icon = getMcpServerIcon(id).catch(() => null);
+    icon = getMcpServerIcon(id).catch(() => {
+      icons.delete(key);
+      return null;
+    });
     icons.set(key, icon);
   }
   return icon;
@@ -36,23 +39,26 @@ const McpServerAvatar = ({ server, disabled = false }: McpServerAvatarProps) => 
   const id = server?.id;
   const url = server?.transport?.type === 'http' ? server.transport.url : undefined;
   const fallbackLabel = useMemo(() => getFallbackLabel(server), [server]);
-  const [icon, setIcon] = useState<string | null>(null);
+  const key = id && url ? `${id} ${url}` : null;
+  const [loaded, setLoaded] = useState<{ key: string; icon: string | null } | null>(null);
+  // An icon loaded for an earlier URL is not this server's any more.
+  const icon = loaded?.key === key ? loaded?.icon : null;
 
   useEffect(() => {
-    if (!id || !url) return undefined;
+    if (!id || !key) return undefined;
     let current = true;
-    void loadIcon(id, url).then((loaded) => {
-      if (current) setIcon(loaded);
+    void loadIcon(id, key).then((loadedIcon) => {
+      if (current) setLoaded({ key, icon: loadedIcon });
     });
     return () => {
       current = false;
     };
-  }, [id, url]);
+  }, [id, key]);
 
-  if (url && icon) {
+  if (icon) {
     return (
       <span className={styles.avatar}>
-        <img src={icon} alt="" className={styles.image} onError={() => setIcon(null)} />
+        <img src={icon} alt="" className={styles.image} onError={() => setLoaded(null)} />
       </span>
     );
   }
