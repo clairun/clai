@@ -689,18 +689,24 @@ fn endless_command() -> (String, String) {
 /// Whether a process with `marker` on its command line exists.
 fn is_running(marker: &str) -> bool {
     let processes = std::fs::read_dir("/proc").unwrap().flatten();
-    let command_lines = processes.filter_map(|process| std::fs::read(process.path().join("cmdline")).ok());
-    command_lines.into_iter().any(|line| String::from_utf8_lossy(&line).contains(marker))
+    let mut command_lines =
+        processes.filter_map(|process| std::fs::read(process.path().join("cmdline")).ok());
+    command_lines.any(|line| String::from_utf8_lossy(&line).contains(marker))
 }
 
 /// Sends `signal` to `exec` once the command with `marker` runs.
 fn interrupt(signal: &str, pid: u32, marker: &str) {
     let started = Instant::now();
     while !is_running(marker) {
-        assert!(started.elapsed() < Duration::from_secs(60), "the command never ran");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the command never ran"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let sent = Command::new("kill").args([signal, &pid.to_string()]).status();
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
     assert!(sent.unwrap().success());
 }
 
