@@ -320,6 +320,37 @@ mod tests {
         );
     }
 
+    /// Stop drops the future that runs the command. The command and the
+    /// children it started must die then, as they do on a timeout: left
+    /// alone, either would create its marker.
+    #[tokio::test]
+    async fn dropping_the_run_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let command_marker = dir.path().join("command-ran");
+        let grandchild_marker = dir.path().join("grandchild-ran");
+        let script = format!(
+            "( sleep 2; touch '{}' ) & sleep 2; touch '{}'",
+            grandchild_marker.to_str().unwrap(),
+            command_marker.to_str().unwrap()
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        prepare_stdio(&mut cmd);
+        let child = cmd.spawn().expect("spawn /bin/sh");
+
+        let run = run_spawned_child(child, dir.path().to_path_buf(), 30_000, 1_000, "Test command");
+        let stopped = timeout(Duration::from_millis(300), run).await;
+        assert!(stopped.is_err(), "the command should still be running");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!command_marker.exists(), "the command outlived its run");
+        assert!(
+            !grandchild_marker.exists(),
+            "a child of the command outlived its run"
+        );
+    }
+
     /// The success path still returns the child's output unchanged.
     #[tokio::test]
     async fn returns_output_when_command_completes_within_timeout() {
