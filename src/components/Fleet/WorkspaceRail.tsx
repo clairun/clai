@@ -419,6 +419,7 @@ const WorkspaceRail = ({
       // Pause, paused ones add Resume.
       ws.scheduleEnabled ? (isPaused ? styles.rowScheduledPaused : styles.rowScheduled) : '',
       isRunNowSkipped ? styles.rowSkipped : '',
+      ws.unavailable ? styles.rowUnavailable : '',
       // An open menu keeps its row's actions visible. Opening the menu moves
       // focus into it, and it is portaled to <body>, so the row loses
       // `:focus-within` (and `:hover` as soon as the pointer moves onto the
@@ -478,12 +479,12 @@ const WorkspaceRail = ({
             // Ignore malformed / foreign drops.
           }
         }}
-        title={collapsed ? ws.title : undefined}
+        title={[collapsed && ws.title, ws.unavailable && 'Unavailable'].filter(Boolean).join(' · ') || undefined}
       >
         <span
           className={`${styles.statusDot} ${styles[`statusDot_${status}`]}`}
           aria-hidden="true"
-          title={CARD_STATUS_LABEL[status]}
+          title={ws.unavailable ? 'Unavailable' : CARD_STATUS_LABEL[status]}
         />
         {collapsed ? (
           <>
@@ -500,7 +501,9 @@ const WorkspaceRail = ({
               <span className={styles.rowTitle}>{ws.title}</span>
             </span>
 
-            {isRunNowSkipped ? (
+            {ws.unavailable ? (
+              <span className={`${styles.rowMeta} ${styles.rowMetaUnavailable}`}>Unavailable</span>
+            ) : isRunNowSkipped ? (
               <span
                 className={styles.rowSkipNotice}
                 role="status"
