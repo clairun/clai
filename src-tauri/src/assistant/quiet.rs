@@ -18,6 +18,10 @@ pub struct PendingWork {
 }
 
 impl PendingWork {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no host waits for a workspace yet")
+    )]
     pub fn is_empty(&self) -> bool {
         self.run_ids.is_empty() && self.task_ids.is_empty() && self.session_ids.is_empty()
     }
@@ -141,7 +145,7 @@ mod tests {
 
         signal(SignalKind::AgentMessage).await;
         let pending = pending_work(&pool).await.unwrap();
-        assert_eq!(pending.session_ids, [session.id.clone()]);
+        assert_eq!(pending.session_ids, [session.id.as_str()]);
     }
 
     /// A run that starts while the database is read is waited for.
