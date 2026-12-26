@@ -141,6 +141,26 @@ fn other_message(error: &keyring::Error) -> String {
     }
 }
 
+/// The keyring of a process that must not use one: always unavailable.
+pub(crate) struct NoKeyring;
+
+impl KeyringBackend for NoKeyring {
+    fn set(&self, _: &str, _: &str, _: &str) -> Result<(), KeyringFailure> {
+        self.availability()
+    }
+    fn get(&self, _: &str, _: &str) -> Result<Option<String>, KeyringFailure> {
+        self.availability().map(|()| None)
+    }
+    fn delete(&self, _: &str, _: &str) -> Result<(), KeyringFailure> {
+        self.availability()
+    }
+    fn availability(&self) -> Result<(), KeyringFailure> {
+        Err(KeyringFailure::Unavailable(
+            "not used by this process".into(),
+        ))
+    }
+}
+
 /// The OS keyring through the `keyring` crate. Never used by tests.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) struct SystemKeyring;

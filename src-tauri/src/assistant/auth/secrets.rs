@@ -10,7 +10,7 @@ mod file_store;
 mod system_keyring;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,13 @@ pub fn resolve(
     override_mode: Option<CredentialStorageMode>,
 ) -> CredentialStorageMode {
     override_mode.unwrap_or(configured)
+}
+
+/// Leaves this process without a keyring: nothing is read from, saved to or
+/// deleted in the user's. For a run nobody attends, on a profile of its own.
+#[cfg(target_os = "linux")]
+pub fn without_keyring() {
+    store().no_keyring.store(true, Ordering::Relaxed);
 }
 
 /// Sets the mode for every later save. The app calls this from its config
@@ -167,6 +174,7 @@ pub(crate) struct Store {
     keyring: Arc<dyn KeyringBackend>,
     file: FileStore,
     mode: AtomicU8,
+    no_keyring: AtomicBool,
     mutation: Mutex<()>,
 }
 
@@ -177,6 +185,15 @@ impl Store {
             file,
             mutation: Mutex::new(()),
             mode: AtomicU8::new(CredentialStorageMode::Auto.to_raw()),
+            no_keyring: AtomicBool::new(false),
+        }
+    }
+
+    fn keyring(&self) -> &dyn KeyringBackend {
+        if self.no_keyring.load(Ordering::Relaxed) {
+            &system_keyring::NoKeyring
+        } else {
+            self.keyring.as_ref()
         }
     }
 
@@ -209,11 +226,11 @@ impl Store {
         // Even a directory sync failure after unlink leaves that value readable.
         match self.file.entry(service, secret_ref)? {
             FileEntry::Live(previous) => {
-                if let Err(failure) = self.keyring.set(service, secret_ref, &previous) {
+                if let Err(failure) = self.keyring().set(service, secret_ref, &previous) {
                     return fallback(failure);
                 }
                 let stored = self
-                    .keyring
+                    .keyring()
                     .get(service, secret_ref)
                     .map_err(|failure| SecretError::Keyring(failure_reason(failure)))?;
                 if stored.as_ref() != Some(&previous) {
@@ -222,14 +239,14 @@ impl Store {
                 self.file.remove(service, secret_ref)?;
             }
             FileEntry::Tombstone => {
-                if let Err(failure) = self.keyring.delete(service, secret_ref) {
+                if let Err(failure) = self.keyring().delete(service, secret_ref) {
                     return fallback(failure);
                 }
                 self.file.remove(service, secret_ref)?;
             }
             FileEntry::Absent => {}
         }
-        match self.keyring.set(service, secret_ref, secret) {
+        match self.keyring().set(service, secret_ref, secret) {
             Ok(()) => Ok(()),
             Err(failure) => fallback(failure),
         }
@@ -245,7 +262,7 @@ impl Store {
         match self.file.entry(service, secret_ref)? {
             FileEntry::Live(secret) => Ok(Some(secret)),
             FileEntry::Tombstone => Ok(None),
-            FileEntry::Absent => match self.keyring.get(service, secret_ref) {
+            FileEntry::Absent => match self.keyring().get(service, secret_ref) {
                 Ok(secret) => Ok(secret),
                 Err(KeyringFailure::Unavailable(_)) => Ok(None),
                 Err(failure) => Err(failure.into()),
@@ -257,7 +274,7 @@ impl Store {
     /// tombstone, so its copy cannot reappear when it comes back.
     fn clear(&self, service: &str, secret_ref: &str) -> Result<(), SecretError> {
         let _guard = self.lock_mutation();
-        match self.keyring.delete(service, secret_ref) {
+        match self.keyring().delete(service, secret_ref) {
             Ok(()) => self.file.remove(service, secret_ref),
             Err(KeyringFailure::Unavailable(_)) => self.file.put(service, secret_ref, None),
             Err(failure) => {
@@ -273,7 +290,7 @@ impl Store {
         Ok(match self.file.entry(service, secret_ref)? {
             FileEntry::Live(_) => Some(Location::File),
             FileEntry::Tombstone => None,
-            FileEntry::Absent => match self.keyring.get(service, secret_ref) {
+            FileEntry::Absent => match self.keyring().get(service, secret_ref) {
                 Ok(secret) => secret.map(|_| Location::Keyring),
                 Err(KeyringFailure::Unavailable(_)) => None,
                 Err(failure) => return Err(failure.into()),
@@ -282,7 +299,7 @@ impl Store {
     }
 
     fn keyring_state(&self) -> KeyringState {
-        match self.keyring.availability() {
+        match self.keyring().availability() {
             Ok(()) => KeyringState::Available,
             Err(KeyringFailure::Unavailable(reason)) => KeyringState::Unavailable { reason },
             Err(KeyringFailure::Failed(message)) => KeyringState::Error { message },
@@ -300,7 +317,7 @@ impl Store {
             Err(error) => return failed(error.to_string()),
         };
         match (entry, target) {
-            (FileEntry::Tombstone, _) => match self.keyring.delete(service, secret_ref) {
+            (FileEntry::Tombstone, _) => match self.keyring().delete(service, secret_ref) {
                 Ok(()) => match self.file.remove(service, secret_ref) {
                     Ok(()) => MoveOutcome::Cleared,
                     Err(error) => failed(error.to_string()),
@@ -308,10 +325,10 @@ impl Store {
                 Err(failure) => failed(failure_reason(failure)),
             },
             (FileEntry::Live(secret), Location::Keyring) => {
-                if let Err(failure) = self.keyring.set(service, secret_ref, &secret) {
+                if let Err(failure) = self.keyring().set(service, secret_ref, &secret) {
                     return failed(failure_reason(failure));
                 }
-                match self.keyring.get(service, secret_ref) {
+                match self.keyring().get(service, secret_ref) {
                     Ok(Some(stored)) if stored == secret => {}
                     Ok(_) => return failed(MISMATCH.to_string()),
                     Err(failure) => return failed(failure_reason(failure)),
@@ -324,7 +341,7 @@ impl Store {
                 }
             }
             (FileEntry::Absent, Location::File) => {
-                let secret = match self.keyring.get(service, secret_ref) {
+                let secret = match self.keyring().get(service, secret_ref) {
                     Ok(Some(secret)) => secret,
                     Ok(None) => return MoveOutcome::Unchanged,
                     Err(failure) => return failed(failure_reason(failure)),
@@ -340,7 +357,7 @@ impl Store {
                         return failed(MISMATCH.to_string());
                     }
                 }
-                match self.keyring.delete(service, secret_ref) {
+                match self.keyring().delete(service, secret_ref) {
                     Ok(()) => MoveOutcome::Moved,
                     Err(failure) => MoveOutcome::MovedOldCopyKept {
                         reason: failure_reason(failure),
@@ -527,6 +544,41 @@ mod tests {
     }
 
     const ALL: &[Op] = &[Op::Set, Op::Get, Op::Delete, Op::Availability];
+
+    /// A process without a keyring never asks the one the user has, even
+    /// for a secret only that one holds.
+    #[test]
+    fn a_process_without_a_keyring_never_asks_it() {
+        let (_home, keyring, store) = fixture();
+        keyring.insert(SVC, "ref", "everyday-secret");
+        assert_eq!(
+            store.get(SVC, "ref").unwrap().as_deref(),
+            Some("everyday-secret")
+        );
+        store.no_keyring.store(true, Ordering::Relaxed);
+        // Any call that still reached it would fail.
+        keyring.fail(ALL, &locked());
+
+        assert_eq!(store.get(SVC, "ref").unwrap(), None);
+        assert_eq!(store.location(SVC, "ref").unwrap(), None);
+        assert!(matches!(
+            store.keyring_state(),
+            KeyringState::Unavailable { .. }
+        ));
+        let moved = store.move_one(SVC, "ref", Location::File);
+        let not_used = |reason: &str| reason.contains("not used by this process");
+        assert!(
+            matches!(&moved, MoveOutcome::Failed { reason } if not_used(reason)),
+            "{moved:?}"
+        );
+        store.set(SVC, "new", "secret").unwrap();
+        store.clear(SVC, "ref").unwrap();
+
+        keyring.heal();
+        assert_eq!(keyring.peek(SVC, "ref").as_deref(), Some("everyday-secret"));
+        assert_eq!(keyring.peek(SVC, "new"), None);
+        assert_eq!(store.get(SVC, "new").unwrap().as_deref(), Some("secret"));
+    }
 
     /// Stored secrets are found by these keyring service names, so renaming
     /// or swapping either one orphans every secret already saved under it.

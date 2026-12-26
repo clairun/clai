@@ -984,7 +984,7 @@ fn is_blocked_reply(text: &str) -> bool {
 /// single assistant message. Scanning parts oldest-first there returns the
 /// worker's *opening sentence* instead of its final verdict/summary, and
 /// makes `BLOCKED:` prefixes in the final text undetectable.
-fn final_assistant_text(messages: &[AssistantMessage]) -> Option<String> {
+pub(crate) fn final_assistant_text(messages: &[AssistantMessage]) -> Option<String> {
     for message in messages.iter().rev() {
         if message.role != MessageRole::Assistant {
             continue;

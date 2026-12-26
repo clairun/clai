@@ -35,6 +35,8 @@ mod commands;
 mod config;
 mod db;
 mod desktop_host;
+#[cfg(target_os = "linux")]
+mod exec;
 mod fs_removal;
 #[cfg(target_os = "linux")]
 mod linux_launchers;
@@ -314,6 +316,19 @@ impl AppState {
     reason = "lint debt: 220 lines against a 100-line budget; split it, do not raise the budget"
 )]
 pub fn run() {
+    // Before anything the desktop starts: `exec` has its own log and state,
+    // and answers for arguments that are not text itself.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|command| command == "exec") {
+        #[cfg(target_os = "linux")]
+        exec::run(&args.collect::<Vec<_>>());
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("clai exec is available on Linux only");
+            std::process::exit(2);
+        }
+    }
+
     startup::init_logging(std::io::stdout, "info");
 
     tracing::info!("CLAI starting up...");
