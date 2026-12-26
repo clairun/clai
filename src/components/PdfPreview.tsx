@@ -99,12 +99,19 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
   );
 }
 
+/** The middle of the visible area, in the scrolled content. */
+const middleOf = ({ scrollLeft, scrollTop, clientWidth, clientHeight }: HTMLElement) => ({
+  x: scrollLeft + clientWidth / 2,
+  y: scrollTop + clientHeight / 2,
+});
+
 /** The pages at one zoom, in their own scroll area. */
 function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [fitWidth, setFitWidth] = useState(0);
   const width = fitWidth * zoom;
   const shownWidth = useRef(0);
+  const middle = useRef({ x: 0, y: 0 });
   const queueRef = useRef(Promise.resolve());
 
   useEffect(() => {
@@ -112,27 +119,42 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
     if (!scroller) return undefined;
     const observer = new ResizeObserver(([entry]) => {
       if (entry) setFitWidth(Math.floor(entry.contentRect.width));
+      // A new height moves the middle without a scroll event. A new width does
+      // too, but the pages are about to follow it.
+      middle.current.y = middleOf(scroller).y;
     });
     observer.observe(scroller);
     return () => observer.disconnect();
   }, []);
 
   // Keep the middle of the visible area in place when the pages change size.
+  // It was noted before the change: by now the browser has limited the scroll
+  // position to the new size.
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     if (!scroller || !width) return;
     if (shownWidth.current) {
       const ratio = width / shownWidth.current;
-      const { clientWidth, clientHeight, scrollLeft, scrollTop } = scroller;
-      scroller.scrollLeft = (scrollLeft + clientWidth / 2) * ratio - clientWidth / 2;
-      scroller.scrollTop = (scrollTop + clientHeight / 2) * ratio - clientHeight / 2;
+      const { x, y } = middle.current;
+      scroller.scrollLeft = x * ratio - scroller.clientWidth / 2;
+      scroller.scrollTop = y * ratio - scroller.clientHeight / 2;
     }
     shownWidth.current = width;
+    middle.current = middleOf(scroller);
   }, [width]);
 
   return (
     // Focusable, so the keyboard can scroll it.
-    <div ref={scrollerRef} className={styles.pdfScroller} role="region" aria-label="PDF pages" tabIndex={0}>
+    <div
+      ref={scrollerRef}
+      className={styles.pdfScroller}
+      role="region"
+      aria-label="PDF pages"
+      tabIndex={0}
+      onScroll={(event) => {
+        middle.current = middleOf(event.currentTarget);
+      }}
+    >
       {width > 0 && (
         // The gap scales with the pages, which keeps the scroll position exact.
         <div className={styles.pdfPages} style={{ gap: width * 0.02 }}>

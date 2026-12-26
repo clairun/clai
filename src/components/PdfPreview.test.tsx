@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import * as workspaceClient from '../workspace/client';
@@ -187,17 +187,93 @@ describe('PDF preview', () => {
     expect(zoom.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
   });
 
-  it('keeps the middle of the visible area in place when zooming', async () => {
-    openPdf.mockResolvedValue({ pageCount: 1, pages: [pageOf().page] });
-    render(<Page />);
-    const scroller = await screen.findByRole('region', { name: 'PDF pages' });
-    Object.defineProperties(scroller, { clientWidth: { value: 400 }, clientHeight: { value: 200 } });
-    scroller.scrollLeft = 40;
-    scroller.scrollTop = 1000;
+  describe('keeps the middle of the visible area in place', () => {
+    const zoomIn = () => userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    const zoomOut = () => userEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
 
-    await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
-    // The middle was at 240, 1100; at 125% it is at 300, 1375.
-    expect([scroller.scrollLeft, scroller.scrollTop]).toEqual([100, 1275]);
+    // Ten pages, each 1.5 times as high as wide with a gap of 0.02 widths:
+    // 15.18 widths in all. As in a browser, the scroll position is limited to
+    // what the pages' present size allows, also when they shrink under it.
+    const showPages = async (size: { width: number; height: number }) => {
+      openPdf.mockResolvedValue({ pageCount: 10, pages: Array.from({ length: 10 }, () => pageOf().page) });
+      render(<Page />);
+      const firstPage = (await screen.findByRole('img', { name: 'Page 1 of 10' })).parentElement;
+      const pageWidth = () => parseFloat(firstPage?.style.width ?? '');
+      const scroller = screen.getByRole('region', { name: 'PDF pages' });
+      const position = (max: () => number) => {
+        let value = 0;
+        const limit = (wanted: number) => Math.max(0, Math.min(wanted, max()));
+        return { get: () => (value = limit(value)), set: (wanted: number) => { value = limit(wanted); } };
+      };
+      Object.defineProperties(scroller, {
+        clientWidth: { get: () => size.width },
+        clientHeight: { get: () => size.height },
+        scrollLeft: position(() => pageWidth() - size.width),
+        scrollTop: position(() => pageWidth() * 15.18 - size.height),
+      });
+      const scrollTo = (left: number, top: number) => {
+        scroller.scrollLeft = left;
+        scroller.scrollTop = top;
+        fireEvent.scroll(scroller);
+      };
+      const resize = (next: { width: number; height: number }) => act(async () => {
+        size = next;
+        resizePanel(next.width);
+      });
+      act(() => resizePanel(size.width));
+      return { scroller, scrollTo, resize };
+    };
+
+    it('when zooming in', async () => {
+      const { scroller, scrollTo } = await showPages({ width: 400, height: 200 });
+      scrollTo(0, 1000);
+      await zoomIn();
+      // The middle was at 200, 1100; at 125% it is at 250, 1375.
+      expect([scroller.scrollLeft, scroller.scrollTop]).toEqual([50, 1275]);
+    });
+
+    it('when zooming out on the last page, step by step', async () => {
+      const { scroller, scrollTo } = await showPages({ width: 400, height: 200 });
+      scrollTo(0, 5600);
+      await zoomOut();
+      // The middle was at 5700; at 75% it is at 4275.
+      expect(scroller.scrollTop).toBeCloseTo(4175);
+      await zoomOut();
+      expect(scroller.scrollTop).toBeCloseTo(2750);
+      // The browser reports the new positions later.
+      fireEvent.scroll(scroller);
+      await zoomIn();
+      expect(scroller.scrollTop).toBeCloseTo(4175);
+    });
+
+    it('when the panel gets narrower on the last page', async () => {
+      const { scroller, scrollTo, resize } = await showPages({ width: 400, height: 200 });
+      await zoomIn();
+      scrollTo(80, 7000);
+      await resize({ width: 300, height: 200 });
+      // The pages went from 500 to 375 wide: the middle from 280, 7100 to 210, 5325.
+      expect(scroller.scrollTop).toBeCloseTo(5225);
+      expect(scroller.scrollLeft).toBeCloseTo(60);
+    });
+
+    it('after the panel changed height only', async () => {
+      const { scroller, scrollTo, resize } = await showPages({ width: 400, height: 200 });
+      scrollTo(0, 1000);
+      await resize({ width: 400, height: 600 });
+      await zoomOut();
+      // The middle was at 1300; at 75% it is at 975.
+      expect(scroller.scrollTop).toBeCloseTo(675);
+    });
+
+    it('from the very start and to the very end', async () => {
+      const { scroller, scrollTo } = await showPages({ width: 400, height: 200 });
+      await zoomOut();
+      expect(scroller.scrollTop).toBe(0);
+      await zoomIn();
+      scrollTo(0, 1e6);
+      await zoomOut();
+      expect(scroller.scrollTop).toBeCloseTo(300 * 15.18 - 200);
+    });
   });
 
   it('caps the canvas of a huge page', async () => {
