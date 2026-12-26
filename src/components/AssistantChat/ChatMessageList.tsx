@@ -624,7 +624,16 @@ const ChatMessageList = ({
     return items;
   }, [visibleMessages, hasOlderMessages, onLoadOlderMessages]);
 
-  // Id of the last visible message iff it's a user message. Writing a message
+  const senders = useMemo(
+    () =>
+      new Map(
+        visibleMessages.map((m) => [m.id, resolveMessageSender(m, ownerAgent, taskRoster)])
+      ),
+    [visibleMessages, ownerAgent, taskRoster]
+  );
+
+  // Id of the last visible message iff the user wrote it: task results and
+  // other agents' messages are user-role rows too. Writing a message
   // is an explicit "show me the latest" — when a new user message lands at the
   // tail of the conversation, the list jumps to the bottom even if the reader
   // had scrolled up into history.
@@ -635,18 +644,10 @@ const ChatMessageList = ({
     for (let i = visibleMessages.length - 1; i >= 0; i -= 1) {
       const msg = visibleMessages[i]!;
       if (isHiddenMessage(msg)) continue;
-      return msg.role === 'user' ? msg.id : null;
+      return senders.get(msg.id)?.kind === 'user' ? msg.id : null;
     }
     return null;
-  }, [visibleMessages]);
-
-  const senders = useMemo(
-    () =>
-      new Map(
-        visibleMessages.map((m) => [m.id, resolveMessageSender(m, ownerAgent, taskRoster)])
-      ),
-    [visibleMessages, ownerAgent, taskRoster]
-  );
+  }, [visibleMessages, senders]);
 
   // An item is a continuation when the item before it has the same sender
   // group (see senderGroupKey): it renders slim, without a header, flowing

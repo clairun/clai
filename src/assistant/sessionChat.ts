@@ -8,9 +8,12 @@ import useAssistantStore from './sessionStore';
 import type { AssistantRun, AssistantSession } from '../generated/bindings';
 
 export const MESSAGE_PAGE_LIMIT = 100;
+/** The backend's own limit for a page (`MAX_MESSAGE_PAGE_LIMIT`). */
+const MAX_MESSAGE_PAGE_LIMIT = 500;
 
 /**
- * Load the newest message page and the runs (unless given) of `session`.
+ * Load the newest messages and the runs (unless given) of `session`. Reads as
+ * many messages as are loaded, so a refresh keeps the older pages in view.
  * Returns false, without touching the store, when `isCurrent()` turned
  * false meanwhile.
  */
@@ -19,8 +22,10 @@ export async function hydrateSession(
   session: AssistantSession,
   options: { queuedMessageIds?: string[]; runs?: AssistantRun[]; isCurrent?: () => boolean } = {}
 ): Promise<boolean> {
+  const loaded = useAssistantStore.getState().sessions[session.id]?.messages.length ?? 0;
+  const limit = Math.min(Math.max(loaded, MESSAGE_PAGE_LIMIT), MAX_MESSAGE_PAGE_LIMIT);
   const [page, runs] = await Promise.all([
-    assistantClient.loadSessionMessagesPage({ workspaceId, sessionId: session.id, limit: MESSAGE_PAGE_LIMIT }),
+    assistantClient.loadSessionMessagesPage({ workspaceId, sessionId: session.id, limit }),
     options.runs ?? assistantClient.listRuns(workspaceId, session.id),
   ]);
   if (options.isCurrent && !options.isCurrent()) return false;
