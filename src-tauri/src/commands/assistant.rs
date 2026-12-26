@@ -96,6 +96,17 @@ async fn run_in_workspace(
     Ok((pool, run))
 }
 
+/// The run a Stop naming `run` is for. Stop means "stop what this
+/// conversation is running now": the page re-reads its run every 5 s, so it
+/// can still name the one that just ended.
+async fn run_to_stop(pool: &DbPool, run: AssistantRun) -> Result<AssistantRun, String> {
+    if !run.status.is_terminal() {
+        return Ok(run);
+    }
+    let active = repository::get_active_run(pool, &run.session_id).await?;
+    Ok(active.unwrap_or(run))
+}
+
 fn provider_connection(
     state: &AppState,
     connection_id: &str,
@@ -675,6 +686,8 @@ pub async fn assistant_cancel_run(
     state: State<'_, AppState>,
 ) -> Result<AssistantRun, String> {
     let (target_pool, run) = run_in_workspace(&state, &workspace_id, &run_id).await?;
+    let run = run_to_stop(&target_pool, run).await?;
+    let run_id = run.id.clone();
 
     if run.status.is_terminal() {
         return Ok(run);
@@ -825,6 +838,47 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_naming_an_ended_run_is_for_the_run_active_in_its_conversation() {
+        let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
+        let run_in = |session_id: String| {
+            repository::create_run(
+                &pool,
+                CreateRunParams {
+                    session_id,
+                    status: RunStatus::Running,
+                    trigger: RunTrigger::UserMessage,
+                    connection_id: "conn".to_string(),
+                    protocol_id: "claude-code".to_string(),
+                    model_id: String::new(),
+                    error: None,
+                },
+            )
+        };
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .expect("session");
+        let other = repository::create_session(&pool, Default::default())
+            .await
+            .expect("other session");
+        let elsewhere = run_in(other.id.clone()).await.expect("run elsewhere");
+
+        let first = run_in(session.id.clone()).await.expect("first run");
+        let stop = run_to_stop(&pool, first.clone()).await.expect("stop");
+        assert_eq!(stop.id, first.id, "a running run is the one to stop");
+
+        let ended = repository::complete_run(&pool, &first.id, RunStatus::Completed, None, None)
+            .await
+            .expect("end the first run");
+        let stop = run_to_stop(&pool, ended.clone()).await.expect("stop");
+        assert_eq!(stop.id, first.id, "nothing else runs in this conversation");
+
+        let next = run_in(session.id.clone()).await.expect("next run");
+        let stop = run_to_stop(&pool, ended).await.expect("stop");
+        assert_eq!(stop.id, next.id, "the run active now, not the ended one");
+        assert_ne!(stop.id, elsewhere.id);
     }
 
     #[tokio::test]
