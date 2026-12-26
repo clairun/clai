@@ -19,6 +19,7 @@ vi.mock('../client', () => ({
 
 vi.mock('../../api/client', () => ({
   getMcpServers: mocks.getMcpServers,
+  getMcpServerIcon: async () => null,
 }));
 
 vi.mock('../../assistant', () => ({

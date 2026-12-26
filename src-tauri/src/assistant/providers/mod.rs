@@ -247,7 +247,7 @@ mod tests {
                 let mut conn = connection(protocol, protocol, "m");
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 conn.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
-                let scope = usage::context(&pool, "s", None, purpose, &conn).await;
+                let scope = usage::dispatched(&pool, "s", None, purpose, &conn).await;
                 let send = |conn: ProviderConnection, key: String| {
                     let request = request.clone();
                     scope.run(async move {

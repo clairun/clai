@@ -1,19 +1,22 @@
-import React, { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { getMcpServerIcon } from '../../api/client';
 import type { McpServerResponse } from '../../generated/bindings';
 import styles from './McpServerAvatar.module.css';
 
-const getOriginFaviconUrl = (server?: McpServerResponse | null): string | null => {
-  const transport = server?.transport;
-  if (!transport || transport.type !== 'http' || !transport.url) {
-    return null;
-  }
+// One request per server and URL for the whole app run, "no icon" included. A
+// failed one is forgotten, so the next avatar to mount asks again.
+const icons = new Map<string, Promise<string | null>>();
 
-  try {
-    const url = new URL(transport.url);
-    return `${url.origin}/favicon.ico`;
-  } catch {
-    return null;
+const loadIcon = (id: string, key: string): Promise<string | null> => {
+  let icon = icons.get(key);
+  if (!icon) {
+    icon = getMcpServerIcon(id).catch(() => {
+      icons.delete(key);
+      return null;
+    });
+    icons.set(key, icon);
   }
+  return icon;
 };
 
 const getFallbackLabel = (server?: McpServerResponse | null): string => {
@@ -33,25 +36,36 @@ interface McpServerAvatarProps {
 }
 
 const McpServerAvatar = ({ server, disabled = false }: McpServerAvatarProps) => {
-  const faviconUrl = useMemo(() => getOriginFaviconUrl(server), [server]);
+  const id = server?.id;
+  const url = server?.transport?.type === 'http' ? server.transport.url : undefined;
   const fallbackLabel = useMemo(() => getFallbackLabel(server), [server]);
-  const [imageFailed, setImageFailed] = useState(false);
+  const key = id && url ? `${id} ${url}` : null;
+  const [loaded, setLoaded] = useState<{ key: string; icon: string | null } | null>(null);
+  // An icon loaded for an earlier URL is not this server's any more.
+  const icon = loaded?.key === key ? loaded?.icon : null;
 
-  if (faviconUrl && !imageFailed) {
+  useEffect(() => {
+    if (!id || !key) return undefined;
+    let current = true;
+    void loadIcon(id, key).then((loadedIcon) => {
+      if (current) setLoaded({ key, icon: loadedIcon });
+    });
+    return () => {
+      current = false;
+    };
+  }, [id, key]);
+
+  if (icon) {
     return (
       <span className={styles.avatar}>
-        <img
-          src={faviconUrl}
-          alt=""
-          className={styles.image}
-          onError={() => setImageFailed(true)}
-        />
+        <img src={icon} alt="" className={styles.image} onError={() => setLoaded(null)} />
       </span>
     );
   }
 
+  // Hidden from screen readers: the server's name is always next to it.
   return (
-    <span className={`${styles.avatar} ${disabled ? styles.fallbackDisabled : ''}`}>
+    <span aria-hidden="true" className={`${styles.avatar} ${disabled ? styles.fallbackDisabled : ''}`}>
       {fallbackLabel}
     </span>
   );
