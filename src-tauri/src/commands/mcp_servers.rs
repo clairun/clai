@@ -4,7 +4,7 @@ use tauri::State;
 use crate::assistant::auth::env_vars::EnvSecrets;
 use crate::assistant::auth::{secret_hint, McpSecretStorage, Vault};
 use crate::config::{ConfigManager, McpServerAuth, McpServerConfig, McpServerTransport};
-use crate::mcp::{client::McpDiscoveryStatus, oauth};
+use crate::mcp::{client::McpDiscoveryStatus, icon, oauth};
 use crate::AppState;
 
 fn default_true() -> bool {
@@ -676,6 +676,16 @@ pub async fn update_mcp_server(
     Ok(response)
 }
 
+/// The server's icon as a `data:` URL, or nothing when it has none to show. An
+/// error means that is not known yet, so the window asks again later.
+#[tauri::command]
+pub async fn get_mcp_server_icon(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    icon::server_icon(&icon::cache_dir(), &state.config_manager, &id).await
+}
+
 #[tauri::command]
 pub async fn delete_mcp_server(id: String, state: State<'_, AppState>) -> Result<(), String> {
     // Drop the id from every workspace config so the deleted server does
@@ -689,6 +699,7 @@ pub async fn delete_mcp_server(id: String, state: State<'_, AppState>) -> Result
             .map_err(|e| format!("Lock error: {}", e))?,
         &id,
     )?;
+    icon::remove_cached(&icon::cache_dir(), &id);
 
     sync_mcp_client_manager(&state).await;
 

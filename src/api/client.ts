@@ -359,6 +359,18 @@ export const getMcpServerCatalog = async (): Promise<McpCatalogEntry[]> => {
   }
 };
 
+/**
+ * The server's icon as a `data:` URL, or null when it has none to show.
+ * Rejects when that is not known yet: ask again later.
+ */
+export const getMcpServerIcon = async (id: string): Promise<string | null> => {
+  try {
+    return await invoke('get_mcp_server_icon', { id });
+  } catch (error) {
+    return handleApiError(error, 'Failed to get MCP server icon');
+  }
+};
+
 export const createMcpServer = async (request: unknown): Promise<McpServerResponse> => {
   try {
     return await invoke('create_mcp_server', { request });

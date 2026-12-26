@@ -9,6 +9,7 @@ import {
 } from '../../api/client';
 import McpServerFormModal from './McpServerFormModal';
 import type { McpServerFormPayload } from './McpServerFormModal';
+import McpServerAvatar from '../ContextPanel/McpServerAvatar';
 import type {
   McpCatalogEntry,
   McpServerAuthResponse,
@@ -338,6 +339,7 @@ const McpServersSettings = () => {
             <div key={server.id} className={styles.serverCard}>
               <div className={styles.serverMain}>
                 <div className={styles.serverNameRow}>
+                  <McpServerAvatar server={server} />
                   <span className={styles.serverName}>{server.name}</span>
                   <ServerStatusBadge server={server} />
                 </div>
