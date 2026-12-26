@@ -1009,14 +1009,12 @@ mod tests {
         } else {
             (MalformedFrames::Skip, Some("r"), "chat")
         };
-        let context = usage::context(pool, "s", run, purpose, &connection);
-        let scope = if summary {
-            context.await
-        } else {
-            usage::DISPATCH_TASK
-                .scope(Some("task".into()), context)
-                .await
-        };
+        let scope = usage::DISPATCH_TASK
+            .scope(
+                Some("task".into()),
+                usage::context(pool, "s", run, purpose, &connection),
+            )
+            .await;
         let attempt = scope
             .run(async { usage::Attempt::arm("api", Some("requested"), true) })
             .await;
@@ -1094,6 +1092,39 @@ mod tests {
             );
         }
     }
+    /// Outside dispatch the owner is looked up, with 100 ms to answer. On a
+    /// paused clock they pass only when tokio advances it, and a blocking
+    /// task in flight stops that while SQLite works on its own thread.
+    #[tokio::test]
+    async fn usage_context_outside_dispatch_looks_up_the_owning_task() {
+        use crate::assistant::usage;
+        let (_tmp, pool) = usage_pool().await;
+        sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('unowned','{}',0,0)").execute(&pool).await.unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        tokio::time::pause();
+        let connection = connection_at("anthropic", None);
+        for session in ["s", "unowned"] {
+            let scope = usage::context(&pool, session, None, "manual", &connection).await;
+            scope.cli().unwrap().finish("ok");
+        }
+        usage::drain(&pool).await;
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT session_id, task_id FROM assistant_usage ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        drop(release);
+        assert_eq!(
+            rows,
+            [
+                ("s".to_owned(), Some("task".to_owned())),
+                ("unowned".to_owned(), None)
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn usage_chat_keeps_dispatched_task_while_pool_is_saturated() {
         use futures::FutureExt;
@@ -1181,7 +1212,7 @@ data: {"type":"message_stop"}
             ("chat", MalformedFrames::Skip),
             ("manual", MalformedFrames::Fail),
         ] {
-            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            let scope = usage::dispatched(&pool, "s", None, purpose, &connection).await;
             let stream = scope
                 .run(stream_messages(
                     &connection,
@@ -1326,7 +1357,7 @@ data: {"type":"message_stop"}
         use tokio_util::sync::CancellationToken;
         let (_tmp, pool) = usage_pool().await;
         let connection = connection_at("anthropic", None);
-        let scope = usage::context(&pool, "s", None, "manual", &connection).await;
+        let scope = usage::dispatched(&pool, "s", None, "manual", &connection).await;
         for stop in [true, false] {
             let token = CancellationToken::new();
             let hooks = RetryHooks::silent(&token);

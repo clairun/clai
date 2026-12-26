@@ -1660,7 +1660,7 @@ mod tests {
                 .arg("sh")
                 .arg(&output);
             let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID);
-            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "auto", &connection).await;
             let summary = run_cli_summary(
                 CliRuntime::ClaudeCode,
                 command,
@@ -1738,7 +1738,7 @@ mod tests {
             ),
             ("long first", format!("{init}\n{}", "x".repeat(LIMIT + 1))),
         ] {
-            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "auto", &connection).await;
             let mut observation = scope.cli();
             // The writer stays open, so the reader never sees the end.
             let (mut writer, reader) = tokio::io::duplex(4 * LIMIT);

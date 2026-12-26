@@ -7274,7 +7274,7 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", Some("run"), "chat", &connection).await;
         for status in ["completed", "interrupted", "failed", "stop", "error"] {
             let mut observation = scope.cli();
             let retry = serde_json::json!({"params":{"willRetry":true}});
@@ -7328,7 +7328,7 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", Some("run"), "chat", &connection).await;
         for completed in [false, true] {
             let mut child = tokio::process::Command::new("sh")
                 .args(["-c", "exec 1>&-; exec sleep 60"])
@@ -7390,7 +7390,7 @@ mod tests {
             (OPENCODE_PROVIDER_ID, "error", "step_finish", "error"),
         ] {
             let connection = cli_connection(provider, vec![]);
-            let scope = usage::context(&pool, "s", Some("run"), "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some("run"), "chat", &connection).await;
             for stop_first in [false, true] {
                 let mut observation = scope.cli();
                 let event = |name| serde_json::json!({"type":name});
@@ -7445,7 +7445,7 @@ mod tests {
         ] {
             let mut connection = cli_connection(provider, vec![]);
             connection.model_id = model.into();
-            let scope = usage::context(&pool, "s", None, purpose, &connection).await;
+            let scope = usage::dispatched(&pool, "s", None, purpose, &connection).await;
             usage::cli_finished(&mut scope.cli(), true);
         }
         usage::drain(&pool).await;
@@ -7496,7 +7496,7 @@ mod tests {
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
         for run in ["initial", "queued", "submit"] {
-            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "chat", &connection).await;
             let mut live = ClaudeLiveInput::new(&scope);
             let cancel = CancellationToken::new();
             let (mut stdin, mut reader) = tokio::io::duplex(4);
@@ -7566,7 +7566,7 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, "s", Some("queued"), "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", Some("queued"), "chat", &connection).await;
         let mut live = ClaudeLiveInput::new(&scope);
         let result = serde_json::json!({"type":"result", "is_error":false});
         live.phase = ClaudeInputPhase::BetweenTurns;
@@ -7637,7 +7637,7 @@ mod tests {
         let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
         let result = serde_json::json!({"type":"result", "is_error":false});
         let init = serde_json::json!({"type":"system", "subtype":"init"});
-        let scope = usage::context(&pool, "s", Some("preparing"), "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", Some("preparing"), "chat", &connection).await;
         let cancel = CancellationToken::new();
         let mut live = ClaudeLiveInput::new(&scope);
         let mut sink = tokio::io::sink();
@@ -7653,7 +7653,7 @@ mod tests {
             assert!(matches!(preparing.await, Ok(false)));
         }
         drop(live);
-        let scope = usage::context(&pool, "s", Some("failed"), "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", Some("failed"), "chat", &connection).await;
         let (mut stdin, reader) = tokio::io::duplex(1);
         drop(reader);
         let mut live = ClaudeLiveInput::new(&scope);
@@ -7664,7 +7664,7 @@ mod tests {
             .is_err());
         drop(live);
         for run in ["completed", "cancelled", "deferred"] {
-            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "chat", &connection).await;
             let mut live = ClaudeLiveInput::new(&scope);
             assert!(matches!(
                 live.write_initial(&mut sink, std::future::ready("prompt".into()), &cancel)
@@ -7746,7 +7746,7 @@ mod tests {
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
         for (run, frames) in turns {
-            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "chat", &connection).await;
             let mut live = ClaudeLiveInput::new(&scope);
             let prompt = std::future::ready("prompt".to_owned());
             assert!(matches!(
@@ -7960,7 +7960,7 @@ mod tests {
             ("unmatched result", &result(1)),
             ("empty result", &claude_result(0, &json!({}), 0, 0)),
         ] {
-            let scope = usage::context(&pool, "s", Some(run), "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "chat", &connection).await;
             let mut live = ClaudeLiveInput::new(&scope);
             live.ensure_observation();
             live.on_event(&init);
@@ -7983,7 +7983,7 @@ mod tests {
             ),
             ("no init", vec![(BEFORE, result(0)), (AFTER, result(0))]),
         ] {
-            let scope = usage::context(&pool, "s", Some(run), "auto", &connection).await;
+            let scope = usage::dispatched(&pool, "s", Some(run), "auto", &connection).await;
             let mut summary = scope.cli();
             for (time, frame) in frames {
                 let line = frame.to_string();
@@ -8030,7 +8030,7 @@ mod tests {
         for (requested, first) in [("R", &one), ("default", &one), ("R", &mixed)] {
             let mut connection = cli_connection(CLAUDE_CODE_PROVIDER_ID, vec![]);
             connection.model_id = requested.into();
-            let scope = usage::context(&pool, "s", None, "auto", &connection).await;
+            let scope = usage::dispatched(&pool, "s", None, "auto", &connection).await;
             let mut summary = scope.cli();
             for frame in [&init, first, &other] {
                 let attempt = summary.as_mut().unwrap();
@@ -8154,7 +8154,7 @@ mod tests {
         sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
             .execute(&pool).await.unwrap();
         let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
-        let scope = usage::context(&pool, "s", None, "chat", &connection).await;
+        let scope = usage::dispatched(&pool, "s", None, "chat", &connection).await;
         codex_app_server::isolating_codex(initialized).unwrap();
         let mut observation = scope.codex_turn(config, thread, resumed);
         let mut turn = None;
@@ -8202,7 +8202,7 @@ mod tests {
             sqlx::query("INSERT INTO assistant_sessions(id,context_json,created_at,updated_at) VALUES('s','{}',0,0)")
                 .execute(&pool).await.unwrap();
             let connection = cli_connection(CODEX_PROVIDER_ID, vec![]);
-            let scope = usage::context(&pool, "s", None, "chat", &connection).await;
+            let scope = usage::dispatched(&pool, "s", None, "chat", &connection).await;
             let arm = || scope.codex_turn(&config, &thread, false);
             let send = |mut stdin: tokio::io::DuplexStream| async move {
                 let written = stdin.write_all(b"request\n").await;
