@@ -119,7 +119,10 @@ async fn exec(args: &[String], started: &mut Instant, report: &mut Report) -> Re
         let message = format!("no workspace {workspace_id} in {}", home.display());
         failure("workspace_not_found", message)
     })?;
-    if !root.canonicalize().is_ok_and(|root| root.starts_with(&home)) {
+    if !root
+        .canonicalize()
+        .is_ok_and(|root| root.starts_with(&home))
+    {
         let message = format!("{} is outside CLAI_HOME", root.display());
         return Err(failure("workspace_outside_home", message));
     }
@@ -194,7 +197,9 @@ async fn run_instruction(
         RunStatus::Completed => "completed",
         RunStatus::CompletedWithWarnings => "completed_with_warnings",
         status => {
-            let message = run.error.unwrap_or_else(|| format!("the run ended {status:?}"));
+            let message = run
+                .error
+                .unwrap_or_else(|| format!("the run ended {status:?}"));
             return Err(failure("run_failed", message));
         }
     };
@@ -254,7 +259,12 @@ fn main_and_connection(state: &AppState, root: &Path) -> Result<(String, String)
     let main = config
         .main_agent
         .filter(|main| main.enabled)
-        .ok_or_else(|| failure("profile_unusable", "the workspace has no enabled Main agent"))?;
+        .ok_or_else(|| {
+            failure(
+                "profile_unusable",
+                "the workspace has no enabled Main agent",
+            )
+        })?;
     let connections = state
         .config_manager
         .lock()
@@ -282,7 +292,10 @@ mod tests {
 
     #[test]
     fn the_instruction_must_be_text_of_a_bounded_size() {
-        assert_eq!(checked_instruction(b" do it\n".to_vec()).unwrap(), " do it\n");
+        assert_eq!(
+            checked_instruction(b" do it\n".to_vec()).unwrap(),
+            " do it\n"
+        );
         let refused = |bytes: Vec<u8>| checked_instruction(bytes).unwrap_err().message;
         assert_eq!(refused(b" \n\t".to_vec()), "the instruction is empty");
         assert_eq!(refused(vec![0xff]), "the instruction is not valid UTF-8");

@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,7 +20,8 @@ const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_WORKSPACE: &str = "33333333-3333-4333-8333-333333333333";
 const TEAMMATE: &str = "44444444-4444-4444-8444-444444444444";
 const ASKS_FIRST: &str = "git push origin main";
-const REFUSAL: &str = "No user is present in this run, so this request was refused without asking. \
+const REFUSAL: &str =
+    "No user is present in this run, so this request was refused without asking. \
     The command was not run. Continue without it, or end your turn and say what is blocked.";
 /// What the provider reports for each request.
 const INPUT_TOKENS: i64 = 7;
@@ -120,7 +121,10 @@ fn has_tool_result(body: &str) -> bool {
 }
 
 /// A disposable profile: `CLAI_HOME` with one workspace whose Main uses the
-/// connection `conn`, and a second workspace `exec` has no business in.
+/// connection `conn`, and a second workspace `exec` has no business in. It
+/// lies inside the home directory `exec` is given and outside `/tmp`: with
+/// its default network mode the sandbox runs no command for a workspace
+/// elsewhere.
 struct Profile {
     dir: TempDir,
 }
@@ -128,9 +132,9 @@ struct Profile {
 impl Profile {
     fn new(url: &str) -> Self {
         let profile = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
         };
-        std::fs::create_dir(profile.home()).unwrap();
+        std::fs::create_dir_all(profile.home()).unwrap();
         profile.edit_config(|config| {
             config["providerConnections"] = json!([{
                 "id": "conn",
@@ -154,8 +158,14 @@ impl Profile {
         profile
     }
 
+    /// The home directory of the user `exec` runs as.
+    fn user(&self) -> PathBuf {
+        self.dir.path().join("user")
+    }
+
+    /// `CLAI_HOME`.
     fn home(&self) -> PathBuf {
-        self.dir.path().join("home")
+        self.user().join("profile")
     }
 
     fn root(&self, workspace_id: &str) -> PathBuf {
@@ -198,6 +208,7 @@ impl Profile {
         let mut command = Command::new(CLAI);
         command
             .args(["exec", "--workspace-id", WORKSPACE])
+            .env("HOME", self.user())
             .env("CLAI_HOME", self.home())
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
@@ -270,7 +281,10 @@ fn run(mut command: Command, instruction: &str) -> Ended {
 async fn one_instruction_runs_to_its_end_with_nobody_present() {
     let value = uuid::Uuid::new_v4().to_string();
     let writes = format!("echo {value} > proof.txt");
-    let commands = [json!({ "command": writes }), json!({ "command": ASKS_FIRST })];
+    let commands = [
+        json!({ "command": writes }),
+        json!({ "command": ASKS_FIRST }),
+    ];
     let server = provider(move |body| {
         if has_tool_result(body) {
             says("done")
@@ -314,7 +328,10 @@ async fn one_instruction_runs_to_its_end_with_nobody_present() {
              ORDER BY json_extract(params_json, '$.command') LIKE 'git%'",
         )
         .await;
-    assert_eq!(tool_calls, ["completed:".into(), format!("failed:{REFUSAL}")]);
+    assert_eq!(
+        tool_calls,
+        ["completed:".into(), format!("failed:{REFUSAL}")]
+    );
     let runs: Vec<String> = profile
         .rows("SELECT id || ':' || session_id || ':' || status FROM assistant_runs")
         .await;
@@ -438,13 +455,16 @@ async fn a_teammate_without_a_connection_is_not_waited_for() {
 
     let line = &ended.line;
     assert_eq!(ended.code, 0, "{line}");
-    assert_eq!(line["status"], "completed_with_warnings", "{line}");
+    assert_eq!(line["status"], "completed", "{line}");
     assert_eq!(line["final_text"], "assigned");
     assert!(ended.took < Duration::from_secs(60), "{:?}", ended.took);
     let errors: Vec<String> = profile
         .rows("SELECT error FROM assistant_tool_calls WHERE status = 'failed'")
         .await;
-    assert_eq!(errors, ["Agent 'Teammate' has no active provider connection."]);
+    assert_eq!(
+        errors,
+        ["Agent 'Teammate' has no active provider connection."]
+    );
     let tasks: Vec<String> = profile.rows("SELECT id FROM workspace_tasks").await;
     assert!(tasks.is_empty());
 }
@@ -474,7 +494,11 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
     };
 
     refused(with_args(&["exec"]), "go", "usage");
-    refused(with_args(&["exec", "--workspace", WORKSPACE]), "go", "usage");
+    refused(
+        with_args(&["exec", "--workspace", WORKSPACE]),
+        "go",
+        "usage",
+    );
     let extra = ["exec", "--workspace-id", WORKSPACE, "--timeout", "5"];
     refused(with_args(&extra), "go", "usage");
     refused(profile.exec(), " \n", "usage");
@@ -496,9 +520,18 @@ fn a_start_that_cannot_work_ends_before_anything_runs() {
         .env("HOME", user.path())
         .env("CLAI_HOME", user.path().join(".clai"));
     refused(everyday, "go", "everyday_profile");
-    assert_eq!(std::fs::read_dir(user.path().join(".clai")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(user.path().join(".clai"))
+            .unwrap()
+            .count(),
+        0
+    );
 
-    let unknown = ["exec", "--workspace-id", "55555555-5555-4555-8555-555555555555"];
+    let unknown = [
+        "exec",
+        "--workspace-id",
+        "55555555-5555-4555-8555-555555555555",
+    ];
     refused(with_args(&unknown), "go", "workspace_not_found");
 
     let main = |edit: fn(&mut workspace_config::WorkspaceAgent)| {

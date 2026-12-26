@@ -577,7 +577,10 @@ mod totals_tests {
         add("earlier", None, Some([1000, 100, 10])).await;
         let before = last_row(&pool).await.unwrap();
         let none = totals(before).await;
-        assert_eq!((none.input, none.reasoning, none.complete), (Some(0), Some(0), true));
+        assert_eq!(
+            (none.input, none.reasoning, none.complete),
+            (Some(0), Some(0), true)
+        );
 
         add("first", None, Some([5, 3, 2])).await;
         add("second", None, Some([7, 1, 0])).await;
@@ -590,6 +593,9 @@ mod totals_tests {
 
         add("gap", Some("absent"), None).await;
         let unknown = totals(before).await;
-        assert_eq!((unknown.input, unknown.output, unknown.complete), (None, None, false));
+        assert_eq!(
+            (unknown.input, unknown.output, unknown.complete),
+            (None, None, false)
+        );
     }
 }
