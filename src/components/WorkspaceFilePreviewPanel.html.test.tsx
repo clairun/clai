@@ -269,6 +269,19 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     });
   });
 
+  it('shows why the system app was refused', async () => {
+    const user = userEvent.setup();
+    const refusal = 'CLAI does not open programs, scripts, installers or shortcuts: site/index.html';
+    files['site/index.html'] = '<img src="missing.png"><p>Body</p>';
+    render(renderPanel('site/index.html'));
+    await frameDoc('site/index.html');
+    mockInvoke.mockImplementation(async () => { throw refusal; });
+
+    await user.click(screen.getByRole('button', { name: 'Open with the system app' }));
+
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+  });
+
   it('never shows a slower bundle for a file the user already left', async () => {
     let releaseSlow: (value: { mime: string; base64: string }) => void = () => {};
     files['a/slow.html'] = '<h1>Slow</h1><img src="big.png">';

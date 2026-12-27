@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tauri::{AppHandle, State, Window};
 
+use crate::commands::artifact_open;
 use crate::commands::workspace::resolve_workspace_descriptor;
 use crate::system_apps::{self, resolve_contained_path, SystemAppsConfig, SystemAppsStatus};
 use crate::AppState;
@@ -66,19 +67,31 @@ pub fn open_workspace_path(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let root = workspace_root(state.inner(), workspace_id)?;
-    let path = resolve_contained_path(&root, rel_path.as_deref())?;
-    let is_dir = path.is_dir();
     let config = system_apps_config(state.inner())?;
-    match target.as_str() {
-        "editor" => system_apps::open_in_editor(&config, &path, is_dir),
-        "system" => system_apps::open_with_system(&path),
+    open_path_in(&root, rel_path.as_deref(), &target, &config)
+}
+
+fn open_path_in(
+    root: &Path,
+    rel_path: Option<&str>,
+    target: &str,
+    config: &SystemAppsConfig,
+) -> Result<(), String> {
+    let path = resolve_contained_path(root, rel_path)?;
+    let is_dir = path.is_dir();
+    match target {
+        "editor" => system_apps::open_in_editor(config, &path, is_dir),
+        "system" if is_dir => system_apps::open_with_system(&path),
+        // A file goes through the same checks as "Open in default app", so a
+        // program is refused whatever it is named.
+        "system" => artifact_open::open_file_with_system(root, rel_path.unwrap_or_default()),
         "terminal" => {
             let dir = if is_dir {
                 path.as_path()
             } else {
-                path.parent().unwrap_or(root.as_path())
+                path.parent().unwrap_or(root)
             };
-            system_apps::open_terminal(&config, dir)
+            system_apps::open_terminal(config, dir)
         }
         other => Err(format!("Unknown open target `{}`.", other)),
     }
@@ -282,6 +295,25 @@ fn unique_destination(dir: &Path, name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_target_refuses_a_program_named_as_an_image() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("x.png"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let err = open_path_in(
+            workspace.path(),
+            Some("x.png"),
+            "system",
+            &SystemAppsConfig::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            "CLAI does not open programs, scripts, installers or shortcuts: x.png"
+        );
+    }
 
     #[test]
     fn unique_destination_suffixes_collisions() {

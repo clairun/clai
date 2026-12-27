@@ -574,7 +574,14 @@ export default function WorkspaceFilePreviewPanel({
   const handleOpenExternal = () => {
     if (!entry?.path) return;
     openWorkspacePath(workspaceId, entry.path, 'system').catch((err) => {
-      setError(err instanceof Error ? err.message : 'Failed to open with the system app.');
+      // The backend's reason arrives as a string, such as its refusal of a program.
+      setError(
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : 'Failed to open with the system app.'
+      );
     });
   };
 
