@@ -30,8 +30,9 @@ struct Request<T> {
     request: T,
 }
 
-/// A method's result or error, as JSON.
-pub type Reply = BoxFuture<'static, Result<Value, Value>>;
+/// A method's result as JSON text, or its error. The result is never a `Value`,
+/// which would sort its fields and print an `f32` with extra digits.
+pub type Reply = BoxFuture<'static, Result<String, Value>>;
 
 /// Calls `method`, or returns `None` when the core has no method of that
 /// name. Nothing runs until the reply is awaited.
@@ -182,14 +183,12 @@ where
         .map_err(|error| json!(format!("Invalid parameters for `{method}`: {error}")));
     Box::pin(async move {
         match result?.await {
-            Ok(value) => to_json(value),
-            Err(error) => Err(to_json(error)?),
+            Ok(value) => serde_json::to_string(&value).map_err(|error| json!(error.to_string())),
+            Err(error) => {
+                Err(serde_json::to_value(error).unwrap_or_else(|error| json!(error.to_string())))
+            }
         }
     })
-}
-
-fn to_json(value: impl Serialize) -> Result<Value, Value> {
-    serde_json::to_value(value).map_err(|error| json!(error.to_string()))
 }
 
 #[cfg(test)]
@@ -201,5 +200,6 @@ pub(crate) mod tests {
         super::call(core, method, &params)
             .expect("a core method")
             .await
+            .map(|text| serde_json::from_str(&text).expect("JSON"))
     }
 }
