@@ -404,11 +404,11 @@ pub(crate) async fn record_tool_call_result_with_sink(
 ) -> Result<(), String> {
     // Before the first write, so no encoded picture reaches the database.
     let mut picture = None;
-    if let ToolCallOutcome::Completed { payload } = &mut outcome {
-        let call = repository::get_tool_call_for_session(pool, session_id, tool_call_id).await?;
-        if call.is_some_and(|call| strip_local_mcp_qualifier(&call.tool_name) == VIEW_IMAGE) {
-            (*payload, picture) = split_picture(payload.take());
-        }
+    let call = repository::get_tool_call_for_session(pool, session_id, tool_call_id).await?;
+    if call.is_some_and(|call| strip_local_mcp_qualifier(&call.tool_name) == VIEW_IMAGE) {
+        let (ToolCallOutcome::Completed { payload } | ToolCallOutcome::Failed { payload, .. }) =
+            &mut outcome;
+        (*payload, picture) = split_picture(payload.take());
     }
 
     let (status, result, error) = tool_call_update(&outcome);

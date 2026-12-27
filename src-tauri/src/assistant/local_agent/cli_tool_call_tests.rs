@@ -247,11 +247,14 @@ async fn assert_uses_stored(
 /// The encoded picture in the `view_image` echoes below.
 const ENCODED: &str = "iVBORw0KGgoAAAANSUhEUg";
 
+/// The copy those echoes refer to.
+const COPY: &str = ".clai/images/7f1f7f0e-4a53-4c39-9d0b-2f4f4a0c9f11.png";
+
 /// The text block of a `view_image` echo, with its reference to the copy.
 fn view_image_text() -> Value {
     let answer = json!({
         "path": "shot.png", "mediaType": "image/png", "width": 640, "height": 480, "bytes": 24,
-        "image": { "type": "image", "id": "copy", "path": ".clai/images/copy.png",
+        "image": { "type": "image", "id": "copy", "path": COPY,
                    "media_type": "image/png", "filename": "shot.png", "width": 640, "height": 480 },
     });
     json!({ "type": "text", "text": answer.to_string() })
@@ -278,7 +281,7 @@ async fn assert_view_image_stored(pool: &DbPool, session: &AssistantSession) {
         panic!("{stored:?}");
     };
     assert_eq!(payload, &answer);
-    assert_eq!(path, ".clai/images/copy.png");
+    assert_eq!(path, COPY);
     assert!(!serde_json::to_string(&messages).unwrap().contains(ENCODED));
 }
 
@@ -304,6 +307,32 @@ mod claude {
         ];
         run_claude(&reporter, &session, &[events.as_slice()]).await;
         assert_view_image_stored(reporter.pool(), &session).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_view_keeps_its_reason_and_no_encoded_picture() {
+        let (_tmp, reporter, session) = setup().await;
+        let reason = json!({ "type": "text", "text": "too large to show" });
+        let events = [
+            json!({ "type": "assistant", "message": { "content": [{
+                "type": "tool_use", "id": "toolu_a", "name": "mcp__clai__view_image",
+                "input": { "path": "shot.png" },
+            }]}}),
+            json!({ "type": "user", "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": [
+                    reason,
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": ENCODED,
+                    }},
+                ],
+            }]}}),
+        ];
+        run_claude(&reporter, &session, &[events.as_slice()]).await;
+
+        assert_eq!(tool_rows(reporter.pool()).await[0].3, "failed");
+        let (_, results) = stored_calls(reporter.pool(), &session.id).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].2, json!([reason]));
     }
 
     const TOOL: &str = "mcp__clai__history_query";
