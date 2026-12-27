@@ -177,7 +177,8 @@ const stubLayoutGeometry = () => {
       return Math.max(Number.isFinite(height) ? height : 0, VIEWPORT_HEIGHT);
     },
   });
-  // WebKit drops the fraction of scrollTop; jsdom does not.
+  // WebKit drops the fraction of scrollTop, and browsers stop at the end of the
+  // content; jsdom does neither.
   const scrollTops = new WeakMap<HTMLElement, number>();
   Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
     configurable: true,
@@ -185,7 +186,7 @@ const stubLayoutGeometry = () => {
       return scrollTops.get(this) ?? 0;
     },
     set(this: HTMLElement, top: number) {
-      scrollTops.set(this, Math.trunc(top));
+      scrollTops.set(this, Math.trunc(Math.min(top, this.scrollHeight - this.clientHeight)));
     },
   });
   // jsdom doesn't implement scrollTo; the initial-scroll path goes through it.
@@ -411,8 +412,8 @@ describe('VirtualizedList stick-to-bottom', () => {
         });
       }
     };
-    const go = (direction: 'previous' | 'next') => {
-      act(() => ref.current?.scrollToNeighbour(['row-6', 'row-60', 'row-119', 'row-120'], direction));
+    const go = (direction: 'previous' | 'next', keys = ['row-6', 'row-60', 'row-119', 'row-120']) => {
+      act(() => ref.current?.scrollToNeighbour(keys, direction));
       settle();
     };
     const distanceFromTop = (index: number) => Math.abs(rowTop(container, index) - viewport.scrollTop);
@@ -456,5 +457,17 @@ describe('VirtualizedList stick-to-bottom', () => {
     expect(distanceFromTop(120)).toBeLessThan(1);
     go('next');
     expect(distanceFromBottom()).toBeLessThan(1);
+
+    // A tall row arrives below row 122 while the view is far up. Until it is
+    // drawn, row 122 seems too near the end, but it is not passed.
+    const farApart = ['row-6', 'row-122'];
+    rerender(list([...rows, 350, 100, 400, 100]));
+    go('previous', farApart);
+    expect(distanceFromTop(6)).toBeLessThan(1);
+    rerender(list([...rows, 350, 100, 400, 100, 1000]));
+    go('next', farApart);
+    expect(rowTop(container, 122)).toBeGreaterThanOrEqual(viewport.scrollTop);
+    go('next', farApart);
+    expect(distanceFromTop(122)).toBeLessThan(1);
   });
 });

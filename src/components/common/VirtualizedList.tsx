@@ -585,8 +585,11 @@ const VirtualizedListInner = <T,>({
       const top = direction === 'previous'
         ? tops.filter((rowTop) => rowTop < node.scrollTop - 1).at(-1)
         : tops.find((rowTop) => rowTop > node.scrollTop + 1);
+      // Only with the last row drawn are all heights down to the end measured.
+      // Until then, scroll as far as it goes: the next call can tell.
+      const lastRowDrawn = layout.end === layout.positions.length - 1;
       const maxScrollTop = node.scrollHeight - node.clientHeight;
-      if (direction === 'next' && (top === undefined || top > maxScrollTop)) {
+      if (direction === 'next' && (top === undefined || (lastRowDrawn && top > maxScrollTop))) {
         nearBottomRef.current = true;
         scrollToBottom();
         return;

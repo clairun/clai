@@ -177,14 +177,18 @@ describe('ChatMessageList', () => {
     const typed = msg({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'typed' }] });
     const agent = { workspaceAgentId: 'wa-1', agentDefinitionId: 'def-1', displayName: 'Reviewer', isDefault: false, avatar: null };
     const fromAgent = msg({ ...typed, id: 'm2', origin: { kind: 'agent', agent } });
-    const jumps = () => screen.queryAllByRole('button', { name: /^My / }).map((button) => button.title);
+    const jumps = () => screen.queryAllByRole('button', { name: /^My / })
+      .map((button) => [button.getAttribute('aria-label'), button.title]);
 
     const { rerender } = render(
       <ChatMessageList workspaceId="ws-1" messages={[fromAgent]} isWorkspaceConversation />
     );
     expect(jumps()).toEqual([]);
     rerender(<ChatMessageList workspaceId="ws-1" messages={[fromAgent, typed]} isWorkspaceConversation />);
-    expect(jumps()).toEqual(['My previous message', 'My next message']);
+    expect(jumps()).toEqual([
+      ['My previous message', 'My previous message'],
+      ['My next message', 'My next message'],
+    ]);
     rerender(<ChatMessageList workspaceId="ws-1" messages={[fromAgent, typed]} />);
     expect(jumps()).toEqual([]);
   });
