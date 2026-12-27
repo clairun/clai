@@ -537,13 +537,7 @@ pub fn run() {
             commands::assistant::assistant_submit_user_input,
             commands::assistant::assistant_list_pending_asks,
             commands::assistant::assistant_cancel_run,
-            // Fleet page startup state
-            commands::fleet::fleet_snapshot,
             // App-level agent library and workspace assignments.
-            commands::agent_craft::agent_craft_list,
-            commands::agent_craft::agent_craft_read,
-            commands::agent_craft::agent_craft_write,
-            commands::agent_craft::agent_craft_delete,
             commands::global_agents::agent_definitions_list,
             commands::global_agents::agent_definition_save,
             commands::global_agents::workspace_assign_agent,
@@ -634,12 +628,6 @@ pub fn run() {
             commands::workspace_agents::workspace_delete_agent,
             commands::workspace_agents::workspace_set_agent_enabled,
             commands::workspace_agents::workspace_agent_default_execution,
-            commands::path_grants::submit_path_grant_decision,
-            commands::path_grants::list_pending_path_grant_requests,
-            commands::path_grants::list_pending_path_grant_counts,
-            commands::network_access::submit_network_access_decision,
-            commands::network_access::list_pending_network_access_requests,
-            commands::network_access::list_pending_network_access_counts,
             commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())

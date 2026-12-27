@@ -13,7 +13,7 @@
 //!    [`PATH_GRANT_ATTENTION_EVENT`] with the new per-workspace count.
 //! 4. `.await`s the oneshot until the user decides or the run is cancelled.
 //! 5. When the frontend invokes
-//!    [`submit_path_grant_decision`](crate::commands::path_grants::submit_path_grant_decision),
+//!    [`submit_decision`](crate::commands::path_grants::submit_decision),
 //!    the decision is persisted *first* (if `AllowAlways`) by updating the
 //!    agent's `execution.filesystem.extra_paths` in the DB, *then*
 //!    delivered through the oneshot. The agent resumes; its

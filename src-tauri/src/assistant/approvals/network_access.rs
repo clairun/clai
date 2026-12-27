@@ -4,7 +4,7 @@
 //! `net_request_access`. The tool builds a [`NetworkAccessRequest`],
 //! registers it in [`PendingNetworkRequests`], emits
 //! [`NETWORK_ACCESS_REQUEST_EVENT`] and waits. The card answers through
-//! [`submit_network_access_decision`](crate::commands::network_access::submit_network_access_decision):
+//! [`submit_decision`](crate::commands::network_access::submit_decision):
 //!
 //! - *Allow this run*: the tool adds the host to the run's lists.
 //! - *Always* (the host, or `*.` and its parent domain): the entry is added

@@ -53,11 +53,12 @@ struct Routed {
     id: String,
 }
 
-/// A request event, with the request's id and the pending count.
+/// A request event, with the request's id, for a resolved one its workspace,
+/// and the pending count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Published {
     Requested(ApprovalKind, String, u32),
-    Resolved(ApprovalKind, String, u32),
+    Resolved(ApprovalKind, String, Option<String>, u32),
     Asked,
     Answered,
 }
@@ -113,9 +114,14 @@ impl EngineHost for TestHost {
             EngineEvent::ApprovalResolved {
                 kind,
                 request_id,
+                workspace_id,
                 pending,
-                ..
-            } => Published::Resolved(kind, request_id.to_string(), pending),
+            } => Published::Resolved(
+                kind,
+                request_id.to_string(),
+                workspace_id.map(str::to_string),
+                pending,
+            ),
             EngineEvent::Conversation(envelope) => match &envelope.event {
                 AssistantUiEvent::AskUserRequested { .. } => Published::Asked,
                 AssistantUiEvent::AskUserResolved { .. } => Published::Answered,
@@ -451,7 +457,7 @@ async fn dropping_a_waiting_request_withdraws_it_and_cancels_the_run() {
             host.published(),
             [
                 Published::Requested(kind, id.clone(), 1),
-                Published::Resolved(kind, id, 0)
+                Published::Resolved(kind, id, Some(WORKSPACE.to_string()), 0)
             ]
         );
     }
