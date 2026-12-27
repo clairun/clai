@@ -1206,6 +1206,8 @@ describe('bundleHtmlForPreview with properties replaced by named elements', () =
 
   // html, head, body, the form and its two controls are six more elements.
   const withForm = (fillers: number) => `${'<i></i>'.repeat(fillers)}<form><input name="parentElement"><input name="attributes"></form>`;
+  // Parsing these takes seconds in jsdom.
+  const timeout = 60_000;
 
   it('previews a page with a form at exactly the element budget', async () => {
     seedFiles({});
@@ -1213,7 +1215,7 @@ describe('bundleHtmlForPreview with properties replaced by named elements', () =
     const result = await ready('ws', 'reports/page.html', withForm(MAX_ELEMENTS - 6));
 
     expect(result.html).toContain('name="attributes"');
-  });
+  }, timeout);
 
   it('counts a form and its controls against the element budget', async () => {
     seedFiles({});
@@ -1221,7 +1223,7 @@ describe('bundleHtmlForPreview with properties replaced by named elements', () =
     const result = await bundleHtmlForPreview('ws', 'reports/page.html', withForm(MAX_ELEMENTS - 5));
 
     expect(result).toEqual({ status: 'unavailable', error: expect.stringContaining('elements, too many to preview') });
-  });
+  }, timeout);
 });
 
 describe('bundleHtmlForPreview declarative shadow DOM', () => {
