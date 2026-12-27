@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::assistant::host::EngineHost;
-use crate::commands::permissions;
+use crate::commands::{agent_craft, fleet, network_access, path_grants, permissions};
 use crate::AppState;
 
 /// What a method works with. Clones share the same resources.
@@ -35,6 +35,39 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "submit_permission_decision" => answer(method, params, |params| {
             permissions::submit_decision(core, params)
+        }),
+        "list_pending_path_grant_requests" => answer(method, params, |params| {
+            path_grants::list_pending(core, params)
+        }),
+        "list_pending_path_grant_counts" => answer(method, params, |_: IgnoredAny| {
+            path_grants::pending_counts(core)
+        }),
+        "submit_path_grant_decision" => answer(method, params, |params| {
+            path_grants::submit_decision(core, params)
+        }),
+        "list_pending_network_access_requests" => answer(method, params, |params| {
+            network_access::list_pending(core, params)
+        }),
+        "list_pending_network_access_counts" => answer(method, params, |_: IgnoredAny| {
+            network_access::pending_counts(core)
+        }),
+        "submit_network_access_decision" => answer(method, params, |params| {
+            network_access::submit_decision(core, params)
+        }),
+        "fleet_snapshot" => answer(method, params, |params| {
+            fleet::startup_snapshot(core, params)
+        }),
+        "agent_craft_list" => answer(method, params, |params| async move {
+            agent_craft::list(core, params)
+        }),
+        "agent_craft_read" => answer(method, params, |params| async move {
+            agent_craft::read(core, params)
+        }),
+        "agent_craft_write" => answer(method, params, |params| async move {
+            agent_craft::write(core, params)
+        }),
+        "agent_craft_delete" => answer(method, params, |params| async move {
+            agent_craft::delete(core, params)
         }),
         _ => return None,
     })
@@ -65,4 +98,16 @@ where
             .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
             .map_err(Value::String)
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The core's answer to a method it has.
+    pub(crate) async fn call(core: &Core, method: &str, params: Value) -> Result<Value, Value> {
+        super::call(core, method, &params)
+            .expect("a core method")
+            .await
+    }
 }
