@@ -658,11 +658,17 @@ pub fn uses_system_editor(config: &SystemAppsConfig) -> bool {
 /// The command that shows a file in the system's text editor on macOS
 /// (`open -t`) and Windows (Notepad). An editor shows a file whatever it is
 /// and never runs it. `None` on Linux, which asks the desktop instead.
-fn system_text_editor_command(path: &str) -> Option<(&'static str, Vec<String>)> {
+fn system_text_editor_command(path: &str) -> Option<(String, Vec<String>)> {
     if cfg!(target_os = "macos") {
-        Some(("open", vec!["-t".to_string(), path.to_string()]))
+        Some(("open".to_string(), vec!["-t".to_string(), path.to_string()]))
     } else if cfg!(target_os = "windows") {
-        Some(("notepad.exe", vec![path.to_string()]))
+        // By its full path: a lookup by name would try the current folder
+        // first, which can be a workspace.
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        Some((
+            format!(r"{windows}\System32\notepad.exe"),
+            vec![path.to_string()],
+        ))
     } else {
         None
     }
@@ -674,7 +680,7 @@ fn system_text_editor_command(path: &str) -> Option<(&'static str, Vec<String>)>
 pub fn open_in_system_text_editor(path: &Path) -> Result<bool, String> {
     let path_str = path.display().to_string();
     if let Some((bin, args)) = system_text_editor_command(&path_str) {
-        return spawn_host_detached(bin, &args, None, HostWindow::Hidden).map(|()| true);
+        return spawn_host_detached(&bin, &args, None, HostWindow::Hidden).map(|()| true);
     }
     // Linux: the desktop's handler for text/plain, started by its id. Unlike
     // `xdg-open`, this does not pick the app from the file's own type.
@@ -684,22 +690,8 @@ pub fn open_in_system_text_editor(path: &Path) -> Result<bool, String> {
     if !command_exists("gtk-launch") {
         return Ok(false);
     }
-    // gtk-launch returns once the editor is started, so its failure (a
-    // handler that is gone, a terminal editor with no terminal) is reported.
-    let output = get_host_command("gtk-launch")
-        .arg(&handler)
-        .arg(&path_str)
-        .output()
-        .map_err(|e| format!("Failed to launch `gtk-launch`: {}", e))?;
-    if output.status.success() {
-        Ok(true)
-    } else {
-        Err(format!(
-            "Could not open the system text editor ({}): {}",
-            handler,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+    spawn_host_detached("gtk-launch", &[handler, path_str], None, HostWindow::Hidden)
+        .map(|()| true)
 }
 
 /// Open `path` with the OS default application for its type: `xdg-open`
@@ -852,14 +844,15 @@ mod tests {
     #[test]
     fn the_system_text_editor_is_a_text_editor_on_every_platform() {
         let command = system_text_editor_command("/w/deploy.sh");
+        let path = "/w/deploy.sh".to_string();
         if cfg!(target_os = "macos") {
-            let args = vec!["-t".to_string(), "/w/deploy.sh".to_string()];
-            assert_eq!(command, Some(("open", args)));
+            assert_eq!(command, Some(("open".to_string(), vec!["-t".to_string(), path])));
         } else if cfg!(target_os = "windows") {
-            assert_eq!(
-                command,
-                Some(("notepad.exe", vec!["/w/deploy.sh".to_string()]))
-            );
+            let (bin, args) = command.unwrap();
+            // A full path, so no folder is searched for a program of that name.
+            assert!(Path::new(&bin).is_absolute(), "{bin}");
+            assert!(bin.ends_with(r"\System32\notepad.exe"), "{bin}");
+            assert_eq!(args, vec![path]);
         } else {
             assert_eq!(command, None);
         }
