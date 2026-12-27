@@ -315,6 +315,23 @@ export async function forkWorkspace(
   });
 }
 
+/** Connect or disconnect two workspaces, whichever of the two is given first. */
+export async function setWorkspacesConnected(
+  workspaceId: string,
+  otherWorkspaceId: string,
+  connected: boolean,
+): Promise<void> {
+  return invoke('workspace_set_connected', { workspaceId, otherWorkspaceId, connected });
+}
+
+/** Pause or resume work from connected workspaces. The connections stay. */
+export async function setRefusesWorkspaceWork(
+  workspaceId: string,
+  refuses: boolean,
+): Promise<void> {
+  return invoke('workspace_set_refuses_work', { workspaceId, refuses });
+}
+
 export async function listWorkspaces(): Promise<WorkspaceListEntry[]> {
   return invoke('workspace_list');
 }
