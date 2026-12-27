@@ -322,9 +322,16 @@
   flex-direction: column;
 }
 
-.htmlFrame {
+/* Holds the page and the Quote button. `contain` keeps the button, whose place
+   the page reports, inside this box and under whatever covers the panel. */
+.htmlFrameArea {
   flex: 1;
   min-height: 360px;
+  display: flex;
+  contain: paint;
+}
+
+.htmlFrame {
   width: 100%;
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);

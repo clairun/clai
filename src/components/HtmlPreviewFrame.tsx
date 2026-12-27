@@ -1,10 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { bundleHtmlForPreview, MAX_EMBEDDED_CHARS, type HtmlBundle } from '../utils/htmlBundle';
+import { MAX_QUOTE_CHARS } from '../utils/quote';
+import { dispatchQuote } from '../utils/workspaceUiEvents';
+import { QuoteButton, quoteButtonPlace } from './QuoteSelectionButton';
 import styles from './WorkspaceFilePreviewPanel.module.css';
 
 // postMessage `type` used by the HTML-preview iframe to ask the parent
 // to open an external URL in the OS default browser. Keep in sync with
-// `LINK_INTERCEPTOR_SOURCE` below.
+// `PAGE_SCRIPT_SOURCE` below.
 export const EXTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-external';
 
 // postMessage `type` used when the iframe link points at another file in
@@ -14,7 +17,12 @@ export const EXTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-external';
 // sandboxed frame can't do) or leaking it to a browser tab.
 export const INTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-artifact';
 
-// Script appended to the HTML preview document. Captures clicks on `<a>`
+// postMessage `type` used to report the text selected in the page and where it
+// ends, or, without a text, that there is nothing to quote any more.
+export const SELECTION_MESSAGE_TYPE = 'clai-html-preview-selection';
+
+// Script appended to the HTML preview document. Reports the text selected with
+// the mouse, for the Quote button (see `QuotableFrame`). Captures clicks on `<a>`
 // elements, suppresses the iframe's own (sandbox-broken) navigation, and
 // posts the target up to the parent, which routes it one of two ways:
 //   • external targets (http(s)/mailto/ftp/tel) → OS default browser;
@@ -27,7 +35,7 @@ export const INTERNAL_LINK_MESSAGE_TYPE = 'clai-html-preview-open-artifact';
 // runs WITHOUT `allow-same-origin`, so the iframe stays in a unique-origin
 // sandbox — it can postMessage to the parent but cannot read the parent's
 // DOM, cookies, or storage.
-const LINK_INTERCEPTOR_SOURCE = `
+const PAGE_SCRIPT_SOURCE = `
 (function () {
   var EXTERNAL_TYPE = ${JSON.stringify(EXTERNAL_LINK_MESSAGE_TYPE)};
   var INTERNAL_TYPE = ${JSON.stringify(INTERNAL_LINK_MESSAGE_TYPE)};
@@ -86,8 +94,115 @@ const LINK_INTERCEPTOR_SOURCE = `
   // click on a descendant of <a> still hits us.
   document.addEventListener('click', handler, true);
   document.addEventListener('auxclick', handler, true);
+
+  var SELECTION_TYPE = ${JSON.stringify(SELECTION_MESSAGE_TYPE)};
+
+  function reportNothing() {
+    window.parent.postMessage({ type: SELECTION_TYPE }, '*');
+  }
+
+  function reportSelection() {
+    var selection = window.getSelection();
+    if (!selection.rangeCount || selection.isCollapsed) return;
+    var rects = selection.getRangeAt(0).getClientRects();
+    var end = rects[rects.length - 1];
+    if (!end) return;
+    window.parent.postMessage({
+      type: SELECTION_TYPE,
+      text: selection.toString(),
+      top: end.top,
+      bottom: end.bottom,
+      right: end.right
+    }, '*');
+  }
+
+  document.addEventListener('mouseup', function (event) {
+    // Read in the next task, after the page's own handlers.
+    if (event.button === 0) setTimeout(reportSelection);
+  }, true);
+  document.addEventListener('selectionchange', function () {
+    if (window.getSelection().isCollapsed) reportNothing();
+  });
+  document.addEventListener('scroll', reportNothing, true);
+  window.addEventListener('resize', reportNothing);
 })();
 `;
+
+interface ReportedSelection {
+  text: string;
+  place: CSSProperties;
+}
+
+/** Checks a selection report. Any script in the page can post one, with any content. */
+const readReport = (data: Record<string, unknown>, frame: HTMLIFrameElement): ReportedSelection | null => {
+  const { text, top, bottom, right } = data;
+  if (typeof text !== 'string') return null;
+  if (![top, bottom, right].every(Number.isFinite)) return null;
+  // One over the limit, so the quote still says that it was cut. Half of a
+  // surrogate pair becomes U+FFFD: a message holding one fails to send.
+  const kept = text.slice(0, MAX_QUOTE_CHARS + 1).replace(/\p{Surrogate}/gu, '\uFFFD');
+  if (!kept.trim()) return null;
+  const end = { top, bottom, right } as { top: number; bottom: number; right: number };
+  return { text: kept, place: quoteButtonPlace(end, { width: frame.clientWidth, height: frame.clientHeight }) };
+};
+
+interface QuotableFrameProps {
+  frameRef: (frame: HTMLIFrameElement | null) => void;
+  path: string;
+  html: string;
+}
+
+/**
+ * The page in its sandbox, and the app's own Quote button for the selection the
+ * page reports. Only a click on that button quotes. The report goes away with
+ * the frame, since both live in this component.
+ *
+ * `allow-scripts` lets the page and `PAGE_SCRIPT_SOURCE` run. There is
+ * deliberately no `allow-same-origin`: the frame keeps a unique origin, so page
+ * JS can't reach the app's DOM or storage and can only postMessage, which its
+ * receivers filter by `type`.
+ */
+function QuotableFrame({ frameRef, path, html }: QuotableFrameProps) {
+  const [selected, setSelected] = useState<ReportedSelection | null>(null);
+  const shownFrame = useRef<HTMLIFrameElement | null>(null);
+  const setFrame = useCallback((frame: HTMLIFrameElement | null) => {
+    shownFrame.current = frame;
+    frameRef(frame);
+  }, [frameRef]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const frame = shownFrame.current;
+      if (!frame || event.source !== frame.contentWindow) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (data?.type === SELECTION_MESSAGE_TYPE) setSelected(readReport(data, frame));
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  return (
+    <div className={styles.htmlFrameArea}>
+      <iframe
+        ref={setFrame}
+        className={styles.htmlFrame}
+        title={`${path} preview`}
+        srcDoc={html}
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+      />
+      {selected && (
+        <QuoteButton
+          place={selected.place}
+          onClick={() => {
+            setSelected(null);
+            dispatchQuote({ text: selected.text, source: path });
+          }}
+        />
+      )}
+    </div>
+  );
+}
 
 interface HtmlPreviewFrameProps {
   frameRef: (frame: HTMLIFrameElement | null) => void;
@@ -141,7 +256,7 @@ export default function HtmlPreviewFrame({ frameRef, workspaceId, path, content,
     bundleHtmlForPreview(workspaceId, path, content, {
       includeOnDemandMedia: includeMedia,
       signal: controller.signal,
-      bodyScript: LINK_INTERCEPTOR_SOURCE,
+      bodyScript: PAGE_SCRIPT_SOURCE,
     })
       .then(done)
       // The bundler rejects only on abort, when `done` ignores the result.
@@ -179,10 +294,6 @@ export default function HtmlPreviewFrame({ frameRef, workspaceId, path, content,
   const showMediaAction = !includeMedia && bundle.onDemandMediaCount > 0;
   const incomplete = bundle.omittedCount > 0 || bundle.failedPaths.length > 0;
   const listed = bundle.failedPaths.slice(0, MAX_LISTED_PATHS);
-  // `allow-scripts` lets the page and the link interceptor run. There is
-  // deliberately no `allow-same-origin`: the frame keeps a unique origin, so
-  // page JS can't reach the app's DOM or storage and can only postMessage,
-  // which the panel filters by `type`.
   return (
     <div className={styles.htmlBody}>
       {(showMediaAction || incomplete || bundle.mayImportLocalModules) && (
@@ -233,14 +344,7 @@ export default function HtmlPreviewFrame({ frameRef, workspaceId, path, content,
           )}
         </div>
       )}
-      <iframe
-        ref={frameRef}
-        className={styles.htmlFrame}
-        title={`${path} preview`}
-        srcDoc={bundle.html}
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-      />
+      <QuotableFrame frameRef={frameRef} path={path} html={bundle.html} />
     </div>
   );
 }

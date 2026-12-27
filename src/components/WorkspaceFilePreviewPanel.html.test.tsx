@@ -78,6 +78,7 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(doc.querySelector('h1')?.textContent).toBe('Hello');
     // The link interceptor is the last element of the page body.
     expect(doc.body.lastElementChild?.textContent).toContain('clai-html-preview-open-artifact');
+    expect(doc.body.lastElementChild?.textContent).toContain('clai-html-preview-selection');
 
     rerender(renderPanel('notes/a.txt'));
     expect(await screen.findByText('plain-marker', { exact: false })).toBeInTheDocument();

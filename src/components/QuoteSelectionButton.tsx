@@ -49,18 +49,37 @@ const readSelection = (): { range: Range; quote: Quote } | null => {
   return { range, quote };
 };
 
-const placeButton = (): CSSProperties | null => {
-  const end = Array.from(readSelection()?.range.getClientRects() ?? []).at(-1);
-  if (!end) return null;
-  const { innerWidth: width, innerHeight: height } = window;
-  // The end may be scrolled out of the window when the text was selected upwards.
-  const inWindow = (y: number) => Math.min(Math.max(y, MARGIN - GAP), height - (MARGIN - GAP));
+/** Places the button by the end of a selection, inside a view of the given size. */
+export const quoteButtonPlace = (
+  end: Pick<DOMRect, 'top' | 'bottom' | 'right'>,
+  { width, height }: { width: number; height: number }
+): CSSProperties => {
+  // The end may be scrolled out of the view when the text was selected upwards.
+  const inView = (y: number) => Math.min(Math.max(y, MARGIN - GAP), height - (MARGIN - GAP));
   return fixedRightAlignedMenuStyleFromRect(
-    { top: inWindow(end.top), bottom: inWindow(end.bottom), right: end.right },
+    { top: inView(end.top), bottom: inView(end.bottom), right: end.right },
     { width, height },
     { estimatedHeight: HEIGHT + GAP + MARGIN, gap: GAP, margin: MARGIN, minWidth: WIDTH }
   );
 };
+
+const placeButton = (): CSSProperties | null => {
+  const end = Array.from(readSelection()?.range.getClientRects() ?? []).at(-1);
+  return end ? quoteButtonPlace(end, { width: window.innerWidth, height: window.innerHeight }) : null;
+};
+
+export const QuoteButton = ({ place, onClick }: { place: CSSProperties; onClick: () => void }) => (
+  <button
+    type="button"
+    className={styles.button}
+    style={place}
+    // Pressing a button would otherwise take the focus and clear the selection.
+    onMouseDown={(event) => event.preventDefault()}
+    onClick={onClick}
+  >
+    Quote
+  </button>
+);
 
 /** Offers to quote the text just selected with the mouse into the message box. */
 const QuoteSelectionButton = () => {
@@ -105,19 +124,7 @@ const QuoteSelectionButton = () => {
     dispatchQuote(selected.quote);
   };
 
-  return createPortal(
-    <button
-      type="button"
-      className={styles.button}
-      style={place}
-      // Pressing a button would otherwise take the focus and clear the selection.
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={quoteSelection}
-    >
-      Quote
-    </button>,
-    document.body
-  );
+  return createPortal(<QuoteButton place={place} onClick={quoteSelection} />, document.body);
 };
 
 export default QuoteSelectionButton;

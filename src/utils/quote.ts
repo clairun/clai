@@ -9,7 +9,7 @@ export interface Quote {
   firstLine?: number;
 }
 
-const MAX_QUOTE_CHARS = 10_000;
+export const MAX_QUOTE_CHARS = 10_000;
 
 const countNewlines = (text: string): number => text.split('\n').length - 1;
 
