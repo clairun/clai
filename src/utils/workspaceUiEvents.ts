@@ -88,9 +88,9 @@ export const dispatchFocusTerminal = (): void => {
   window.dispatchEvent(new Event(FOCUS_TERMINAL_EVENT));
 };
 
-/** Adds a quote to the message box's draft. Nothing is sent. */
 const QUOTE_EVENT = 'clai-quote';
 
+/** Adds a quote to the message box's draft. Nothing is sent. */
 export const dispatchQuote = (quote: Quote): void => {
   window.dispatchEvent(new CustomEvent(QUOTE_EVENT, { detail: quote }));
 };

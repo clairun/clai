@@ -276,6 +276,19 @@ describe('TerminalEmulator quotes', () => {
     expect(screen.getByTestId('workspace-terminal')).toHaveAttribute('data-visible', 'false');
   });
 
+  it.each(['!ls', ' !ls', '/fork try this'])('adds no quote to the pending command "%s" and says so', async (command) => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.type(input(), command);
+    input().blur();
+
+    act(() => dispatchQuote({ text: 'passage' }));
+
+    expect(input()).toHaveValue(command);
+    expect(input()).toHaveFocus();
+    expect(screen.getByText('Quote not added: the message box holds a command.')).toBeInTheDocument();
+  });
+
   it('ignores a quote when no workspace is the target', () => {
     useFleetStore.setState({ selectedId: null });
     render(

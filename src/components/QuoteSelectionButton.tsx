@@ -18,7 +18,7 @@ const MARGIN = 8;
  */
 const readSelection = (): { range: Range; quote: Quote } | null => {
   const selection = document.getSelection();
-  if (!selection || selection.isCollapsed) return null;
+  if (selection?.rangeCount !== 1 || selection.isCollapsed) return null;
   const text = selection.toString();
   if (!text.trim()) return null;
 
@@ -35,6 +35,8 @@ const readSelection = (): { range: Range; quote: Quote } | null => {
 
   const quote: Quote = { text, source: source.dataset.quoteSource || undefined };
   const code = start?.closest<HTMLElement>('[data-quote-code]');
+  // Around a source view there are only the panel's own words.
+  if (!code && source.querySelector('[data-quote-code]')) return null;
   if (code) {
     quote.isCode = true;
     if (code.dataset.quoteCode === 'file-lines') {
@@ -52,7 +54,7 @@ const placeButton = (): CSSProperties | null => {
   if (!end) return null;
   const { innerWidth: width, innerHeight: height } = window;
   // The end may be scrolled out of the window when the text was selected upwards.
-  const inWindow = (y: number) => Math.min(Math.max(y, 0), height);
+  const inWindow = (y: number) => Math.min(Math.max(y, MARGIN - GAP), height - (MARGIN - GAP));
   return fixedRightAlignedMenuStyleFromRect(
     { top: inWindow(end.top), bottom: inWindow(end.bottom), right: end.right },
     { width, height },
@@ -73,16 +75,21 @@ const QuoteSelectionButton = () => {
     // Clearing the selection hides the button; extending it moves it along.
     const onSelectionChange = () => setPlace((current) => current && placeButton());
     const hide = () => setPlace(null);
+    // Another pane may scroll by itself, as the chat does while a run writes.
+    const onScroll = (event: Event) => {
+      const selected = document.getSelection()?.anchorNode ?? null;
+      if ((event.target as Node).contains(selected)) hide();
+    };
 
     // Capture: scroll does not bubble, and content may stop its mouse events.
     document.addEventListener('mouseup', onMouseUp, true);
     document.addEventListener('selectionchange', onSelectionChange);
-    document.addEventListener('scroll', hide, true);
+    document.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', hide);
     return () => {
       document.removeEventListener('mouseup', onMouseUp, true);
       document.removeEventListener('selectionchange', onSelectionChange);
-      document.removeEventListener('scroll', hide, true);
+      document.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', hide);
     };
   }, []);

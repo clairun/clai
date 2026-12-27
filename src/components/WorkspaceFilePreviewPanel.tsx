@@ -14,6 +14,7 @@ import { joinWorkspacePath, resolveWorkspacePath } from '../utils/htmlBundle';
 import PdfPreview, { type OpenInDefaultAppProps } from './PdfPreview';
 import HtmlPreviewFrame, { EXTERNAL_LINK_MESSAGE_TYPE, INTERNAL_LINK_MESSAGE_TYPE } from './HtmlPreviewFrame';
 import { openExternal } from '../utils/openExternal';
+import { onQuote } from '../utils/workspaceUiEvents';
 import type { WorkspaceFileContent, WorkspaceFileEntry } from '../generated/bindings';
 import styles from './WorkspaceFilePreviewPanel.module.css';
 
@@ -268,7 +269,7 @@ const JsonView = memo(({ content, line, navigationId }: Pick<CodeViewProps, 'con
       return content;
     }
   }, [content, line]);
-  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} highlightAnySize isFileText={pretty === content} />;
+  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} highlightAnySize isFileText={content.startsWith(pretty)} />;
 });
 JsonView.displayName = 'JsonView';
 
@@ -365,7 +366,11 @@ const renderBody = (
         path={file.path}
         content={file.content}
         onOpenExternal={onOpenExternal}
-        fallback={<CodeView content={file.content} language="markup" />}
+        fallback={
+          <div className={styles.quotable} data-quote-source={file.path}>
+            <CodeView content={file.content} language="markup" />
+          </div>
+        }
       />
     );
   }
@@ -457,6 +462,8 @@ export default function WorkspaceFilePreviewPanel({
   // Maximize the preview to fill the conversation area (keeps the artifacts
   // list + workspace rail visible). View-only; resets when the panel closes.
   const [fullscreen, setFullscreen] = useState(false);
+  // Maximized, the panel covers the message box a quote goes to.
+  useEffect(() => onQuote(() => setFullscreen(false)), []);
   // Which header field was just copied via click-to-copy ('name' = the title,
   // 'path' = the workspace-relative path row). Drives a transient "Copied"
   // tag next to the clicked element; cleared after ~1.2s or on file change.
@@ -661,8 +668,7 @@ export default function WorkspaceFilePreviewPanel({
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
   const showsText =
     Boolean(file?.content) &&
-    !file?.error &&
-    (viewMode === 'source' || !(looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path)));
+    (viewMode === 'source' || !hasPreview || looksLikeMarkdown(viewer, path));
 
   // Shared by the header button and the PDF preview's.
   const openInDefaultAppProps: OpenInDefaultAppProps | undefined = kind === 'artifact' && onOpenInDefaultApp ? {

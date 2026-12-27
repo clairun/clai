@@ -653,18 +653,21 @@ const TerminalEmulator = ({
   useEffect(() => {
     if (!chatWorkspaceId) return undefined;
     return onQuote((quote) => {
-      // Rendered now, so the cursor and the scroll land after the new text.
-      flushSync(() => {
-        setInputValue((current) => appendQuote(current, quote));
-        setTerminalMode(false);
-      });
       const input = inputRef.current;
       if (!input) return;
+      // Enter would run a command draft with the passage in it, in the shell for a "!" one.
+      const holdsCommand = !isChatPrompt(input.value.trim());
+      // Rendered now, so the cursor and the scroll land after the new text.
+      flushSync(() => {
+        setTerminalMode(false);
+        if (holdsCommand) addOutputMessage('Quote not added: the message box holds a command.', 'error');
+        else setInputValue((current) => appendQuote(current, quote));
+      });
       input.focus({ preventScroll: true });
       input.setSelectionRange(input.value.length, input.value.length);
       input.scrollTop = input.scrollHeight;
     });
-  }, [chatWorkspaceId]);
+  }, [chatWorkspaceId, addOutputMessage]);
 
   // Update CSS variable when terminal height changes (for chat panel positioning)
   useEffect(() => {

@@ -31,6 +31,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   stop();
+  vi.restoreAllMocks();
   document.getSelection()?.removeAllRanges();
 });
 
@@ -52,7 +53,7 @@ describe('QuoteSelectionButton', () => {
   beforeEach(() => {
     render(
       <>
-        <div data-quote-source="">
+        <div data-quote-source="" data-testid="chat">
           <p>chat one</p>
           <p>chat two</p>
           <p> </p>
@@ -97,7 +98,7 @@ describe('QuoteSelectionButton', () => {
     expect(button()).toBeNull();
   });
 
-  it('hides when the selection is cleared, on a scroll and on a resize', async () => {
+  it('hides when the selection is cleared, when its own pane or the page scrolls, and on a resize', async () => {
     const show = () => select(text('chat one'), 0, text('chat one'), 4);
     await show();
     expect(button()).not.toBeNull();
@@ -107,15 +108,30 @@ describe('QuoteSelectionButton', () => {
     });
     expect(button()).toBeNull();
 
-    await show();
-    expect(button()).not.toBeNull();
-    fireEvent.scroll(screen.getByText('outside'));
-    expect(button()).toBeNull();
+    for (const scrolled of [screen.getByTestId('chat'), screen.getByTestId('chat').parentElement!, document]) {
+      await show();
+      expect(button()).not.toBeNull();
+      fireEvent.scroll(scrolled);
+      expect(button()).toBeNull();
+    }
 
     await show();
     expect(button()).not.toBeNull();
     fireEvent(window, new Event('resize'));
     expect(button()).toBeNull();
+  });
+
+  it('stays while another pane scrolls, as the chat does during a run', async () => {
+    await select(text('a document'), 0, text('a document'), 10);
+    fireEvent.scroll(screen.getByTestId('chat'));
+    expect(button()).not.toBeNull();
+  });
+
+  it('stays 8 px inside the window when the selection ends below it', async () => {
+    const below = [new DOMRect(10, window.innerHeight + 200, 50, 16)] as unknown as DOMRectList;
+    vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue(below);
+    await select(text('chat one'), 0, text('chat one'), 4);
+    expect(button()).toHaveStyle({ bottom: '8px' });
   });
 
   it('keeps the selection and the focus while it is pressed', async () => {
@@ -187,8 +203,27 @@ describe('QuoteSelectionButton on a previewed file', () => {
     expect(await quoteWord(reformatted, 'k2')).toEqual({ text: 'k2', source: 'a.json', isCode: true });
   });
 
+  it('gives no line for JSON whose blank first lines are not shown', async () => {
+    const container = await open('a.json', 'json', '\n\n{\n  "k1": 1,\n  "k2": 2\n}\n');
+    expect(await quoteWord(container, 'k2')).toEqual({ text: 'k2', source: 'a.json', isCode: true });
+  });
+
+  it('is not offered for the notice above a file too long to highlight', async () => {
+    const container = await open('main.rs', 'code', `${CODE}\n${'x'.repeat(MAX_HIGHLIGHT_CHARS)}`);
+    const code = container.querySelector('code')!.firstChild!;
+    await select(screen.getByText(/too long to highlight/).firstChild!, 0, code, 7);
+    expect(button()).toBeNull();
+  });
+
+  it('restores a maximized preview, which covers the message box', async () => {
+    const container = await open('main.rs', 'code', CODE);
+    await userEvent.click(screen.getByRole('button', { name: 'Maximize preview' }));
+    await quoteWord(container, 'w5');
+    expect(screen.getByRole('button', { name: 'Maximize preview' })).toBeInTheDocument();
+  });
+
   it('gives the line of JSON shown as it is in the file', async () => {
-    const asWritten = await open('b.json', 'json', '{\n  "k1": 1,\n  "k2": 2\n}');
+    const asWritten = await open('b.json', 'json', '{\n  "k1": 1,\n  "k2": 2\n}\n');
     expect(await quoteWord(asWritten, 'k2')).toMatchObject({ isCode: true, firstLine: 3 });
   });
 
