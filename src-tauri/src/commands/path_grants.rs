@@ -647,7 +647,7 @@ mod method_tests {
         };
         // No agent by this id: the save fails.
         let pending = &fixture.state.pending_path_grants;
-        let (rx, _) = pending
+        let (mut rx, _) = pending
             .register(request_by("nobody"), "run-1".to_string())
             .await;
 
@@ -666,6 +666,12 @@ mod method_tests {
                 0,
             )]
         );
-        assert!(rx.await.is_err(), "the waiting tool gets no decision");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "the waiting tool gets no decision"
+        );
     }
 }
