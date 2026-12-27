@@ -200,6 +200,8 @@ export const summarizeToolCall = (toolName: string, params: unknown): ToolCallSu
       return { verb: 'Fetch', arg: get('url') };
     case 'ask_user':
       return { verb: 'Ask', arg: get('question') };
+    case 'view_image':
+      return { verb: 'View image', arg: get('path') };
     case 'create_vega_chart':
       return { verb: 'Chart', arg: get('title') || get('path') };
     case 'workspace_stopTask':
