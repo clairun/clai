@@ -44,7 +44,6 @@ const mountWithPending = (pending: PendingAskUser | null) => {
         runs: [],
         toolCalls: [],
         isStreaming: false,
-        runStartedAt: null,
         pendingAskUser: pending,
         runRetry: null,
         queuedMessageIds: [],

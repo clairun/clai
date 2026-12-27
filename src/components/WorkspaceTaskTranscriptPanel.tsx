@@ -285,9 +285,9 @@ export default function WorkspaceTaskTranscriptPanel({
                 streamingText={streamingText}
                 isStreaming={isStreaming}
                 // No running footer here: the header face above already shows
-                // this agent running, and the store only knows `isStreaming` /
-                // `runStartedAt` for runs it saw start live — a transcript
-                // opened mid-run showed nothing at all, which read as a bug.
+                // this agent running, and the store only knows `isStreaming`
+                // for runs it saw start live — a transcript opened mid-run
+                // showed nothing at all, which read as a bug.
                 hasOlderMessages={hasOlderMessages}
                 isLoadingOlderMessages={isLoadingOlderMessages}
                 onLoadOlderMessages={handleLoadOlderMessages}
