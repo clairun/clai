@@ -632,6 +632,7 @@ mod approval_routing_tests {
         let resolved = [Published::Resolved(
             ApprovalKind::Permission,
             request.request_id.clone(),
+            Some(WORKSPACE_ID.to_string()),
             0,
         )];
         assert_eq!(host.published(), resolved);

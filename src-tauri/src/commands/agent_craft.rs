@@ -81,11 +81,11 @@ pub fn delete(core: Core, params: OneFile) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     use super::*;
     use crate::assistant::host_tests::TestHost;
-    use crate::commands::path_grants::approval_destination_tests::{Fixture, DEFINITION_ID};
+    use crate::commands::path_grants::approval_destination_tests::Fixture;
     use crate::core::methods::tests::call;
 
     #[test]
@@ -106,48 +106,34 @@ mod tests {
             .starts_with("Invalid agent definition id"));
     }
 
-    /// Nothing is written: the craft directory is under the real `CLAI_HOME`,
-    /// so writing is only tried on an agent the library does not have.
+    /// The library does not have the agent, so no call reaches the craft
+    /// directory, which is in the user's real `CLAI_HOME`.
     #[tokio::test]
     async fn the_window_reaches_the_craft_by_method_name() {
         let core = Core {
             state: Fixture::new().state,
             host: TestHost::without_user(),
         };
-        let file = json!({ "definitionId": DEFINITION_ID, "path": "absent.md" });
-
-        assert_eq!(
-            call(
-                &core,
-                "agent_craft_list",
-                json!({ "definitionId": DEFINITION_ID })
-            )
-            .await,
-            Ok(json!([]))
-        );
-        let error = call(&core, "agent_craft_read", file.clone())
-            .await
-            .expect_err("no such file");
-        assert!(
-            error
-                .as_str()
-                .unwrap()
-                .starts_with("Failed to read absent.md"),
-            "{error}"
-        );
-        assert_eq!(
-            call(&core, "agent_craft_delete", file).await,
-            Ok(Value::Null),
-            "deleting a file that is gone succeeds"
-        );
-        assert_eq!(
-            call(
-                &core,
+        for (method, params) in [
+            ("agent_craft_list", json!({ "definitionId": "unknown" })),
+            (
+                "agent_craft_read",
+                json!({ "definitionId": "unknown", "path": "a.md" }),
+            ),
+            (
                 "agent_craft_write",
-                json!({ "definitionId": "unknown", "path": "a.md", "content": "" })
-            )
-            .await,
-            Err(json!("Agent definition not found: unknown"))
-        );
+                json!({ "definitionId": "unknown", "path": "a.md", "content": "" }),
+            ),
+            (
+                "agent_craft_delete",
+                json!({ "definitionId": "unknown", "path": "a.md" }),
+            ),
+        ] {
+            assert_eq!(
+                call(&core, method, params).await,
+                Err(json!("Agent definition not found: unknown")),
+                "{method}"
+            );
+        }
     }
 }

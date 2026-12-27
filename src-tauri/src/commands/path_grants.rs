@@ -549,6 +549,34 @@ mod method_tests {
     use crate::assistant::host_tests::{Published, TestHost};
     use crate::core::methods::tests::call;
 
+    fn request_by(agent_id: &str) -> PathGrantRequest {
+        PathGrantRequest {
+            request_id: "grant-1".to_string(),
+            workspace_id: Some(WORKSPACE_ID.to_string()),
+            agent_id: Some(agent_id.to_string()),
+            agent_name: None,
+            requested_path: "/srv/data".to_string(),
+            requested_access: FilesystemPathAccess::ReadOnly,
+            reason: "dataset".to_string(),
+        }
+    }
+
+    /// Answers `grant-1` with "Always allow" for `path`.
+    async fn always_allow(core: &Core, path: &str) -> Result<Value, Value> {
+        let decision = json!({
+            "kind": "allowAlways",
+            "path": path,
+            "access": "read_only",
+            "scope": "agent",
+        });
+        call(
+            core,
+            "submit_path_grant_decision",
+            json!({ "requestId": "grant-1", "decision": decision }),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn the_window_lists_and_answers_a_path_grant_by_method_name() {
         let fixture = Fixture::new();
@@ -557,15 +585,7 @@ mod method_tests {
             state: fixture.state.clone(),
             host: host.clone(),
         };
-        let request = PathGrantRequest {
-            request_id: "grant-1".to_string(),
-            workspace_id: Some(WORKSPACE_ID.to_string()),
-            agent_id: Some(ASSIGNMENT_ID.to_string()),
-            agent_name: None,
-            requested_path: "/srv/data".to_string(),
-            requested_access: FilesystemPathAccess::ReadOnly,
-            reason: "dataset".to_string(),
-        };
+        let request = request_by(ASSIGNMENT_ID);
         let pending = &fixture.state.pending_path_grants;
         let (rx, _) = pending.register(request.clone(), "run-1".to_string()).await;
         let list = || {
@@ -575,19 +595,6 @@ mod method_tests {
                 json!({ "workspaceId": WORKSPACE_ID }),
             )
         };
-        let submit = |path: &str| {
-            let decision = json!({
-                "kind": "allowAlways",
-                "path": path,
-                "access": "read_only",
-                "scope": "agent",
-            });
-            call(
-                &core,
-                "submit_path_grant_decision",
-                json!({ "requestId": "grant-1", "decision": decision }),
-            )
-        };
 
         assert_eq!(list().await, Ok(json!([request])));
         assert_eq!(
@@ -595,12 +602,14 @@ mod method_tests {
             Ok(json!({ WORKSPACE_ID: 1 }))
         );
 
-        let refused = submit("/srv").await.expect_err("wider than the request");
+        let refused = always_allow(&core, "/srv")
+            .await
+            .expect_err("wider than the request");
         assert!(refused.as_str().unwrap().contains("not widen"), "{refused}");
         assert_eq!(list().await, Ok(json!([request])), "still answerable");
         assert!(host.published().is_empty());
 
-        assert_eq!(submit("/srv/data/raw").await, Ok(Value::Null));
+        assert_eq!(always_allow(&core, "/srv/data/raw").await, Ok(Value::Null));
         assert_eq!(
             fixture.config().assignments[0].filesystem_grants[0].path,
             "/srv/data/raw"
@@ -614,16 +623,49 @@ mod method_tests {
         let resolved = [Published::Resolved(
             ApprovalKind::PathGrant,
             "grant-1".to_string(),
+            Some(WORKSPACE_ID.to_string()),
             0,
         )];
         assert_eq!(host.published(), resolved);
 
         assert_eq!(
-            submit("/srv/data/raw").await,
+            always_allow(&core, "/srv/data/raw").await,
             Err(json!(
                 "No pending path-grant with request_id `grant-1` (already resolved or cleared)"
             ))
         );
         assert_eq!(host.published(), resolved, "nothing left the queue twice");
+    }
+
+    #[tokio::test]
+    async fn an_always_allow_that_cannot_be_saved_closes_the_request_undecided() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        // No agent by this id: the save fails.
+        let pending = &fixture.state.pending_path_grants;
+        let (rx, _) = pending
+            .register(request_by("nobody"), "run-1".to_string())
+            .await;
+
+        assert_eq!(
+            always_allow(&core, "/srv/data").await,
+            Err(json!(
+                "Cannot persist path grant: workspace agent not found for id `nobody`"
+            ))
+        );
+        assert_eq!(
+            host.published(),
+            [Published::Resolved(
+                ApprovalKind::PathGrant,
+                "grant-1".to_string(),
+                Some(WORKSPACE_ID.to_string()),
+                0,
+            )]
+        );
+        assert!(rx.await.is_err(), "the waiting tool gets no decision");
     }
 }

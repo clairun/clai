@@ -600,6 +600,7 @@ mod tests {
         published.push(Published::Resolved(
             ApprovalKind::NetworkAccess,
             id.clone(),
+            Some(WORKSPACE_ID.to_string()),
             0,
         ));
         assert_eq!(host.published(), published);
