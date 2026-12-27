@@ -84,6 +84,8 @@ const PREVIEW_LINE_NUMBER_STYLE: React.CSSProperties = {
   color: 'var(--color-text-tertiary)',
   textAlign: 'right',
   userSelect: 'none',
+  // WebKitGTK knows only this one; without it a copy takes the numbers.
+  WebkitUserSelect: 'none',
   borderRight: '1px solid var(--color-divider)',
 };
 
