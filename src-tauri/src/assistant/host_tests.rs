@@ -37,7 +37,7 @@ const HOST: &str = "mirror.example.org";
 const NO_USER: &str = "No user is available to answer.";
 
 /// Records what the engine sends it.
-struct TestHost {
+pub(crate) struct TestHost {
     route: RequestRoute,
     routed: Mutex<Vec<Routed>>,
     published: Mutex<Vec<Published>>,
@@ -55,7 +55,7 @@ struct Routed {
 
 /// A request event, with the request's id and the pending count.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Published {
+pub(crate) enum Published {
     Requested(ApprovalKind, String, u32),
     Resolved(ApprovalKind, String, u32),
     Asked,
@@ -90,7 +90,7 @@ impl TestHost {
         })
     }
 
-    fn without_user() -> Arc<Self> {
+    pub(crate) fn without_user() -> Arc<Self> {
         Self::new(RequestRoute::Refuse(NO_USER.to_string()))
     }
 
@@ -98,7 +98,7 @@ impl TestHost {
         self.routed.lock().unwrap().clone()
     }
 
-    fn published(&self) -> Vec<Published> {
+    pub(crate) fn published(&self) -> Vec<Published> {
         self.published.lock().unwrap().clone()
     }
 }

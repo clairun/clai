@@ -223,6 +223,8 @@ libc = "0.2"
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
+# test: a mock window runtime, to test what a webview gets from invoke().
+tauri = { version = "2.12.0", features = ["test"] }
 # test-util enables tokio::test(start_paused) for virtual-time tests.
 tokio = { version = "1.53.1", features = ["test-util"] }
 # Temporary directories for testing

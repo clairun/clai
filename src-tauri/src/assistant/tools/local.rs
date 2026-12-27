@@ -1105,7 +1105,7 @@ impl Drop for AbandonedApprovalGuard {
 /// `Err(_)` carrying the user's reason on a denial. If the wait is abandoned
 /// without a decision, `AbandonedApprovalGuard` cancels the run so the model
 /// does not continue around a missing human decision. "Always allow" is saved
-/// on the agent by [`crate::commands::permissions::submit_permission_decision`]
+/// on the agent by [`crate::commands::permissions::submit_decision`]
 /// before the decision is delivered.
 pub(in crate::assistant) async fn await_ask_first(
     deps: &crate::assistant::engine::AssistantDeps,

@@ -33,6 +33,7 @@ mod attention_notifications;
 mod cli;
 mod commands;
 mod config;
+mod core;
 mod db;
 mod desktop_host;
 #[cfg(target_os = "linux")]
@@ -385,6 +386,11 @@ pub fn run() {
         .manage(attention_notifications::AttentionNotifications::default())
         // Setup hook - runs after app is built, gives us AppHandle
         .setup(move |app| {
+            // Before any window exists, so before any command.
+            app.manage(core::methods::Core {
+                state: app.state::<AppState>().inner().clone(),
+                host: Arc::new(app.handle().clone()),
+            });
             let mut statuses = app.state::<AppState>().mcp_discovery.clone();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -498,9 +504,8 @@ pub fn run() {
             commands::app_updates::spawn_startup_check(app.handle().clone());
             Ok(())
         })
-        // Register our custom commands
-        // These become available to JS via invoke()
-        .invoke_handler(tauri::generate_handler![
+        // What JS can invoke(): the core's methods, and these commands
+        .invoke_handler(desktop_host::core_first(tauri::generate_handler![
             // Window management
             window_core::window_set_view,
             window_core::window_open,
@@ -629,9 +634,6 @@ pub fn run() {
             commands::workspace_agents::workspace_delete_agent,
             commands::workspace_agents::workspace_set_agent_enabled,
             commands::workspace_agents::workspace_agent_default_execution,
-            commands::permissions::submit_permission_decision,
-            commands::permissions::list_pending_permission_requests,
-            commands::permissions::list_pending_permission_counts,
             commands::path_grants::submit_path_grant_decision,
             commands::path_grants::list_pending_path_grant_requests,
             commands::path_grants::list_pending_path_grant_counts,
@@ -639,7 +641,7 @@ pub fn run() {
             commands::network_access::list_pending_network_access_requests,
             commands::network_access::list_pending_network_access_counts,
             commands::sandbox::get_sandbox_status,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {

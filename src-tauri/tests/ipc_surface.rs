@@ -1,10 +1,11 @@
 //! Keeps the Tauri IPC surface and its consumer in sync.
 //!
 //! Rust cannot see either side of this boundary. A command registered in
-//! `generate_handler!` is "used" as far as the compiler is concerned even when
-//! no window ever invokes it, and an `invoke('typo')` in the frontend fails at
-//! runtime with a `Command not found` log nobody reads — which is how the
-//! AgentBridge frontend outlived its backend until `8c3f8bb4b`.
+//! `generate_handler!`, or a method of `core::methods::call`, is "used" as far
+//! as the compiler is concerned even when no window ever invokes it, and an
+//! `invoke('typo')` in the frontend fails at runtime with a `Command not found`
+//! log nobody reads — which is how the AgentBridge frontend outlived its
+//! backend until `8c3f8bb4b`.
 //!
 //! What these tests do NOT catch: a wrapper that still contains an
 //! `invoke('name')` literal but has no importers. That is unused-export
@@ -12,13 +13,13 @@
 //! `workspace_write_file` stayed alive long after its last caller. Read the
 //! guarantee here as "the two name lists agree", not "every command is reachable".
 //!
-//! The check is textual by necessity: it greps the registration macro and
-//! every `invoke('name')` literal under `../src`. That is exact as long as
-//! command names stay string literals, which `no_dynamic_invoke_call_sites`
-//! enforces. It does not parse TypeScript, so an `invoke('name')` inside a
-//! comment or a doc block counts as a call site — which fails safe in the
-//! direction that matters: it can only make a dead command look alive, never
-//! make a live one look missing.
+//! The check is textual by necessity: it greps the registration macro, the
+//! arms of `core::methods::call` and every `invoke('name')` literal under
+//! `../src`. That is exact as long as command names stay string literals, which
+//! `no_dynamic_invoke_call_sites` enforces. It does not parse TypeScript, so an
+//! `invoke('name')` inside a comment or a doc block counts as a call site —
+//! which fails safe in the direction that matters: it can only make a dead
+//! command look alive, never make a live one look missing.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -65,7 +66,7 @@ fn frontend_sources() -> Vec<(PathBuf, String)> {
 }
 
 /// Command names listed in `tauri::generate_handler![...]`, stripped of their
-/// module path.
+/// module path, and the names of the core's methods.
 fn registered_commands() -> BTreeSet<String> {
     let lib = fs::read_to_string(crate_root().join("src/lib.rs")).expect("read src/lib.rs");
     let start = lib
@@ -74,7 +75,7 @@ fn registered_commands() -> BTreeSet<String> {
     let block = &lib[start..];
     let end = block.find("])").expect("unterminated generate_handler!");
 
-    let commands: BTreeSet<String> = block[..end]
+    let mut commands: BTreeSet<String> = block[..end]
         .lines()
         .skip(1)
         .filter_map(|line| {
@@ -88,14 +89,31 @@ fn registered_commands() -> BTreeSet<String> {
         })
         .collect();
 
+    let methods =
+        fs::read_to_string(crate_root().join("src/core/methods.rs")).expect("read methods.rs");
+    for name in methods.lines().filter_map(method_arm_name) {
+        // The core answers first, so a handler of the same name is dead code.
+        assert!(
+            commands.insert(name.to_string()),
+            "`{name}` is both a core method and in generate_handler!, or twice a method"
+        );
+    }
+
     // A floor, not a count: it catches a parser that silently stopped working
     // without failing on every new command. 100 commands as of this test.
     assert!(
         commands.len() > 80,
-        "parsed only {} commands from generate_handler!; the macro's shape probably changed",
+        "parsed only {} commands; the shape of generate_handler! or of the core's methods \
+         probably changed",
         commands.len()
     );
     commands
+}
+
+/// The method name of a match arm: `"name" => …`.
+fn method_arm_name(line: &str) -> Option<&str> {
+    let (name, rest) = line.trim().strip_prefix('"')?.split_once('"')?;
+    rest.trim_start().starts_with("=>").then_some(name)
 }
 
 /// Command names passed to `invoke('...')` anywhere in the frontend.
@@ -190,7 +208,7 @@ fn every_invoked_command_is_registered() {
         .collect();
     assert!(
         missing.is_empty(),
-        "invoke() targets with no command in generate_handler! — these fail at runtime with \
+        "invoke() targets with no core method and no command in generate_handler! — these fail at runtime with \
          `Command not found`: {missing:?}"
     );
 }

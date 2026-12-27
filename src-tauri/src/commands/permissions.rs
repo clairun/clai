@@ -1,9 +1,9 @@
-//! Commands behind the ask-first approval card. The flow and the registry are
-//! in [`crate::assistant::approvals::permissions`].
+//! Core methods behind the ask-first approval card. The flow and the registry
+//! are in [`crate::assistant::approvals::permissions`].
 
 use std::collections::HashMap;
 
-use tauri::State;
+use serde::Deserialize;
 
 use crate::assistant::approvals::permissions::{
     AskFirstDecision, PendingApprovalOutcome, PermissionRequest,
@@ -11,55 +11,65 @@ use crate::assistant::approvals::permissions::{
 use crate::assistant::approvals::{publish_requested, publish_resolved};
 use crate::assistant::host::{ApprovalKind, ApprovalRequest};
 use crate::config::workspace_config;
+use crate::core::methods::Core;
 use crate::AppState;
 
-/// Tauri command — returns the list of pending permission requests for
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPending {
+    workspace_id: String,
+}
+
+/// Returns the list of pending permission requests for
 /// a workspace. The inline approval card calls this on mount so it can
 /// surface requests that were registered before it subscribed to the
 /// event stream (e.g., the user navigated to the workspace after the
 /// request fired).
-#[tauri::command]
-pub async fn list_pending_permission_requests(
-    state: State<'_, AppState>,
-    workspace_id: String,
+pub async fn list_pending(
+    core: Core,
+    params: ListPending,
 ) -> Result<Vec<PermissionRequest>, String> {
-    Ok(state
+    Ok(core
+        .state
         .pending_approvals
-        .list_for_workspace(&workspace_id)
+        .list_for_workspace(&params.workspace_id)
         .await)
 }
 
-/// Tauri command — returns the current pending-approval count per
+/// Returns the current pending-approval count per
 /// workspace. Fleet and any global attention listener call this on mount
 /// so badges reflect requests that fired before the subscription was
 /// established (e.g., the user was on another page when the agent
 /// requested approval).
-#[tauri::command]
-pub async fn list_pending_permission_counts(
-    state: State<'_, AppState>,
-) -> Result<HashMap<String, u32>, String> {
-    Ok(state.pending_approvals.counts_snapshot().await)
+pub async fn pending_counts(core: Core) -> Result<HashMap<String, u32>, String> {
+    Ok(core.state.pending_approvals.counts_snapshot().await)
 }
 
-/// Tauri command — invoked by the approval card when the user decides.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitDecision {
+    request_id: String,
+    decision: AskFirstDecision,
+}
+
+/// Called by the approval card when the user decides.
 /// "Always allow" removes the matched rules from the agent's ask-first list
 /// *before* the decision is delivered to the awaiting bash tool, so the
 /// removal survives a crash between click and command execution.
-#[tauri::command]
-pub async fn submit_permission_decision(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    request_id: String,
-    mut decision: AskFirstDecision,
-) -> Result<(), String> {
+pub async fn submit_decision(core: Core, params: SubmitDecision) -> Result<(), String> {
+    let SubmitDecision {
+        request_id,
+        mut decision,
+    } = params;
+    let host = core.host.as_ref();
     normalize_denial_reason(&mut decision)?;
     resolve_pending_approval(
-        state.inner(),
+        &core.state,
         &request_id,
         decision,
         |workspace_id, remaining| {
             publish_resolved(
-                &app,
+                host,
                 ApprovalKind::Permission,
                 &request_id,
                 workspace_id.as_deref(),
@@ -67,7 +77,7 @@ pub async fn submit_permission_decision(
             );
         },
         |request, pending| {
-            publish_requested(&app, ApprovalRequest::Permission(request), pending);
+            publish_requested(host, ApprovalRequest::Permission(request), pending);
         },
     )
     .await
@@ -295,8 +305,12 @@ mod approval_routing_tests {
     //! own.
 
     use super::*;
+    use serde_json::{json, Value};
+
     use crate::assistant::approvals::permissions::AskFirstRow;
+    use crate::assistant::host_tests::{Published, TestHost};
     use crate::commands::path_grants::approval_destination_tests::*;
+    use crate::core::methods;
 
     fn git_push() -> Vec<String> {
         vec!["git push".to_string()]
@@ -570,6 +584,108 @@ mod approval_routing_tests {
 
         assert_eq!(left, [(Some(WORKSPACE_ID.to_string()), 0)]);
         assert!(pending.list_for_workspace(WORKSPACE_ID).await.is_empty());
+    }
+
+    /// Calls a core method with the arguments the window sends.
+    async fn call(core: &Core, method: &str, params: Value) -> Result<Value, Value> {
+        methods::call(core, method, &params)
+            .expect("a core method")
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_window_lists_and_answers_a_request_by_method_name() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        let request = request_for(MAIN_ID);
+        let pending = &fixture.state.pending_approvals;
+        let (rx, _) = pending.register(request.clone(), "run-1".to_string()).await;
+
+        assert_eq!(
+            call(
+                &core,
+                "list_pending_permission_requests",
+                json!({ "workspaceId": WORKSPACE_ID }),
+            )
+            .await,
+            Ok(json!([request]))
+        );
+        assert_eq!(
+            call(&core, "list_pending_permission_counts", json!({})).await,
+            Ok(json!({ WORKSPACE_ID: 1 }))
+        );
+
+        let answer = json!({
+            "requestId": request.request_id,
+            "decision": { "kind": "deny", "reason": " not now " },
+        });
+        assert_eq!(
+            call(&core, "submit_permission_decision", answer.clone()).await,
+            Ok(Value::Null)
+        );
+        let Ok(PendingApprovalOutcome::Decision(decision)) = rx.await else {
+            panic!("expected a decision");
+        };
+        assert_eq!(
+            decision,
+            AskFirstDecision::Deny {
+                reason: Some("not now".to_string())
+            }
+        );
+        let resolved = [Published::Resolved(
+            ApprovalKind::Permission,
+            request.request_id.clone(),
+            0,
+        )];
+        assert_eq!(host.published(), resolved);
+
+        assert_eq!(
+            call(&core, "submit_permission_decision", answer).await,
+            Err(json!(format!(
+                "No pending approval with request_id `{}` (already resolved or cleared)",
+                request.request_id
+            )))
+        );
+        assert_eq!(host.published(), resolved, "nothing left the queue twice");
+    }
+
+    #[tokio::test]
+    async fn parameters_are_taken_by_name_only() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let request = request_for(MAIN_ID);
+        let id = &request.request_id;
+        let pending = &fixture.state.pending_approvals;
+        let (_rx, _) = pending.register(request.clone(), "run-1".to_string()).await;
+
+        let method = "submit_permission_decision";
+        for (params, problem) in [
+            (json!([id, { "kind": "allowOnce" }]), "expected an object"),
+            (json!({ "requestId": id }), "missing field `decision`"),
+        ] {
+            assert_eq!(
+                call(&core, method, params).await,
+                Err(json!(format!(
+                    "Invalid parameters for `{method}`: {problem}"
+                )))
+            );
+            assert_eq!(pending.list_for_workspace(WORKSPACE_ID).await.len(), 1);
+        }
+
+        let method = "list_pending_permission_counts";
+        assert_eq!(
+            call(&core, method, Value::Null).await,
+            Err(json!(format!(
+                "Invalid parameters for `{method}`: expected an object"
+            )))
+        );
     }
 }
 
