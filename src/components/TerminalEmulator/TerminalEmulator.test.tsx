@@ -2,7 +2,7 @@ import { afterEach, describe, it, expect, vi, beforeAll } from 'vitest';
 import { act, render, screen, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useNavigate } from 'react-router';
-import { dispatchFocusTerminal } from '../../utils/workspaceUiEvents';
+import { dispatchFocusTerminal, dispatchQuote } from '../../utils/workspaceUiEvents';
 
 // jsdom lacks ResizeObserver, which the composer observes on mount.
 beforeAll(() => {
@@ -230,6 +230,74 @@ describe('TerminalEmulator per-workspace composer state', () => {
     // Back to A — still maximized.
     await user.click(screen.getByText('go-A'));
     expect(fullscreenOf('A')).toBe('true');
+  });
+});
+
+describe('TerminalEmulator quotes', () => {
+  const input = () => screen.getByRole<HTMLTextAreaElement>('textbox', { hidden: true });
+
+  it('adds each quote after the draft, with the cursor at the end for the reply', async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.type(input(), 'before');
+    input().setSelectionRange(0, 0);
+    input().blur();
+
+    act(() => dispatchQuote({ text: 'first' }));
+    expect(input()).toHaveFocus();
+    await user.keyboard('reply');
+    act(() => dispatchQuote({ text: 'second', source: 'notes.md' }));
+    await user.keyboard('more');
+
+    expect(input()).toHaveValue('before\n\n> first\n\nreply\n\nFrom notes.md:\n> second\n\nmore');
+  });
+
+  it('keeps a quote in the draft of its workspace', async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    act(() => dispatchQuote({ text: 'for A' }));
+    await user.click(screen.getByText('go-B'));
+    expect(input()).toHaveValue('');
+    await user.click(screen.getByText('go-A'));
+    expect(input()).toHaveValue('> for A\n\n');
+  });
+
+  it('brings the message box back from the terminal, which keeps running', async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.click(screen.getByRole('button', { name: /terminal mode/i }));
+    expect(input()).not.toBeVisible();
+
+    act(() => dispatchQuote({ text: 'passage' }));
+
+    expect(input()).toBeVisible();
+    expect(input()).toHaveFocus();
+    expect(input()).toHaveValue('> passage\n\n');
+    expect(screen.getByTestId('workspace-terminal')).toHaveAttribute('data-visible', 'false');
+  });
+
+  it.each(['!ls', ' !ls', '/fork try this'])('adds no quote to the pending command "%s" and says so', async (command) => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.type(input(), command);
+    input().blur();
+
+    act(() => dispatchQuote({ text: 'passage' }));
+
+    expect(input()).toHaveValue(command);
+    expect(input()).toHaveFocus();
+    expect(screen.getByText('Quote not added: the message box holds a command.')).toBeInTheDocument();
+  });
+
+  it('ignores a quote when no workspace is the target', () => {
+    useFleetStore.setState({ selectedId: null });
+    render(
+      <MemoryRouter initialEntries={['/fleet']}>
+        <TerminalEmulator />
+      </MemoryRouter>
+    );
+    act(() => dispatchQuote({ text: 'passage' }));
+    expect(input()).toHaveValue('');
   });
 });
 

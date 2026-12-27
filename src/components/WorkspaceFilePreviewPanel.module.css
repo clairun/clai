@@ -304,6 +304,11 @@
   font-size: 12px;
 }
 
+/* Marks the text for quoting without a box of its own. */
+.quotable {
+  display: contents;
+}
+
 .markdownBody {
   font-size: 13px;
   line-height: 1.55;

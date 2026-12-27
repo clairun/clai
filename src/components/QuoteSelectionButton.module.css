@@ -1,0 +1,20 @@
+.button {
+  position: fixed;
+  /* Over the maximized preview (101), under the help dialog (200). */
+  z-index: 102;
+  /* The size QuoteSelectionButton.tsx places it by. */
+  width: 60px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--color-border-medium);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-md);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--color-bg-elevated-hover);
+}

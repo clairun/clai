@@ -179,6 +179,7 @@ interface VirtualizedListProps<T> {
   itemKey: (item: T, index?: number) => string;
   renderItem: (item: T, index: number) => React.ReactNode;
   className?: string;
+  'data-quote-source'?: string;
   estimateSize?: number;
   overscan?: number;
   gap?: number;
@@ -215,6 +216,7 @@ const VirtualizedListInner = <T,>({
   itemKey,
   renderItem,
   className,
+  'data-quote-source': quoteSource,
   estimateSize = DEFAULT_ESTIMATE_SIZE,
   overscan = DEFAULT_OVERSCAN,
   gap = 0,
@@ -617,7 +619,13 @@ const VirtualizedListInner = <T,>({
   }
 
   return (
-    <div ref={scrollRef} className={className} onScroll={handleScroll} onWheel={handleWheel}>
+    <div
+      ref={scrollRef}
+      className={className}
+      data-quote-source={quoteSource}
+      onScroll={handleScroll}
+      onWheel={handleWheel}
+    >
       <div
         style={{
           position: 'relative',

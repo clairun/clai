@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { useWindowUi } from '../../windowUi';
 import { useFleetStore } from '../../fleet/fleetStore';
 import { useTerminalTarget } from './useTerminalTarget';
@@ -11,10 +12,12 @@ import {
   dispatchScrollChatToBottom,
   FOCUS_TERMINAL_EVENT,
   dispatchWorkspaceUiCommand,
+  onQuote,
 } from '../../utils/workspaceUiEvents';
 import type { ContentPart } from '../../generated/bindings';
 import styles from './TerminalEmulator.module.css';
 import { restoreFailedPrompt } from '../../utils/composerRestore';
+import { appendQuote } from '../../utils/quote';
 import { computeTextareaSize } from '../../utils/composerTextarea';
 
 /** The composer's one-line height; it grows by this per line. */
@@ -646,6 +649,25 @@ const TerminalEmulator = ({
       window.removeEventListener(FOCUS_TERMINAL_EVENT, focusInput);
     };
   }, []);
+
+  useEffect(() => {
+    if (!chatWorkspaceId) return undefined;
+    return onQuote((quote) => {
+      const input = inputRef.current;
+      if (!input) return;
+      // Enter would run a command draft with the passage in it, in the shell for a "!" one.
+      const holdsCommand = !isChatPrompt(input.value.trim());
+      // Rendered now, so the cursor and the scroll land after the new text.
+      flushSync(() => {
+        setTerminalMode(false);
+        if (holdsCommand) addOutputMessage('Quote not added: the message box holds a command.', 'error');
+        else setInputValue((current) => appendQuote(current, quote));
+      });
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.scrollTop = input.scrollHeight;
+    });
+  }, [chatWorkspaceId, addOutputMessage]);
 
   // Update CSS variable when terminal height changes (for chat panel positioning)
   useEffect(() => {

@@ -8,6 +8,8 @@
  * already use.
  */
 
+import type { Quote } from './quote';
+
 export const WORKSPACE_UI_COMMAND_EVENT = 'clai-workspace-ui-command';
 const PENDING_FORK_PROMPTS_KEY = 'clai.pendingForkPrompts';
 
@@ -84,6 +86,19 @@ export const FOCUS_TERMINAL_EVENT = 'clai-focus-terminal';
 
 export const dispatchFocusTerminal = (): void => {
   window.dispatchEvent(new Event(FOCUS_TERMINAL_EVENT));
+};
+
+const QUOTE_EVENT = 'clai-quote';
+
+/** Adds a quote to the message box's draft. Nothing is sent. */
+export const dispatchQuote = (quote: Quote): void => {
+  window.dispatchEvent(new CustomEvent(QUOTE_EVENT, { detail: quote }));
+};
+
+export const onQuote = (handler: (quote: Quote) => void): (() => void) => {
+  const listener = (event: Event) => handler((event as CustomEvent<Quote>).detail);
+  window.addEventListener(QUOTE_EVENT, listener);
+  return () => window.removeEventListener(QUOTE_EVENT, listener);
 };
 
 /**

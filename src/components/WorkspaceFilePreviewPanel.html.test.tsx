@@ -125,6 +125,7 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
 
     expect(await screen.findByRole('heading', { name: 'Doc-marker' })).toBeInTheDocument();
     expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('[data-quote-source]')).not.toBeNull();
     expect(readRequests()).toEqual([{ workspaceId: 'ws-1', path, completeHtml: true }]);
   });
 
@@ -138,6 +139,19 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
 
     expect(await screen.findByTestId('vega-chart')).toHaveTextContent('"mark":"bar"');
     expect(container.querySelector('iframe')).toBeNull();
+  });
+
+  it.each([
+    ['page', 'site/index.html', '<h1>Hello</h1>'],
+    ['chart', 'charts/c.vl.json', '{"mark":"bar"}'],
+  ])('marks the source of a %s for quoting, not its preview', async (_kind, path, content) => {
+    files[path] = content;
+    const { container } = render(renderPanel(path));
+    await waitFor(() => expect(container.querySelector('iframe, [data-testid="vega-chart"]')).not.toBeNull());
+    expect(container.querySelector('[data-quote-source]')).toBeNull();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Source' }));
+    expect(container.querySelector('[data-quote-source]')).toHaveAttribute('data-quote-source', path);
   });
 
   it('shows the source with the reason when a page has too many references to preview', async () => {
@@ -170,8 +184,14 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     assets['site/clip.webm'] = { mime: 'video/webm', base64: 'V0VCTQ==' };
     const { container } = render(renderPanel('site/shadow.html'));
 
-    expect(await screen.findByText(/declarative shadow DOM .*Its source is shown instead\./)).toBeInTheDocument();
+    const notice = await screen.findByText(/declarative shadow DOM .*Its source is shown instead\./);
     expect(container.querySelector('iframe')).toBeNull();
+    // The source can be quoted, the notice above it cannot.
+    expect(container.querySelector('code')!.closest('[data-quote-source]')).toHaveAttribute(
+      'data-quote-source',
+      'site/shadow.html'
+    );
+    expect(notice.closest('[data-quote-source]')).toBeNull();
     expect(screen.getByRole('button', { name: 'Open with the system app' })).toBeInTheDocument();
     expect(mockInvoke.mock.calls.filter(([command]) => command === 'workspace_read_file_base64')).toEqual([]);
   });

@@ -785,6 +785,7 @@ const ChatMessageList = ({
           itemKey={itemKey}
           renderItem={renderItem}
           className={styles.activityList}
+          data-quote-source=""
           // Most turns are now one-line tool rows (~30px). A large estimate
           // over-allocates each not-yet-measured row, so during an active run the
           // footer/last row sits well below the real content and stick-to-bottom
