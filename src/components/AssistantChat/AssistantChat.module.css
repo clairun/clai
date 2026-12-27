@@ -165,12 +165,27 @@
 
 /* A row of its own under the list, in line with the list's side padding. The
    margin below leaves room for the focus ring, which the conversation clips. */
-.previousMessage {
+.messageJumps {
+  display: flex;
   flex-shrink: 0;
-  align-self: flex-end;
+  justify-content: flex-end;
+  gap: 4px;
   margin: 0 16px 4px;
-  padding-block: 3px;
-  white-space: nowrap;
+}
+
+.messageJumps button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-secondary);
+}
+
+.messageJumps button:hover {
+  background: var(--color-overlay-08);
+  color: var(--color-text-primary);
 }
 
 /* Empty State */

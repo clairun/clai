@@ -553,8 +553,8 @@ interface ChatMessageListProps {
   // The agent `assistant` messages are signed with, resolved against
   // `taskRoster`. Omit for sessions no workspace agent owns ("Clai").
   owner?: SessionOwner;
-  // The workspace's own conversation, not a task log: offers "My previous
-  // message".
+  // The workspace's own conversation, not a task log: offers the jumps
+  // to the user's previous and next typed message.
   isWorkspaceConversation?: boolean;
 }
 
@@ -807,13 +807,21 @@ const ChatMessageList = ({
         {/* Here rather than beside the list, so it shows in the same commit as
             the message that brings it and the list pins to its new height. */}
         {typedKeys.length > 0 && (
-          <button
-            type="button"
-            className={`${styles.loadEarlierButton} ${styles.previousMessage}`}
-            onClick={() => listRef.current?.scrollToLastAbove(typedKeys)}
-          >
-            ↑ My previous message
-          </button>
+          <div className={styles.messageJumps}>
+            {(['previous', 'next'] as const).map((direction) => (
+              <button
+                key={direction}
+                type="button"
+                title={`My ${direction} message`}
+                aria-label={`My ${direction} message`}
+                onClick={() => listRef.current?.scrollToNeighbour(typedKeys, direction)}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points={direction === 'previous' ? '6 15 12 9 18 15' : '6 9 12 15 18 9'} />
+                </svg>
+              </button>
+            ))}
+          </div>
         )}
       </TaskCardContext.Provider>
     </WorkspaceFileContext.Provider>
