@@ -282,6 +282,31 @@ describe('WorkspaceFilePreviewPanel HTML preview', () => {
     expect(await screen.findByText(refusal)).toBeInTheDocument();
   });
 
+  it.each(['Open with the system app', 'Open in editor'])(
+    'keeps a late failure of "%s" off the file opened next',
+    async (button) => {
+      const user = userEvent.setup();
+      files['site/index.html'] = '<img src="missing.png"><p>Body</p>';
+      files['notes/a.txt'] = 'plain-marker';
+      const { rerender } = render(renderPanel('site/index.html'));
+      await frameDoc('site/index.html');
+      let refuse: (reason: string) => void = () => {};
+      const read = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((command: string, args: unknown) =>
+        command === 'open_workspace_path'
+          ? new Promise((_resolve, reject) => { refuse = reject; })
+          : read(command, args));
+
+      await user.click(screen.getByRole('button', { name: button }));
+      rerender(renderPanel('notes/a.txt'));
+      expect(await screen.findByText('plain-marker')).toBeInTheDocument();
+      await act(async () => { refuse('CLAI does not open programs: site/index.html'); });
+
+      expect(screen.getByText('plain-marker')).toBeInTheDocument();
+      expect(screen.queryByText(/does not open programs/)).not.toBeInTheDocument();
+    },
+  );
+
   it('never shows a slower bundle for a file the user already left', async () => {
     let releaseSlow: (value: { mime: string; base64: string }) => void = () => {};
     files['a/slow.html'] = '<h1>Slow</h1><img src="big.png">';

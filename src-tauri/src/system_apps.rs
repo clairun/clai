@@ -681,7 +681,16 @@ fn system_text_editor_command(path: &str) -> Option<(String, Vec<String>)> {
 /// the system never runs it. `Ok(false)` when the host names no text editor
 /// or cannot start one by name (Linux only): nothing was opened.
 pub fn open_in_system_text_editor(path: &Path) -> Result<bool, String> {
-    let path_str = path.display().to_string();
+    // A name the command line cannot carry exactly would open another file.
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "{} is a file name CLAI cannot pass to other apps.",
+                path.display()
+            )
+        })?
+        .to_string();
     if let Some((bin, args)) = system_text_editor_command(&path_str) {
         return spawn_host_detached(&bin, &args, None, HostWindow::Hidden).map(|()| true);
     }
