@@ -40,6 +40,6 @@ pub mod workspace_agents;
 pub mod workspace_tasks_repo;
 
 #[cfg(test)]
-mod host_tests;
+pub(crate) mod host_tests;
 #[cfg(test)]
 mod repository_tests;

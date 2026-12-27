@@ -11,8 +11,8 @@
 //!    [`PERMISSION_ATTENTION_EVENT`] with the new per-workspace count so
 //!    the fleet card can render a badge.
 //! 4. `.await`s the oneshot until the user decides or the run is cancelled.
-//! 5. When the frontend invokes
-//!    [`submit_permission_decision`](crate::commands::permissions::submit_permission_decision),
+//! 5. When the user answers through
+//!    [`submit_decision`](crate::commands::permissions::submit_decision),
 //!    the backend looks up the sender and, for "Always allow", removes the
 //!    matched rules from the agent's ask-first list *before* delivering the
 //!    decision through the oneshot. The bash tool resumes and either runs
@@ -223,7 +223,7 @@ pub struct PendingEntry {
     pub run_id: String,
     /// The original request payload as emitted to the frontend. Stored
     /// so that components that mount after the event fired can still
-    /// discover the request via [`list_pending_permission_requests`](crate::commands::permissions::list_pending_permission_requests).
+    /// discover the request via [`list_pending`](crate::commands::permissions::list_pending).
     pub request: PermissionRequest,
 }
 
@@ -247,7 +247,7 @@ impl PendingApprovals {
     /// [`PermissionRequest`] payload (including a freshly-generated
     /// `request_id` and the matched rows), which is also stored so that
     /// late-mounting frontend components can re-discover it via
-    /// [`list_pending_permission_requests`](crate::commands::permissions::list_pending_permission_requests). Returns a receiver for
+    /// [`list_pending`](crate::commands::permissions::list_pending). Returns a receiver for
     /// the bash handler to `.await` and the new pending-count for the
     /// workspace (for the attention badge).
     pub async fn register(

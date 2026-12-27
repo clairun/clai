@@ -1,8 +1,10 @@
 //! The desktop as the engine's host: events go to the webviews, and every
-//! request that needs a human goes to the user.
+//! request that needs a human goes to the user. The webviews' commands go to
+//! the core first.
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::ipc::{Invoke, InvokeBody, InvokeError};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::assistant::approvals::network_access::{
     NETWORK_ACCESS_ATTENTION_EVENT, NETWORK_ACCESS_REQUEST_EVENT, NETWORK_ACCESS_RESOLVED_EVENT,
@@ -20,6 +22,31 @@ use crate::assistant::host::{
     ApprovalKind, ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest,
 };
 use crate::attention_notifications::AttentionNotifications;
+use crate::core::methods::{self, Core};
+
+/// Handles a command with the core's method of that name, or with
+/// `window_commands` when the core has none.
+pub fn core_first<R: Runtime>(
+    window_commands: impl Fn(Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let message = &invoke.message;
+        let reply = match message.payload() {
+            InvokeBody::Json(params) => {
+                let core = message.webview_ref().state::<Core>();
+                methods::call(&core, message.command(), params)
+            }
+            InvokeBody::Raw(_) => None,
+        };
+        let Some(reply) = reply else {
+            return window_commands(invoke);
+        };
+        invoke
+            .resolver
+            .respond_async(async move { reply.await.map_err(InvokeError) });
+        true
+    }
+}
 
 impl EngineHost for AppHandle {
     fn publish(&self, event: EngineEvent<'_>) -> Result<(), String> {
@@ -145,5 +172,72 @@ mod tests {
             assert_eq!(names.resolved, format!("{prefix}://resolved"));
             assert_eq!(names.attention, format!("{prefix}://attention"));
         }
+    }
+}
+
+// Linux only: a Windows test binary that builds a Tauri app does not start
+// (tauri-apps/tauri#13419).
+#[cfg(all(test, target_os = "linux"))]
+mod core_first_tests {
+    use serde_json::{json, Value};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+
+    use super::*;
+    use crate::assistant::host_tests::TestHost;
+    use crate::commands::path_grants::approval_destination_tests::Fixture;
+
+    #[tauri::command]
+    fn window_command(some_text: String) -> String {
+        format!("window: {some_text}")
+    }
+
+    #[test]
+    fn a_command_goes_to_the_core_or_else_to_the_window() {
+        let app = mock_builder()
+            .manage(Core {
+                state: Fixture::new().state,
+                host: TestHost::without_user(),
+            })
+            .invoke_handler(core_first(tauri::generate_handler![window_command]))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |command: &str, args: Value| {
+            let request = InvokeRequest {
+                cmd: command.to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: args.into(),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            };
+            get_ipc_response(&webview, request).map(|body| body.deserialize::<Value>().unwrap())
+        };
+
+        assert_eq!(
+            invoke("list_pending_permission_counts", json!({})),
+            Ok(json!({}))
+        );
+        assert_eq!(
+            invoke(
+                "submit_permission_decision",
+                json!({ "requestId": "gone", "decision": { "kind": "allowOnce" } })
+            ),
+            Err(json!(
+                "No pending approval with request_id `gone` (already resolved or cleared)"
+            ))
+        );
+        assert_eq!(
+            invoke("window_command", json!({ "someText": "hi" })),
+            Ok(json!("window: hi"))
+        );
+        assert_eq!(
+            invoke("no_such_command", json!({})),
+            Err(json!("Command no_such_command not found"))
+        );
     }
 }
