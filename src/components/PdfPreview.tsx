@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type RefObject } from 'react';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import { readWorkspaceFileBase64 } from '../workspace/client';
 import { base64ToBytes } from '../utils/htmlBundle';
-import { openPdf, pdfErrorMessage, type PdfDocument } from '../utils/pdfDocument';
+import { openPdf, pdfErrorMessage, renderPdfText, type PdfDocument } from '../utils/pdfDocument';
 import styles from './WorkspaceFilePreviewPanel.module.css';
 
 // 1 fits the page to the panel's width.
@@ -33,9 +33,10 @@ interface PdfPageProps {
   queueRef: RefObject<Promise<void>>;
 }
 
-/** One page, holding a canvas only while it is within a screen of the visible area. */
+/** One page, holding a canvas and its text only while it is within a screen of the visible area. */
 function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
   const [failed, setFailed] = useState(!page);
   const size = page?.getViewport({ scale: 1 }) ?? { width: 1, height: 1 };
@@ -92,9 +93,32 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
     };
   }, [page, near, width, queueRef]);
 
+  // Starts after the page's first drawing; no drawing waits for it. A new width
+  // needs no new text: CSS scales it with the page.
+  useEffect(() => {
+    const host = textRef.current;
+    if (!host || !page || !near) return undefined;
+    let outdated = false;
+    const addText = async () => {
+      if (outdated) return;
+      // Without its text the page is still shown, just not selectable.
+      const text = await renderPdfText(page).catch(() => null);
+      if (text && !outdated) host.replaceChildren(text);
+    };
+    void queueRef.current.then(addText);
+    return () => {
+      outdated = true;
+      host.replaceChildren();
+    };
+  }, [page, near, queueRef]);
+
+  // pdf.js's name for the CSS pixels per unit of the PDF.
+  const scale = { '--total-scale-factor': (width / size.width) * (page?.userUnit ?? 1) } as CSSProperties;
+
   return (
-    <div className={styles.pdfPage} style={{ width, height: (width * size.height) / size.width }}>
+    <div className={styles.pdfPage} style={{ ...scale, width, height: (width * size.height) / size.width }}>
       <div ref={hostRef} className={styles.pdfCanvas} role="img" aria-label={label} />
+      <div ref={textRef} className={styles.pdfText} />
       {failed && <p className={styles.pdfPageError}>{label} can’t be shown.</p>}
     </div>
   );
@@ -162,7 +186,15 @@ function PdfPages({ pdf, zoom }: { pdf: PdfDocument; zoom: number }) {
     >
       {width > 0 && (
         // The gap scales with the pages, which keeps the scroll position exact.
-        <div className={styles.pdfPages} style={{ gap: width * 0.02 }}>
+        <div
+          className={styles.pdfPages}
+          style={{ gap: width * 0.02 }}
+          // The browser keeps the selection when a part that can't be selected
+          // is pressed.
+          onMouseDown={({ button, target }) => {
+            if (button === 0 && !(target instanceof HTMLSpanElement)) document.getSelection()?.removeAllRanges();
+          }}
+        >
           {pdf.pages.map((page, index) => (
             <PdfPage
               key={index}
@@ -291,7 +323,9 @@ export default function PdfPreview({ workspaceId, path, openInDefaultAppProps }:
           +
         </button>
       </div>
-      <PdfPages pdf={pdf} zoom={zoom} />
+      <div className={styles.quotable} data-quote-source={path}>
+        <PdfPages pdf={pdf} zoom={zoom} />
+      </div>
     </div>
   );
 }
