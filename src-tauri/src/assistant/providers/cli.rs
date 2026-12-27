@@ -35,20 +35,8 @@ pub(crate) const OPENCODE_NO_PROJECT_CONFIG_ENV: (&str, &str) =
 
 /// Bound of one summarizer exchange. Compaction also bounds the whole
 /// attempt (`compaction::ATTEMPT_DEADLINE`, the same 600 s, started earlier)
-/// and abandons the exchange when that expires; see [`GroupKillOnDrop`].
+/// and abandons the exchange when that expires; see `sandbox::runner::GroupKillOnDrop`.
 const CLI_SUMMARY_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Kills the summarizer's process group if the exchange future is dropped
-/// before it finished, as an expired attempt deadline or a Stop does:
-/// `kill_on_drop` reaches only the direct child, not the helpers that hold
-/// its pipes.
-struct GroupKillOnDrop(Option<u32>);
-
-impl Drop for GroupKillOnDrop {
-    fn drop(&mut self) {
-        crate::assistant::sandbox::runner::kill_process_tree(self.0.take());
-    }
-}
 
 pub fn provider_descriptors() -> Vec<ProviderDescriptor> {
     vec![
@@ -500,7 +488,7 @@ async fn run_cli_json_command(
     // Capture the pid up front: `child.id()` is `None` once the child has been
     // reaped, and the timeout arm needs it to signal the group.
     let child_pid = child.id();
-    let mut abandoned = GroupKillOnDrop(child_pid);
+    let mut abandoned = crate::assistant::sandbox::runner::GroupKillOnDrop(child_pid);
 
     // The write, the wait and both reads are polled in place, never spawned:
     // dropping this call, as an expired attempt deadline or a Stop does,

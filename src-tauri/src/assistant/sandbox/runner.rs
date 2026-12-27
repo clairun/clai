@@ -27,6 +27,19 @@ pub(crate) async fn kill_and_reap(child: &mut Child) {
     }
 }
 
+/// Kills a child's process group if the future running it is dropped before
+/// the child ended, as a Stop or an expired deadline does: `kill_on_drop`
+/// reaches only the direct child. Disarm it (`.0 = None`) as soon as the
+/// child has been waited for; from then on its pid can belong to another
+/// process.
+pub(crate) struct GroupKillOnDrop(pub(crate) Option<u32>);
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        kill_process_tree(self.0.take());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SandboxCommand {
     pub argv: Vec<OsString>,
@@ -106,8 +119,13 @@ pub(crate) async fn run_spawned_child(
     // group (it was spawned as a group leader, see `prepare_stdio`), and
     // `child.id()` returns `None` once the child has been awaited/reaped.
     let child_pid = child.id();
+    let mut abandoned = GroupKillOnDrop(child_pid);
 
-    let status = match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+    let waited = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    // Ended or timed out: no longer abandoned. The timeout arm below kills
+    // the group itself, while the child is still unreaped.
+    abandoned.0 = None;
+    let status = match waited {
         Ok(result) => result.map_err(|e| format!("Shell command failed: {}", e))?,
         Err(_) => {
             // Timed out. Kill the entire process tree so descendants
@@ -252,10 +270,10 @@ pub(crate) fn prepare_stdio(command: &mut Command) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Run the child as its own process-group leader (pgid == child pid) so a
-    // timeout can SIGKILL the whole tree — sandbox launcher, shell, and any
-    // build/test grandchildren — rather than only the direct child. See
-    // `kill_process_tree`. Windows has no equivalent spawn-time flag; there the
-    // tree is reaped at timeout via `taskkill /T` instead.
+    // timeout or a Stop can SIGKILL the whole tree — sandbox launcher, shell,
+    // and any build/test grandchildren — rather than only the direct child.
+    // See `kill_process_tree`. Windows has no equivalent spawn-time flag;
+    // there the tree is reaped via `taskkill /T` instead.
     #[cfg(unix)]
     command.process_group(0);
 }
@@ -317,6 +335,80 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild survived the timeout — its process group was not reaped"
+        );
+    }
+
+    /// Stop drops the future that runs the command. The command and the
+    /// children it started must die then, as they do on a timeout: left
+    /// alone, either would create its marker.
+    #[tokio::test]
+    async fn dropping_the_run_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let command_marker = dir.path().join("command-ran");
+        let grandchild_marker = dir.path().join("grandchild-ran");
+        let script = format!(
+            "( sleep 2; touch '{}' ) & sleep 2; touch '{}'",
+            grandchild_marker.to_str().unwrap(),
+            command_marker.to_str().unwrap()
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        prepare_stdio(&mut cmd);
+        let child = cmd.spawn().expect("spawn /bin/sh");
+
+        let run = run_spawned_child(
+            child,
+            dir.path().to_path_buf(),
+            30_000,
+            1_000,
+            "Test command",
+        );
+        let stopped = timeout(Duration::from_millis(300), run).await;
+        assert!(stopped.is_err(), "the command should still be running");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!command_marker.exists(), "the command outlived its run");
+        assert!(
+            !grandchild_marker.exists(),
+            "a child of the command outlived its run"
+        );
+    }
+
+    /// A command that ended is no longer ours to kill: its pid may belong to
+    /// another process. What it left in the background keeps running.
+    #[tokio::test]
+    async fn a_finished_run_kills_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("background-ran");
+        let script = format!(
+            "( sleep 1; touch '{}' ) >/dev/null 2>&1 &",
+            marker.to_str().unwrap()
+        );
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        prepare_stdio(&mut cmd);
+        let child = cmd.spawn().expect("spawn /bin/sh");
+
+        run_spawned_child(
+            child,
+            dir.path().to_path_buf(),
+            30_000,
+            1_000,
+            "Test command",
+        )
+        .await
+        .expect("command should complete");
+
+        let ran = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert!(
+            timeout(Duration::from_secs(10), ran).await.is_ok(),
+            "the background process was killed"
         );
     }
 
