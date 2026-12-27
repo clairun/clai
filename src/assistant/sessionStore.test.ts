@@ -185,6 +185,18 @@ describe('loadSessionData — snapshot refresh preserves in-flight FE state', ()
     expect(activeRunStartedAt(useAssistantStore.getState().sessions[SESSION.id])).toBe(9);
   });
 
+  it.each([
+    [1, 2],
+    [2, 1],
+  ])('times the newest run while an older one still looks active (%i then %i)', (first, second) => {
+    // The older run missed its end event, so the store still holds it active.
+    const store = useAssistantStore.getState();
+    store.initSession(SESSION);
+    store.setRunStatus(SESSION.id, run(`run-${first}`, 'running', first));
+    store.setRunStatus(SESSION.id, run(`run-${second}`, 'running', second));
+    expect(activeRunStartedAt(useAssistantStore.getState().sessions[SESSION.id])).toBe(2);
+  });
+
   it('keeps a run that started after the snapshot was fetched', () => {
     const store = useAssistantStore.getState();
     store.initSession(SESSION);
