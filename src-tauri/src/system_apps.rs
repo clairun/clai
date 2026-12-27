@@ -690,8 +690,7 @@ pub fn open_in_system_text_editor(path: &Path) -> Result<bool, String> {
     if !command_exists("gtk-launch") {
         return Ok(false);
     }
-    spawn_host_detached("gtk-launch", &[handler, path_str], None, HostWindow::Hidden)
-        .map(|()| true)
+    spawn_host_detached("gtk-launch", &[handler, path_str], None, HostWindow::Hidden).map(|()| true)
 }
 
 /// Open `path` with the OS default application for its type: `xdg-open`
@@ -846,7 +845,10 @@ mod tests {
         let command = system_text_editor_command("/w/deploy.sh");
         let path = "/w/deploy.sh".to_string();
         if cfg!(target_os = "macos") {
-            assert_eq!(command, Some(("open".to_string(), vec!["-t".to_string(), path])));
+            assert_eq!(
+                command,
+                Some(("open".to_string(), vec!["-t".to_string(), path]))
+            );
         } else if cfg!(target_os = "windows") {
             let (bin, args) = command.unwrap();
             // A full path, so no folder is searched for a program of that name.
