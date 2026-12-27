@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import useAssistantStore from './sessionStore';
+import useAssistantStore, { activeRunStartedAt } from './sessionStore';
 import type {
   AssistantMessage,
   AssistantMessageCursor,
@@ -145,7 +145,7 @@ describe('loadSessionData — snapshot refresh preserves in-flight FE state', ()
     const state = useAssistantStore.getState();
     const s = state.sessions[SESSION.id]!;
     expect(s.isStreaming).toBe(false);
-    expect(s.runStartedAt).toBeNull();
+    expect(activeRunStartedAt(s)).toBeNull();
     expect(s.pendingAskUser).toBeNull();
     expect(s.runRetry).toBeNull();
     expect(state.streamingText[SESSION.id]).toBeUndefined();
@@ -156,14 +156,34 @@ describe('loadSessionData — snapshot refresh preserves in-flight FE state', ()
     (status) => {
       const store = useAssistantStore.getState();
       store.initSession(SESSION);
-      store.setRunStatus(SESSION.id, run('run-1', 'running'));
-      const startedAt = useAssistantStore.getState().sessions[SESSION.id]!.runStartedAt;
-      store.loadSessionData(SESSION.id, SESSION, [], [run('run-1', status)], []);
+      store.setRunStatus(SESSION.id, run('run-1', 'running', 5));
+      store.loadSessionData(SESSION.id, SESSION, [], [run('run-1', status, 5)], []);
       const s = useAssistantStore.getState().sessions[SESSION.id]!;
       expect(s.isStreaming).toBe(true);
-      expect(s.runStartedAt).toBe(startedAt);
+      expect(activeRunStartedAt(s)).toBe(5);
     },
   );
+
+  it('times a run this window never saw start from the run record', () => {
+    // After a restart or reload the run_started event is gone; the snapshot
+    // and a later delta are all this window gets.
+    const store = useAssistantStore.getState();
+    store.loadSessionData(SESSION.id, SESSION, [], [run('run-1', 'running', 5)], []);
+    store.appendDelta(SESSION.id, 'msg-1', 'Hello');
+    const s = useAssistantStore.getState().sessions[SESSION.id]!;
+    expect(s.isStreaming).toBe(true);
+    expect(activeRunStartedAt(s)).toBe(5);
+  });
+
+  it('times the next run in the session from its own start', () => {
+    const store = useAssistantStore.getState();
+    store.initSession(SESSION);
+    store.setRunStatus(SESSION.id, run('run-1', 'running', 1));
+    store.setRunStatus(SESSION.id, run('run-1', 'completed', 1));
+    expect(activeRunStartedAt(useAssistantStore.getState().sessions[SESSION.id])).toBeNull();
+    store.setRunStatus(SESSION.id, run('run-2', 'queued', 9));
+    expect(activeRunStartedAt(useAssistantStore.getState().sessions[SESSION.id])).toBe(9);
+  });
 
   it('keeps a run that started after the snapshot was fetched', () => {
     const store = useAssistantStore.getState();
@@ -171,12 +191,11 @@ describe('loadSessionData — snapshot refresh preserves in-flight FE state', ()
     store.setRunStatus(SESSION.id, run('run-2', 'running', 2));
     store.appendDelta(SESSION.id, 'msg-2', 'Hi');
     store.setAskUserPending(SESSION.id, ASK_REQUEST);
-    const startedAt = useAssistantStore.getState().sessions[SESSION.id]!.runStartedAt;
     store.loadSessionData(SESSION.id, SESSION, [], [run('run-1', 'completed', 1)], []);
     const state = useAssistantStore.getState();
     const s = state.sessions[SESSION.id]!;
     expect(s.isStreaming).toBe(true);
-    expect(s.runStartedAt).toBe(startedAt);
+    expect(activeRunStartedAt(s)).toBe(2);
     expect(s.runs.map((r) => r.id)).toEqual(['run-1', 'run-2']);
     expect(state.streamingText[SESSION.id]!['msg-2']).toBe('Hi');
     expect(s.pendingAskUser).toEqual(ASK_REQUEST);
@@ -189,12 +208,11 @@ describe('loadSessionData — snapshot refresh preserves in-flight FE state', ()
     store.setRunStatus(SESSION.id, run('run-2', 'running', 2));
     store.appendDelta(SESSION.id, 'msg-2', 'Hi');
     store.setAskUserPending(SESSION.id, ASK_REQUEST);
-    const startedAt = useAssistantStore.getState().sessions[SESSION.id]!.runStartedAt;
     store.loadSessionData(SESSION.id, SESSION, [], [run('run-1', 'completed', 1)], []);
     const state = useAssistantStore.getState();
     const s = state.sessions[SESSION.id]!;
     expect(s.isStreaming).toBe(true);
-    expect(s.runStartedAt).toBe(startedAt);
+    expect(activeRunStartedAt(s)).toBe(2);
     expect(state.streamingText[SESSION.id]!['msg-2']).toBe('Hi');
     expect(s.pendingAskUser).toEqual(ASK_REQUEST);
   });
