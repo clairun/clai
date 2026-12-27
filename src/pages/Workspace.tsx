@@ -6,6 +6,7 @@ import type { FleetOutletContext } from '../layouts/FleetLayout';
 import { workspaceDeleteAgent } from '../api/client';
 import WorkspaceSettingsModal from '../components/Settings/WorkspaceSettingsModal';
 import WorkspaceTaskTranscriptPanel from '../components/WorkspaceTaskTranscriptPanel';
+import QuoteSelectionButton from '../components/QuoteSelectionButton';
 import WorkspaceFilePreviewPanel from '../components/WorkspaceFilePreviewPanel';
 import CrewList from '../components/Agents/CrewList';
 import TaskList from '../components/Agents/TaskList';
@@ -2885,6 +2886,8 @@ const Workspace = () => {
           </aside>
         )}
       </div>
+
+      <QuoteSelectionButton key={workspaceId} />
 
       <WorkspaceSettingsModal
         isOpen={settingsOpen}

@@ -179,6 +179,8 @@ interface CodeViewProps {
    * backend already read with its 200,000-byte limit, as pretty JSON does.
    */
   highlightAnySize?: boolean;
+  /** Whether the lines shown are the file's own, so a quote may name them. */
+  isFileText?: boolean;
 }
 
 // Longest text that gets syntax highlighting and line numbers. Every file the
@@ -201,9 +203,10 @@ const lineBounds = (content: string, line: number): [number, number] | null => {
 
 // Memoized: highlighting a whole file is expensive, and the panel re-renders
 // on every workspace poll while the file is unchanged.
-export const CodeView = memo(({ content, language, line, navigationId, highlightAnySize = false }: CodeViewProps) => {
+export const CodeView = memo(({ content, language, line, navigationId, highlightAnySize = false, isFileText = true }: CodeViewProps) => {
   const theme = useAppTheme();
   const containerRef = useRef<HTMLDivElement>(null);
+  const quoteCode = isFileText ? 'file-lines' : '';
   useEffect(() => {
     if (line) containerRef.current?.querySelector(`[data-preview-line="${line}"]`)?.scrollIntoView({ block: 'center' });
   }, [content, line, navigationId]);
@@ -216,7 +219,7 @@ export const CodeView = memo(({ content, language, line, navigationId, highlight
         <p className={styles.sourceNotice}>
           This file is too long to highlight, so it&rsquo;s shown as plain text without line numbers.
         </p>
-        <pre style={PREVIEW_CODE_STYLE}>
+        <pre style={PREVIEW_CODE_STYLE} data-quote-code={quoteCode}>
           <code style={PREVIEW_CODE_TAG_STYLE}>
             {bounds ? (
               <>
@@ -231,7 +234,7 @@ export const CodeView = memo(({ content, language, line, navigationId, highlight
     );
   }
   return (
-    <div ref={containerRef}>
+    <div ref={containerRef} data-quote-code={quoteCode}>
       <SyntaxHighlighter
         language={language || 'text'}
         style={codePalette(theme)}
@@ -256,7 +259,7 @@ CodeView.displayName = 'CodeView';
 
 // JSON opens pretty-printed, except at a linked line, whose number refers to
 // the raw file.
-const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'language' | 'highlightAnySize'>) => {
+const JsonView = memo(({ content, line, navigationId }: Pick<CodeViewProps, 'content' | 'line' | 'navigationId'>) => {
   const pretty = useMemo(() => {
     if (line) return content;
     try {
@@ -265,7 +268,7 @@ const JsonView = memo(({ content, line, navigationId }: Omit<CodeViewProps, 'lan
       return content;
     }
   }, [content, line]);
-  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} highlightAnySize />;
+  return <CodeView content={pretty} language="json" line={line} navigationId={navigationId} highlightAnySize isFileText={pretty === content} />;
 });
 JsonView.displayName = 'JsonView';
 
@@ -656,6 +659,10 @@ export default function WorkspaceFilePreviewPanel({
   const viewer = file?.viewer || entry.viewer;
   const path = file?.path || entry.path;
   const hasPreview = looksLikeMarkdown(viewer, path) || looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path);
+  const showsText =
+    Boolean(file?.content) &&
+    !file?.error &&
+    (viewMode === 'source' || !(looksLikeHtml(viewer, path) || looksLikeVegaLite(viewer, path)));
 
   // Shared by the header button and the PDF preview's.
   const openInDefaultAppProps: OpenInDefaultAppProps | undefined = kind === 'artifact' && onOpenInDefaultApp ? {
@@ -879,7 +886,9 @@ export default function WorkspaceFilePreviewPanel({
         )}
         {!readsOwnBytes && loading && <div className={styles.empty}>Loading…</div>}
         {!loading && error && <div className={styles.error}>{error}</div>}
-        {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
+        <div className={styles.quotable} data-quote-source={showsText ? entry.path : undefined}>
+          {!loading && !error && renderBody(workspaceId, file, fileLocation, viewMode, handleOpenExternal, setPreviewFrame, line, navigationId)}
+        </div>
       </div>
     </aside>
   );

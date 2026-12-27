@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import { useWindowUi } from '../../windowUi';
 import { useFleetStore } from '../../fleet/fleetStore';
 import { useTerminalTarget } from './useTerminalTarget';
@@ -11,10 +12,12 @@ import {
   dispatchScrollChatToBottom,
   FOCUS_TERMINAL_EVENT,
   dispatchWorkspaceUiCommand,
+  onQuote,
 } from '../../utils/workspaceUiEvents';
 import type { ContentPart } from '../../generated/bindings';
 import styles from './TerminalEmulator.module.css';
 import { restoreFailedPrompt } from '../../utils/composerRestore';
+import { appendQuote } from '../../utils/quote';
 import { computeTextareaSize } from '../../utils/composerTextarea';
 
 /** The composer's one-line height; it grows by this per line. */
@@ -646,6 +649,22 @@ const TerminalEmulator = ({
       window.removeEventListener(FOCUS_TERMINAL_EVENT, focusInput);
     };
   }, []);
+
+  useEffect(() => {
+    if (!chatWorkspaceId) return undefined;
+    return onQuote((quote) => {
+      // Rendered now, so the cursor and the scroll land after the new text.
+      flushSync(() => {
+        setInputValue((current) => appendQuote(current, quote));
+        setTerminalMode(false);
+      });
+      const input = inputRef.current;
+      if (!input) return;
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.scrollTop = input.scrollHeight;
+    });
+  }, [chatWorkspaceId]);
 
   // Update CSS variable when terminal height changes (for chat panel positioning)
   useEffect(() => {
