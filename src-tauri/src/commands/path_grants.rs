@@ -1,11 +1,11 @@
-//! Commands behind the path-grant card. The flow and the registry are in
+//! Core methods behind the path-grant card. The flow and the registry are in
 //! [`crate::assistant::approvals::path_grants`].
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 
-use tauri::State;
+use serde::Deserialize;
 
 use crate::assistant::approvals::path_grants::{
     PathGrantDecision, PathGrantRequest, PendingPathGrantOutcome,
@@ -13,41 +13,51 @@ use crate::assistant::approvals::path_grants::{
 use crate::assistant::approvals::publish_resolved;
 use crate::assistant::host::ApprovalKind;
 use crate::config::{FilesystemPathAccess, FilesystemPathGrant, GrantOrigin};
+use crate::core::methods::Core;
 use crate::AppState;
 
-#[tauri::command]
-pub async fn list_pending_path_grant_requests(
-    state: State<'_, AppState>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPending {
     workspace_id: String,
+}
+
+pub async fn list_pending(
+    core: Core,
+    params: ListPending,
 ) -> Result<Vec<PathGrantRequest>, String> {
-    Ok(state
+    Ok(core
+        .state
         .pending_path_grants
-        .list_for_workspace(&workspace_id)
+        .list_for_workspace(&params.workspace_id)
         .await)
 }
 
-/// Tauri command — returns the current pending path-grant count per
-/// workspace. Symmetric to `list_pending_permission_counts`; used by
+/// Returns the current pending path-grant count per
+/// workspace. Symmetric to `permissions::pending_counts`; used by
 /// global attention listeners to seed badges that mounted after the
 /// originating event fired.
-#[tauri::command]
-pub async fn list_pending_path_grant_counts(
-    state: State<'_, AppState>,
-) -> Result<HashMap<String, u32>, String> {
-    Ok(state.pending_path_grants.counts_snapshot().await)
+pub async fn pending_counts(core: Core) -> Result<HashMap<String, u32>, String> {
+    Ok(core.state.pending_path_grants.counts_snapshot().await)
 }
 
-/// Tauri command invoked by the frontend modal when the user resolves a
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitDecision {
+    request_id: String,
+    decision: PathGrantDecision,
+}
+
+/// Called by the path-grant card when the user resolves a
 /// path-grant request. Validates the narrowing rules, persists `AllowAlways`
 /// decisions to the agent's stored execution config in the DB, then
 /// delivers the decision through the oneshot the awaiting tool is `.await`ing.
-#[tauri::command]
-pub async fn submit_path_grant_decision(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    request_id: String,
-    decision: PathGrantDecision,
-) -> Result<(), String> {
+pub async fn submit_decision(core: Core, params: SubmitDecision) -> Result<(), String> {
+    let SubmitDecision {
+        request_id,
+        decision,
+    } = params;
+    let state = &core.state;
     // Validate before `take` so a rejected decision leaves the request
     // pending for the user to answer again.
     let Some(request) = state.pending_path_grants.request(&request_id).await else {
@@ -59,7 +69,7 @@ pub async fn submit_path_grant_decision(
     };
     // The request has left the queue, so say so even if persisting fails.
     publish_resolved(
-        &app,
+        core.host.as_ref(),
         ApprovalKind::PathGrant,
         &request_id,
         entry.workspace_id.as_deref(),
@@ -83,7 +93,7 @@ pub async fn submit_path_grant_decision(
             return Err("Cannot persist path grant: pending entry has no workspace_id".to_string());
         };
         persist_grant_to_agent(
-            state.inner(),
+            state,
             workspace_id,
             agent_id,
             path,
@@ -527,5 +537,93 @@ mod grant_persistence_tests {
         )
         .expect_err("unknown agent");
         assert!(error.contains("not found"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod method_tests {
+    use serde_json::{json, Value};
+
+    use super::approval_destination_tests::*;
+    use super::*;
+    use crate::assistant::host_tests::{Published, TestHost};
+    use crate::core::methods::tests::call;
+
+    #[tokio::test]
+    async fn the_window_lists_and_answers_a_path_grant_by_method_name() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        let request = PathGrantRequest {
+            request_id: "grant-1".to_string(),
+            workspace_id: Some(WORKSPACE_ID.to_string()),
+            agent_id: Some(ASSIGNMENT_ID.to_string()),
+            agent_name: None,
+            requested_path: "/srv/data".to_string(),
+            requested_access: FilesystemPathAccess::ReadOnly,
+            reason: "dataset".to_string(),
+        };
+        let pending = &fixture.state.pending_path_grants;
+        let (rx, _) = pending.register(request.clone(), "run-1".to_string()).await;
+        let list = || {
+            call(
+                &core,
+                "list_pending_path_grant_requests",
+                json!({ "workspaceId": WORKSPACE_ID }),
+            )
+        };
+        let submit = |path: &str| {
+            let decision = json!({
+                "kind": "allowAlways",
+                "path": path,
+                "access": "read_only",
+                "scope": "agent",
+            });
+            call(
+                &core,
+                "submit_path_grant_decision",
+                json!({ "requestId": "grant-1", "decision": decision }),
+            )
+        };
+
+        assert_eq!(list().await, Ok(json!([request])));
+        assert_eq!(
+            call(&core, "list_pending_path_grant_counts", json!({})).await,
+            Ok(json!({ WORKSPACE_ID: 1 }))
+        );
+
+        let refused = submit("/srv").await.expect_err("wider than the request");
+        assert!(refused.as_str().unwrap().contains("not widen"), "{refused}");
+        assert_eq!(list().await, Ok(json!([request])), "still answerable");
+        assert!(host.published().is_empty());
+
+        assert_eq!(submit("/srv/data/raw").await, Ok(Value::Null));
+        assert_eq!(
+            fixture.config().assignments[0].filesystem_grants[0].path,
+            "/srv/data/raw"
+        );
+        assert!(matches!(
+            rx.await,
+            Ok(PendingPathGrantOutcome::Decision(
+                PathGrantDecision::AllowAlways { path, .. }
+            )) if path == "/srv/data/raw"
+        ));
+        let resolved = [Published::Resolved(
+            ApprovalKind::PathGrant,
+            "grant-1".to_string(),
+            0,
+        )];
+        assert_eq!(host.published(), resolved);
+
+        assert_eq!(
+            submit("/srv/data/raw").await,
+            Err(json!(
+                "No pending path-grant with request_id `grant-1` (already resolved or cleared)"
+            ))
+        );
+        assert_eq!(host.published(), resolved, "nothing left the queue twice");
     }
 }

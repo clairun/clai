@@ -5,8 +5,7 @@
 
 use std::cmp::Reverse;
 
-use serde::Serialize;
-use tauri::State;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::assistant::approvals::network_access::NetworkAccessRequest;
@@ -17,6 +16,7 @@ use crate::assistant::tools::ask_user::{self, PendingAsk};
 use crate::assistant::types::{AgentRefSnapshot, AssistantMessage, AssistantRun, ContentPart};
 use crate::assistant::workspace_agents::{agent_display_names, load_workspace_agent_rows};
 use crate::assistant::workspace_tasks_repo::{self, WorkspaceTaskResponse};
+use crate::core::methods::Core;
 use crate::db::DbPool;
 use crate::workspace_index::WorkspaceLocator;
 use crate::AppState;
@@ -156,16 +156,20 @@ fn emptied(part: ContentPart) -> ContentPart {
     }
 }
 
+#[derive(Deserialize)]
+pub struct StartupSnapshot {
+    limit: Option<u32>,
+    keep: Option<String>,
+}
+
 /// The `limit` most recently active workspaces (default 8, max 32), most
 /// recent first, followed by any older workspace with a pending approval,
 /// path grant or question, or that is `keep` (the Fleet's selected one).
-#[tauri::command]
-pub async fn fleet_snapshot(
-    limit: Option<u32>,
-    keep: Option<String>,
-    state: State<'_, AppState>,
+pub async fn startup_snapshot(
+    core: Core,
+    params: StartupSnapshot,
 ) -> Result<Vec<FleetWorkspace>, String> {
-    snapshot(state.inner(), limit, keep.as_deref()).await
+    snapshot(&core.state, params.limit, params.keep.as_deref()).await
 }
 
 async fn snapshot(
@@ -302,12 +306,15 @@ async fn workspace_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::host_tests::TestHost;
     use crate::assistant::types::{
         AssistantRun, ContentPart, MessageOrigin, MessageRole, RunStatus, RunTrigger,
         SessionContext,
     };
     use crate::config::{workspace_config, AppConfig, WorkspaceConfig};
+    use crate::core::methods::tests::call;
     use crate::workspace_index::WorkspaceIndex;
+    use serde_json::json;
 
     const BUSY: &str = "11111111-1111-4111-8111-111111111111";
     const IDLE: &str = "22222222-2222-4222-8222-222222222222";
@@ -768,6 +775,32 @@ mod tests {
             .expect("snapshot");
         let ids: Vec<_> = top.into_iter().map(|w| w.workspace_id).collect();
         assert_eq!(ids, [BUSY, KEPT]);
+    }
+
+    #[tokio::test]
+    async fn the_window_gets_the_snapshot_by_method_name() {
+        const KEPT: &str = "99999999-9999-4999-8999-999999999999";
+        let temp = tempfile::tempdir().expect("temp dir");
+        let core = Core {
+            state: busy_and(KEPT, &temp).await,
+            host: TestHost::without_user(),
+        };
+        for (params, expected) in [
+            (json!({}), vec![BUSY, KEPT]),
+            (json!({ "limit": 1, "keep": null }), vec![BUSY]),
+            (json!({ "limit": 1, "keep": KEPT }), vec![BUSY, KEPT]),
+        ] {
+            let snapshot = call(&core, "fleet_snapshot", params.clone())
+                .await
+                .expect("snapshot");
+            let ids: Vec<_> = snapshot
+                .as_array()
+                .expect("workspaces")
+                .iter()
+                .map(|workspace| workspace["workspaceId"].as_str().expect("id"))
+                .collect();
+            assert_eq!(ids, expected, "{params}");
+        }
     }
 
     /// A row with an explicit time and origin; `create_message` stamps now.

@@ -1,9 +1,9 @@
-//! Commands behind the network access card. The flow and the registry are in
+//! Core methods behind the network access card. The flow and the registry are in
 //! [`crate::assistant::approvals::network_access`].
 
 use std::collections::HashMap;
 
-use tauri::State;
+use serde::Deserialize;
 
 use crate::assistant::approvals::network_access::{
     LocalListenerCard, NetworkAccessDecision, NetworkAccessRequest, PendingNetworkOutcome,
@@ -16,40 +16,50 @@ use crate::assistant::network::matcher::{
 use crate::commands::permissions::normalize_reason;
 use crate::config::types::LocalPortGrant;
 use crate::config::{workspace_config, NetworkPolicy};
+use crate::core::methods::Core;
 use crate::AppState;
 
-#[tauri::command]
-pub async fn list_pending_network_access_requests(
-    state: State<'_, AppState>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPending {
     workspace_id: String,
+}
+
+pub async fn list_pending(
+    core: Core,
+    params: ListPending,
 ) -> Result<Vec<NetworkAccessRequest>, String> {
-    Ok(state
+    Ok(core
+        .state
         .pending_network_requests
-        .list_for_workspace(&workspace_id)
+        .list_for_workspace(&params.workspace_id)
         .await)
 }
 
-#[tauri::command]
-pub async fn list_pending_network_access_counts(
-    state: State<'_, AppState>,
-) -> Result<HashMap<String, u32>, String> {
-    Ok(state.pending_network_requests.counts_snapshot().await)
+pub async fn pending_counts(core: Core) -> Result<HashMap<String, u32>, String> {
+    Ok(core.state.pending_network_requests.counts_snapshot().await)
 }
 
-#[tauri::command]
-pub async fn submit_network_access_decision(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitDecision {
     request_id: String,
     decision: NetworkAccessDecision,
-) -> Result<(), String> {
+}
+
+pub async fn submit_decision(core: Core, params: SubmitDecision) -> Result<(), String> {
+    let SubmitDecision {
+        request_id,
+        decision,
+    } = params;
+    let host = core.host.as_ref();
     resolve_network_request(
-        state.inner(),
+        &core.state,
         &request_id,
         decision,
         |workspace_id, remaining| {
             publish_resolved(
-                &app,
+                host,
                 ApprovalKind::NetworkAccess,
                 &request_id,
                 workspace_id.as_deref(),
@@ -57,7 +67,7 @@ pub async fn submit_network_access_decision(
             );
         },
         |request, pending| {
-            publish_requested(&app, ApprovalRequest::NetworkAccess(request), pending);
+            publish_requested(host, ApprovalRequest::NetworkAccess(request), pending);
         },
     )
     .await
@@ -276,7 +286,10 @@ fn add_local_port(policy: &mut NetworkPolicy, grant: &LocalPortGrant) -> bool {
 mod tests {
     use super::*;
     use crate::assistant::approvals::network_access::tests::request;
+    use crate::assistant::host_tests::{Published, TestHost};
     use crate::commands::path_grants::approval_destination_tests::*;
+    use crate::core::methods::tests::call;
+    use serde_json::{json, Value};
     use tokio::sync::oneshot;
 
     fn allow_list(policy: &NetworkPolicy) -> &[String] {
@@ -530,6 +543,74 @@ mod tests {
                 NetworkAccessDecision::AllowRun
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn the_window_lists_and_answers_a_network_request_by_method_name() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        // No agent by this id: “Always” cannot be saved.
+        let request = request(Some(WORKSPACE_ID), Some("nobody"), "mirror.example.org");
+        let id = &request.request_id;
+        let pending = &fixture.state.pending_network_requests;
+        let (rx, _) = pending.register(request.clone(), "run-1".into()).await;
+        let submit = |decision: Value| {
+            call(
+                &core,
+                "submit_network_access_decision",
+                json!({ "requestId": id, "decision": decision }),
+            )
+        };
+
+        assert_eq!(
+            call(
+                &core,
+                "list_pending_network_access_requests",
+                json!({ "workspaceId": WORKSPACE_ID }),
+            )
+            .await,
+            Ok(json!([request]))
+        );
+        assert_eq!(
+            call(&core, "list_pending_network_access_counts", json!({})).await,
+            Ok(json!({ WORKSPACE_ID: 1 }))
+        );
+
+        let always = json!({ "kind": "allowAlways", "entry": "mirror.example.org" });
+        submit(always).await.expect_err("the save fails");
+        let mut published = vec![Published::Requested(
+            ApprovalKind::NetworkAccess,
+            id.clone(),
+            1,
+        )];
+        assert_eq!(host.published(), published);
+
+        let run = json!({ "kind": "allowRun" });
+        assert_eq!(submit(run.clone()).await, Ok(Value::Null));
+        assert!(matches!(
+            rx.await,
+            Ok(PendingNetworkOutcome::Decision(
+                NetworkAccessDecision::AllowRun
+            ))
+        ));
+        published.push(Published::Resolved(
+            ApprovalKind::NetworkAccess,
+            id.clone(),
+            0,
+        ));
+        assert_eq!(host.published(), published);
+
+        assert_eq!(
+            submit(run).await,
+            Err(json!(format!(
+                "No pending network access request `{id}` (already resolved or cleared)"
+            )))
+        );
+        assert_eq!(host.published(), published, "nothing left the queue twice");
     }
 
     /// Nothing would be saved, so “Always” is refused rather than reported
