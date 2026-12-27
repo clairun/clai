@@ -63,6 +63,11 @@ pub async fn execute_tool(
                 .map_err(|e| format!("Invalid create_vega_chart params: {}", e))?;
             super::vega_chart::execute(context, params)
         }
+        super::view_image::VIEW_IMAGE => {
+            let params: super::view_image::ViewImageParams = serde_json::from_value(params)
+                .map_err(|e| format!("Invalid view_image params: {}", e))?;
+            super::view_image::execute(deps, context, params).await
+        }
         _ => execute_external_mcp_tool(deps, context, unqualified, params).await,
     }
 }

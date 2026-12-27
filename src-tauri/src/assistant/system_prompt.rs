@@ -352,7 +352,7 @@ pub(crate) fn build_system_prompt(
         push_shell_capability_lines(&mut prompt, context, sandbox);
     } else {
         prompt.push_str(
-            "- Shell mode: off — no `bash_exec` and no filesystem tools. Do not plan work that depends on reading or writing files; say plainly that you lack the access if a request needs it. `create_vega_chart` still saves charts for you, and `history_query` still reads this workspace's conversation record.\n",
+            "- Shell mode: off — no `bash_exec` and no filesystem tools. Do not plan work that depends on reading or writing files; say plainly that you lack the access if a request needs it. `create_vega_chart` still saves charts for you, `view_image` still shows you an image file, and `history_query` still reads this workspace's conversation record.\n",
         );
     }
 

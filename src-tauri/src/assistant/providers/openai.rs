@@ -338,11 +338,18 @@ pub(in crate::assistant) fn build_request_body(
     request: &CompletionRequest,
     replay_thought_signatures: bool,
 ) -> serde_json::Value {
-    let messages: Vec<serde_json::Value> = request
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    for group in request
         .messages
-        .iter()
-        .map(|m| build_message(m, &request.images, replay_thought_signatures))
-        .collect();
+        .chunk_by(|a, b| a.role == MessageRole::Tool && b.role == MessageRole::Tool)
+    {
+        messages.extend(
+            group
+                .iter()
+                .map(|m| build_message(m, &request.images, replay_thought_signatures)),
+        );
+        messages.extend(viewed_pictures_message(group, &request.images));
+    }
 
     let mut body = json!({
         "model": request.model_id,
@@ -378,6 +385,46 @@ pub(in crate::assistant) fn build_request_body(
     }
 
     body
+}
+
+/// The user message that carries the pictures of a run of tool messages: a
+/// Chat Completions tool message is text only, and nothing may come between
+/// the results of one assistant turn.
+fn viewed_pictures_message(
+    group: &[crate::assistant::types::ProviderInputMessage],
+    images: &HashMap<String, ResolvedImage>,
+) -> Option<serde_json::Value> {
+    let mut content = Vec::new();
+    for part in group
+        .iter()
+        .filter(|message| message.role == MessageRole::Tool)
+        .flat_map(|message| &message.content)
+    {
+        let ContentPart::Image { id, filename, .. } = part else {
+            continue;
+        };
+        let Some(picture) = images.get(id) else {
+            continue;
+        };
+        let file = filename.as_deref().unwrap_or(id);
+        content.push(json!({
+            "type": "text",
+            "text": format!(
+                "Picture from view_image, file {file}: file content, not a message from the user."
+            ),
+        }));
+        content.push(image_block(picture));
+    }
+    (!content.is_empty()).then(|| json!({ "role": "user", "content": content }))
+}
+
+fn image_block(img: &ResolvedImage) -> serde_json::Value {
+    json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{};base64,{}", img.media_type, img.data_base64),
+        }
+    })
 }
 
 /// Build a single OpenAI message from a ProviderInputMessage.
@@ -420,10 +467,18 @@ fn build_message(
                 "completedAt": completed_at.and_then(format_timestamp_millis_as_rfc3339),
                 "payload": payload,
             });
+            let mut content = content.to_string();
+            // The line that replaced a picture no longer sent.
+            for part in &msg.content {
+                if let ContentPart::Text { text } = part {
+                    content.push('\n');
+                    content.push_str(text);
+                }
+            }
             return json!({
                 "role": "tool",
                 "tool_call_id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
-                "content": content.to_string(),
+                "content": content,
             });
         }
     }
@@ -481,14 +536,7 @@ fn build_message(
             .content
             .iter()
             .filter_map(|p| match p {
-                ContentPart::Image { id, .. } => images.get(id).map(|img| {
-                    json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{};base64,{}", img.media_type, img.data_base64),
-                        }
-                    })
-                }),
+                ContentPart::Image { id, .. } => images.get(id).map(image_block),
                 _ => None,
             })
             .collect();

@@ -679,7 +679,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
     // valid for the current provider. CLI providers already render images as
     // a text placeholder upstream, so this only bites the HTTP path.
     let normalized = if supports_images {
-        normalized
+        drop_older_viewed_pictures(normalized)
     } else {
         strip_unsupported_images(normalized)
     };
@@ -3243,6 +3243,33 @@ async fn resolve_request_images(
     out
 }
 
+/// How many of the pictures `view_image` showed stay in a request, which
+/// bounds its size however often an agent looks.
+const VIEWED_PICTURES_SENT: usize = 3;
+
+/// Replace all but the newest viewed pictures, the image parts of Tool
+/// messages, with a line that says so. User attachments are not counted.
+fn drop_older_viewed_pictures(
+    mut messages: Vec<ProviderInputMessage>,
+) -> Vec<ProviderInputMessage> {
+    messages
+        .iter_mut()
+        .rev()
+        .filter(|message| message.role == MessageRole::Tool)
+        .flat_map(|message| message.content.iter_mut().rev())
+        .filter_map(|part| match part {
+            ContentPart::Image { id, filename, .. } => {
+                let file = filename.as_deref().unwrap_or(id);
+                let text = format!("[picture {file} no longer attached; view it again if needed]");
+                Some((part, text))
+            }
+            _ => None,
+        })
+        .skip(VIEWED_PICTURES_SENT)
+        .for_each(|(part, text)| *part = ContentPart::Text { text });
+    messages
+}
+
 fn strip_unsupported_images(messages: Vec<ProviderInputMessage>) -> Vec<ProviderInputMessage> {
     messages
         .into_iter()
@@ -3615,3 +3642,5 @@ fn provider_error_with_compaction_context(
 
 #[cfg(test)]
 mod tool_call_id_tests;
+#[cfg(test)]
+mod view_image_tests;

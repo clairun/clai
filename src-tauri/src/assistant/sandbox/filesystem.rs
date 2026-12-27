@@ -297,7 +297,9 @@ impl EffectiveFilesystemPolicy {
             })
     }
 
-    pub fn authorize_cwd(&self, requested: &str) -> Result<PathBuf, String> {
+    /// The resolved form of `requested`, relative to the workspace or absolute,
+    /// when the agent may read it.
+    pub fn authorize_read(&self, requested: &str) -> Result<PathBuf, String> {
         let raw = Path::new(requested);
         let path = if raw.is_absolute() {
             raw.to_path_buf()
@@ -1462,13 +1464,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(policy.authorize_cwd(".").unwrap(), workspace);
+        assert_eq!(policy.authorize_read(".").unwrap(), workspace);
         assert_eq!(
-            policy.authorize_cwd("new/child").unwrap(),
+            policy.authorize_read("new/child").unwrap(),
             workspace.join("new/child")
         );
-        assert_eq!(policy.authorize_cwd(read.to_str().unwrap()).unwrap(), read);
-        assert!(policy.authorize_cwd("../outside").is_err());
+        assert_eq!(policy.authorize_read(read.to_str().unwrap()).unwrap(), read);
+        assert!(policy.authorize_read("../outside").is_err());
     }
 
     #[cfg(unix)]
@@ -1486,7 +1488,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &escape).unwrap();
         std::os::unix::fs::symlink(workspace.join("docs"), &inside).unwrap();
         let ungranted = EffectiveFilesystemPolicy::compile(&workspace, &[], None).unwrap();
-        assert!(ungranted.authorize_cwd("escape").is_err());
+        assert!(ungranted.authorize_read("escape").is_err());
         let policy = EffectiveFilesystemPolicy::from_config(
             &workspace,
             &[
@@ -1510,11 +1512,11 @@ mod tests {
             vec![grant(&outside, SandboxPathAccess::ReadOnly)]
         );
         assert_eq!(
-            policy.authorize_cwd("escape/sub").unwrap(),
+            policy.authorize_read("escape/sub").unwrap(),
             outside.join("sub")
         );
         assert_eq!(
-            policy.authorize_cwd(inside.to_str().unwrap()).unwrap(),
+            policy.authorize_read(inside.to_str().unwrap()).unwrap(),
             workspace.join("docs")
         );
         assert!(!policy.covers(&outside, ReadWrite));
@@ -1549,10 +1551,10 @@ mod tests {
         assert_eq!(policy.workspace_root, target);
         assert_eq!(policy.mask, Some(container));
         assert_eq!(policy.path_grants, vec![grant(&home, ReadWrite)]);
-        assert_eq!(policy.authorize_cwd(".").unwrap(), target);
-        assert!(policy.authorize_cwd("escape").is_err());
+        assert_eq!(policy.authorize_read(".").unwrap(), target);
+        assert!(policy.authorize_read("escape").is_err());
         assert_eq!(
-            policy.authorize_cwd(notes.to_str().unwrap()).unwrap(),
+            policy.authorize_read(notes.to_str().unwrap()).unwrap(),
             notes
         );
         assert!(!policy.covers(&sibling, FilesystemPathAccess::ReadOnly));
@@ -1593,7 +1595,7 @@ mod tests {
         .unwrap();
         assert!(explicit.path_grants.contains(&grant(&sibling, ReadOnly)));
         assert_eq!(
-            explicit.authorize_cwd(alias.to_str().unwrap()).unwrap(),
+            explicit.authorize_read(alias.to_str().unwrap()).unwrap(),
             sibling
         );
     }
@@ -1629,8 +1631,8 @@ mod tests {
         };
         let policy = EffectiveFilesystemPolicy::compile(&workspace, &[grant], None).unwrap();
         assert!(policy.path_grants.is_empty());
-        assert_eq!(policy.authorize_cwd(".").unwrap(), workspace);
-        assert!(policy.authorize_cwd(link.to_str().unwrap()).is_err());
+        assert_eq!(policy.authorize_read(".").unwrap(), workspace);
+        assert!(policy.authorize_read(link.to_str().unwrap()).is_err());
         assert!(!policy.covers(&link, FilesystemPathAccess::ReadWrite));
         assert!(EffectiveFilesystemPolicy::compile(&link, &[], None).is_err());
     }

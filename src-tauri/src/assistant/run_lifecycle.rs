@@ -24,6 +24,8 @@ use crate::assistant::providers::failure::FailureKind;
 use crate::assistant::repository::{
     self, CreateMessageParams, CreateRunParams, CreateToolCallParams,
 };
+use crate::assistant::tools::strip_local_mcp_qualifier;
+use crate::assistant::tools::view_image::{split_picture, VIEW_IMAGE};
 use crate::assistant::types::{
     AssistantSession, ContentPart, MessageRole, ProviderConnection, RunStatus, ToolCallStatus,
     ToolInvocation,
@@ -394,12 +396,21 @@ pub(crate) async fn record_tool_call_result_with_sink(
     session_id: &str,
     run_id: &str,
     tool_call_id: &str,
-    outcome: ToolCallOutcome<'_>,
+    mut outcome: ToolCallOutcome<'_>,
     metadata_source: Option<&str>,
     on_missing: MissingToolCall,
     conversation: &mut RunConversation,
     mut emit: impl FnMut(AssistantUiEvent),
 ) -> Result<(), String> {
+    // Before the first write, so no encoded picture reaches the database.
+    let mut picture = None;
+    if let ToolCallOutcome::Completed { payload } = &mut outcome {
+        let call = repository::get_tool_call_for_session(pool, session_id, tool_call_id).await?;
+        if call.is_some_and(|call| strip_local_mcp_qualifier(&call.tool_name) == VIEW_IMAGE) {
+            (*payload, picture) = split_picture(payload.take());
+        }
+    }
+
     let (status, result, error) = tool_call_update(&outcome);
     let updated =
         match repository::update_tool_call(pool, tool_call_id, status.clone(), result, error).await
@@ -427,19 +438,21 @@ pub(crate) async fn record_tool_call_result_with_sink(
     let payload = match outcome {
         ToolCallOutcome::Completed { payload } | ToolCallOutcome::Failed { payload, .. } => payload,
     };
+    let mut content = vec![ContentPart::ToolResult {
+        tool_call_id: tool_call_id.to_string(),
+        provider_call_id,
+        payload,
+        started_at: Some(started_at),
+        completed_at,
+    }];
+    content.extend(picture);
     let message = conversation
         .create_message(
             pool,
             CreateMessageParams {
                 session_id: session_id.to_string(),
                 role: MessageRole::Tool,
-                content: vec![ContentPart::ToolResult {
-                    tool_call_id: tool_call_id.to_string(),
-                    provider_call_id,
-                    payload,
-                    started_at: Some(started_at),
-                    completed_at,
-                }],
+                content,
                 provider_metadata: tool_result_metadata(metadata_source),
                 run_id: Some(run_id.to_string()),
             },
