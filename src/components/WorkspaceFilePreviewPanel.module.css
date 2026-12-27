@@ -322,9 +322,18 @@
   flex-direction: column;
 }
 
-.htmlFrame {
+/* Holds the page and the Quote button, whose place the page reports: the button
+   is clipped to this box, and stacked in it, so under whatever covers the panel. */
+.htmlFrameArea {
   flex: 1;
   min-height: 360px;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.htmlFrame {
   width: 100%;
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);

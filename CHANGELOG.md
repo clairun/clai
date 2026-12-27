@@ -10,11 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Quote what you are answering.** Selecting text with the mouse in the chat, a
-  task log or a previewed text file shows a *Quote* button. It adds the passage
-  to the message box as a Markdown quote, with the cursor below it for your
-  reply, so one message can answer several passages. Nothing is sent. A quote
-  from a document names it (`From reports/report.md:`), and one from a source
-  file also names its lines (`From src/main.rs, lines 42-58:`).
+  task log, a previewed text file or an HTML page shows a *Quote* button. It
+  adds the passage to the message box as a Markdown quote, with the cursor below
+  it for your reply, so one message can answer several passages. Nothing is
+  sent. A quote from a document names it (`From reports/report.md:`), and one
+  from a source file also names its lines (`From src/main.rs, lines 42-58:`).
 - **PDFs open inside CLAI.** A PDF from the artifacts panel or a chat link opens
   in the file preview, with scrolling and zoom, instead of in another app. Its
   scripts never run, and there is no text selection, search, links or printing.
