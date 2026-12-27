@@ -6,7 +6,9 @@
 //! open-file / open-dir incantation, so users never write command
 //! templates), the OS's own defaults via `xdg-open` / `xdg-mime` (the OS
 //! owns the MIME → app table; we never rebuild it), and a `Custom…`
-//! template as the escape hatch for anything not in the table.
+//! template as the escape hatch for anything not in the table. With no
+//! editor chosen, a file opens in the system's text editor rather than by
+//! its own type, so it is shown and never run.
 //!
 //! Terminal editors (nvim, vim, helix) can't be spawned detached — with
 //! no TTY they die silently — so their table entries are flagged
@@ -57,7 +59,8 @@ pub struct SystemAppsStatus {
 
 /// User selection persisted in `~/.clai/config.json`. `editor`/`terminal`
 /// hold a probe-table id, the sentinel `"custom"`, or None for the
-/// default behavior (xdg-open / the terminal resolution chain).
+/// default behavior (the system's text editor for a file, xdg-open for a
+/// folder / the terminal resolution chain).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export, export_to = "bindings.ts")]
