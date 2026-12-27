@@ -652,6 +652,41 @@ mod approval_routing_tests {
         );
         assert_eq!(host.published(), resolved, "nothing left the queue twice");
     }
+
+    #[tokio::test]
+    async fn parameters_are_taken_by_name_only() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let request = request_for(MAIN_ID);
+        let id = &request.request_id;
+        let pending = &fixture.state.pending_approvals;
+        let (_rx, _) = pending.register(request.clone(), "run-1".to_string()).await;
+
+        let method = "submit_permission_decision";
+        for (params, problem) in [
+            (json!([id, { "kind": "allowOnce" }]), "expected an object"),
+            (json!({ "requestId": id }), "missing field `decision`"),
+        ] {
+            assert_eq!(
+                call(&core, method, params).await,
+                Err(json!(format!(
+                    "Invalid parameters for `{method}`: {problem}"
+                )))
+            );
+            assert_eq!(pending.list_for_workspace(WORKSPACE_ID).await.len(), 1);
+        }
+
+        let method = "list_pending_permission_counts";
+        assert_eq!(
+            call(&core, method, Value::Null).await,
+            Err(json!(format!(
+                "Invalid parameters for `{method}`: expected an object"
+            )))
+        );
+    }
 }
 
 #[cfg(test)]

@@ -175,8 +175,9 @@ mod tests {
     }
 }
 
-// Linux only: a Windows test binary that builds a Tauri app does not start
-// (tauri-apps/tauri#13419).
+// Linux only: the routing is the same on every system, and the mock app has
+// been run on Linux alone. On Windows, tauri-apps/tauri#13419 reports that such
+// a test binary does not start; not reproduced here.
 #[cfg(all(test, target_os = "linux"))]
 mod core_first_tests {
     use serde_json::{json, Value};
