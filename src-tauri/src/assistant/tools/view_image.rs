@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use super::local::filesystem_policy;
-use super::ToolExecutionContext;
+use super::{registry, ToolExecutionContext};
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::types::ContentPart;
 use crate::assistant::{display, image_store, providers, repository};
@@ -47,7 +47,15 @@ pub async fn execute(
     }
 
     let path = params.path;
-    let file = filesystem_policy(context)?.authorize_read(&path)?;
+    let file = filesystem_policy(context)?
+        .authorize_read(&path)
+        .map_err(|error| {
+            if registry::offers_path_grants(&context.run_context) {
+                format!("{error}. To ask the user for access, call `fs_request_grant`.")
+            } else {
+                error
+            }
+        })?;
     let bytes = read_picture_file(&file)
         .await
         .map_err(|error| format!("{path} {error}"))?;
@@ -247,7 +255,7 @@ pub(crate) mod tests {
     use crate::assistant::repository::CreateRunParams;
     use crate::assistant::run_context::RunContext;
     use crate::assistant::types::{ProviderConnection, RunStatus, RunTrigger};
-    use crate::config::{FilesystemPathAccess, FilesystemPathGrant};
+    use crate::config::{FilesystemPathAccess, FilesystemPathGrant, ShellAccessMode};
     use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
     use std::sync::Arc;
 
@@ -489,15 +497,25 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_link_out_of_the_workspace_needs_a_grant_on_its_target() {
-        let fixture = Fixture::new("anthropic").await;
+        let mut fixture = Fixture::new("anthropic").await;
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("secret.png");
         std::fs::write(&target, png(640, 480)).unwrap();
         let link = fixture.workspace.path().join("link.png");
         std::os::unix::fs::symlink(&target, link).unwrap();
 
-        let error = fixture.refusal("link.png").await;
-        assert!(error.contains("outside the agent's allowed filesystem grants"));
+        // Only an agent with the shell is offered the tool that asks for one.
+        for (mode, hinted) in [
+            (ShellAccessMode::Off, false),
+            (ShellAccessMode::Restricted, true),
+        ] {
+            let mut run_context = (*fixture.context.run_context).clone();
+            run_context.execution.shell.mode = mode;
+            fixture.context.run_context = Arc::new(run_context);
+            let error = fixture.refusal("link.png").await;
+            assert!(error.contains("outside the agent's allowed filesystem grants"));
+            assert_eq!(error.contains("`fs_request_grant`"), hinted, "{error}");
+        }
 
         let granted = |path: &Path| FilesystemPathGrant {
             path: path.display().to_string(),

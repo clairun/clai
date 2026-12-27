@@ -36,10 +36,10 @@ pub fn available_tools(
     tools.push(create_vega_chart_def());
     tools.push(view_image_def());
 
-    // A path grant is for `bash_exec`. With the shell off, `view_image` keeps
-    // to the workspace and the grants the agent already has.
-    if !matches!(context.execution.shell.mode, ShellAccessMode::Off) {
+    if offers_path_grants(context) {
         tools.push(fs_request_grant_def());
+    }
+    if !matches!(context.execution.shell.mode, ShellAccessMode::Off) {
         tools.push(bash_exec_def());
     }
 
@@ -56,6 +56,13 @@ pub fn available_tools(
     tools.extend(external_tools.iter().cloned());
 
     tools
+}
+
+/// Whether an agent is offered `fs_request_grant`. A path grant is for
+/// `bash_exec`: with the shell off, `view_image` keeps to the workspace and
+/// the grants the agent already has.
+pub(super) fn offers_path_grants(context: &RunContext) -> bool {
+    !matches!(context.execution.shell.mode, ShellAccessMode::Off)
 }
 
 /// Why `net_request_access` is not offered to an agent, or `None` when it

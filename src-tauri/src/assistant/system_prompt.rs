@@ -333,7 +333,7 @@ pub(crate) fn build_system_prompt(
         ));
     } else {
         prompt.push_str(&format!(
-            "- Your workspace (id `{workspace_id}`) is where the charts you save appear to the user as **artifacts** in the CLAI app. You have no shell and no filesystem tools this session: you cannot read, write, list, or search files. Chat is your output channel — put findings in your reply instead of promising files you cannot write.\n",
+            "- Your workspace (id `{workspace_id}`) is where the charts you save appear to the user as **artifacts** in the CLAI app. You have no shell this session: apart from opening image files with `view_image`, you cannot read, write, list, or search files. Chat is your output channel — put findings in your reply instead of promising files you cannot write.\n",
         ));
     }
     prompt.push_str(
@@ -352,7 +352,7 @@ pub(crate) fn build_system_prompt(
         push_shell_capability_lines(&mut prompt, context, sandbox);
     } else {
         prompt.push_str(
-            "- Shell mode: off — no `bash_exec` and no filesystem tools. Do not plan work that depends on reading or writing files; say plainly that you lack the access if a request needs it. `create_vega_chart` still saves charts for you, `view_image` still shows you an image file, and `history_query` still reads this workspace's conversation record.\n",
+            "- Shell mode: off — no `bash_exec` and no filesystem tools except `view_image`. Do not plan other work that depends on reading or writing files; say plainly that you lack the access if a request needs it. `create_vega_chart` still saves charts for you, and `history_query` still reads this workspace's conversation record.\n",
         );
     }
 
@@ -1384,7 +1384,7 @@ mod tests {
                 "shell-off prompt still says {instruction}"
             );
         }
-        assert!(text.contains("no `bash_exec` and no filesystem tools"));
+        assert!(text.contains("no `bash_exec` and no filesystem tools except `view_image`"));
         // Charts and the history DB survive: neither needs a shell.
         assert!(text.contains("`create_vega_chart`"));
         assert!(text.contains("## Conversation History Database"));
