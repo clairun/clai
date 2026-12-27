@@ -41,7 +41,7 @@ pub enum AssistantUiEvent {
     },
     SessionCompacted {
         compaction: AssistantCompaction,
-        summary_message: AssistantMessage,
+        summary_message: Box<AssistantMessage>,
     },
     /// Progress of one compaction attempt, manual or automatic; see
     /// [`CompactionUpdate`]. Shown outside the transcript.

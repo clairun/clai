@@ -30,6 +30,27 @@ pub struct WorkspaceLocator {
     /// — deriving it here by hand is what made this locator disagree with the
     /// snapshot about `paused`. Refreshed via `insert_config`.
     pub schedule: ScheduleSurface,
+    /// Mirrors `WorkspaceConfig::connected_workspace_ids`.
+    pub connected_workspace_ids: Vec<String>,
+    /// Mirrors `WorkspaceConfig::refuses_workspace_work`.
+    pub refuses_workspace_work: bool,
+}
+
+impl WorkspaceLocator {
+    /// Whether this workspace lists `workspace_id`: its own half of a
+    /// connection.
+    pub fn lists(&self, workspace_id: &str) -> bool {
+        self.connected_workspace_ids
+            .iter()
+            .any(|id| id == workspace_id)
+    }
+}
+
+/// A connected workspace, as the main agent is told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedWorkspace {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone)]
@@ -209,7 +230,34 @@ impl WorkspaceIndex {
             starred_at: config.starred_at,
             default_agent_id: config.main_agent_id().to_string(),
             schedule: config.schedule.surface(),
+            connected_workspace_ids: config.connected_workspace_ids.clone(),
+            refuses_workspace_work: config.refuses_workspace_work,
         });
+    }
+
+    /// The workspaces connected to `id`: each lists the other.
+    pub fn connected(&self, id: &str) -> Vec<ConnectedWorkspace> {
+        let listed = self.by_id.get(id).map(|own| &own.connected_workspace_ids);
+        listed
+            .into_iter()
+            .flatten()
+            .filter_map(|other| self.by_id.get(other))
+            .filter(|other| other.lists(id))
+            .map(|other| ConnectedWorkspace {
+                id: other.id.clone(),
+                title: other.title.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether `id`, absent from the index, may still exist: its folder, or a
+    /// folder that could hold it, was not readable at start.
+    pub fn may_be_unreadable(&self, id: &str) -> bool {
+        !self.scan_errors.is_empty()
+            || self
+                .load_failures
+                .iter()
+                .any(|failure| failure.path.ends_with(id))
     }
 
     /// Insert an already-built locator, no `config.json` read involved.

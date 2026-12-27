@@ -16,6 +16,7 @@ use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_lifecycle::{self, RunEnd};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
+use crate::assistant::tools::workspace_messages;
 use crate::assistant::tools::workspace_tasks::{self, FinishedCycle};
 use crate::assistant::types::{
     AssistantMessage, AssistantRun, AssistantSession, ContentPart, MessageId, ProviderConnection,
@@ -96,10 +97,12 @@ pub async fn send_message(
     })
 }
 
-/// Restart: kicks every session restart recovery left with pending signals.
+/// Restart: delivers the results other workspaces are still owed, then kicks
+/// every session restart recovery left with pending signals.
 /// Each run started here holds a [`STARTUP_RESUME_BUDGET`] permit until it
 /// ends; the rest wait for one.
 pub async fn resume_workspace(deps: AssistantDeps) {
+    workspace_messages::deliver_undelivered(&deps).await;
     let sessions = match signals::sessions_with_pending(&deps.pool).await {
         Ok(sessions) => sessions,
         Err(error) => {

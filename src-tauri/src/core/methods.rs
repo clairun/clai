@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::assistant::host::EngineHost;
-use crate::commands::{agent_craft, fleet, network_access, path_grants, permissions};
+use crate::commands::{
+    agent_craft, fleet, network_access, path_grants, permissions, workspace_connections,
+};
 use crate::AppState;
 
 /// What a method works with. Clones share the same resources.
@@ -68,6 +70,12 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "agent_craft_delete" => answer(method, params, |params| async move {
             agent_craft::delete(core, params)
+        }),
+        "workspace_set_connected" => answer(method, params, |params| async move {
+            workspace_connections::set_connected(core, params)
+        }),
+        "workspace_set_refuses_work" => answer(method, params, |params| async move {
+            workspace_connections::set_refuses_work(core, params)
         }),
         _ => return None,
     })

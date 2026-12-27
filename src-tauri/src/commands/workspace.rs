@@ -2898,6 +2898,11 @@ pub struct WorkspaceListEntry {
     /// User starred this workspace — the rail pins it in the "Starred"
     /// section. Derived from `WorkspaceConfig::starred_at > 0`.
     pub starred: bool,
+    /// The workspaces this one lists. Two are connected while each lists the
+    /// other.
+    pub connected_workspace_ids: Vec<String>,
+    /// The user paused work from connected workspaces.
+    pub refuses_workspace_work: bool,
     pub updated_at: i64,
     /// Why the workspace's database could not be opened. The rail
     /// still lists the workspace, so one damaged database does not hide the
@@ -3000,8 +3005,15 @@ pub async fn workspace_fork(
     request: WorkspaceForkRequest,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let source_id = resolve_workspace_id(state.inner(), Some(request.workspace_id))?;
-    let (source_root, source_config) = load_workspace_config_for_id(state.inner(), &source_id)?;
+    fork_workspace(request, state.inner()).await
+}
+
+pub(crate) async fn fork_workspace(
+    request: WorkspaceForkRequest,
+    state: &AppState,
+) -> Result<String, String> {
+    let source_id = resolve_workspace_id(state, Some(request.workspace_id))?;
+    let (source_root, source_config) = load_workspace_config_for_id(state, &source_id)?;
 
     let now = now_millis();
     let new_id = uuid::Uuid::new_v4().to_string();
@@ -3072,6 +3084,9 @@ pub async fn workspace_fork(
         main_agent,
         assignments,
         filesystem_grants: forkable_grants(&source_config.filesystem_grants, &source_root),
+        // The user connects each workspace himself, and a new one takes work.
+        connected_workspace_ids: Vec::new(),
+        refuses_workspace_work: false,
         // Carries version (+ any future top-level config fields) over unchanged.
         ..source_config.clone()
     };
@@ -3185,6 +3200,8 @@ async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, St
             next_run_in_seconds,
             unread,
             starred: locator.starred_at > 0,
+            connected_workspace_ids: locator.connected_workspace_ids,
+            refuses_workspace_work: locator.refuses_workspace_work,
             updated_at: locator.updated_at,
             unavailable,
         });
@@ -3807,6 +3824,8 @@ mod tests {
             starred_at: 0,
             default_agent_id: "agent-1".to_string(),
             schedule: ScheduleSurface::default(),
+            connected_workspace_ids: Vec::new(),
+            refuses_workspace_work: false,
         }
     }
 

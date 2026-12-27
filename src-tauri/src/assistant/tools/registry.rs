@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use crate::assistant::run_context::RunContext;
 use crate::assistant::signals::AGENT_SENDS_PER_HOUR;
 use crate::assistant::tools::ask_user::AskUserParams;
+use crate::assistant::tools::workspace_messages::SendWorkspaceMessageParams;
 use crate::assistant::tools::workspace_tasks::{
     AssignWorkspaceTaskParams, GetWorkspaceTaskResultParams, ListWorkspaceAgentsParams,
     SendWorkspaceTaskMessageParams, StopWorkspaceTaskParams, MAX_TASK_MESSAGE_CHARS,
@@ -26,6 +27,9 @@ pub fn available_tools(
         tools.push(workspace_get_task_result_def());
         tools.push(workspace_send_task_message_def());
         tools.push(workspace_stop_task_def());
+        if !context.connected_workspaces.is_empty() {
+            tools.push(workspace_send_message_def());
+        }
         if !is_task_session {
             tools.push(ask_user_def());
         }
@@ -140,6 +144,7 @@ fn all_builtin_defs() -> Vec<ToolDefinition> {
         workspace_get_task_result_def(),
         workspace_send_task_message_def(),
         workspace_stop_task_def(),
+        workspace_send_message_def(),
         ask_user_def(),
         fs_request_grant_def(),
         bash_exec_def(),
@@ -187,6 +192,15 @@ fn workspace_stop_task_def() -> ToolDefinition {
     tool::<StopWorkspaceTaskParams>(
         "workspace_stopTask",
         "Request cancellation of a task's current run and its unfinished subtasks. The task becomes `stopping`, then `stopped` once its run winds down; a stopped task's result still arrives as an automated event. Stopping a task that already ended fails with `already_terminal`.",
+    )
+}
+
+fn workspace_send_message_def() -> ToolDefinition {
+    tool::<SendWorkspaceMessageParams>(
+        "workspace_sendMessage",
+        &format!(
+            "Give the main agent of a connected workspace a task by sending it a message, or, with `taskId`, follow up on a task you gave it. Returns the task's id. Do not poll: the answer arrives later as an automated event in this session and wakes you, so you can end your turn. It sees neither this conversation nor this workspace's files: put everything it needs in the message, as text or as references it can reach (repository URL, branch, commit). Messages are at most {MAX_TASK_MESSAGE_CHARS} characters; a workspace accepts {AGENT_SENDS_PER_HOUR} per hour from this one.",
+        ),
     )
 }
 

@@ -250,7 +250,7 @@ export type FailureKind = "auth" | "usage_limit" | "billing" | "model_unavailabl
 /**
  * Why a `failed` task failed; set exactly when the status is `failed`.
  */
-export type FailureReason = "blocked" | "error" | "restart" | "connection_unavailable";
+export type FailureReason = "blocked" | "error" | "restart" | "connection_unavailable" | "rejected";
 
 export type FilesystemCapabilityConfig = { 
 /**
@@ -462,7 +462,12 @@ export type McpServerTransportResponse = { "type": "stdio", command: string, arg
  * Who wrote a message. Everything a person typed, and every row a run
  * writes, is `User`; agent and task origins mark automated events.
  */
-export type MessageOrigin = { "kind": "user" } | { "kind": "agent", agent: AgentRefSnapshot, sessionId?: string | null, runId?: string | null, replyAddress?: string | null, } | { "kind": "task", taskId: string, agent: AgentRefSnapshot, title: string, cycleNo: bigint, status: TaskStatus, };
+export type MessageOrigin = { "kind": "user" } | { "kind": "agent", agent: AgentRefSnapshot, sessionId?: string | null, runId?: string | null, replyAddress?: string | null, } | { "kind": "task", taskId: string, agent: AgentRefSnapshot, title: string, cycleNo: bigint, status: TaskStatus, } | { "kind": "workspace", workspaceId: string, title: string, 
+/**
+ * It arrived while this workspace took no such work: only the user
+ * can start it, by writing in its task.
+ */
+rejected?: boolean, } | { "kind": "workspace_task", workspaceId: string, workspaceTitle: string, taskId: string, title: string, cycleNo: bigint, status: TaskStatus, };
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
@@ -1062,7 +1067,16 @@ unread: boolean,
  * User starred this workspace — the rail pins it in the "Starred"
  * section. Derived from `WorkspaceConfig::starred_at > 0`.
  */
-starred: boolean, updatedAt: bigint, 
+starred: boolean, 
+/**
+ * The workspaces this one lists. Two are connected while each lists the
+ * other.
+ */
+connectedWorkspaceIds: Array<string>, 
+/**
+ * The user paused work from connected workspaces.
+ */
+refusesWorkspaceWork: boolean, updatedAt: bigint, 
 /**
  * Why the workspace's database could not be opened. The rail
  * still lists the workspace, so one damaged database does not hide the
@@ -1072,7 +1086,11 @@ unavailable?: string, };
 
 export type WorkspaceSessionBinding = { session: AssistantSession, providerConnectionId: string | null, };
 
-export type WorkspaceTaskResponse = { id: string, workspaceId: string, createdByWorkspaceAgentId: string | null, createdByDisplayName: string | null, assignedToWorkspaceAgentId: string, assignedAgentDefinitionId: string, assignedAgentDisplayName: string, title: string, instructions: string, status: TaskStatus, failureReason: FailureReason | null, resultSummary: string | null, error: string | null, sessionId: string | null, runId: string | null, parentSessionId: string | null, parentRunId: string | null, parentTaskId: string | null, depth: bigint, cycleNo: bigint, 
+export type WorkspaceTaskResponse = { id: string, workspaceId: string, createdByWorkspaceAgentId: string | null, createdByDisplayName: string | null, assignedToWorkspaceAgentId: string, assignedAgentDefinitionId: string, assignedAgentDisplayName: string, title: string, instructions: string, status: TaskStatus, failureReason: FailureReason | null, resultSummary: string | null, error: string | null, sessionId: string | null, runId: string | null, parentSessionId: string | null, parentRunId: string | null, parentTaskId: string | null, 
+/**
+ * The connected workspace that asked for the task, if one did.
+ */
+askedByWorkspaceId?: string, depth: bigint, cycleNo: bigint, 
 /**
  * Set when a stop was requested for the current cycle.
  */

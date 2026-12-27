@@ -22,3 +22,4 @@ pub mod system_apps;
 pub mod terminal;
 pub mod workspace;
 pub mod workspace_agents;
+pub mod workspace_connections;

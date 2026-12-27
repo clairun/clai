@@ -142,6 +142,18 @@ pub(crate) fn build_system_prompt(
             prompt.push('\n');
         }
 
+        if !context.connected_workspaces.is_empty() {
+            let connected: Vec<String> = context
+                .connected_workspaces
+                .iter()
+                .map(|workspace| format!("{} (`workspaceId` `{}`)", workspace.title, workspace.id))
+                .collect();
+            prompt.push_str(&format!(
+                "Connected workspaces: {}. `workspace_sendMessage` gives its main agent a task; the answer arrives here when it ends. It cannot read this workspace's files: send what it needs as text, or as references it can reach (repository URL, branch, commit).\n\n",
+                connected.join(", ")
+            ));
+        }
+
         // Delegation mechanics — skipped when this manager session *is* a
         // task worker (a self-assigned task): the Task Worker Context block
         // below carries the don't-spawn-chains guidance instead, and

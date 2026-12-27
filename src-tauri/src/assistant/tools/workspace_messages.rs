@@ -1,0 +1,348 @@
+//! Work between connected workspaces. A message to one becomes a task for its
+//! main agent, in its database; when a cycle of that task ends, the result is
+//! written to the conversation that asked, in the asker's database. Each side
+//! checks its own connection list, and the asker keeps no row of the task.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::assistant::dispatcher;
+use crate::assistant::engine::AssistantDeps;
+use crate::assistant::host::EngineHost;
+use crate::assistant::repository;
+use crate::assistant::signals::{self, NewEvent};
+use crate::assistant::tools::workspace_tasks::{
+    announce_event, deliver_message, not_found, reply_address, resolve_first_connection,
+    result_event, validated_message, write_assignment,
+};
+use crate::assistant::tools::ToolExecutionContext;
+use crate::assistant::types::{AssistantMessage, MessageOrigin};
+use crate::assistant::workspace_agents::{
+    concise_agent_description, load_workspace_agent_rows, WorkspaceAgentRow,
+};
+use crate::assistant::workspace_tasks_repo::{
+    self, AskedBy, FailureReason, NewTask, TaskLineage, TaskStatus, WorkspaceTaskRow,
+};
+use crate::db::retry::{retry_busy, TxError};
+use crate::workspace_index::WorkspaceLocator;
+use crate::AppState;
+
+/// Also the answer for a workspace that does not exist: a refusal does not
+/// say which.
+const NOT_CONNECTED: &str = "not_allowed: that workspace is not connected to this one. The user connects workspaces in Settings → General.";
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendWorkspaceMessageParams {
+    /// The connected workspace's id, exactly as shown in your instructions.
+    pub workspace_id: String,
+    pub message: String,
+    /// Only for a follow-up: the id of the task you gave that workspace.
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// A message on its way to another workspace: everything that crosses.
+pub(crate) struct WorkspaceMessage<'a> {
+    pub(crate) to_workspace_id: &'a str,
+    pub(crate) from_workspace_id: &'a str,
+    pub(crate) from_title: &'a str,
+    pub(crate) text: &'a str,
+    /// Where the sender wants the answer: a task id of its own, or
+    /// `workspace` for its main conversation.
+    pub(crate) reply_address: String,
+    /// The task a follow-up is for.
+    pub(crate) task_id: Option<&'a str>,
+}
+
+/// The sender's half of `workspace_sendMessage`.
+pub(super) async fn send(
+    deps: &AssistantDeps,
+    context: &ToolExecutionContext,
+    roster: &[WorkspaceAgentRow],
+    caller: &str,
+    params: SendWorkspaceMessageParams,
+) -> Result<serde_json::Value, String> {
+    if !roster
+        .iter()
+        .any(|row| row.id == caller && row.role == "manager")
+    {
+        return Err("not_allowed: only the main agent can message other workspaces.".to_string());
+    }
+    let own = locator(&deps.state, &deps.workspace_id)?
+        .filter(|own| own.lists(&params.workspace_id))
+        .ok_or(NOT_CONNECTED)?;
+    let reply_address = reply_address(&deps.pool, roster, &context.session_id)
+        .await?
+        .ok_or("not_allowed: this is not the workspace's main conversation, so the answer could not return here.")?;
+    let received = receive(
+        &deps.state,
+        &deps.host,
+        WorkspaceMessage {
+            to_workspace_id: &params.workspace_id,
+            from_workspace_id: &deps.workspace_id,
+            from_title: &own.title,
+            text: &params.message,
+            reply_address,
+            task_id: params.task_id.as_deref(),
+        },
+    )
+    .await?;
+    let mut task = serde_json::json!({ "id": received.task_id });
+    if let Some(rejection) = received.rejection {
+        task["status"] = serde_json::json!(TaskStatus::Failed);
+        task["failureReason"] = serde_json::json!(FailureReason::Rejected);
+        task["error"] = serde_json::json!(rejection);
+    }
+    Ok(serde_json::json!({ "ok": true, "workspaceId": params.workspace_id, "task": task }))
+}
+
+/// What became of a message in the workspace it was sent to.
+pub(crate) struct Received {
+    pub(crate) task_id: String,
+    /// Why nothing runs for it unless the user there starts it.
+    pub(crate) rejection: Option<String>,
+}
+
+/// Takes a message from another workspace, as a new task for the main agent
+/// or as input for the task it follows up on. While the workspace takes no
+/// such work, the message is stored but starts nothing, unless its task is
+/// still at work. Decides from the receiving workspace's configuration and
+/// database only.
+pub(crate) async fn receive(
+    state: &AppState,
+    host: &Arc<dyn EngineHost>,
+    message: WorkspaceMessage<'_>,
+) -> Result<Received, String> {
+    let receiver = locator(state, message.to_workspace_id)?
+        .filter(|receiver| receiver.lists(message.from_workspace_id))
+        .ok_or(NOT_CONNECTED)?;
+    let rejection = format!(
+        "Rejected: workspace \"{}\" has work from other workspaces turned off. Do not retry. Its user can still start this request by writing in the task; the result will then arrive.",
+        receiver.title
+    );
+    let refuses = receiver.refuses_workspace_work;
+    let deps = workspace_deps(state, host, receiver.id).await?;
+    let origin = |rejected| MessageOrigin::Workspace {
+        workspace_id: message.from_workspace_id.to_string(),
+        title: message.from_title.to_string(),
+        rejected,
+    };
+
+    if let Some(task_id) = message.task_id {
+        let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
+            .await?
+            .filter(|task| {
+                task.asked_by
+                    .as_ref()
+                    .is_some_and(|asked_by| asked_by.workspace_id == message.from_workspace_id)
+            })
+            .ok_or_else(|| not_found(task_id))?;
+        let at_work = matches!(task.status, TaskStatus::Queued | TaskStatus::Running);
+        // A request the user has not started is not started by a follow-up
+        // either, whatever the switch says now.
+        let rejected = !at_work
+            && (refuses
+                || workspace_tasks_repo::holds_rejected(
+                    &deps.pool,
+                    task.session_id.as_deref().unwrap_or_default(),
+                )
+                .await?);
+        let sent =
+            deliver_message(&deps.pool, None, task_id, message.text, origin(rejected)).await?;
+        announce_event(&deps, sent).await;
+        return Ok(Received {
+            task_id: task.id,
+            rejection: rejected.then_some(rejection),
+        });
+    }
+
+    let text = validated_message(message.text)?;
+    let roster = load_workspace_agent_rows(state, &deps.workspace_id)?;
+    let main = roster
+        .iter()
+        .find(|row| row.role == "manager" && row.enabled)
+        .ok_or("agent_disabled: that workspace has no enabled main agent.")?;
+    let connection = resolve_first_connection(&deps, main)?;
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let task = NewTask {
+        id: &task_id,
+        created_by_workspace_agent_id: None,
+        assigned_to_workspace_agent_id: &main.id,
+        assigned_agent_definition_id: &main.agent_definition_id,
+        title: &concise_agent_description(Some(text.to_string())).unwrap_or_default(),
+        instructions: text,
+        lineage: TaskLineage {
+            asked_by: Some(AskedBy {
+                workspace_id: message.from_workspace_id.to_string(),
+                reply_address: message.reply_address,
+            }),
+            ..TaskLineage::default()
+        },
+    };
+    let failed = |e: sqlx::Error| format!("Failed to store the message: {e}");
+    let mut tx = deps
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(failed)?;
+    let session_id = write_assignment(&mut tx, &task, Ok(&connection.id), origin(refuses)).await?;
+    if refuses {
+        workspace_tasks_repo::reject_new_task(&mut tx, &task_id, &rejection).await?;
+    }
+    tx.commit().await.map_err(failed)?;
+    if let Some(session_id) = session_id.filter(|_| !refuses) {
+        dispatcher::kick_logged(&deps, &session_id).await;
+    }
+    Ok(Received {
+        task_id,
+        rejection: refuses.then_some(rejection),
+    })
+}
+
+/// The first message of a task another workspace asked for.
+pub(super) fn request_text(from_title: &str, task_id: &str, text: &str) -> String {
+    format!(
+        "Workspace \"{from_title}\" sent this workspace a message. Task ID: {task_id}\n\n\
+         {text}\n\n\
+         Your final reply is sent to that workspace when you end your turn. It cannot read this workspace's files: put everything it needs in the reply. If blocked, start with `BLOCKED:`."
+    )
+}
+
+/// Gives the workspace that asked for `task` the result of the cycle that
+/// just ended, `task` being the row as the cycle left it, and wakes the
+/// conversation that asked. A result that could not be written stays
+/// undelivered for [`deliver_undelivered`]; one that was refused, or whose
+/// conversation is gone, is dropped.
+pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow) {
+    let Some(asked_by) = task.asked_by.as_ref().filter(|_| task.status.is_terminal()) else {
+        return;
+    };
+    let written = match write_result(deps, task, asked_by).await {
+        Ok(written) => written,
+        Err(error) => {
+            tracing::error!(
+                task_id = task.id,
+                asked_by = asked_by.workspace_id,
+                error,
+                "Failed to deliver a task result to another workspace; the next start tries again"
+            );
+            return;
+        }
+    };
+    if let Err(error) =
+        workspace_tasks_repo::mark_delivered(&deps.pool, &task.id, task.cycle_no).await
+    {
+        tracing::error!(task_id = task.id, error, "The next start delivers it again");
+    }
+    if let Some((asker, message)) = written {
+        announce_event(&asker, message).await;
+    }
+}
+
+/// Restart: delivers every result the previous process still owed another
+/// workspace, those of the tasks the restart stopped included.
+pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) {
+    match workspace_tasks_repo::undelivered_tasks(&deps.pool).await {
+        Ok(tasks) => {
+            for task in tasks {
+                deliver_result(deps, &task).await;
+            }
+        }
+        Err(error) => tracing::error!(workspace_id = deps.workspace_id, error),
+    }
+}
+
+/// Writes the result into the asker's database, at most once per cycle.
+/// `None` when nothing was written and nothing will be: the asker is gone or
+/// disconnected, or it already has this result.
+async fn write_result(
+    deps: &AssistantDeps,
+    task: &WorkspaceTaskRow,
+    asked_by: &AskedBy,
+) -> Result<Option<(AssistantDeps, AssistantMessage)>, String> {
+    let dropped = |reason: &str| {
+        tracing::warn!(
+            task_id = task.id,
+            asked_by = asked_by.workspace_id,
+            reason,
+            "Dropped a task result for another workspace"
+        );
+    };
+    let Some(asker) = locator(&deps.state, &asked_by.workspace_id)? else {
+        let index = deps.state.workspace_index.read();
+        if index.is_ok_and(|index| index.may_be_unreadable(&asked_by.workspace_id)) {
+            return Err("the workspace that asked could not be read".to_string());
+        }
+        dropped("the workspace that asked is gone");
+        return Ok(None);
+    };
+    if !asker.lists(&deps.workspace_id) {
+        dropped("the workspace that asked is not connected any more");
+        return Ok(None);
+    }
+    let origin = MessageOrigin::WorkspaceTask {
+        workspace_id: deps.workspace_id.clone(),
+        workspace_title: locator(&deps.state, &deps.workspace_id)?
+            .map(|own| own.title)
+            .unwrap_or_default(),
+        task_id: task.id.clone(),
+        title: task.title.clone(),
+        cycle_no: task.cycle_no,
+        status: task.status,
+    };
+    let main_id = asker.default_agent_id;
+    let asker = workspace_deps(&deps.state, &deps.host, asker.id).await?;
+
+    let (pool, main_id, origin) = (&asker.pool, main_id.as_str(), &origin);
+    let dropped = &dropped;
+    let message = retry_busy(move || async move {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session_id = if asked_by.reply_address == "workspace" {
+            repository::find_manager_session_on_connection(&mut tx, main_id)
+                .await?
+                .map(|session| session.id)
+        } else {
+            workspace_tasks_repo::load_task(&mut *tx, &asked_by.reply_address)
+                .await?
+                .and_then(|task| task.session_id)
+        };
+        let Some(session_id) = session_id else {
+            dropped("the conversation that asked is gone");
+            return Ok(None);
+        };
+        let event = NewEvent {
+            origin: origin.clone(),
+            ..result_event(task, &session_id, &[])?
+        };
+        let message = signals::insert_event(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok::<_, TxError>(message)
+    })
+    .await
+    .map_err(|e| format!("Failed to write the result: {e}"))?;
+    Ok(message.map(|message| (asker, message)))
+}
+
+fn locator(state: &AppState, workspace_id: &str) -> Result<Option<WorkspaceLocator>, String> {
+    let index = state
+        .workspace_index
+        .read()
+        .map_err(|e| format!("Workspace index lock error: {e}"))?;
+    Ok(index.locator(workspace_id))
+}
+
+/// What another workspace's sessions run with.
+async fn workspace_deps(
+    state: &AppState,
+    host: &Arc<dyn EngineHost>,
+    workspace_id: String,
+) -> Result<AssistantDeps, String> {
+    Ok(AssistantDeps {
+        pool: state.workspace_db(&workspace_id).await?,
+        workspace_id,
+        state: state.clone(),
+        host: host.clone(),
+    })
+}

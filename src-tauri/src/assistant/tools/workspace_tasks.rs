@@ -4,7 +4,7 @@ use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::repository;
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals::{self, NewEvent, SignalKind};
-use crate::assistant::tools::ToolExecutionContext;
+use crate::assistant::tools::{workspace_messages, ToolExecutionContext};
 use crate::assistant::types::{
     AgentRefSnapshot, AssistantMessage, AssistantRun, ContentPart, MessageOrigin, MessageRole,
     ProviderConnection, RunStatus, SessionContext,
@@ -139,6 +139,11 @@ pub async fn execute(
                 "run": sent.run,
             }))
         }
+        "workspace_sendMessage" => {
+            let params = serde_json::from_value(params)
+                .map_err(|e| format!("Invalid workspace_sendMessage params: {}", e))?;
+            workspace_messages::send(deps, context, &roster, caller, params).await
+        }
         _ => Err(format!("Unknown workspace task tool: {}", tool_name)),
     }
 }
@@ -255,21 +260,41 @@ pub(crate) async fn create_assignment(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to start task assignment transaction: {}", e))?;
-    create_task_row(&mut tx, task, connection.err()).await?;
-    let session_id = match connection {
+    let session_id = write_assignment(&mut tx, task, connection, origin).await?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit task assignment transaction: {}", e))?;
+    Ok(session_id)
+}
+
+/// [`create_assignment`] inside the caller's transaction, which must hold the
+/// write lock.
+pub(super) async fn write_assignment(
+    conn: &mut SqliteConnection,
+    task: &NewTask<'_>,
+    connection: Result<&str, &str>,
+    origin: MessageOrigin,
+) -> Result<Option<String>, String> {
+    create_task_row(conn, task, connection.err()).await?;
+    Ok(match connection {
         Ok(connection_id) => {
             let session = repository::create_session_and_link_task(
-                &mut tx,
+                conn,
                 task_session_context(task.assigned_to_workspace_agent_id),
                 task.id,
             )
             .await?;
             signals::insert_event(
-                &mut tx,
+                conn,
                 NewEvent {
                     session_id: &session.id,
                     kind: SignalKind::AgentMessage,
-                    text: assignment_text(task.id, task.title, task.instructions),
+                    text: match &origin {
+                        MessageOrigin::Workspace { title, .. } => {
+                            workspace_messages::request_text(title, task.id, task.instructions)
+                        }
+                        _ => assignment_text(task.id, task.title, task.instructions),
+                    },
                     origin,
                     delivery_key: None,
                     connection_id: Some(connection_id),
@@ -279,11 +304,7 @@ pub(crate) async fn create_assignment(
             Some(session.id)
         }
         Err(_) => None,
-    };
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit task assignment transaction: {}", e))?;
-    Ok(session_id)
+    })
 }
 
 fn assignment_text(task_id: &str, title: &str, instructions: &str) -> String {
@@ -339,16 +360,24 @@ pub(crate) async fn emit_task_updated(deps: &AssistantDeps, task: WorkspaceTaskR
     );
 }
 
-/// Emits a finished cycle and wakes the parent with its result.
+/// Emits a finished cycle and wakes whoever asked for the task with its
+/// result: the parent here, or the workspace it came from.
 pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCycle) {
-    emit_task_updated(deps, finished.task).await;
+    emit_task_updated(deps, finished.task.clone()).await;
     if let Some(message) = finished.result {
         announce_event(deps, message).await;
+    }
+    if finished.task.asked_by.is_some() {
+        workspace_messages::deliver_result(deps, &finished.task).await;
+        // Input that arrived before the delivery could not open a cycle.
+        if let Some(session_id) = &finished.task.session_id {
+            dispatcher::kick_logged(deps, session_id).await;
+        }
     }
 }
 
 /// Shows an automated event in its session and wakes the session.
-async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
+pub(super) async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
     if let Ok(Some(parent)) = repository::get_session(&deps.pool, &message.session_id).await {
         let _ = deps.emit(
             &parent,
@@ -453,7 +482,7 @@ async fn end_cycle(
 }
 
 /// The automated event that tells the parent how a cycle ended.
-fn result_event<'a>(
+pub(super) fn result_event<'a>(
     task: &WorkspaceTaskRow,
     parent_session_id: &'a str,
     roster: &[WorkspaceAgentRow],
@@ -590,7 +619,7 @@ async fn sender_origin(
     })
 }
 
-async fn reply_address(
+pub(super) async fn reply_address(
     pool: &DbPool,
     roster: &[WorkspaceAgentRow],
     session_id: &str,
@@ -607,7 +636,7 @@ async fn reply_address(
         .map(|_| "workspace".to_string()))
 }
 
-fn validated_message(text: &str) -> Result<&str, String> {
+pub(super) fn validated_message(text: &str) -> Result<&str, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("invalid_input: message is required.".to_string());
@@ -701,8 +730,13 @@ pub(crate) async fn deliver_message(
             format!("invalid_input: task {task_id} never started, so it cannot take messages.")
         })?
     };
-    if let MessageOrigin::Agent { agent, .. } = &origin {
-        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id).await?;
+    let sender = match &origin {
+        MessageOrigin::Agent { agent, .. } => Some(&agent.workspace_agent_id),
+        MessageOrigin::Workspace { workspace_id, .. } => Some(workspace_id),
+        _ => None,
+    };
+    if let Some(sender) = sender {
+        signals::ensure_sender_budget(&mut tx, sender).await?;
     }
     let message = signals::insert_event(
         &mut tx,
@@ -868,7 +902,7 @@ pub(crate) fn task_session_context(assignee_id: &str) -> SessionContext {
     }
 }
 
-fn resolve_first_connection(
+pub(super) fn resolve_first_connection(
     deps: &AssistantDeps,
     agent: &WorkspaceAgentRow,
 ) -> Result<ProviderConnection, String> {
@@ -965,7 +999,7 @@ pub(crate) fn authorize_caller<'rows>(
 
 /// Tasks are per workspace database, so another workspace's task id is
 /// simply unknown here.
-fn not_found(task_id: &str) -> String {
+pub(super) fn not_found(task_id: &str) -> String {
     format!("not_found: workspace task {task_id} does not exist.")
 }
 

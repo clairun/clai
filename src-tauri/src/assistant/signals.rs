@@ -178,7 +178,8 @@ pub(crate) async fn insert_event(
     Ok(Some(message))
 }
 
-/// Agent-to-agent messages one workspace agent may send per rolling hour.
+/// Agent-to-agent messages one sender may send per rolling hour: a workspace
+/// agent, or another workspace as a whole.
 pub(crate) const AGENT_SENDS_PER_HOUR: i64 = 60;
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
@@ -193,7 +194,8 @@ pub(crate) async fn ensure_sender_budget(
         r#"
         SELECT COUNT(*) FROM session_signals
         WHERE created_at > ? AND kind = 'agent_message'
-          AND json_extract(origin_json, '$.agent.workspaceAgentId') = ?
+          AND COALESCE(json_extract(origin_json, '$.agent.workspaceAgentId'),
+                       json_extract(origin_json, '$.workspaceId')) = ?
         "#,
     )
     .bind(now_ms() - HOUR_MS)

@@ -27,6 +27,8 @@ const entry = (
   nextRunInSeconds: null,
   unread: false,
   starred: false,
+  connectedWorkspaceIds: [],
+  refusesWorkspaceWork: false,
   updatedAt: 1n,
   ...overrides,
 });
