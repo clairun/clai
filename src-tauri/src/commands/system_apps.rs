@@ -80,6 +80,15 @@ fn open_path_in(
     let path = resolve_contained_path(root, rel_path)?;
     let is_dir = path.is_dir();
     match target {
+        // A file opens in a text editor, which shows it whatever it is. A
+        // host that names none falls back to the checked system app.
+        "editor" if !is_dir && system_apps::uses_system_editor(config) => {
+            if system_apps::open_in_system_text_editor(&path)? {
+                Ok(())
+            } else {
+                artifact_open::open_file_with_system(root, rel_path.unwrap_or_default())
+            }
+        }
         "editor" => system_apps::open_in_editor(config, &path, is_dir),
         "system" if is_dir => system_apps::open_with_system(&path),
         // A file goes through the same checks as "Open in default app", so a

@@ -715,8 +715,8 @@ export default function WorkspaceFilePreviewPanel({
           <span className={styles.kindPill}>{kindLabel}</span>
         </div>
         <div className={styles.headerActions}>
-          {/* The editor route doesn't refuse a program renamed to .pdf, and
-              with no editor set it is the system app. */}
+          {/* Not offered for a PDF: an editor has nothing to show for one,
+              and the checked default-app action is beside it. */}
           {!pdfPath && (
             <button
               type="button"

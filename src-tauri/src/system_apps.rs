@@ -444,12 +444,10 @@ pub fn detect_system_apps() -> SystemAppsStatus {
     }
 }
 
-/// `xdg-mime query default text/plain` → "org.gnome.gedit.desktop" →
-/// "gedit". Display-only; opening goes through `xdg-open`, which applies
-/// the real association.
-fn xdg_default_editor_name() -> Option<String> {
-    // xdg-mime is Linux/freedesktop only; macOS & Windows have no equivalent
-    // we surface here (the dropdown just shows "System default").
+/// The desktop entry the host opens `text/plain` with, such as
+/// "org.gnome.gedit.desktop", from `xdg-mime query default text/plain`.
+fn xdg_default_text_handler() -> Option<String> {
+    // xdg-mime is Linux/freedesktop only.
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -461,10 +459,14 @@ fn xdg_default_editor_name() -> Option<String> {
         return None;
     }
     let desktop = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if desktop.is_empty() {
-        return None;
-    }
-    // "org.gnome.gedit.desktop" → "gedit"; "code.desktop" → "code".
+    (!desktop.is_empty()).then_some(desktop)
+}
+
+/// "org.gnome.gedit.desktop" → "gedit"; "code.desktop" → "code". Shown in
+/// Settings as "System default (gedit)"; macOS and Windows have no
+/// equivalent we surface (the dropdown just shows "System default").
+fn xdg_default_editor_name() -> Option<String> {
+    let desktop = xdg_default_text_handler()?;
     let stem = desktop.strip_suffix(".desktop").unwrap_or(&desktop);
     Some(stem.rsplit('.').next().unwrap_or(stem).to_string())
 }
@@ -595,7 +597,8 @@ fn parse_custom_template(
 }
 
 /// Open `path` (file or directory) in the configured editor. Falls back
-/// to the system default (`xdg-open`) when nothing is configured.
+/// to the system default (`xdg-open`) when nothing is configured; the
+/// caller sends a file to [`open_in_system_text_editor`] first in that case.
 /// Terminal editors run inside the resolved terminal at the path's
 /// directory.
 pub fn open_in_editor(config: &SystemAppsConfig, path: &Path, is_dir: bool) -> Result<(), String> {
@@ -643,6 +646,59 @@ pub fn open_in_editor(config: &SystemAppsConfig, path: &Path, is_dir: bool) -> R
                 spawn_host_detached(spec.bin, &args, None, HostWindow::Hidden)
             }
         }
+    }
+}
+
+/// Whether "Open in editor" is left to the system (the default) rather than
+/// to an editor chosen in Settings.
+pub fn uses_system_editor(config: &SystemAppsConfig) -> bool {
+    matches!(config.editor.as_deref(), None | Some("system"))
+}
+
+/// The command that shows a file in the system's text editor on macOS
+/// (`open -t`) and Windows (Notepad). An editor shows a file whatever it is
+/// and never runs it. `None` on Linux, which asks the desktop instead.
+fn system_text_editor_command(path: &str) -> Option<(&'static str, Vec<String>)> {
+    if cfg!(target_os = "macos") {
+        Some(("open", vec!["-t".to_string(), path.to_string()]))
+    } else if cfg!(target_os = "windows") {
+        Some(("notepad.exe", vec![path.to_string()]))
+    } else {
+        None
+    }
+}
+
+/// Show the file `path` in the system's text editor, whatever its type, so
+/// the system never runs it. `Ok(false)` when the host names no text editor
+/// or cannot start one by name (Linux only): nothing was opened.
+pub fn open_in_system_text_editor(path: &Path) -> Result<bool, String> {
+    let path_str = path.display().to_string();
+    if let Some((bin, args)) = system_text_editor_command(&path_str) {
+        return spawn_host_detached(bin, &args, None, HostWindow::Hidden).map(|()| true);
+    }
+    // Linux: the desktop's handler for text/plain, started by its id. Unlike
+    // `xdg-open`, this does not pick the app from the file's own type.
+    let Some(handler) = xdg_default_text_handler() else {
+        return Ok(false);
+    };
+    if !command_exists("gtk-launch") {
+        return Ok(false);
+    }
+    // gtk-launch returns once the editor is started, so its failure (a
+    // handler that is gone, a terminal editor with no terminal) is reported.
+    let output = get_host_command("gtk-launch")
+        .arg(&handler)
+        .arg(&path_str)
+        .output()
+        .map_err(|e| format!("Failed to launch `gtk-launch`: {}", e))?;
+    if output.status.success() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "Could not open the system text editor ({}): {}",
+            handler,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 }
 
@@ -792,6 +848,34 @@ pub fn resolve_contained_path(root: &Path, rel_path: Option<&str>) -> Result<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_text_editor_is_a_text_editor_on_every_platform() {
+        let command = system_text_editor_command("/w/deploy.sh");
+        if cfg!(target_os = "macos") {
+            let args = vec!["-t".to_string(), "/w/deploy.sh".to_string()];
+            assert_eq!(command, Some(("open", args)));
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(
+                command,
+                Some(("notepad.exe", vec!["/w/deploy.sh".to_string()]))
+            );
+        } else {
+            assert_eq!(command, None);
+        }
+    }
+
+    #[test]
+    fn only_no_choice_or_system_leaves_the_editor_to_the_system() {
+        let with = |editor: Option<&str>| SystemAppsConfig {
+            editor: editor.map(str::to_string),
+            ..SystemAppsConfig::default()
+        };
+        assert!(uses_system_editor(&with(None)));
+        assert!(uses_system_editor(&with(Some("system"))));
+        assert!(!uses_system_editor(&with(Some("code"))));
+        assert!(!uses_system_editor(&with(Some("custom"))));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
