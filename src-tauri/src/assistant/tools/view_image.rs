@@ -42,11 +42,7 @@ pub async fn execute(
     }
 
     let path = params.path;
-    let file = filesystem_policy(context)?
-        .authorize_read(&path)
-        .map_err(|error| {
-            format!("{error}. To ask the user for access, call `fs_request_grant`.")
-        })?;
+    let file = filesystem_policy(context)?.authorize_read(&path)?;
     let bytes = read_picture_file(&file)
         .await
         .map_err(|error| format!("{path} {error}"))?;
@@ -195,7 +191,11 @@ pub(crate) fn split_picture(result: Value) -> (Value, Option<ContentPart>) {
     let picture = answer
         .remove("image")
         .and_then(|image| serde_json::from_value(image).ok())
-        .filter(|part| matches!(part, ContentPart::Image { .. }));
+        // Only a copy in the image store: the echo of a CLI is not trusted
+        // to name another file.
+        .filter(|part| {
+            matches!(part, ContentPart::Image { path, .. } if image_store::is_store_relative_path(path))
+        });
     (Value::Object(answer), picture)
 }
 
@@ -271,6 +271,17 @@ pub(crate) mod tests {
         let echoed = json!([text, { "type": "image", "data": "QUJD", "mimeType": "image/png" }]);
         let (stored, picture) = split_picture(echoed);
         assert_eq!(stored, json!([text]));
+        assert!(picture.is_none());
+    }
+
+    #[test]
+    fn a_reference_to_a_file_outside_the_image_store_is_not_kept() {
+        let echoed = json!({
+            "path": "shot.png",
+            "image": { "type": "image", "id": "x", "path": "notes/secret.png", "media_type": "image/png" },
+        });
+        let (stored, picture) = split_picture(echoed);
+        assert_eq!(stored, json!({ "path": "shot.png" }));
         assert!(picture.is_none());
     }
 
@@ -425,7 +436,6 @@ pub(crate) mod tests {
 
         let error = fixture.refusal("link.png").await;
         assert!(error.contains("outside the agent's allowed filesystem grants"));
-        assert!(error.contains("`fs_request_grant`"), "{error}");
 
         let granted = |path: &Path| FilesystemPathGrant {
             path: path.display().to_string(),
