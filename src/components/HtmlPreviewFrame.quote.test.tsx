@@ -120,11 +120,16 @@ describe('Quote button for a selection in the HTML preview', () => {
     expect(button()).toBeNull();
   });
 
-  it('keeps no more of a long text than shows that it was cut', async () => {
+  it.each([
+    ['', ''],
+    [' with a space at the limit', '', ' '],
+    [' starting with a blank line', '\n'],
+  ])('cuts a long text on receipt, and the quote says so%s', async (_case, before, atLimit = '') => {
     render(panel());
-    await post((await findFrame()).contentWindow, { ...REPORT, text: 'x'.repeat(50_000) });
+    const text = `${before}${'x'.repeat(10_000)}${atLimit}${'y'.repeat(50_000)}`;
+    await post((await findFrame()).contentWindow, { ...REPORT, text });
     await userEvent.click(button()!);
-    expect(quotes[0]!.text).toHaveLength(10_001);
+    expect(quotes[0]!.text).toHaveLength(20_000);
     expect(appendQuote('', quotes[0]!)).toBe(`From ${PATH}:\n> ${'x'.repeat(10_000)}\n> […]\n\n`);
   });
 
@@ -144,7 +149,8 @@ describe('Quote button for a selection in the HTML preview', () => {
     await post(frame.contentWindow, { ...REPORT, ...end });
     // Placed from the edges of the box that holds only the frame.
     expect(button()!.parentElement).toBe(frame.parentElement);
-    const { top, bottom, right } = button()!.style;
+    const { position, top, bottom, right } = button()!.style;
+    expect(position).toBe('absolute');
     const fromEdge = parseFloat(top || bottom);
     expect(fromEdge).toBeGreaterThanOrEqual(0);
     expect(fromEdge).toBeLessThanOrEqual(FRAME.height - 28);
@@ -176,5 +182,43 @@ describe('Quote button for a selection in the HTML preview', () => {
     await post((await findFrame()).contentWindow, REPORT);
     unmount();
     expect(button()).toBeNull();
+  });
+});
+
+describe('The script added to the page', () => {
+  it('reports a selection made with the mouse, its extension, and its end', async () => {
+    render(panel());
+    const frame = await findFrame();
+    const page = new DOMParser().parseFromString(frame.srcdoc, 'text/html');
+    // jsdom runs no scripts in frames, so run it here on the frame's own window.
+    const view = frame.contentWindow as Window & typeof globalThis;
+    const doc = view.document;
+    doc.body.innerHTML = '<p>a passage</p>';
+    view.Range.prototype.getClientRects = () => [new DOMRect(0, 0, 9, 9), new DOMRect(10, 20, 30, 16)] as unknown as DOMRectList;
+    const posted = vi.spyOn(view.parent, 'postMessage').mockImplementation(() => {});
+    new Function('window', 'document', page.body.lastElementChild!.textContent!)(view, doc);
+
+    const words = doc.querySelector('p')!.firstChild!;
+    const change = (from: number, to: number) => {
+      view.getSelection()!.setBaseAndExtent(words, from, words, to);
+      doc.dispatchEvent(new view.Event('selectionchange'));
+    };
+    const select = async () => {
+      change(0, 1);
+      doc.dispatchEvent(new view.MouseEvent('mouseup', { button: 0 }));
+      await new Promise((resolve) => setTimeout(resolve));
+      expect(posted).toHaveBeenLastCalledWith({ type: SELECTION, text: 'a', top: 20, bottom: 36, right: 40 }, '*');
+    };
+
+    await select();
+    change(0, 9);
+    expect(posted).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'a passage' }), '*');
+    change(3, 3);
+    expect(posted).toHaveBeenLastCalledWith({ type: SELECTION }, '*');
+    for (const [target, event] of [[doc.body, 'scroll'], [view, 'resize']] as const) {
+      await select();
+      target.dispatchEvent(new view.Event(event));
+      expect(posted).toHaveBeenLastCalledWith({ type: SELECTION }, '*');
+    }
   });
 });

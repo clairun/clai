@@ -97,7 +97,10 @@ const PAGE_SCRIPT_SOURCE = `
 
   var SELECTION_TYPE = ${JSON.stringify(SELECTION_MESSAGE_TYPE)};
 
+  var reported = false;
+
   function reportNothing() {
+    reported = false;
     window.parent.postMessage({ type: SELECTION_TYPE }, '*');
   }
 
@@ -106,7 +109,8 @@ const PAGE_SCRIPT_SOURCE = `
     if (!selection.rangeCount || selection.isCollapsed) return;
     var rects = selection.getRangeAt(0).getClientRects();
     var end = rects[rects.length - 1];
-    if (!end) return;
+    if (!end) return reportNothing();
+    reported = true;
     window.parent.postMessage({
       type: SELECTION_TYPE,
       text: selection.toString(),
@@ -122,6 +126,7 @@ const PAGE_SCRIPT_SOURCE = `
   }, true);
   document.addEventListener('selectionchange', function () {
     if (window.getSelection().isCollapsed) reportNothing();
+    else if (reported) reportSelection(); // extended, as with Shift+arrow
   });
   document.addEventListener('scroll', reportNothing, true);
   window.addEventListener('resize', reportNothing);
@@ -138,12 +143,15 @@ const readReport = (data: Record<string, unknown>, frame: HTMLIFrameElement): Re
   const { text, top, bottom, right } = data;
   if (typeof text !== 'string') return null;
   if (![top, bottom, right].every(Number.isFinite)) return null;
-  // One over the limit, so the quote still says that it was cut. Half of a
-  // surrogate pair becomes U+FFFD: a message holding one fails to send.
-  const kept = text.slice(0, MAX_QUOTE_CHARS + 1).replace(/\p{Surrogate}/gu, '\uFFFD');
+  // Twice the limit: the quote drops blank space at both ends before it cuts to
+  // the limit and says so. Half of a surrogate pair becomes U+FFFD: a message
+  // holding one fails to send.
+  const kept = text.slice(0, 2 * MAX_QUOTE_CHARS).replace(/\p{Surrogate}/gu, '\uFFFD');
   if (!kept.trim()) return null;
   const end = { top, bottom, right } as { top: number; bottom: number; right: number };
-  return { text: kept, place: quoteButtonPlace(end, { width: frame.clientWidth, height: frame.clientHeight }) };
+  const place = quoteButtonPlace(end, { width: frame.clientWidth, height: frame.clientHeight });
+  // Absolute, so the box around the frame clips it; a fixed button would escape.
+  return { text: kept, place: { ...place, position: 'absolute' } };
 };
 
 interface QuotableFrameProps {
