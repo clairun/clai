@@ -165,10 +165,12 @@ interface LayoutResult {
 
 export interface VirtualizedListHandle {
   /**
-   * Put the last of these rows (keys in list order) that starts above the view
-   * at its top, and stop following the bottom. Does nothing when none does.
+   * Of these rows (keys in list order), put the nearest that starts above
+   * ('previous') or below ('next') the top of the view there, and stop
+   * following the bottom. With no previous row it does nothing; with no next
+   * row that can reach the top it goes to the bottom and follows it.
    */
-  scrollToLastAbove: (keys: string[]) => void;
+  scrollToNeighbour: (keys: string[], direction: 'previous' | 'next') => void;
 }
 
 interface VirtualizedListProps<T> {
@@ -575,14 +577,20 @@ const VirtualizedListInner = <T,>({
   }, [forceScrollToBottomKey, scrollToBottom, scrollToBottomBehavior]);
 
   useImperativeHandle(ref, () => ({
-    scrollToLastAbove: (keys) => {
+    scrollToNeighbour: (keys, direction) => {
       const node = scrollRef.current;
       if (!node) return;
-      // Less 1: a row this put at the top starts up to a pixel above the view.
-      const top = keys
-        .map((key) => layout.positionsByKey.get(key)?.top ?? Infinity)
-        .filter((rowTop) => rowTop < node.scrollTop - 1)
-        .at(-1);
+      const tops = keys.flatMap((key) => layout.positionsByKey.get(key)?.top ?? []);
+      // The pixel either way: a row this put at the top can be that far off it.
+      const top = direction === 'previous'
+        ? tops.filter((rowTop) => rowTop < node.scrollTop - 1).at(-1)
+        : tops.find((rowTop) => rowTop > node.scrollTop + 1);
+      const maxScrollTop = node.scrollHeight - node.clientHeight;
+      if (direction === 'next' && (top === undefined || top > maxScrollTop)) {
+        nearBottomRef.current = true;
+        scrollToBottom();
+        return;
+      }
       if (top === undefined) return;
 
       nearBottomRef.current = false;
@@ -595,7 +603,7 @@ const VirtualizedListInner = <T,>({
       lastScrollTopRef.current = node.scrollTop;
       programmaticScrollRef.current = false;
     },
-  }), [layout]);
+  }), [layout, scrollToBottom]);
 
   const visibleItems: { item: T; index: number; position: Position }[] = [];
   for (let index = layout.start; index <= layout.end; index += 1) {

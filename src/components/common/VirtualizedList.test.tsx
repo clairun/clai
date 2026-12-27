@@ -384,7 +384,7 @@ describe('VirtualizedList stick-to-bottom', () => {
     expect(viewport.scrollTop).toBe(bottomOf(20));
   });
 
-  it('goes to the last given row above the view, one further back each time, and stops following', () => {
+  it('walks the given rows back and forward one at a time, and follows the bottom only past the last', () => {
     const ref = createRef<VirtualizedListHandle>();
     const list = (heights: number[]) => (
       <VirtualizedList
@@ -399,7 +399,7 @@ describe('VirtualizedList stick-to-bottom', () => {
         scrollToBottomSignal={heights.length}
       />
     );
-    const rows = new Array<number>(119).fill(100.4);
+    const rows = new Array<number>(119).fill(100.3);
     const { container, rerender } = render(list(rows.slice(1)));
     const viewport = getViewport(container);
     // Each pass measures the rows the previous one brought into range.
@@ -411,7 +411,10 @@ describe('VirtualizedList stick-to-bottom', () => {
         });
       }
     };
-    const goBack = () => act(() => ref.current?.scrollToLastAbove(['row-6', 'row-60', 'row-119']));
+    const go = (direction: 'previous' | 'next') => {
+      act(() => ref.current?.scrollToNeighbour(['row-6', 'row-60', 'row-119', 'row-120'], direction));
+      settle();
+    };
     const distanceFromTop = (index: number) => Math.abs(rowTop(container, index) - viewport.scrollTop);
     settle();
 
@@ -421,8 +424,7 @@ describe('VirtualizedList stick-to-bottom', () => {
     rerender(list(rows));
     rerender(list([...rows, 350]));
     expect(viewport.scrollTop).toBeGreaterThan(rowTop(container, 119));
-    goBack();
-    settle();
+    go('previous');
     expect(distanceFromTop(119)).toBeLessThan(1);
 
     // It landed close to the bottom, but new rows do not pull it down.
@@ -431,10 +433,28 @@ describe('VirtualizedList stick-to-bottom', () => {
     expect(distanceFromTop(119)).toBeLessThan(1);
 
     // Row 60 was never measured. After row 6 there is none above.
-    for (const index of [60, 6, 6]) {
-      goBack();
-      settle();
+    for (const [direction, index] of [
+      ['previous', 60], ['next', 119], ['previous', 60], ['previous', 6], ['previous', 6], ['next', 60], ['next', 119],
+    ] as const) {
+      go(direction);
       expect(distanceFromTop(index)).toBeLessThan(1);
     }
+
+    // Row 120 is too near the end to reach the top: the bottom, followed again
+    // even when the view is already there.
+    const distanceFromBottom = () => Math.abs(viewport.scrollHeight - VIEWPORT_HEIGHT - viewport.scrollTop);
+    go('next');
+    expect(distanceFromBottom()).toBeLessThan(1);
+    fireEvent.wheel(viewport, { deltaY: -1 });
+    go('next');
+    rerender(list([...rows, 350, 100, 400]));
+    settle();
+    expect(distanceFromBottom()).toBeLessThan(1);
+
+    // Now it can, and there is none below it.
+    go('previous');
+    expect(distanceFromTop(120)).toBeLessThan(1);
+    go('next');
+    expect(distanceFromBottom()).toBeLessThan(1);
   });
 });
