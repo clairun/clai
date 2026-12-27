@@ -5,11 +5,16 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::assistant::host::EngineHost;
-use crate::commands::{agent_craft, fleet, network_access, path_grants, permissions};
+use crate::assistant::providers;
+use crate::commands::{
+    agent_craft, credential_storage, fleet, global_agents, network_access, path_grants,
+    permissions, provider_connections, workspace_agents,
+};
+use crate::config::workspace_config;
 use crate::AppState;
 
 /// What a method works with. Clones share the same resources.
@@ -19,11 +24,21 @@ pub struct Core {
     pub host: Arc<dyn EngineHost>,
 }
 
+/// The parameters of a method that takes them all in one `request`.
+#[derive(Deserialize)]
+struct Request<T> {
+    request: T,
+}
+
 /// A method's result or error, as JSON.
 pub type Reply = BoxFuture<'static, Result<Value, Value>>;
 
 /// Calls `method`, or returns `None` when the core has no method of that
 /// name. Nothing runs until the reply is awaited.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat table, one arm per method: splitting it would hide a name, not simplify it"
+)]
 pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
     let core = core.clone();
     Some(match method {
@@ -69,17 +84,93 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "agent_craft_delete" => answer(method, params, |params| async move {
             agent_craft::delete(core, params)
         }),
+        "provider_connection_list_available" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(providers::supported_providers())
+        }),
+        "provider_catalog_list" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(providers::catalog::catalog_entries())
+        }),
+        "provider_catalog_probe_models" => answer(method, params, |Request { request }| {
+            provider_connections::probe_catalog_models(core, request)
+        }),
+        "provider_connection_create" => answer(method, params, |Request { request }| async move {
+            provider_connections::create(core, request)
+        }),
+        "provider_connection_update" => answer(method, params, |Request { request }| async move {
+            provider_connections::update_connection(&core.state.config_manager, request)
+        }),
+        "provider_connection_delete" => answer(method, params, |params| async move {
+            provider_connections::delete(core, params)
+        }),
+        "provider_connection_list" => answer(method, params, |_: IgnoredAny| async move {
+            provider_connections::list(core)
+        }),
+        "provider_connection_secret_hint" => answer(method, params, |params| async move {
+            provider_connections::key_hint(core, params)
+        }),
+        "provider_descriptor_models" => answer(method, params, |params| async move {
+            provider_connections::descriptor_models(params)
+        }),
+        "provider_connection_test" => answer(method, params, |params| {
+            provider_connections::test(core, params)
+        }),
+        "credential_storage_status" => answer(method, params, |_: IgnoredAny| {
+            credential_storage::storage_status(core)
+        }),
+        "credential_storage_set_mode" => answer(method, params, |params| {
+            credential_storage::set_mode(core, params)
+        }),
+        "credential_storage_move" => answer(method, params, |_: IgnoredAny| {
+            credential_storage::move_credentials(core)
+        }),
+        "agent_definitions_list" => answer(method, params, |_: IgnoredAny| async move {
+            global_agents::list_definitions(core)
+        }),
+        "agent_definition_save" => answer(method, params, |Request { request }| async move {
+            global_agents::save_definition(core, request)
+        }),
+        "workspace_assign_agent" => answer(method, params, |params| async move {
+            global_agents::assign_agent(core, params)
+        }),
+        "workspace_configure_assignment" => answer(method, params, |params| async move {
+            global_agents::configure_assignment(core, params)
+        }),
+        "workspace_team_policy" => answer(method, params, |params| async move {
+            global_agents::team_policy(core, params)
+        }),
+        "workspace_save_team_policy" => answer(method, params, |params| async move {
+            global_agents::save_team_policy(core, params)
+        }),
+        "workspace_agent_default_execution" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(workspace_config::default_agent_execution())
+        }),
+        "workspace_get_agent" => answer(method, params, |params| async move {
+            workspace_agents::get(core, params)
+        }),
+        "workspace_create_agent" => answer(method, params, |Request { request }| async move {
+            workspace_agents::create_main_agent(&core.state, request)
+        }),
+        "workspace_update_agent" => answer(method, params, |Request { request }| async move {
+            workspace_agents::update_main_agent(&core.state, request)
+        }),
+        "workspace_delete_agent" => answer(method, params, |params| async move {
+            workspace_agents::delete(core, params)
+        }),
+        "workspace_set_agent_enabled" => answer(method, params, |Request { request }| async move {
+            workspace_agents::set_enabled(core, request)
+        }),
         _ => return None,
     })
 }
 
 /// Runs a method on its parameters, which are taken by name only: `params` has
 /// to be an object, because serde would also fill a struct from an array.
-fn answer<P, T, F>(method: &str, params: &Value, run: impl FnOnce(P) -> F) -> Reply
+fn answer<P, T, E, F>(method: &str, params: &Value, run: impl FnOnce(P) -> F) -> Reply
 where
     P: DeserializeOwned,
     T: Serialize,
-    F: Future<Output = Result<T, String>> + Send + 'static,
+    E: Serialize,
+    F: Future<Output = Result<T, E>> + Send + 'static,
 {
     let parsed = if params.is_object() {
         P::deserialize(params).map_err(|error| error.to_string())
@@ -88,16 +179,17 @@ where
     };
     let result = parsed
         .map(run)
-        .map_err(|error| format!("Invalid parameters for `{method}`: {error}"));
+        .map_err(|error| json!(format!("Invalid parameters for `{method}`: {error}")));
     Box::pin(async move {
-        let result = match result {
-            Ok(result) => result.await,
-            Err(error) => Err(error),
-        };
-        result
-            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
-            .map_err(Value::String)
+        match result?.await {
+            Ok(value) => to_json(value),
+            Err(error) => Err(to_json(error)?),
+        }
     })
+}
+
+fn to_json(value: impl Serialize) -> Result<Value, Value> {
+    serde_json::to_value(value).map_err(|error| json!(error.to_string()))
 }
 
 #[cfg(test)]

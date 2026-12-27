@@ -537,13 +537,6 @@ pub fn run() {
             commands::assistant::assistant_submit_user_input,
             commands::assistant::assistant_list_pending_asks,
             commands::assistant::assistant_cancel_run,
-            // App-level agent library and workspace assignments.
-            commands::global_agents::agent_definitions_list,
-            commands::global_agents::agent_definition_save,
-            commands::global_agents::workspace_assign_agent,
-            commands::global_agents::workspace_configure_assignment,
-            commands::global_agents::workspace_team_policy,
-            commands::global_agents::workspace_save_team_policy,
             // MCP server commands
             commands::mcp_servers::get_mcp_servers,
             commands::mcp_servers::get_mcp_server_catalog,
@@ -555,21 +548,6 @@ pub fn run() {
             commands::mcp_servers::finish_mcp_oauth_login,
             commands::mcp_servers::cancel_mcp_oauth_login,
             commands::mcp_servers::disconnect_mcp_oauth,
-            // Provider commands
-            // Provider connection commands for app-owned assistant runtime
-            commands::credential_storage::credential_storage_status,
-            commands::credential_storage::credential_storage_set_mode,
-            commands::credential_storage::credential_storage_move,
-            commands::provider_connections::provider_connection_list_available,
-            commands::provider_connections::provider_catalog_list,
-            commands::provider_connections::provider_catalog_probe_models,
-            commands::provider_connections::provider_connection_create,
-            commands::provider_connections::provider_connection_update,
-            commands::provider_connections::provider_connection_delete,
-            commands::provider_connections::provider_connection_list,
-            commands::provider_connections::provider_connection_secret_hint,
-            commands::provider_connections::provider_descriptor_models,
-            commands::provider_connections::provider_connection_test,
             // Skill catalog commands
             commands::skills::skills_list,
             commands::skills::skills_catalog,
@@ -622,12 +600,6 @@ pub fn run() {
             commands::workspace::workspace_mark_opened,
             commands::workspace::workspace_is_unread,
             commands::workspace::workspace_set_starred,
-            commands::workspace_agents::workspace_get_agent,
-            commands::workspace_agents::workspace_create_agent,
-            commands::workspace_agents::workspace_update_agent,
-            commands::workspace_agents::workspace_delete_agent,
-            commands::workspace_agents::workspace_set_agent_enabled,
-            commands::workspace_agents::workspace_agent_default_execution,
             commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())

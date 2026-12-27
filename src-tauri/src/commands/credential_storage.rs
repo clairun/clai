@@ -6,14 +6,14 @@
 //! secrets, bearer tokens, OAuth tokens and client secrets), plus any ref the
 //! credentials file still holds.
 
-use serde::Serialize;
-use tauri::State;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::assistant::auth::secrets::{
     self, CredentialStorageMode, KeyringState, Location, MoveOutcome, Store, Vault,
 };
 use crate::config::{ClaiConfig, McpEnvVar, McpServerAuth, McpServerTransport};
+use crate::core::methods::Core;
 use crate::mcp::oauth::oauth_client_secret_ref;
 use crate::{AppState, ConfigManager};
 
@@ -240,11 +240,8 @@ async fn blocking<T: Send + 'static>(
 
 /// The mode, the keyring's state, the file's path, and where each stored
 /// credential is. Never returns a secret.
-#[tauri::command]
-pub async fn credential_storage_status(
-    state: State<'_, AppState>,
-) -> Result<CredentialStorageStatus, String> {
-    let config = current_config(&state)?;
+pub async fn storage_status(core: Core) -> Result<CredentialStorageStatus, String> {
+    let config = current_config(&core.state)?;
     blocking(move || {
         let store = secrets::store();
         Ok(status(inventory(&config, store)?, store))
@@ -252,16 +249,21 @@ pub async fn credential_storage_status(
     .await?
 }
 
+#[derive(Deserialize)]
+pub struct SetMode {
+    mode: CredentialStorageMode,
+}
+
 /// Saves the mode for new credentials and returns the status. Moves
 /// nothing: credentials already stored stay readable where they are.
-#[tauri::command]
-pub async fn credential_storage_set_mode(
-    mode: CredentialStorageMode,
-    state: State<'_, AppState>,
+pub async fn set_mode(
+    core: Core,
+    SetMode { mode }: SetMode,
 ) -> Result<CredentialStorageStatus, String> {
     let store = secrets::store();
     let known = {
-        let manager = state
+        let manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {e}"))?;
@@ -285,20 +287,22 @@ fn change_mode(
 
 /// Moves every credential to the store the current mode saves to, each
 /// written, read back and compared before its old copy is deleted.
-#[tauri::command]
-pub async fn credential_storage_move(
-    state: State<'_, AppState>,
-) -> Result<CredentialMoveReport, String> {
-    let config = current_config(&state)?;
+pub async fn move_credentials(core: Core) -> Result<CredentialMoveReport, String> {
+    let config = current_config(&core.state)?;
     blocking(move || move_all(&config, secrets::store())).await?
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::assistant::auth::{McpSecretStorage, ProviderSecretStorage};
+    use crate::assistant::host_tests::TestHost;
     use crate::assistant::types::{AuthMode, ProviderConnection};
+    use crate::commands::path_grants::approval_destination_tests::Fixture;
     use crate::config::McpServerConfig;
+    use crate::core::methods::tests::call;
 
     fn secret_var(key: &str, secret_ref: &str) -> McpEnvVar {
         McpEnvVar {
@@ -530,6 +534,44 @@ mod tests {
                 .credential_location(Vault::PROVIDERS, "orphan")
                 .unwrap(),
             Some(Location::Keyring)
+        );
+    }
+
+    /// In tests `secrets::store()` is an in-memory keyring. Every test shares
+    /// it, so this one sets only the mode it already has.
+    #[tokio::test]
+    async fn the_window_reaches_credential_storage_by_method_name() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let saved_mode = || current_config(&core.state).unwrap().credential_storage;
+        fixture
+            .state
+            .config_manager
+            .lock()
+            .unwrap()
+            .update(|config| config.credential_storage = CredentialStorageMode::File)
+            .unwrap();
+
+        let status = call(&core, "credential_storage_status", json!({}))
+            .await
+            .expect("status");
+        assert_eq!(status["target"], "keyring");
+        assert_eq!(status["credentials"], json!([]));
+        assert_eq!(saved_mode(), CredentialStorageMode::File);
+
+        let set = json!({ "mode": "auto" });
+        assert_eq!(
+            call(&core, "credential_storage_set_mode", set).await,
+            Ok(status)
+        );
+        assert_eq!(saved_mode(), CredentialStorageMode::Auto);
+
+        assert_eq!(
+            call(&core, "credential_storage_move", json!({})).await,
+            Ok(json!({ "target": "keyring", "moved": 0, "failed": 0, "results": [] }))
         );
     }
 
