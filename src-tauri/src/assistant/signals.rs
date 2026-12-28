@@ -184,11 +184,12 @@ pub(crate) const AGENT_SENDS_PER_HOUR: i64 = 60;
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// Fails with `budget_exceeded` when `sender_id` already sent
-/// [`AGENT_SENDS_PER_HOUR`] agent messages in the last hour. Call inside the
-/// transaction that would write the next one.
+/// [`AGENT_SENDS_PER_HOUR`] agent messages in the last hour; `sender` names it
+/// in the error. Call inside the transaction that would write the next one.
 pub(crate) async fn ensure_sender_budget(
     conn: &mut SqliteConnection,
     sender_id: &str,
+    sender: &str,
 ) -> Result<(), String> {
     let sent: i64 = sqlx::query_scalar(
         r#"
@@ -205,7 +206,7 @@ pub(crate) async fn ensure_sender_budget(
     .map_err(|e| format!("Failed to count agent messages: {}", e))?;
     if sent >= AGENT_SENDS_PER_HOUR {
         return Err(format!(
-            "budget_exceeded: you already sent {AGENT_SENDS_PER_HOUR} task messages and assignments in the last hour; nothing was sent. Wait for results or ask the user."
+            "budget_exceeded: {sender} already sent {AGENT_SENDS_PER_HOUR} task messages and assignments in the last hour; nothing was sent. Wait for results or ask the user."
         ));
     }
     Ok(())

@@ -596,6 +596,13 @@ async fn only_an_enabled_agent_of_the_workspace_can_send() {
         let error = sent.unwrap_err();
         assert!(error.starts_with(refusal), "{error}");
     }
+    // Nor can one where no answer could return.
+    let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
+    let error = world.send_from("another", params).await.unwrap_err();
+    assert_eq!(
+        error,
+        "not_allowed: the answer could not return to this conversation."
+    );
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
@@ -1098,13 +1105,6 @@ async fn a_result_nobody_can_take_is_dropped_for_good() {
     assert_eq!(stored(&world.product.pool).await, (0, 0, 0));
 }
 
-/// It is missing from the index while it is being deleted, after that, and
-/// when its folder could not be read at this start.
-#[tokio::test]
-async fn a_result_waits_for_a_missing_workspace_until_new_input_arrives() {
-    let world = connected_world().await;
-    let id = world.undelivered().await;
-    let index = &world.core.state.workspace_index;
 /// The new conversation has no model connection until the user writes in it,
 /// so the result waits there without a run.
 #[tokio::test]
@@ -1122,6 +1122,13 @@ async fn the_answer_goes_to_the_conversation_that_replaced_a_cleared_one() {
     assert_eq!((world.owed().await, runs(pool, &replacement).await), (0, 0));
 }
 
+/// It is missing from the index while it is being deleted, after that, and
+/// when its folder could not be read at this start.
+#[tokio::test]
+async fn a_result_waits_for_a_missing_workspace_until_new_input_arrives() {
+    let world = connected_world().await;
+    let id = world.undelivered().await;
+    let index = &world.core.state.workspace_index;
     let product = &world.product.workspace_id;
     let locator = index.write().unwrap().remove_workspace(product).unwrap();
     assert!(deliver_undelivered(&world.reviewers).await.is_empty());
@@ -1142,13 +1149,6 @@ async fn the_answer_goes_to_the_conversation_that_replaced_a_cleared_one() {
     assert_eq!(world.task(&id).await.cycle_no, 3);
 }
 
-/// The follow-up arrives while the task is at work and waits for the write
-/// lock; by the time it has it, the task has ended.
-#[tokio::test]
-async fn a_follow_up_is_judged_on_the_task_as_it_is_when_written() {
-    let world = connected_world().await;
-    let id = task_id(&world.send("Review it").await.unwrap());
-    world.quiet().await;
 /// One of the two leaves the index while the delivery waits to write, and
 /// comes back because its deletion failed.
 #[tokio::test]
@@ -1185,6 +1185,13 @@ async fn a_result_outlives_a_failed_deletion_during_its_delivery() {
     }
 }
 
+/// The follow-up arrives while the task is at work and waits for the write
+/// lock; by the time it has it, the task has ended.
+#[tokio::test]
+async fn a_follow_up_is_judged_on_the_task_as_it_is_when_written() {
+    let world = connected_world().await;
+    let id = task_id(&world.send("Review it").await.unwrap());
+    world.quiet().await;
     let pool = &world.reviewers.pool;
     let set = async |conn: &mut sqlx::SqliteConnection, status: &str| {
         sqlx::query("UPDATE workspace_tasks SET status = ? WHERE id = ?")
@@ -1471,7 +1478,10 @@ async fn a_workspace_accepts_sixty_messages_an_hour_from_another() {
         world.send("Review it").await.unwrap_err(),
         world.follow_up(&id, "And now?").await.unwrap_err(),
     ] {
-        assert!(error.starts_with("budget_exceeded"), "{error}");
+        assert!(
+            error.starts_with("budget_exceeded: your workspace already sent 60 "),
+            "{error}"
+        );
     }
     assert_eq!(stored(&world.reviewers.pool).await, before);
 }
@@ -1527,6 +1537,7 @@ async fn a_connection_adds_one_tool_and_one_line(agent: &str, trigger: RunTrigge
 
     world.connect(true).await;
     let (mut with_tool, mut with_line) = given();
+    assert!(with_tool.contains(&"workspace_sendMessage".to_string()));
     with_tool.retain(|name| name != "workspace_sendMessage");
     assert_eq!(with_tool, tools);
     let at = with_line

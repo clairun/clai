@@ -88,7 +88,7 @@ pub(super) async fn send(
         .ok_or(NOT_CONNECTED)?;
     let reply_address = reply_address(&deps.pool, roster, &context.session_id)
         .await?
-        .ok_or("not_allowed: the answer could not return to this conversation; send from a task or from the workspace's main conversation.")?;
+        .ok_or("not_allowed: the answer could not return to this conversation.")?;
     let task = receive(
         &deps.state,
         &deps.host,
@@ -172,7 +172,7 @@ async fn store(
             receiver.title
         ));
     }
-    signals::ensure_sender_budget(&mut tx, message.from_workspace_id).await?;
+    signals::ensure_sender_budget(&mut tx, message.from_workspace_id, "your workspace").await?;
     let (task_id, session_id, connection, text) = match task {
         Some(task) => {
             let session_id = task.session_id.ok_or_else(|| not_found(&task.id))?;
@@ -395,22 +395,20 @@ async fn write_result(
             dropped("the two workspaces are not connected any more");
             return Ok(None);
         }
-        let session_id = if asked_by.reply_address == "workspace" {
-            repository::find_manager_session_on_connection(&mut tx, main_id)
-                .await?
-                .map(|session| session.id)
+        let session = if asked_by.reply_address == "workspace" {
+            repository::find_manager_session_on_connection(&mut tx, main_id).await?
         } else {
-            workspace_tasks_repo::load_task(&mut *tx, &asked_by.reply_address)
-                .await?
-                .and_then(|task| task.session_id)
+            let task = workspace_tasks_repo::load_task(&mut *tx, &asked_by.reply_address).await?;
+            let session_id = task.and_then(|task| task.session_id).unwrap_or_default();
+            repository::get_session_on(&mut *tx, &session_id).await?
         };
-        let Some(session_id) = session_id else {
+        let Some(session) = session else {
             dropped("the conversation that asked is gone");
             return Ok(None);
         };
         let event = NewEvent {
             origin: origin.clone(),
-            ..result_event(task, &session_id, &[])?
+            ..result_event(task, &session.id, &[])?
         };
         let message = signals::insert_event(&mut tx, event).await?;
         tx.commit().await?;

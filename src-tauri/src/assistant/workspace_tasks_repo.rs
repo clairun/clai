@@ -429,7 +429,7 @@ async fn ensure_within_limits(
         ));
     }
     if let Some(creator) = task.created_by_workspace_agent_id {
-        signals::ensure_sender_budget(conn, creator).await?;
+        signals::ensure_sender_budget(conn, creator, "you").await?;
     }
     Ok(())
 }

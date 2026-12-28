@@ -712,7 +712,7 @@ pub(crate) async fn deliver_message(
         })?
     };
     if let MessageOrigin::Agent { agent, .. } = &origin {
-        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id).await?;
+        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id, "you").await?;
     }
     let message = signals::insert_event(
         &mut tx,
