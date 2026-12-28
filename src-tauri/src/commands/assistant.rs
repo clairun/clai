@@ -20,6 +20,7 @@ use crate::assistant::types::{
 };
 use crate::assistant::usage::report as usage_report;
 use crate::assistant::workspace_tasks_repo;
+use crate::core::methods::Core;
 use crate::db::DbPool;
 use crate::AppState;
 use std::collections::HashSet;
@@ -54,6 +55,50 @@ pub struct LoadSessionMessagesPageRequest {
     pub before: Option<AssistantMessageCursor>,
     #[serde(default)]
     pub limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneWorkspace {
+    workspace_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneSession {
+    workspace_id: String,
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneMessage {
+    workspace_id: String,
+    session_id: String,
+    message_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneToolCall {
+    workspace_id: String,
+    session_id: String,
+    tool_call_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneConnection {
+    connection_id: String,
+}
+
+/// A session and the provider connection it would run on.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConnection {
+    workspace_id: String,
+    session_id: String,
+    connection_id: String,
 }
 
 const DEFAULT_MESSAGE_PAGE_LIMIT: u32 = 100;
@@ -119,24 +164,21 @@ fn provider_connection(
         .ok_or_else(|| format!("Provider connection not found: {}", connection_id))
 }
 
-#[tauri::command]
-pub async fn assistant_get_session(
-    workspace_id: String,
-    session_id: String,
-    state: State<'_, AppState>,
+pub async fn get_session(
+    core: Core,
+    params: OneSession,
 ) -> Result<Option<AssistantSession>, String> {
-    let pool = state.workspace_db(&workspace_id).await?;
-    repository::get_session(&pool, &session_id).await
+    let pool = core.state.workspace_db(&params.workspace_id).await?;
+    repository::get_session(&pool, &params.session_id).await
 }
 
-#[tauri::command]
-pub async fn assistant_delete_session(
-    workspace_id: String,
-    session_id: String,
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
+pub async fn delete_session(core: Core, params: OneSession) -> Result<bool, String> {
+    let OneSession {
+        workspace_id,
+        session_id,
+    } = params;
     let (target_pool, _session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
+        session_in_workspace(&core.state, &workspace_id, &session_id).await?;
     // Hard clear: the schema cascades messages/runs/tool calls/compactions.
     // Refuse while a run is in flight — the engine would keep writing rows
     // for (and emitting events about) a session that no longer exists.
@@ -161,36 +203,23 @@ pub async fn assistant_delete_session(
     let image_paths = collect_session_image_paths(&target_pool, &session_id).await?;
     let deleted = repository::delete_session(&target_pool, &session_id).await?;
     if deleted {
-        sweep_session_images(state.inner(), &workspace_id, &session_id, image_paths).await;
+        sweep_session_images(&core.state, &workspace_id, &session_id, image_paths).await;
     }
     Ok(deleted)
 }
 
-async fn count_session_messages_in_workspace(
-    state: &AppState,
-    workspace_id: &str,
-    session_id: &str,
-) -> Result<u32, String> {
-    let (pool, _session) = session_in_workspace(state, workspace_id, session_id).await?;
-    repository::count_session_messages(&pool, session_id).await
+pub async fn count_session_messages(core: Core, params: OneSession) -> Result<u32, String> {
+    let (pool, _session) =
+        session_in_workspace(&core.state, &params.workspace_id, &params.session_id).await?;
+    repository::count_session_messages(&pool, &params.session_id).await
 }
 
-#[tauri::command]
-pub async fn assistant_count_session_messages(
-    workspace_id: String,
-    session_id: String,
-    state: State<'_, AppState>,
-) -> Result<u32, String> {
-    count_session_messages_in_workspace(state.inner(), &workspace_id, &session_id).await
-}
-
-#[tauri::command]
-pub async fn assistant_load_session_messages_page(
+pub async fn load_session_messages_page(
+    core: Core,
     request: LoadSessionMessagesPageRequest,
-    state: State<'_, AppState>,
 ) -> Result<AssistantMessagePage, String> {
     let (target_pool, _session) =
-        session_in_workspace(state.inner(), &request.workspace_id, &request.session_id).await?;
+        session_in_workspace(&core.state, &request.workspace_id, &request.session_id).await?;
     let limit = request
         .limit
         .unwrap_or(DEFAULT_MESSAGE_PAGE_LIMIT)
@@ -218,15 +247,9 @@ pub async fn assistant_load_session_messages_page(
     }))
 }
 
-#[tauri::command]
-pub async fn assistant_get_message(
-    workspace_id: String,
-    session_id: String,
-    message_id: String,
-    state: State<'_, AppState>,
-) -> Result<AssistantMessage, String> {
-    let pool = state.workspace_db(&workspace_id).await?;
-    message_in_session(&pool, &session_id, &message_id)
+pub async fn get_message(core: Core, params: OneMessage) -> Result<AssistantMessage, String> {
+    let pool = core.state.workspace_db(&params.workspace_id).await?;
+    message_in_session(&pool, &params.session_id, &params.message_id)
         .await
         .map(display::message)
 }
@@ -255,15 +278,10 @@ fn build_message_page(
 
 /// Returns only the session's newest run plus its active run (if older),
 /// newest first — not the run history.
-#[tauri::command]
-pub async fn assistant_list_runs(
-    workspace_id: String,
-    session_id: String,
-    state: State<'_, AppState>,
-) -> Result<Vec<AssistantRun>, String> {
+pub async fn list_runs(core: Core, params: OneSession) -> Result<Vec<AssistantRun>, String> {
     let (target_pool, _session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    repository::current_runs(&target_pool, &session_id).await
+        session_in_workspace(&core.state, &params.workspace_id, &params.session_id).await?;
+    repository::current_runs(&target_pool, &params.session_id).await
 }
 
 #[tauri::command]
@@ -287,34 +305,25 @@ pub(crate) fn assistant_cancel_usage_report(window: tauri::WebviewWindow, reques
     usage_report::cancel(window.label(), request_id);
 }
 
-#[tauri::command]
-pub async fn assistant_get_tool_call_input(
-    workspace_id: String,
-    session_id: String,
-    tool_call_id: String,
-    state: State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
+pub async fn tool_call_input(core: Core, params: OneToolCall) -> Result<serde_json::Value, String> {
     let (target_pool, _session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    repository::get_tool_call_for_session(&target_pool, &session_id, &tool_call_id)
+        session_in_workspace(&core.state, &params.workspace_id, &params.session_id).await?;
+    repository::get_tool_call_for_session(&target_pool, &params.session_id, &params.tool_call_id)
         .await?
         .map(|call| call.params)
-        .ok_or_else(|| format!("Tool call not found in session: {}", tool_call_id))
+        .ok_or_else(|| format!("Tool call not found in session: {}", params.tool_call_id))
 }
 
-#[tauri::command]
-pub async fn assistant_get_tool_call_result(
-    workspace_id: String,
-    session_id: String,
-    tool_call_id: String,
-    state: State<'_, AppState>,
+pub async fn tool_call_result(
+    core: Core,
+    params: OneToolCall,
 ) -> Result<Option<serde_json::Value>, String> {
     let (target_pool, _session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    repository::get_tool_call_for_session(&target_pool, &session_id, &tool_call_id)
+        session_in_workspace(&core.state, &params.workspace_id, &params.session_id).await?;
+    repository::get_tool_call_for_session(&target_pool, &params.session_id, &params.tool_call_id)
         .await?
         .map(|call| call.result)
-        .ok_or_else(|| format!("Tool call not found in session: {}", tool_call_id))
+        .ok_or_else(|| format!("Tool call not found in session: {}", params.tool_call_id))
 }
 
 /// Validate the attachments on a user send: only `ContentPart::Image` parts may
@@ -420,12 +429,8 @@ fn validate_send_images(images: &[ContentPart]) -> Result<(), String> {
 /// composer's paste/attach affordance — a single source of truth so the UI gate
 /// can't drift from the backend send-filter. See
 /// [`crate::assistant::providers::connection_supports_images`].
-#[tauri::command]
-pub async fn assistant_connection_supports_images(
-    connection_id: String,
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
-    let connection = provider_connection(state.inner(), &connection_id)?;
+pub fn connection_supports_images(core: Core, params: OneConnection) -> Result<bool, String> {
+    let connection = provider_connection(&core.state, &params.connection_id)?;
     Ok(crate::assistant::providers::connection_supports_images(
         &connection,
     ))
@@ -545,16 +550,13 @@ pub async fn assistant_compact_session(
 
 /// When automatic compaction of the session's route (this connection and its
 /// current model) is paused after a failure, the epoch ms the pause ends.
-#[tauri::command]
-pub async fn assistant_compaction_pause(
-    workspace_id: String,
-    session_id: String,
-    connection_id: String,
-    state: State<'_, AppState>,
+pub async fn compaction_pause(
+    core: Core,
+    params: SessionConnection,
 ) -> Result<Option<i64>, String> {
     let (target_pool, session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    let connection = provider_connection(state.inner(), &connection_id)?;
+        session_in_workspace(&core.state, &params.workspace_id, &params.session_id).await?;
+    let connection = provider_connection(&core.state, &params.connection_id)?;
     crate::assistant::compaction_pause::active_pause(
         &target_pool,
         &session.id,
@@ -657,10 +659,7 @@ pub struct AssistantSubmitUserInputRequest {
 /// Deliver an answer from the FE back to the blocking `ask_user` tool
 /// invocation identified by `pending_id`. Errors when no pending entry
 /// matches (e.g. the run already ended or the user submitted twice).
-#[tauri::command]
-pub async fn assistant_submit_user_input(
-    request: AssistantSubmitUserInputRequest,
-) -> Result<(), String> {
+pub fn submit_user_input(request: AssistantSubmitUserInputRequest) -> Result<(), String> {
     ask_user::submit_answer(
         &request.pending_id,
         AskUserAnswer {
@@ -673,9 +672,8 @@ pub async fn assistant_submit_user_input(
 
 /// The workspace's `ask_user` questions still awaiting an answer, so a
 /// reloaded webview can re-render their answer panels.
-#[tauri::command]
-pub async fn assistant_list_pending_asks(workspace_id: String) -> Vec<ask_user::PendingAsk> {
-    ask_user::pending_for_workspace(&workspace_id)
+pub fn list_pending_asks(params: OneWorkspace) -> Vec<ask_user::PendingAsk> {
+    ask_user::pending_for_workspace(&params.workspace_id)
 }
 
 #[tauri::command]
@@ -736,9 +734,14 @@ pub async fn assistant_cancel_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::host_tests::TestHost;
     use crate::assistant::repository::CreateRunParams;
-    use crate::assistant::types::RunTrigger;
-    use serde_json::json;
+    use crate::assistant::types::{AuthMode, ProviderConnection, RunTrigger, ToolCallStatus};
+    use crate::commands::path_grants::approval_destination_tests::{
+        Fixture, OTHER_WORKSPACE_ID, WORKSPACE_ID,
+    };
+    use crate::core::methods::tests::call;
+    use serde_json::{json, Value};
 
     #[tokio::test]
     async fn session_and_run_lookups_read_only_the_named_workspace() {
@@ -786,57 +789,324 @@ mod tests {
         assert_eq!(found.id, run.id);
     }
 
-    #[tokio::test]
-    async fn count_session_messages_requires_session_in_named_workspace() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let (_a_tmp, a) = crate::db::test_support::workspace_pool().await;
-        let (_b_tmp, b) = crate::db::test_support::workspace_pool().await;
-        let session = repository::create_session(&b, Default::default())
-            .await
-            .expect("session");
-        let other = repository::create_session(&b, Default::default())
-            .await
-            .expect("other session");
-        for session_id in [&session.id, &session.id, &other.id] {
-            repository::create_message(
-                &b,
-                repository::CreateMessageParams {
-                    run_id: None,
-                    session_id: session_id.clone(),
-                    role: crate::assistant::types::MessageRole::User,
-                    content: vec![ContentPart::Text {
-                        text: "message".into(),
-                    }],
-                    provider_metadata: None,
-                },
-            )
-            .await
-            .expect("message");
+    /// The core over two workspaces in a temporary directory, with one
+    /// provider connection, `conn`.
+    fn core_with_connection(fixture: &Fixture) -> Core {
+        let connection = ProviderConnection {
+            id: "conn".into(),
+            name: "conn".into(),
+            protocol_id: "openai".into(),
+            provider_id: "openai".into(),
+            auth_mode: AuthMode::DeveloperApiKey,
+            base_url: None,
+            secret_ref: "unused".into(),
+            model_id: "model-1".into(),
+            account_label: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            env: Vec::new(),
+        };
+        fixture
+            .state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_provider_connection(connection)
+            .unwrap();
+        Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
         }
-        let mut index = crate::workspace_index::WorkspaceIndex::default();
-        index.attach_pool("ws-a".to_string(), a);
-        index.attach_pool("ws-b".to_string(), b);
-        let config_manager = crate::ConfigManager::new_for_tests(
-            Default::default(),
-            temp.path().join("config.json"),
+    }
+
+    async fn say(pool: &DbPool, session_id: &str, content: Vec<ContentPart>) -> AssistantMessage {
+        let params = repository::CreateMessageParams {
+            run_id: None,
+            session_id: session_id.to_string(),
+            role: crate::assistant::types::MessageRole::User,
+            content,
+            provider_metadata: None,
+        };
+        repository::create_message(pool, params).await.unwrap()
+    }
+
+    async fn start_run(pool: &DbPool, session_id: &str) -> AssistantRun {
+        let params = CreateRunParams {
+            session_id: session_id.to_string(),
+            status: RunStatus::Running,
+            trigger: RunTrigger::UserMessage,
+            connection_id: "conn".to_string(),
+            protocol_id: "openai".to_string(),
+            model_id: "model-1".to_string(),
+            error: None,
+        };
+        repository::create_run(pool, params).await.unwrap()
+    }
+
+    fn text(text: &str) -> Vec<ContentPart> {
+        vec![ContentPart::Text { text: text.into() }]
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_a_conversation_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core_with_connection(&fixture);
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let other = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let first = say(&pool, &session.id, text("first")).await;
+        let second = say(&pool, &session.id, text("second")).await;
+        say(&pool, &other.id, text("elsewhere")).await;
+        let run = start_run(&pool, &session.id).await;
+
+        let read = |method: &'static str, workspace_id: &str| {
+            let params = json!({ "workspaceId": workspace_id, "sessionId": session.id });
+            call(&core, method, params)
+        };
+        assert_eq!(
+            read("assistant_get_session", WORKSPACE_ID).await.unwrap()["id"],
+            json!(session.id)
         );
-        let state = AppState::new_for_tests(config_manager, index).expect("app state");
+        assert_eq!(
+            read("assistant_count_session_messages", WORKSPACE_ID).await,
+            Ok(json!(2))
+        );
+        let runs = read("assistant_list_runs", WORKSPACE_ID).await.unwrap();
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        assert_eq!(runs[0]["id"], json!(run.id));
+        for method in ["assistant_count_session_messages", "assistant_list_runs"] {
+            assert_eq!(
+                read(method, OTHER_WORKSPACE_ID).await,
+                Err(json!(format!(
+                    "Assistant session not found: {}",
+                    session.id
+                ))),
+                "another workspace must not read this session"
+            );
+        }
+
+        let message = json!({
+            "workspaceId": WORKSPACE_ID, "sessionId": session.id, "messageId": first.id,
+        });
+        assert_eq!(
+            call(&core, "assistant_get_message", message).await,
+            Ok(json!(first))
+        );
+
+        // The next page starts at the cursor the last one returned.
+        let page = |before: Value, limit: Value| {
+            let request = json!({
+                "workspaceId": WORKSPACE_ID,
+                "sessionId": session.id,
+                "before": before,
+                "limit": limit,
+            });
+            call(
+                &core,
+                "assistant_load_session_messages_page",
+                json!({ "request": request }),
+            )
+        };
+        let newest = page(Value::Null, json!(1)).await.unwrap();
+        assert_eq!(newest["messages"], json!([second]));
+        assert_eq!(newest["totalCount"], 2);
+        let older = page(newest["nextCursor"].clone(), Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(older["messages"], json!([first]));
+        assert_eq!(older["hasMore"], false);
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_a_whole_tool_call_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core_with_connection(&fixture);
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let run = start_run(&pool, &session.id).await;
+        let tool_call = repository::CreateToolCallParams {
+            id: "tool-1".into(),
+            provider_call_id: None,
+            run_id: run.id.clone(),
+            session_id: session.id.clone(),
+            tool_name: "bash_exec".into(),
+            params: json!({ "command": "ls" }),
+            status: ToolCallStatus::Running,
+        };
+        repository::create_tool_call(&pool, tool_call)
+            .await
+            .unwrap();
+        repository::update_tool_call(
+            &pool,
+            "tool-1",
+            ToolCallStatus::Completed,
+            Some(&json!({ "stdout": "a.md" })),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let read = |method, tool_call_id: &str| {
+            let params = json!({
+                "workspaceId": WORKSPACE_ID, "sessionId": session.id, "toolCallId": tool_call_id,
+            });
+            call(&core, method, params)
+        };
+        assert_eq!(
+            read("assistant_get_tool_call_input", "tool-1").await,
+            Ok(json!({ "command": "ls" }))
+        );
+        assert_eq!(
+            read("assistant_get_tool_call_result", "tool-1").await,
+            Ok(json!({ "stdout": "a.md" }))
+        );
+        assert_eq!(
+            read("assistant_get_tool_call_result", "gone").await,
+            Err(json!("Tool call not found in session: gone"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_a_connections_state_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core_with_connection(&fixture);
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let connection = provider_connection(&fixture.state, "conn").unwrap();
+        let paused_until = crate::assistant::compaction_pause::start_pause_on(
+            &mut pool.acquire().await.unwrap(),
+            &session.id,
+            &connection,
+            repository::now_ms(),
+        )
+        .await
+        .unwrap();
+
+        let supports_images = |id: &str| {
+            let params = json!({ "connectionId": id });
+            call(&core, "assistant_connection_supports_images", params)
+        };
+        assert_eq!(supports_images("conn").await, Ok(json!(true)));
+        assert_eq!(
+            supports_images("gone").await,
+            Err(json!("Provider connection not found: gone"))
+        );
+        let pause = json!({
+            "workspaceId": WORKSPACE_ID, "sessionId": session.id, "connectionId": "conn",
+        });
+        assert_eq!(
+            call(&core, "assistant_compaction_pause", pause).await,
+            Ok(json!(paused_until))
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_a_conversation_waits_for_its_run_and_removes_only_its_images() {
+        let fixture = Fixture::new();
+        let core = core_with_connection(&fixture);
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let store = |bytes: &[u8]| {
+            let stored =
+                crate::assistant::image_store::store_image(&fixture.root, bytes, "image/png", None)
+                    .unwrap();
+            image_with_path(&stored.path)
+        };
+        let file_of = |part: &ContentPart| match part {
+            ContentPart::Image { path, .. } => fixture.root.join(path),
+            other => panic!("not an image: {other:?}"),
+        };
+        let (cleared, kept) = (store(b"cleared"), store(b"kept"));
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let other = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        say(&pool, &session.id, vec![cleared.clone()]).await;
+        say(&pool, &other.id, vec![kept.clone()]).await;
+        let run = start_run(&pool, &session.id).await;
+        let clear = || {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "sessionId": session.id });
+            call(&core, "assistant_delete_session", params)
+        };
 
         assert_eq!(
-            count_session_messages_in_workspace(&state, "ws-b", &session.id)
-                .await
-                .expect("count in owning workspace"),
-            2
+            clear().await,
+            Err(json!(
+                "Wait for the current assistant run to finish before clearing the conversation."
+            ))
         );
-        assert!(
-            count_session_messages_in_workspace(&state, "ws-a", &session.id)
-                .await
-                .is_err()
-        );
-        assert!(
-            count_session_messages_in_workspace(&state, "ws-b", "missing")
-                .await
-                .is_err()
+        assert!(file_of(&cleared).exists());
+
+        repository::complete_run(&pool, &run.id, RunStatus::Completed, None, None)
+            .await
+            .unwrap();
+        assert_eq!(clear().await, Ok(json!(true)));
+        assert!(repository::get_session(&pool, &session.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!file_of(&cleared).exists());
+        assert!(file_of(&kept).exists());
+    }
+
+    #[tokio::test]
+    async fn the_window_lists_and_answers_questions_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core_with_connection(&fixture);
+        // The registry is shared by every test: ids no other test uses.
+        let workspace_id = "ws-asks-by-method-name";
+        let pending_id = "ask-by-method-name";
+        let (_registered, mut answer) = ask_user::register_for_test(ask_user::PendingAsk {
+            pending_id: pending_id.into(),
+            workspace_id: workspace_id.into(),
+            session_id: "session-asks-by-method-name".into(),
+            question: "Which?".into(),
+            options: None,
+            multi_select: true,
+            extra_context: None,
+            requested_at: 1,
+        });
+        let asks = || {
+            let params = json!({ "workspaceId": workspace_id });
+            call(&core, "assistant_list_pending_asks", params)
+        };
+        let submit = || {
+            let request = json!({
+                "pendingId": pending_id,
+                "answer": "A, C",
+                "selectedOptionIndex": null,
+                "selectedOptionIndexes": [0, 2],
+            });
+            call(
+                &core,
+                "assistant_submit_user_input",
+                json!({ "request": request }),
+            )
+        };
+
+        assert_eq!(asks().await.unwrap()[0]["pendingId"], pending_id);
+        assert_eq!(submit().await, Ok(Value::Null));
+        let ask_user::AskUserOutcome::Answer(answer) = answer.try_recv().unwrap() else {
+            panic!("not an answer");
+        };
+        assert_eq!(answer.text, "A, C");
+        assert_eq!(answer.selected_option_index, None);
+        assert_eq!(answer.selected_option_indexes, Some(vec![0, 2]));
+
+        assert_eq!(asks().await, Ok(json!([])));
+        assert_eq!(
+            submit().await,
+            Err(json!(format!("No pending ask_user with id `{pending_id}`")))
         );
     }
 

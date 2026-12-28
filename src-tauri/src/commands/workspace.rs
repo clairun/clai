@@ -16,6 +16,7 @@ use crate::config::{
     workspace_config, AppConfig, ExecutionCapabilityConfig, FilesystemCapabilityConfig,
     FilesystemPathGrant, GrantOrigin, WorkspaceAgent, WorkspaceConfig,
 };
+use crate::core::methods::Core;
 use crate::db::DbPool;
 use crate::fs_removal::remove_dir_all_forcing_permissions;
 use crate::workspace_index::{WorkspaceIndex, WorkspaceLocator};
@@ -1480,13 +1481,11 @@ pub struct WorkspaceListDirRequest {
 /// surface, and the root's empty CLI configuration directories
 /// ([`is_hidden_artifact_dir`]); those hold no files, so the search and the
 /// header count need no rule of their own.
-#[tauri::command]
-pub async fn workspace_list_dir(
+pub fn list_dir(
+    core: Core,
     request: WorkspaceListDirRequest,
-    state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceDirEntry>, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -1633,13 +1632,11 @@ fn search_artifact_files(
 /// artifacts panel search box: since the panel only lazy-loads the directory
 /// levels the user has opened, client-side filtering could only ever see those
 /// — this command searches everything regardless of what's expanded.
-#[tauri::command]
-pub async fn workspace_search_artifacts(
+pub fn search_artifacts(
+    core: Core,
     request: WorkspaceSearchArtifactsRequest,
-    state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -1657,7 +1654,7 @@ pub async fn workspace_search_artifacts(
         tracing::warn!(
             query = %request.query,
             cap = ARTIFACT_SEARCH_CAP,
-            "workspace_search_artifacts results truncated"
+            "artifact search results truncated"
         );
     }
     sort_workspace_entries(&mut matches);
@@ -1698,13 +1695,11 @@ pub async fn workspace_get_or_create_session(
 // Read & write — read, read-base64, download, write, delete
 // ===============================================================================
 
-#[tauri::command]
-pub async fn workspace_read_file(
+pub fn read_file(
+    core: Core,
     request: WorkspaceReadFileRequest,
-    state: State<'_, AppState>,
 ) -> Result<WorkspaceFileContent, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -1808,13 +1803,11 @@ fn read_file_bounded(path: &Path, limit: usize) -> Result<BoundedRead, String> {
 /// through here to inline them. Resolution is constrained to the workspace
 /// root by `resolve_workspace_file_path`, so this cannot read outside it, and
 /// oversized assets are rejected to keep the preview bundle bounded.
-#[tauri::command]
-pub async fn workspace_read_file_base64(
+pub fn read_file_base64(
+    core: Core,
     request: WorkspaceReadFileRequest,
-    state: State<'_, AppState>,
 ) -> Result<WorkspaceFileBytes, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -1851,13 +1844,8 @@ fn read_workspace_bytes(
 ///
 /// The frontend is responsible for showing a save dialog via `@tauri-apps/plugin-dialog`
 /// and passing the chosen path here.
-#[tauri::command]
-pub async fn workspace_download_file(
-    request: WorkspaceDownloadRequest,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+pub fn download_file(core: Core, request: WorkspaceDownloadRequest) -> Result<String, String> {
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -1983,13 +1971,8 @@ fn is_protected_from_deletion(name: &std::ffi::OsStr) -> bool {
 /// (`SKIPPED_ARTIFACT_DIRS`) at any depth. Folders are removed recursively; a
 /// symlink is unlinked without following it. With `file_only`, anything but
 /// a regular file or a symlink is refused, so a folder is never removed.
-#[tauri::command]
-pub async fn workspace_delete_path(
-    request: WorkspaceDeletePathRequest,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+pub fn delete_path(core: Core, request: WorkspaceDeletePathRequest) -> Result<(), String> {
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -2046,13 +2029,9 @@ pub struct WorkspaceMovePathRequest {
 /// destroyed by a drag. The item lands at the destination workspace ROOT under
 /// a collision-free name; folders are copied recursively. Returns the created
 /// name (relative to the destination root).
-#[tauri::command]
-pub async fn workspace_copy_path(
-    request: WorkspaceCopyPathRequest,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
+pub async fn copy_path(core: Core, request: WorkspaceCopyPathRequest) -> Result<String, String> {
     let source_desc =
-        resolve_workspace_descriptor(state.inner(), Some(request.source_workspace_id.clone()))?;
+        resolve_workspace_descriptor(&core.state, Some(request.source_workspace_id.clone()))?;
     let source_root = source_desc
         .root_path
         .as_ref()
@@ -2060,7 +2039,7 @@ pub async fn workspace_copy_path(
     ensure_agent_workspace_root(source_root)?;
 
     let dest_desc =
-        resolve_workspace_descriptor(state.inner(), Some(request.dest_workspace_id.clone()))?;
+        resolve_workspace_descriptor(&core.state, Some(request.dest_workspace_id.clone()))?;
     let dest_root = dest_desc
         .root_path
         .as_ref()
@@ -2089,13 +2068,8 @@ pub async fn workspace_copy_path(
 /// Move a file or folder into another folder within the same workspace. The
 /// source lands under a collision-free name and the returned path is relative
 /// to the workspace root.
-#[tauri::command]
-pub async fn workspace_move_path(
-    request: WorkspaceMovePathRequest,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let descriptor =
-        resolve_workspace_descriptor(state.inner(), Some(request.workspace_id.clone()))?;
+pub async fn move_path(core: Core, request: WorkspaceMovePathRequest) -> Result<String, String> {
+    let descriptor = resolve_workspace_descriptor(&core.state, Some(request.workspace_id.clone()))?;
     let root_path = descriptor
         .root_path
         .as_ref()
@@ -2513,12 +2487,8 @@ fn store_workspace_image(
 /// The bytes live on disk (see [`crate::assistant::image_store`]); the returned
 /// part only carries a relative path, so it stays small in `content_json` and
 /// gives CLI transports a real file to read at send time.
-#[tauri::command]
-pub async fn workspace_store_image(
-    request: WorkspaceStoreImageRequest,
-    state: State<'_, AppState>,
-) -> Result<ContentPart, String> {
-    let root_path = resolve_agent_workspace_root(state.inner(), &request.workspace_id)?;
+pub fn store_image(core: Core, request: WorkspaceStoreImageRequest) -> Result<ContentPart, String> {
+    let root_path = resolve_agent_workspace_root(&core.state, &request.workspace_id)?;
 
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -2776,13 +2746,15 @@ fn set_main_provider(
 // Agent & task helpers — list agents, set default, acknowledge task
 // ===============================================================================
 
-#[tauri::command]
-pub async fn workspace_list_agents(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAgents {
     workspace_id: String,
-    state: State<'_, AppState>,
-) -> Result<Vec<WorkspaceAgentResponse>, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
-    let (agents, _) = list_workspace_agent_responses(state.inner(), &workspace_id)?;
+}
+
+pub fn list_agents(core: Core, params: ListAgents) -> Result<Vec<WorkspaceAgentResponse>, String> {
+    let workspace_id = resolve_workspace_id(&core.state, Some(params.workspace_id))?;
+    let (agents, _) = list_workspace_agent_responses(&core.state, &workspace_id)?;
     Ok(agents)
 }
 
@@ -2795,14 +2767,13 @@ pub async fn workspace_list_agents(
 /// A task that no longer exists is `Ok(None)`, not an error: the caller is a
 /// click on a chat card, and a task deleted since leaves the reader on the
 /// drawer's list rather than on an error.
-#[tauri::command]
-pub async fn workspace_task_by_id(
+pub async fn task_by_id(
+    core: Core,
     request: WorkspaceTaskActionRequest,
-    state: State<'_, AppState>,
 ) -> Result<Option<WorkspaceTaskResponse>, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(request.workspace_id))?;
-    let pool = state.workspace_db(&workspace_id).await?;
-    let agent_names = workspace_agent_display_names(state.inner(), &workspace_id);
+    let workspace_id = resolve_workspace_id(&core.state, Some(request.workspace_id))?;
+    let pool = core.state.workspace_db(&workspace_id).await?;
+    let agent_names = workspace_agent_display_names(&core.state, &workspace_id);
     Ok(workspace_tasks_repo::load_task(&pool, &request.task_id)
         .await?
         .map(|task| task.into_response(&workspace_id, &agent_names)))
@@ -3281,6 +3252,12 @@ pub async fn workspace_set_schedule(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct PreviewSchedule {
+    kind: workspace_config::ScheduleKind,
+    count: Option<usize>,
+}
+
 /// Preview the next `n` fire times for a candidate schedule without
 /// persisting it. Used by the workspace settings modal so the user can
 /// see what "0 9 * * 1-5 America/New_York" actually means before saving.
@@ -3288,12 +3265,9 @@ pub async fn workspace_set_schedule(
 /// Returns the next fire times as Unix-ms (UTC); the FE formats them
 /// in the user's locale. For interval mode there's only one meaningful
 /// "next" (now + N minutes), so the result is a single-element vec.
-#[tauri::command]
-pub async fn workspace_preview_schedule(
-    kind: crate::config::workspace_config::ScheduleKind,
-    count: Option<usize>,
-) -> Result<Vec<i64>, String> {
+pub fn preview_schedule(params: PreviewSchedule) -> Result<Vec<i64>, String> {
     use crate::config::workspace_config::ScheduleKind;
+    let PreviewSchedule { kind, count } = params;
     let now = now_millis();
     let n = count.unwrap_or(3).clamp(1, 10);
     match &kind {
@@ -3760,10 +3734,16 @@ async fn count_session_messages(pool: &DbPool, manager_id: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::host_tests::TestHost;
     use crate::assistant::types::{RunStatus, RunTrigger};
     use crate::assistant::workspace_agents::workspace_agent_rows_from;
+    use crate::commands::path_grants::approval_destination_tests::{
+        Fixture, ASSIGNMENT_ID, MAIN_ID, OTHER_WORKSPACE_ID, WORKSPACE_ID,
+    };
     use crate::config::global_agents::ResolvedAgent;
     use crate::config::workspace_config::ScheduleSurface;
+    use crate::core::methods::tests::call;
+    use serde_json::{json, Value};
 
     const WS: &str = "ws-1";
     const MGR: &str = "mgr-1";
@@ -4645,6 +4625,222 @@ mod tests {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    fn core(fixture: &Fixture) -> Core {
+        Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        }
+    }
+
+    /// Calls a method that takes a `request`.
+    async fn send(core: &Core, method: &str, request: Value) -> Result<Value, Value> {
+        call(core, method, json!({ "request": request })).await
+    }
+
+    #[tokio::test]
+    async fn the_window_works_with_files_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let root = &fixture.root;
+        // Longer than a partial read, so `completeHtml` shows.
+        let page = "x".repeat(MAX_FILE_CONTENT_BYTES + 1);
+        write_file(&root.join("page.html"), &page);
+        write_file(&root.join("note.txt"), "note");
+        write_file(&root.join("docs/inner.txt"), "inner");
+        let ws = WORKSPACE_ID;
+
+        let list = |path: Value| {
+            let request = json!({ "workspaceId": ws, "path": path });
+            send(&core, "workspace_list_dir", request)
+        };
+        let names = |entries: Value| -> Vec<String> {
+            let entries = entries.as_array().unwrap().iter();
+            entries
+                .map(|entry| entry["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(list(Value::Null).await.unwrap()),
+            ["docs", "note.txt", "page.html"]
+        );
+        assert_eq!(names(list(json!("docs")).await.unwrap()), ["inner.txt"]);
+
+        let search = json!({ "workspaceId": ws, "query": "NOTE" });
+        let found = send(&core, "workspace_search_artifacts", search).await;
+        assert_eq!(names(found.unwrap()), ["note.txt"]);
+
+        let read = |request| send(&core, "workspace_read_file", request);
+        let cut = read(json!({ "workspaceId": ws, "path": "page.html" })).await;
+        assert_eq!(cut.unwrap()["content"], page[..MAX_FILE_CONTENT_BYTES]);
+        let whole = json!({ "workspaceId": ws, "path": "page.html", "completeHtml": true });
+        assert_eq!(read(whole).await.unwrap()["content"], page);
+
+        let bytes = json!({ "workspaceId": ws, "path": "note.txt" });
+        assert_eq!(
+            send(&core, "workspace_read_file_base64", bytes).await,
+            Ok(json!({ "path": "note.txt", "mime": "text/plain", "base64": "bm90ZQ==" }))
+        );
+
+        let saved = fixture._temp.path().join("saved.txt");
+        let download = json!({ "workspaceId": ws, "path": "note.txt", "destination": saved });
+        assert_eq!(
+            send(&core, "workspace_download_file", download).await,
+            Ok(json!(saved))
+        );
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "note");
+
+        let copy = json!({
+            "sourceWorkspaceId": ws, "path": "note.txt", "destWorkspaceId": OTHER_WORKSPACE_ID,
+        });
+        assert_eq!(
+            send(&core, "workspace_copy_path", copy).await,
+            Ok(json!("note.txt"))
+        );
+        assert!(root.join("note.txt").exists());
+        assert!(fixture.other_root.join("note.txt").exists());
+
+        let to_docs = json!({ "workspaceId": ws, "path": "note.txt", "destDirPath": "docs" });
+        assert_eq!(
+            send(&core, "workspace_move_path", to_docs).await,
+            Ok(json!("docs/note.txt"))
+        );
+        assert!(!root.join("note.txt").exists());
+
+        let image = json!({
+            "workspaceId": ws, "dataBase64": "bm90ZQ==", "mediaType": "image/png", "filename": null,
+        });
+        let image = send(&core, "workspace_store_image", image).await.unwrap();
+        assert_eq!(image["type"], "image");
+        let stored = root.join(image["path"].as_str().unwrap());
+        assert_eq!(fs::read_to_string(stored).unwrap(), "note");
+
+        let delete = |request| send(&core, "workspace_delete_path", request);
+        assert_eq!(
+            delete(json!({ "workspaceId": ws, "path": "docs", "fileOnly": true })).await,
+            Err(json!("Cannot delete docs: it is not a file"))
+        );
+        assert!(root.join("docs").exists());
+        assert_eq!(
+            delete(json!({ "workspaceId": ws, "path": "docs" })).await,
+            Ok(Value::Null)
+        );
+        assert!(!root.join("docs").exists());
+    }
+
+    #[tokio::test]
+    async fn file_methods_refuse_a_path_outside_the_workspace() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let outside = fixture.root.parent().unwrap().join("secret.txt");
+        write_file(&outside, "secret");
+        write_file(&fixture.root.join("note.txt"), "note");
+        let canonical = fixture.root.canonicalize().unwrap();
+        let canonical_outside = canonical.parent().unwrap().join("secret.txt");
+        let saved = fixture._temp.path().join("saved.txt");
+
+        let request = |more: Value| {
+            let mut request = json!({ "workspaceId": WORKSPACE_ID, "path": "../secret.txt" });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            request
+        };
+        let not_found = "File not found: ../secret.txt".to_string();
+        let refused = "Path ../secret.txt is outside the workspace root".to_string();
+        let path_is_outside =
+            |path: &Path| format!("Path {} is outside the workspace root", path.display());
+        for (method, request, error) in [
+            ("workspace_read_file", request(json!({})), not_found.clone()),
+            (
+                "workspace_read_file_base64",
+                request(json!({})),
+                path_is_outside(&canonical_outside),
+            ),
+            (
+                "workspace_download_file",
+                request(json!({ "destination": saved })),
+                not_found,
+            ),
+            (
+                "workspace_list_dir",
+                request(json!({})),
+                path_is_outside(&outside),
+            ),
+            ("workspace_delete_path", request(json!({})), refused.clone()),
+            (
+                "workspace_copy_path",
+                json!({
+                    "sourceWorkspaceId": WORKSPACE_ID,
+                    "path": "../secret.txt",
+                    "destWorkspaceId": OTHER_WORKSPACE_ID,
+                }),
+                refused.clone(),
+            ),
+            (
+                "workspace_move_path",
+                request(json!({ "destDirPath": "" })),
+                refused,
+            ),
+            (
+                "workspace_move_path",
+                request(json!({ "path": "note.txt", "destDirPath": ".." })),
+                "Path .. is outside the workspace root".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                send(&core, method, request).await,
+                Err(json!(error)),
+                "{method}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        assert!(fixture.root.join("note.txt").exists());
+        assert!(!saved.exists());
+        assert!(!fixture.other_root.join("secret.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_agents_tasks_and_schedules_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        crate::db::test_support::insert_task(&pool, "task-1", "completed", None, None).await;
+
+        let agents = call(
+            &core,
+            "workspace_list_agents",
+            json!({ "workspaceId": WORKSPACE_ID }),
+        )
+        .await
+        .unwrap();
+        let ids: Vec<_> = agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| agent["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [MAIN_ID, ASSIGNMENT_ID]);
+
+        let task = |id: &str| {
+            let request = json!({ "workspaceId": WORKSPACE_ID, "taskId": id });
+            send(&core, "workspace_task_by_id", request)
+        };
+        assert_eq!(task("task-1").await.unwrap()["id"], "task-1");
+        assert_eq!(task("gone").await, Ok(Value::Null));
+
+        let preview = |kind: Value, count: Value| {
+            let params = json!({ "kind": kind, "count": count });
+            call(&core, "workspace_preview_schedule", params)
+        };
+        let cron = json!({ "type": "cron", "expression": "0 9 * * *", "timezone": "UTC" });
+        let times = |result: Result<Value, Value>| result.unwrap().as_array().unwrap().len();
+        assert_eq!(times(preview(cron.clone(), json!(2)).await), 2);
+        assert_eq!(times(preview(cron, Value::Null).await), 3);
+        let interval = json!({ "type": "interval", "intervalMinutes": 5 });
+        assert_eq!(times(preview(interval, json!(3)).await), 1);
     }
 
     #[test]
