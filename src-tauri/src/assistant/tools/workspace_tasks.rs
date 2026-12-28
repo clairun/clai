@@ -373,7 +373,7 @@ pub(super) async fn announce_event(deps: &AssistantDeps, message: AssistantMessa
     dispatcher::kick_logged(deps, &message.session_id).await;
 }
 
-async fn emit_created(deps: &AssistantDeps, message: &AssistantMessage) {
+pub(super) async fn emit_created(deps: &AssistantDeps, message: &AssistantMessage) {
     if let Ok(Some(session)) = repository::get_session(&deps.pool, &message.session_id).await {
         let message = message.clone();
         let _ = deps.emit(&session, None, AssistantUiEvent::MessageCreated { message });

@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::host::EngineHost;
 use crate::assistant::repository;
 use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::tools::workspace_tasks::{
-    announce_event, not_found, reply_address, resolve_first_connection, result_event,
+    announce_event, emit_created, not_found, reply_address, resolve_first_connection, result_event,
     task_session_context, validated_message,
 };
 use crate::assistant::tools::ToolExecutionContext;
@@ -261,11 +262,26 @@ fn request_text(from_title: &str, task_id: &str, text: &str) -> String {
 /// one this returns `false` for; one that was refused, or whose conversation
 /// is gone, is dropped. A host that takes no part leaves the result owed.
 pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow) -> bool {
+    let Ok(asker) = deliver_without_waking(deps, task).await else {
+        return false;
+    };
+    if let Some((asker, session_id)) = asker {
+        dispatcher::kick_logged(&asker, &session_id).await;
+    }
+    true
+}
+
+/// [`deliver_result`] up to the wake: the conversation to wake, if a result
+/// was written, or `Err` when the result stays undelivered.
+async fn deliver_without_waking(
+    deps: &AssistantDeps,
+    task: &WorkspaceTaskRow,
+) -> Result<Option<(AssistantDeps, String)>, ()> {
     let Some(asked_by) = task.asked_by.as_ref().filter(|_| task.status.is_terminal()) else {
-        return true;
+        return Ok(None);
     };
     if !deps.host.serves_connected_workspaces() {
-        return false;
+        return Err(());
     }
     let written = match write_result(deps, task, asked_by).await {
         Ok(written) => written,
@@ -276,7 +292,7 @@ pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow
                 error,
                 "Failed to deliver a task result to another workspace; the task's next input or the next start tries again"
             );
-            return false;
+            return Err(());
         }
     };
     if let Err(error) =
@@ -284,10 +300,11 @@ pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow
     {
         tracing::error!(task_id = task.id, error, "The next start delivers it again");
     }
-    if let Some((asker, message)) = written {
-        announce_event(&asker, message).await;
-    }
-    true
+    let Some((asker, message)) = written else {
+        return Ok(None);
+    };
+    emit_created(&asker, &message).await;
+    Ok(Some((asker, message.session_id)))
 }
 
 /// Lets input that waits behind the task's undelivered result start: tries
@@ -318,16 +335,19 @@ pub(crate) async fn make_way(deps: &AssistantDeps, session_id: &str) -> Result<b
 }
 
 /// Restart: delivers every result the previous process still owed another
-/// workspace, those of the tasks the restart stopped included.
-pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) {
+/// workspace, those of the tasks the restart stopped included. Returns the
+/// conversations that asked, for the caller to wake.
+pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) -> Vec<(AssistantDeps, String)> {
+    let mut askers = Vec::new();
     match workspace_tasks_repo::undelivered_tasks(&deps.pool, None).await {
         Ok(tasks) => {
             for task in tasks {
-                deliver_result(deps, &task).await;
+                askers.extend(deliver_without_waking(deps, &task).await.ok().flatten());
             }
         }
         Err(error) => tracing::error!(workspace_id = deps.workspace_id, error),
     }
+    askers
 }
 
 /// Writes the result into the asker's database, at most once per cycle.

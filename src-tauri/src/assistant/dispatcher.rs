@@ -98,11 +98,14 @@ pub async fn send_message(
 }
 
 /// Restart: delivers the results other workspaces are still owed, then kicks
-/// every session restart recovery left with pending signals.
+/// the conversations that asked and every session restart recovery left with
+/// pending signals.
 /// Each run started here holds a [`STARTUP_RESUME_BUDGET`] permit until it
 /// ends; the rest wait for one.
 pub async fn resume_workspace(deps: AssistantDeps) {
-    workspace_messages::deliver_undelivered(&deps).await;
+    for (asker, session_id) in workspace_messages::deliver_undelivered(&deps).await {
+        resume_within_budget(&asker, vec![session_id]).await;
+    }
     let sessions = match signals::sessions_with_pending(&deps.pool).await {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -114,10 +117,15 @@ pub async fn resume_workspace(deps: AssistantDeps) {
             return;
         }
     };
-    resume_sessions(sessions, &STARTUP_RESUME_BUDGET, |session_id, permit| {
-        let deps = deps.clone();
-        async move { dispatch(&deps, &session_id, Some(permit)).await }
-    })
+    resume_within_budget(&deps, sessions).await;
+}
+
+async fn resume_within_budget(deps: &AssistantDeps, sessions: Vec<String>) {
+    resume_sessions(
+        sessions,
+        &STARTUP_RESUME_BUDGET,
+        |session_id, permit| async move { dispatch(deps, &session_id, Some(permit)).await },
+    )
     .await;
 }
 

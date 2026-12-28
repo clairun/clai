@@ -136,16 +136,7 @@ async fn world_with(model: Model, url: String) -> World {
         .await
         .unwrap()
         .id;
-    let run = CreateRunParams {
-        session_id: asking.clone(),
-        status: RunStatus::Completed,
-        trigger: RunTrigger::UserMessage,
-        connection_id: "conn".to_string(),
-        protocol_id: "openai".to_string(),
-        model_id: "model".to_string(),
-        error: None,
-    };
-    repository::create_run(&product.pool, run).await.unwrap();
+    ended_run(&product.pool, &asking).await;
     World {
         dir,
         core,
@@ -154,6 +145,20 @@ async fn world_with(model: Model, url: String) -> World {
         asking,
         model,
     }
+}
+
+/// Gives the session a past run, whose connection its next one takes.
+async fn ended_run(pool: &DbPool, session_id: &str) {
+    let run = CreateRunParams {
+        session_id: session_id.to_string(),
+        status: RunStatus::Completed,
+        trigger: RunTrigger::UserMessage,
+        connection_id: "conn".to_string(),
+        protocol_id: "openai".to_string(),
+        model_id: "model".to_string(),
+        error: None,
+    };
+    repository::create_run(pool, run).await.unwrap();
 }
 
 async fn connected_world() -> World {
@@ -743,6 +748,84 @@ async fn an_undelivered_result_arrives_once_at_the_next_start() {
     }
     assert_eq!(world.results().await.len(), 1);
     assert_eq!((world.owed().await, world.wakes().await), (0, 1));
+}
+
+/// Four conversations of Product are owed a result. Product resumes too, so
+/// each of them is kicked twice.
+#[tokio::test]
+async fn results_delivered_at_start_wake_three_conversations_at_a_time() {
+    let release = Arc::new(Semaphore::new(0));
+    let url = provider({
+        let release = release.clone();
+        move |_| {
+            let release = release.clone();
+            async move {
+                release.acquire().await.unwrap().forget();
+                reply(json!({ "role": "assistant", "content": "Noted." }), "stop")
+            }
+        }
+    })
+    .await;
+    let model = Model {
+        asked: Arc::default(),
+        verdict: Arc::default(),
+        held: Arc::default(),
+        release: release.clone(),
+    };
+    let world = world_with(model, url).await;
+    world.connect(true).await;
+    let pool = &world.product.pool;
+    let mut sessions = Vec::new();
+    for asking in ["asking-1", "asking-2", "asking-3", "asking-4"] {
+        insert_task(pool, asking, "completed", None, None).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let session =
+            repository::create_session_and_link_task(&mut conn, Default::default(), asking).await;
+        drop(conn);
+        let session = session.unwrap().id;
+        ended_run(pool, &session).await;
+        sessions.push(session);
+        let owed = format!("for-{asking}");
+        insert_task(&world.reviewers.pool, &owed, "completed", None, None).await;
+        sqlx::query(
+            "UPDATE workspace_tasks SET cycle_no = 1, asked_by_workspace_id = ?, reply_address = ?
+             WHERE id = ?",
+        )
+        .bind(&world.product.workspace_id)
+        .bind(asking)
+        .bind(&owed)
+        .execute(&world.reviewers.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(world.owed().await, 4);
+    let woken = async || {
+        let mut woken = 0;
+        for session in &sessions {
+            woken += runs(pool, session).await - 1;
+        }
+        woken
+    };
+
+    let resuming = tokio::spawn(dispatcher::resume_workspace(world.reviewers.clone()));
+    eventually(async || (woken().await >= 3).then_some(())).await;
+    let resuming_product = tokio::spawn(dispatcher::resume_workspace(world.product.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(woken().await, 3);
+    // Every result was written before any conversation waited for its turn.
+    assert_eq!(world.owed().await, 0);
+
+    release.add_permits(1);
+    eventually(async || (woken().await == 4).then_some(())).await;
+    release.add_permits(3);
+    resuming.await.unwrap();
+    resuming_product.await.unwrap();
+    world.quiet().await;
+    assert_eq!(woken().await, 4);
+    for session in &sessions {
+        assert_eq!(results(pool, session).await.len(), 1);
+        assert_eq!(runs(pool, session).await, 2);
+    }
 }
 
 #[tokio::test]
