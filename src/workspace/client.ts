@@ -180,8 +180,9 @@ export async function downloadWorkspaceFile(
   });
 }
 
-/** Open a workspace file/folder in the configured editor, system app, or
- *  terminal. `relPath` omitted/empty targets the workspace root. */
+/** Open a workspace file in the configured editor, system app or terminal,
+ *  or the workspace folder when `relPath` is null. With `system`, and with
+ *  `editor` when no editor is chosen, a given path must be a regular file. */
 export async function openWorkspacePath(
   workspaceId: string,
   relPath: string | null,

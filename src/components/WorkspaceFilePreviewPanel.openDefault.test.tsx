@@ -94,6 +94,16 @@ describe('WorkspaceFilePreviewPanel — Open in default app', () => {
     expect(screen.queryByRole('button', { name: /default app|system app/ })).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['artifact', 'out/chart.png'],
+    ['memory', '.clai/memory/chart.PNG'],
+  ] as const)('does not offer "Open in editor" for an image (%s)', async (kind, path) => {
+    renderPanel(kind, path);
+    await screen.findByText('Image failed to load');
+
+    expect(screen.queryByRole('button', { name: 'Open in editor' })).not.toBeInTheDocument();
+  });
+
   it('opens the artifact once in manual mode and keeps the preview', async () => {
     const user = userEvent.setup();
     openWorkspaceArtifact.mockResolvedValue('opened');

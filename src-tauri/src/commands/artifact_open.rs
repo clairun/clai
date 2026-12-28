@@ -71,6 +71,18 @@ pub async fn open_workspace_artifact(
     open_artifact(&root, &path, mode, system_apps::open_with_system).map(str::to_string)
 }
 
+/// Hands the workspace file `rel` to the OS default application, with every
+/// check of [`ArtifactOpenMode::Manual`].
+pub(crate) fn open_file_with_system(root: &Path, rel: &str) -> Result<(), String> {
+    open_artifact(
+        root,
+        rel,
+        ArtifactOpenMode::Manual,
+        system_apps::open_with_system,
+    )
+    .map(|_| ())
+}
+
 fn open_artifact(
     root: &Path,
     rel: &str,

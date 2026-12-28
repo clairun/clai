@@ -571,27 +571,25 @@ export default function WorkspaceFilePreviewPanel({
     return slash === -1 ? entry.path : entry.path.slice(slash + 1);
   })();
 
-  const handleOpenExternal = () => {
+  // The file on show when an answer arrives, which may no longer be the one
+  // the action was started for.
+  const shownKey = useRef(readKey);
+  useEffect(() => {
+    shownKey.current = readKey;
+  });
+
+  const openIn = (target: 'system' | 'editor', fallback: string) => {
     if (!entry?.path) return;
-    openWorkspacePath(workspaceId, entry.path, 'system').catch((err) => {
-      setError(err instanceof Error ? err.message : 'Failed to open with the system app.');
+    const openedFor = readKey;
+    openWorkspacePath(workspaceId, entry.path, target).catch((err) => {
+      // A failure for a file the user has left must not replace the next one.
+      if (shownKey.current !== openedFor) return;
+      // The backend's reason arrives as a string, such as its refusal of a program.
+      setError(typeof err === 'string' ? err : err instanceof Error ? err.message : fallback);
     });
   };
-
-  const handleOpenInEditor = async () => {
-    if (!entry?.path) return;
-    try {
-      await openWorkspacePath(workspaceId, entry.path, 'editor');
-    } catch (err) {
-      setError(
-        typeof err === 'string'
-          ? err
-          : err instanceof Error
-            ? err.message
-            : 'Failed to open in editor.'
-      );
-    }
-  };
+  const handleOpenExternal = () => openIn('system', 'Failed to open with the system app.');
+  const handleOpenInEditor = () => openIn('editor', 'Failed to open in editor.');
 
   const handleDownload = async () => {
     if (!canAct || downloading || !entry?.path) return;
@@ -708,9 +706,9 @@ export default function WorkspaceFilePreviewPanel({
           <span className={styles.kindPill}>{kindLabel}</span>
         </div>
         <div className={styles.headerActions}>
-          {/* The editor route doesn't refuse a program renamed to .pdf, and
-              with no editor set it is the system app. */}
-          {!pdfPath && (
+          {/* Not offered for a PDF or an image: an editor has nothing to
+              show for one. */}
+          {!readsOwnBytes && (
             <button
               type="button"
               className={styles.iconButton}
