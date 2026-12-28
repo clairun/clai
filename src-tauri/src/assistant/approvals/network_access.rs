@@ -295,7 +295,7 @@ pub enum LocalStartedBy {
 )]
 pub enum LocalRunOnlyReason {
     /// CLAI cannot see the processes behind the sockets (they are its own
-    /// user's, or CLAI runs in a Flatpak or container).
+    /// user's, or CLAI runs in a container).
     Unseen,
     /// A holder runs in a container or another sandbox.
     OtherNamespace,

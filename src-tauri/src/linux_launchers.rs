@@ -15,8 +15,7 @@ const PREFIX: &str = "run.clai.CLAI-workspace-";
 const SUFFIX: &str = ".desktop";
 const OWNER_KEY: &str = "X-CLAI-Workspace-ID=";
 // The deb and rpm bundles (and the AUR package built from the deb) install the
-// app icon under the binary name. Flatpak names it after the app ID, but
-// launchers are not written there.
+// app icon under the binary name.
 const ICON: &str = "clai";
 static LAUNCHER_LOCK: Mutex<()> = Mutex::new(());
 
@@ -127,9 +126,6 @@ pub(crate) fn warning(
 }
 
 pub(crate) fn sync_workspace(state: &AppState, id: &str) -> Result<(), String> {
-    if crate::providers::is_flatpak() {
-        return Ok(());
-    }
     let _guard = LAUNCHER_LOCK
         .lock()
         .map_err(|error| format!("Launcher lock error: {error}"))?;
@@ -209,9 +205,6 @@ fn reconcile_in(
 }
 
 pub(crate) fn reconcile(state: &AppState) -> Result<(), String> {
-    if crate::providers::is_flatpak() {
-        return Ok(());
-    }
     let _guard = LAUNCHER_LOCK
         .lock()
         .map_err(|error| format!("Launcher lock error: {error}"))?;

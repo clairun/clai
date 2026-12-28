@@ -21,17 +21,13 @@
 //! (the emerging standard; runs a command in the preferred terminal and
 //! inherits cwd) → `$TERMINAL` → first available entry in the probe
 //! table.
-//!
-//! Flatpak: every spawn goes through `flatpak-spawn --host` (the editor
-//! and terminal live on the HOST), reusing the same plumbing as provider
-//! CLI detection. `--directory` carries the working directory across.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::assistant::network::spawn_roots::{self, StartedBy};
-use crate::providers::{command_exists, get_host_command, is_flatpak};
+use crate::providers::{command_exists, get_host_command};
 use crate::windows_console::HideConsoleWindow;
 
 /// A probe-table entry the UI can offer in a dropdown.
@@ -522,9 +518,7 @@ enum HostWindow {
     Visible,
 }
 
-/// Spawn a host command detached (fire and forget). Under Flatpak the
-/// working directory is forwarded with `--directory` (plain
-/// `current_dir` would only move flatpak-spawn itself).
+/// Spawn a host command detached (fire and forget).
 fn spawn_host_detached(
     bin: &str,
     args: &[String],
@@ -532,14 +526,7 @@ fn spawn_host_detached(
     window: HostWindow,
 ) -> Result<(), String> {
     let mut command: Command;
-    if is_flatpak() {
-        command = Command::new("flatpak-spawn");
-        if let Some(dir) = dir {
-            command.arg(format!("--directory={}", dir.display()));
-        }
-        command.arg("--host").arg(bin);
-        command.args(args);
-    } else if cfg!(target_os = "windows") {
+    if cfg!(target_os = "windows") {
         // Spawn directly (no `cmd /C start`): routing untrusted workspace
         // paths through `cmd` lets path metacharacters (`& | < > ^ ( )`) be
         // parsed as commands. `CreateProcessW` only auto-appends `.exe`, so
@@ -570,10 +557,9 @@ fn spawn_host_detached(
         StartedBy::App(name.unwrap_or(bin).to_string()),
     );
     // Fire-and-forget, but still reap: dropping the `Child` neither waits nor
-    // kills on Unix, so a closed editor/terminal (or its `flatpak-spawn` host
-    // proxy) would linger as a `<defunct>` zombie parented to us. A detached
-    // thread blocks in `wait()` (no CPU) until the process exits, reaps it,
-    // then exits itself.
+    // kills on Unix, so a closed editor/terminal would linger as a `<defunct>`
+    // zombie parented to us. A detached thread blocks in `wait()` (no CPU)
+    // until the process exits, reaps it, then exits itself.
     std::thread::spawn(move || {
         let mut child = child;
         let _ = child.wait();

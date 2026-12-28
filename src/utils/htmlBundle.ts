@@ -8,7 +8,7 @@
  * to nothing and the report renders unstyled.
  *
  * Rather than fight the sandbox with a `<base href>` + custom protocol
- * (fragile on WebKitGTK/Flatpak), this module turns a multi-file report into
+ * (fragile on WebKitGTK), this module turns a multi-file report into
  * a single self-contained HTML string: it walks the parsed document, pulls
  * every local sibling through `readWorkspaceFileBase64`, and inlines it
  * (CSS as text; scripts, images, fonts and media as `data:` URIs). Local

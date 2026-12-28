@@ -130,7 +130,7 @@ const AboutSettings = () => {
   // When the new version isn't installable from within CLAI itself, the
   // summary line needs platform-aware copy: macOS/Windows users fall back
   // to the manual "Install and restart" / GitHub download, while Linux
-  // builds are steward-managed by the user's package manager or Flatpak
+  // builds are steward-managed by the user's package manager
   // (notify-only by design).
   const showPackageManagerHint =
     availableUpdate !== null && !availableUpdate.installable && isLinux;

@@ -134,7 +134,7 @@ pub enum RunOnly {
     /// CLAI cannot see every process behind the sockets, and they are not
     /// those of one other user it can name: they belong to its own user, to
     /// a uid its user runs containers as, to a uid without a user name, or to
-    /// several users, or CLAI runs in a user namespace (a Flatpak, toolbox or
+    /// several users, or CLAI runs in a user namespace (a toolbox or
     /// container), where it cannot tell another user from one it controls.
     Unseen,
     /// A holder runs in another pid or mount namespace, such as a container
@@ -485,7 +485,7 @@ fn classify(
 /// names that uid, so it must be a user the user of CLAI does not control.
 /// Only a user namespace that maps every uid to the same uid outside, as the
 /// initial one does, shows host uids: in one the user created
-/// (a Flatpak, toolbox or rootless container) every uid is the user, one it
+/// (a toolbox or rootless container) every uid is the user, one it
 /// runs containers as, or the overflow uid, and passwd and `/etc/subuid`
 /// describe the namespace, so no uid there counts. On the host, the uid must
 /// not be one its rootless containers run as (`/etc/subuid`), and must have a

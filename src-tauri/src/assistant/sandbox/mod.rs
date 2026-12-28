@@ -258,8 +258,7 @@ fn socket_isolation_reason(sockets: &SocketPolicy) -> Option<String> {
 }
 
 /// The kernel's Landlock ABI version, 0 without Landlock. The helper asks
-/// the same in the sandbox; under Flatpak this process may be refused the
-/// call while the host is not, so it can only under-report.
+/// the same in the sandbox.
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> i64 {
     // SAFETY: with no attribute and size 0 the call only reports the version

@@ -19,7 +19,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Release manifest used for notify-only version checks on builds that
-/// cannot self-install (e.g. Flatpak). Keep in sync with the updater
+/// cannot self-install (e.g. Linux deb/rpm). Keep in sync with the updater
 /// endpoint in `tauri.conf.json`.
 const LATEST_MANIFEST_URL: &str =
     "https://github.com/clairun/clai/releases/latest/download/latest.json";
@@ -163,8 +163,8 @@ pub struct AppUpdateSupportStatus {
     /// The build can download and install updates itself.
     pub supported: bool,
     /// The build can at least check for newer releases (a superset of
-    /// `supported`: notify-only channels like Flatpak can check but not
-    /// install).
+    /// `supported`: notify-only channels like Linux deb/rpm can check but
+    /// not install).
     pub can_check: bool,
     pub platform: String,
     pub arch: String,
@@ -182,7 +182,7 @@ pub struct AppUpdateInfo {
     pub date: Option<String>,
     pub body: Option<String>,
     /// False for notify-only channels: the user must update through their
-    /// package channel (e.g. download the new Flatpak bundle) instead of the
+    /// package channel (e.g. `apt upgrade`) instead of the
     /// in-app installer.
     pub installable: bool,
     /// The update package has already been downloaded in the background;
@@ -245,7 +245,6 @@ struct UpdateManifest {
 #[derive(Debug, Clone, Copy)]
 struct SupportProbe<'a> {
     debug_assertions: bool,
-    flatpak: bool,
     target_os: &'a str,
     arch: &'a str,
     bundle_type: Option<&'a str>,
@@ -257,7 +256,7 @@ struct SupportProbe<'a> {
 /// Whether an available update should be downloaded in the background.
 ///
 /// Mandatory by design — no user setting gates this — but only where the
-/// build can install what it downloads: notify-only channels (Flatpak, Linux
+/// build can install what it downloads: notify-only channels (Linux
 /// deb/rpm) would burn bandwidth on a package they can never apply.
 fn should_download_in_background(support: &AppUpdateSupportStatus, update: &AppUpdateInfo) -> bool {
     support.supported && update.installable && !update.downloaded
@@ -537,7 +536,7 @@ async fn check_for_update(app: &AppHandle, state: &AppState) -> AppUpdateCheckRe
             },
         }
     } else if support.can_check {
-        // Notify-only channels (Flatpak / linux_pkg): the build cannot
+        // Notify-only channels (linux_pkg): the build cannot
         // install updates itself, but we still tell the user a newer
         // release exists so they can fetch it through their package channel.
         let current_version = app.package_info().version.to_string();
@@ -646,7 +645,6 @@ fn detect_support_status() -> AppUpdateSupportStatus {
     let os_release = read_os_release();
     support_from_probe(SupportProbe {
         debug_assertions: cfg!(debug_assertions),
-        flatpak: crate::providers::is_flatpak(),
         target_os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         bundle_type: bundle.as_deref(),
@@ -662,13 +660,6 @@ fn support_from_probe(probe: SupportProbe<'_>) -> AppUpdateSupportStatus {
             probe,
             "development",
             "Development builds do not use installer updates.",
-        );
-    }
-    if probe.flatpak {
-        return unsupported(
-            probe,
-            "flatpak",
-            "This Flatpak build updates through \"flatpak update\", not through CLAI itself.",
         );
     }
 
@@ -773,13 +764,12 @@ fn supported(probe: SupportProbe<'_>, channel: &str) -> AppUpdateSupportStatus {
 fn unsupported(probe: SupportProbe<'_>, channel: &str, reason: &str) -> AppUpdateSupportStatus {
     AppUpdateSupportStatus {
         supported: false,
-        // Flatpak bundles are side-loaded (no origin remote) and Linux
-        // deb/rpm installs are steward-managed by the package manager:
-        // both can still check for newer versions and surface a "vX is
-        // available" badge, but neither can install in place. Other
+        // Linux deb/rpm installs are steward-managed by the package
+        // manager: they can still check for newer versions and surface a
+        // "vX is available" badge, but cannot install in place. Other
         // package-manager installs (e.g. AUR) stay silent because nothing
         // in CLAI can act on the update.
-        can_check: matches!(channel, "flatpak" | "linux_pkg"),
+        can_check: channel == "linux_pkg",
         platform: probe.target_os.to_string(),
         arch: probe.arch.to_string(),
         channel: channel.to_string(),
@@ -845,7 +835,6 @@ mod tests {
     fn probe<'a>(target_os: &'a str, bundle_type: Option<&'a str>) -> SupportProbe<'a> {
         SupportProbe {
             debug_assertions: false,
-            flatpak: false,
             target_os,
             arch: "x86_64",
             bundle_type,
@@ -853,18 +842,6 @@ mod tests {
             has_dpkg: false,
             has_rpm: false,
         }
-    }
-
-    #[test]
-    fn flatpak_is_notify_only_even_with_native_bundle_type() {
-        let mut probe = probe("linux", Some("deb"));
-        probe.flatpak = true;
-
-        let status = support_from_probe(probe);
-
-        assert!(!status.supported);
-        assert!(status.can_check);
-        assert_eq!(status.channel, "flatpak");
     }
 
     #[test]
@@ -1054,7 +1031,7 @@ mod tests {
 
     #[test]
     fn background_download_skips_builds_that_cannot_install() {
-        // Notify-only channels (Flatpak, Linux deb/rpm) can see the new
+        // Notify-only channels (Linux deb/rpm) can see the new
         // version but never apply it, so downloading is pure waste.
         let mut probe = probe("linux", Some("deb"));
         probe.has_dpkg = true;
