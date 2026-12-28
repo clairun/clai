@@ -336,7 +336,16 @@ pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) -> Vec<(AssistantD
     match workspace_tasks_repo::undelivered_tasks(&deps.pool, None).await {
         Ok(tasks) => {
             for task in tasks {
-                askers.extend(deliver_without_waking(deps, &task).await.ok().flatten());
+                // Read again: new input may have dropped this result while
+                // the pass waited to write an earlier one.
+                let session_id = task.session_id.as_deref();
+                match workspace_tasks_repo::undelivered_tasks(&deps.pool, session_id).await {
+                    Ok(owed) if owed.contains(&task) => {
+                        askers.extend(deliver_without_waking(deps, &task).await.ok().flatten());
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(task_id = task.id, error),
+                }
             }
         }
         Err(error) => tracing::error!(workspace_id = deps.workspace_id, error),

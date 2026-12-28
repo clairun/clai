@@ -887,6 +887,49 @@ async fn an_undelivered_result_arrives_once_at_the_next_start() {
     assert_eq!((world.owed().await, world.wakes().await), (0, 1));
 }
 
+/// While the pass at start waits to write the first of two results, new input
+/// for the other task drops that one, because Product is out of the index.
+#[tokio::test]
+async fn the_pass_at_start_does_not_deliver_a_result_dropped_meanwhile() {
+    let world = connected_world().await;
+    let (pool, product) = (&world.reviewers.pool, &world.product.workspace_id);
+    let lock = hold_write_lock(&root(&world, product)).await;
+    for _ in 0..2 {
+        world.receive(None).await.unwrap();
+    }
+    until_quiet(&world.reviewers).await;
+    lock.release().await;
+    let owed = workspace_tasks_repo::undelivered_tasks(pool, None).await;
+    let [first, second] = &owed.unwrap()[..] else {
+        panic!("two results are owed");
+    };
+
+    world.model.held.store(true, Ordering::SeqCst);
+    let lock = hold_write_lock(&root(&world, product)).await;
+    let drop_second = async {
+        // Time for the pass to reach the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let index = &world.core.state.workspace_index;
+        let locator = index.write().unwrap().remove_workspace(product).unwrap();
+        let reason =
+            crate::workspace_index::LoadFailureReason::InvalidConfig { line: 1, column: 1 };
+        index
+            .write()
+            .unwrap()
+            .record_failure(locator.root_path.clone(), reason);
+        let sent =
+            send_task_message(&world.reviewers, &second.id, "Go on", MessageOrigin::User).await;
+        assert!(sent.unwrap().run.is_some());
+        index.write().unwrap().insert_locator(locator);
+        lock.release().await;
+    };
+    let (askers, ()) = tokio::join!(deliver_undelivered(&world.reviewers), drop_second);
+    assert_eq!(askers.len(), 1);
+    let results = world.results().await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains(&first.id));
+}
+
 /// Four conversations of Product are owed a result. Product resumes too, while
 /// the fourth still waits, so that one is kicked twice.
 #[tokio::test]
