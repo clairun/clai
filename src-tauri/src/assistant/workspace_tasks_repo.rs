@@ -143,8 +143,8 @@ pub struct WorkspaceTaskSendResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AskedBy {
     pub(crate) workspace_id: String,
-    /// Where its answer goes there: a task id, `workspace` for the main
-    /// conversation, or `agent:` and the id of an agent for that agent's own.
+    /// Where its answer goes there: a task id, or `workspace` for the main
+    /// conversation.
     pub(crate) reply_address: String,
 }
 

@@ -45,9 +45,6 @@ const REFUSALS: [&str; 6] = [
     "unavailable:",
 ];
 
-/// Starts the reply address of an agent's own conversation; its id follows.
-const AGENT_ADDRESS: &str = "agent:";
-
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SendWorkspaceMessageParams {
@@ -65,8 +62,8 @@ pub(crate) struct WorkspaceMessage<'a> {
     pub(crate) from_workspace_id: &'a str,
     pub(crate) from_title: &'a str,
     pub(crate) text: &'a str,
-    /// Where the sender wants the answer: a task id of its own, `workspace`
-    /// for its main conversation, or [`AGENT_ADDRESS`] and an agent's id.
+    /// Where the sender wants the answer: a task id of its own, or
+    /// `workspace` for its main conversation.
     pub(crate) reply_address: String,
     /// The task a follow-up is for.
     pub(crate) task_id: Option<&'a str>,
@@ -77,7 +74,6 @@ pub(super) async fn send(
     deps: &AssistantDeps,
     context: &ToolExecutionContext,
     roster: &[WorkspaceAgentRow],
-    caller: &str,
     params: SendWorkspaceMessageParams,
 ) -> Result<serde_json::Value, String> {
     if !deps.host.serves_connected_workspaces() {
@@ -86,14 +82,9 @@ pub(super) async fn send(
     let own = locator(&deps.state, &deps.workspace_id)?
         .filter(|own| own.lists(&params.workspace_id))
         .ok_or(NOT_CONNECTED)?;
-    let reply_address = match reply_address(&deps.pool, roster, &context.session_id).await? {
-        Some(address) => address,
-        None => repository::find_manager_session(&deps.pool, caller)
-            .await?
-            .filter(|own| own.id == context.session_id)
-            .map(|_| format!("{AGENT_ADDRESS}{caller}"))
-            .ok_or("not_allowed: the answer could not return to this conversation.")?,
-    };
+    let reply_address = reply_address(&deps.pool, roster, &context.session_id)
+        .await?
+        .ok_or("not_allowed: the answer could not return to this conversation; send from a task or from the workspace's main conversation.")?;
     let task = receive(
         &deps.state,
         &deps.host,
@@ -363,8 +354,8 @@ pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) -> Vec<(AssistantD
 }
 
 /// Writes the result into the asker's database, at most once per cycle.
-/// `None` when nothing was written and nothing will be: the conversation or
-/// agent that asked is gone, the two are disconnected, or it already has this result.
+/// `None` when nothing was written and nothing will be: the conversation that
+/// asked is gone, the two are disconnected, or it already has this result.
 async fn write_result(
     deps: &AssistantDeps,
     task: &WorkspaceTaskRow,
@@ -392,20 +383,10 @@ async fn write_result(
         cycle_no: task.cycle_no,
         status: task.status,
     };
-    let asking_agent = match asked_by.reply_address.strip_prefix(AGENT_ADDRESS) {
-        Some(id) => {
-            let roster = load_workspace_agent_rows(&deps.state, &asker.id)?;
-            if roster.iter().all(|row| row.id != id) {
-                dropped("the agent that asked is gone");
-                return Ok(None);
-            }
-            Some(id.to_string())
-        }
-        None => (asked_by.reply_address == "workspace").then_some(asker.default_agent_id),
-    };
+    let main_id = asker.default_agent_id;
     let asker = workspace_deps(&deps.state, &deps.host, asker.id).await?;
 
-    let (pool, asking_agent, origin) = (&asker.pool, asking_agent.as_deref(), &origin);
+    let (pool, main_id, origin) = (&asker.pool, main_id.as_str(), &origin);
     let dropped = &dropped;
     let message = retry_busy(move || async move {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -413,8 +394,8 @@ async fn write_result(
             dropped("the two workspaces are not connected any more");
             return Ok(None);
         }
-        let session_id = if let Some(agent_id) = asking_agent {
-            repository::find_manager_session_on_connection(&mut tx, agent_id)
+        let session_id = if asked_by.reply_address == "workspace" {
+            repository::find_manager_session_on_connection(&mut tx, main_id)
                 .await?
                 .map(|session| session.id)
         } else {

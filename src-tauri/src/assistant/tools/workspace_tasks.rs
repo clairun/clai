@@ -141,7 +141,7 @@ pub async fn execute(
         "workspace_sendMessage" => {
             let params = serde_json::from_value(params)
                 .map_err(|e| format!("Invalid workspace_sendMessage params: {}", e))?;
-            workspace_messages::send(deps, context, &roster, caller, params).await
+            workspace_messages::send(deps, context, &roster, params).await
         }
         _ => Err(format!("Unknown workspace task tool: {}", tool_name)),
     }
