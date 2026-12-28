@@ -509,9 +509,6 @@ pub fn run() {
             // Window management
             window_core::window_set_view,
             window_core::window_open,
-            // App metadata
-            commands::app_info::app_version_detail,
-            commands::app_info::app_live_run_count,
             // App update commands
             commands::app_updates::get_app_update_status,
             commands::app_updates::check_for_app_update,
@@ -526,23 +523,10 @@ pub fn run() {
             commands::assistant::assistant_edit_queued_message,
             commands::assistant::assistant_cancel_run,
             // MCP server commands
-            commands::mcp_servers::get_mcp_servers,
-            commands::mcp_servers::get_mcp_server_catalog,
-            commands::mcp_servers::get_mcp_server_icon,
-            commands::mcp_servers::create_mcp_server,
-            commands::mcp_servers::update_mcp_server,
-            commands::mcp_servers::delete_mcp_server,
             commands::mcp_servers::start_mcp_oauth_login,
             commands::mcp_servers::finish_mcp_oauth_login,
             commands::mcp_servers::cancel_mcp_oauth_login,
             commands::mcp_servers::disconnect_mcp_oauth,
-            // Skill catalog commands
-            commands::skills::skills_list,
-            commands::skills::skills_catalog,
-            commands::skills::skill_source_add,
-            commands::skills::skill_source_refresh,
-            commands::skills::skill_source_set_enabled,
-            commands::skills::skill_source_delete,
             // Integrated terminal
             commands::terminal::terminal_open,
             commands::terminal::terminal_write,
@@ -558,25 +542,13 @@ pub fn run() {
             commands::workspace::workspace_get_or_create_session,
             commands::workspace::workspace_pick_and_store_image,
             commands::workspace::workspace_pick_image,
-            commands::workspace::workspace_update_session_mcp,
-            commands::workspace::workspace_set_provider,
             commands::workspace::workspace_stop_task,
             commands::workspace::workspace_send_task_message,
-            commands::workspace::workspace_create,
             commands::workspace::workspace_fork,
             commands::workspace::workspace_list,
-            commands::workspace::workspace_run_now,
-            commands::workspace::workspace_set_schedule,
-            commands::workspace::workspace_set_schedule_paused,
             commands::workspace::set_scheduler_paused,
-            commands::workspace::get_scheduler_paused,
-            commands::workspace::workspace_host_timezone,
             commands::workspace::workspace_delete,
             commands::workspace::workspace_set_title,
-            commands::workspace::workspace_mark_opened,
-            commands::workspace::workspace_is_unread,
-            commands::workspace::workspace_set_starred,
-            commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

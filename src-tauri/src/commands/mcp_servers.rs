@@ -4,6 +4,7 @@ use tauri::State;
 use crate::assistant::auth::env_vars::EnvSecrets;
 use crate::assistant::auth::{secret_hint, McpSecretStorage, Vault};
 use crate::config::{ConfigManager, McpServerAuth, McpServerConfig, McpServerTransport};
+use crate::core::methods::Core;
 use crate::mcp::{client::McpDiscoveryStatus, icon, oauth};
 use crate::AppState;
 
@@ -372,14 +373,20 @@ fn stdio_binary_warning(transport: &McpServerTransport) -> Option<String> {
     }
 }
 
-#[tauri::command]
-pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerResponse>, String> {
-    let servers = state
+/// The parameters of a method that works on one server.
+#[derive(Deserialize)]
+pub struct OneServer {
+    id: String,
+}
+
+pub fn list(core: Core) -> Result<Vec<McpServerResponse>, String> {
+    let servers = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {e}"))?
         .get_mcp_servers();
-    let statuses = state.mcp_discovery.borrow().clone();
+    let statuses = core.state.mcp_discovery.borrow().clone();
     Ok(servers
         .into_iter()
         .map(|server| {
@@ -387,11 +394,6 @@ pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerRespon
             McpServerResponse::from_config(server, status)
         })
         .collect())
-}
-
-#[tauri::command]
-pub fn get_mcp_server_catalog() -> Vec<oauth::McpCatalogEntry> {
-    oauth::catalog_entries()
 }
 
 #[tauri::command]
@@ -623,13 +625,13 @@ pub async fn disconnect_mcp_oauth(
     Ok(McpServerResponse::from_config(server, None))
 }
 
-#[tauri::command]
-pub async fn create_mcp_server(
+pub async fn create(
+    core: Core,
     request: CreateMcpServerRequest,
-    state: State<'_, AppState>,
 ) -> Result<McpServerResponse, String> {
     let server = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -644,7 +646,7 @@ pub async fn create_mcp_server(
         server
     };
 
-    sync_mcp_client_manager(&state).await;
+    sync_mcp_client_manager(&core.state).await;
 
     let warning = stdio_binary_warning(&server.transport);
     let mut response = McpServerResponse::from_config(server, None);
@@ -652,13 +654,13 @@ pub async fn create_mcp_server(
     Ok(response)
 }
 
-#[tauri::command]
-pub async fn update_mcp_server(
+pub async fn update(
+    core: Core,
     request: UpdateMcpServerRequest,
-    state: State<'_, AppState>,
 ) -> Result<McpServerResponse, String> {
     let server = update_server_config(
-        &*state
+        &*core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?,
@@ -668,7 +670,7 @@ pub async fn update_mcp_server(
     // Workspace configs reference MCP servers by id, so a rename needs no
     // workspace sweep: display names are resolved from AppConfig at read
     // time.
-    sync_mcp_client_manager(&state).await;
+    sync_mcp_client_manager(&core.state).await;
 
     let warning = stdio_binary_warning(&server.transport);
     let mut response = McpServerResponse::from_config(server, None);
@@ -678,22 +680,19 @@ pub async fn update_mcp_server(
 
 /// The server's icon as a `data:` URL, or nothing when it has none to show. An
 /// error means that is not known yet, so the window asks again later.
-#[tauri::command]
-pub async fn get_mcp_server_icon(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    icon::server_icon(&icon::cache_dir(), &state.config_manager, &id).await
+pub async fn server_icon(core: Core, params: OneServer) -> Result<Option<String>, String> {
+    icon::server_icon(&icon::cache_dir(), &core.state.config_manager, &params.id).await
 }
 
-#[tauri::command]
-pub async fn delete_mcp_server(id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn delete(core: Core, params: OneServer) -> Result<(), String> {
+    let OneServer { id } = params;
     // Drop the id from every workspace config so the deleted server does
     // not linger as a dangling ref.
-    sweep_workspace_agent_mcp_ids(state.inner(), &id)?;
+    sweep_workspace_agent_mcp_ids(&core.state, &id)?;
 
     remove_server_config(
-        &*state
+        &*core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?,
@@ -701,7 +700,7 @@ pub async fn delete_mcp_server(id: String, state: State<'_, AppState>) -> Result
     )?;
     icon::remove_cached(&icon::cache_dir(), &id);
 
-    sync_mcp_client_manager(&state).await;
+    sync_mcp_client_manager(&core.state).await;
 
     Ok(())
 }
@@ -754,7 +753,7 @@ fn remove_server_config(config_manager: &ConfigManager, id: &str) -> Result<(), 
     Ok(())
 }
 
-async fn sync_mcp_client_manager(state: &State<'_, AppState>) {
+async fn sync_mcp_client_manager(state: &AppState) {
     let config = match state.config_manager.lock() {
         Ok(config_manager) => config_manager.get(),
         Err(error) => {
@@ -957,8 +956,14 @@ fn validate_http_url(raw_url: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
+    use crate::assistant::host_tests::TestHost;
+    use crate::commands::path_grants::approval_destination_tests::{Fixture, WORKSPACE_ID};
+    use crate::config::workspace_config::McpRef;
     use crate::config::McpEnvVar;
+    use crate::core::methods::tests::call;
 
     #[test]
     fn secret_hint_reveals_last4_only_when_long_enough() {
@@ -1208,5 +1213,181 @@ mod tests {
             headers: vec![],
         };
         assert!(stdio_binary_warning(&h).is_none());
+    }
+
+    fn core(fixture: &Fixture) -> Core {
+        Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        }
+    }
+
+    /// The token the next connection to this server would use.
+    async fn live_token(core: &Core, id: &str) -> Option<String> {
+        let manager = core.state.mcp_client_manager.lock().await;
+        manager.bearer_token_for_server(id).unwrap()
+    }
+
+    /// Whether connections still take a token for this server. Its stored
+    /// token is gone by then, so this puts one back while it looks.
+    async fn still_uses_a_token(core: &Core, id: &str) -> bool {
+        let secret_ref = format!("mcp-server::{id}::bearer");
+        McpSecretStorage::set_secret(&secret_ref, "token-2").unwrap();
+        let token = live_token(core, id).await;
+        McpSecretStorage::clear_secret(&secret_ref).unwrap();
+        token.is_some()
+    }
+
+    #[tokio::test]
+    async fn the_window_manages_mcp_servers_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let list = || call(&core, "get_mcp_servers", json!({}));
+
+        let request = json!({
+            "name": "Docs",
+            "enabled": true,
+            "transport": {
+                "type": "http",
+                "url": "https://example.test/mcp",
+                "headers": [{ "key": "X-Key", "value": "header-1234", "secret": true }],
+            },
+            "auth": { "type": "bearer_token", "token": "token-1" },
+        });
+        let created = call(&core, "create_mcp_server", json!({ "request": request }))
+            .await
+            .unwrap();
+        assert_eq!(created["name"], "Docs");
+        assert_eq!(
+            created["transport"]["headers"],
+            json!([{ "key": "X-Key", "value": null, "secret": true, "hint": "1234" }])
+        );
+        assert_eq!(
+            created["auth"],
+            json!({ "type": "bearer_token", "has_secret": true })
+        );
+        assert_eq!(list().await, Ok(json!([created])));
+        let id = created["id"].as_str().unwrap();
+        assert_eq!(live_token(&core, id).await.as_deref(), Some("token-1"));
+
+        let absent = fixture._temp.path().join("absent");
+        let request = json!({
+            "id": id,
+            "name": "Local docs",
+            "enabled": false,
+            "transport": { "type": "stdio", "command": absent },
+        });
+        let mut updated = call(&core, "update_mcp_server", json!({ "request": request }))
+            .await
+            .unwrap();
+        let warning = updated.as_object_mut().unwrap().remove("warning").unwrap();
+        assert!(warning.as_str().unwrap().contains("was not found on PATH"));
+        assert_eq!(updated["name"], "Local docs");
+        assert_eq!(updated["enabled"], false);
+        assert_eq!(updated["auth"], json!({ "type": "none" }));
+        assert_eq!(list().await, Ok(json!([updated])));
+        assert!(!still_uses_a_token(&core, id).await);
+
+        // A local program has no site to take an icon from.
+        assert_eq!(
+            call(&core, "get_mcp_server_icon", json!({ "id": id })).await,
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            call(&core, "get_mcp_server_catalog", json!({})).await,
+            Ok(json!(oauth::catalog_entries()))
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_mcp_server_takes_it_from_agents_and_connections() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        // An id that cannot name a file: deleting the server looks for no
+        // cached icon in the user's real cache folder.
+        let id = "docs to delete";
+        let secret_ref = format!("mcp-server::{id}::bearer");
+        McpSecretStorage::set_secret(&secret_ref, "token-1").unwrap();
+        let docs = McpServerConfig {
+            auth: McpServerAuth::BearerToken {
+                secret_ref: secret_ref.clone(),
+            },
+            ..server(id, stdio_transport(vec![]))
+        };
+        core.state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_mcp_server(docs)
+            .unwrap();
+        sync_mcp_client_manager(&core.state).await;
+        assert_eq!(live_token(&core, id).await.as_deref(), Some("token-1"));
+        core.state
+            .update_workspace_config(WORKSPACE_ID, |config| {
+                config.main_agent.as_mut().unwrap().selected_mcp_servers = vec![McpRef {
+                    id: id.into(),
+                    disabled: false,
+                }];
+                Ok(())
+            })
+            .unwrap();
+
+        let deleted = call(&core, "delete_mcp_server", json!({ "id": id })).await;
+
+        assert_eq!(deleted, Ok(Value::Null));
+        assert_eq!(
+            call(&core, "get_mcp_servers", json!({})).await,
+            Ok(json!([]))
+        );
+        let main = fixture.config().main_agent.unwrap();
+        assert!(main.selected_mcp_servers.is_empty());
+        assert_eq!(McpSecretStorage::get_secret(&secret_ref).unwrap(), None);
+        assert!(!still_uses_a_token(&core, id).await);
+    }
+
+    #[tokio::test]
+    async fn mcp_server_methods_refuse_what_they_cannot_save() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let transport = json!({ "type": "http", "url": "https://example.test/mcp" });
+        let without_token = json!({
+            "name": "Docs", "enabled": true, "transport": transport,
+            "auth": { "type": "bearer_token" },
+        });
+        let unknown = json!({
+            "id": "gone", "name": "Docs", "enabled": true, "transport": transport,
+        });
+        for (method, params, error) in [
+            (
+                "create_mcp_server",
+                json!({ "request": without_token }),
+                "Bearer token is required for bearer_token auth",
+            ),
+            (
+                "update_mcp_server",
+                json!({ "request": unknown }),
+                "MCP server not found: gone",
+            ),
+            (
+                "delete_mcp_server",
+                json!({ "id": "gone" }),
+                "MCP server not found: gone",
+            ),
+            (
+                "get_mcp_server_icon",
+                json!({ "id": "gone" }),
+                "MCP server not found: gone",
+            ),
+        ] {
+            assert_eq!(
+                call(&core, method, params).await,
+                Err(json!(error)),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            call(&core, "get_mcp_servers", json!({})).await,
+            Ok(json!([]))
+        );
     }
 }

@@ -55,7 +55,7 @@ pub async fn populate_scheduler_from_workspace_agents(
 /// default agent, then re-registers if `schedule.enabled`. Idempotent —
 /// callable from startup (via `populate_scheduler_from_workspace_agents`)
 /// and from the `workspace_set_schedule` / `workspace_set_schedule_paused`
-/// Tauri commands so live state always tracks the file.
+/// methods so live state always tracks the file.
 pub fn apply_workspace_schedule(
     sched: &mut crate::agents::scheduler::Scheduler,
     config: &crate::config::WorkspaceConfig,
