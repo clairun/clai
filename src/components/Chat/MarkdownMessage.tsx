@@ -86,7 +86,7 @@ const InsideLink = createContext(false);
  */
 export const ExternalImageLink = ({ src, alt }: { src?: string; alt?: string }) => {
   const insideLink = useContext(InsideLink);
-  const text = alt || src;
+  const text = alt?.trim() ? alt : src;
   return src && !insideLink ? <ExternalLink href={src}>{text}</ExternalLink> : <>{text}</>;
 };
 

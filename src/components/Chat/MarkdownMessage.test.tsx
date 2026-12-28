@@ -131,6 +131,7 @@ describe('MarkdownMessage — workspace images', () => {
   it.each([
     ['its alt text', '![x](https://example.com/a.png)', 'x'],
     ['its address when it has no alt text', '![](https://example.com/a.png)', 'https://example.com/a.png'],
+    ['its address when its alt text is blank', '![   ](https://example.com/a.png)', 'https://example.com/a.png'],
   ])('shows an external image as a link named by %s, without loading it', (_case, content, name) => {
     const { container } = renderIn(CHAT, content);
 

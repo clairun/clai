@@ -103,10 +103,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Pictures from the internet are links in messages.** Showing a message no
-  longer loads the external images it contains: each one is a link that opens
-  in your browser. Workspace images and charts are still drawn in the chat, and
-  the preview of a Markdown file still shows its external images.
+- **External Markdown images are links in messages.** An external image written
+  in Markdown (`![alt](https://…)`) in a message is shown as a link instead of
+  being loaded. Workspace images are still drawn, and the preview of a Markdown
+  file still shows its external images.
 - **An "always" decision for a shared agent says so.** Allow and deny both save
   on the shared definition, so the approval card now reads "(every workspace)"
   for a teammate and names the workspaces it reaches — a command allowlist skips
