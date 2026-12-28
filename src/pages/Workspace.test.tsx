@@ -206,7 +206,7 @@ const detailsFor = (
   agentId: null,
   assignedAgents: [],
   tasks: [],
-  taskTotal: 0n,
+  taskTotal: BigInt(overrides.tasks?.length ?? 0),
   defaultWorkspaceAgentId: null,
   rootPath: '/tmp/a',
   providerConnectionIds: [],
@@ -966,7 +966,7 @@ describe('Workspace switch chrome', () => {
       { ...FAILED_TASK, id: 'task-b-1', workspaceId: 'b' },
       { ...FAILED_TASK, id: 'task-b-2', workspaceId: 'b' },
     ];
-    const releaseBeta = holdBetaDetails({ ...beta, tasks: betaTasks });
+    const releaseBeta = holdBetaDetails({ ...beta, tasks: betaTasks, taskTotal: 2n });
     await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
     await screen.findByText('Loading conversation…');
 
