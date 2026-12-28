@@ -252,7 +252,7 @@ impl World {
     }
 
     /// Describes Reviewers.
-    async fn describe(&self, description: &str) -> Result<Value, String> {
+    async fn describe(&self, description: &str) -> Result<String, Value> {
         let id = &self.reviewers.workspace_id;
         let params = json!({ "workspaceId": id, "description": description });
         let saved = methods::call(&self.core, "workspace_set_service_description", &params);
