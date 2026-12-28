@@ -32,6 +32,10 @@ use crate::AppState;
 /// say which.
 const NOT_CONNECTED: &str = "not_allowed: that workspace is not connected to this one. The user connects workspaces in Settings → General.";
 const NO_MODEL: &str = "unavailable: the main agent of the receiving workspace is disabled or has no working model; nothing was stored. Its user can fix this in its settings.";
+/// Keeps a result owed: a workspace missing from the index may be back at the
+/// next start, because its folder could not be read at this one or its deletion
+/// fails.
+const MISSING: &str = "a workspace of the two is not in the list of workspaces";
 /// All that an error inside the receiving workspace tells the sender.
 const INTERNAL: &str =
     "internal_error: that workspace could not take the message. Tell the user; CLAI's log has the details.";
@@ -369,15 +373,12 @@ async fn write_result(
             "Dropped a task result for another workspace"
         );
     };
-    // It may be back at the next start: its folder could not be read at this
-    // one, or its deletion fails.
-    let asker = locator(&deps.state, &asked_by.workspace_id)?
-        .ok_or("the workspace that asked is not in the list of workspaces")?;
+    let asker = locator(&deps.state, &asked_by.workspace_id)?.ok_or(MISSING)?;
     let origin = MessageOrigin::WorkspaceTask {
         workspace_id: deps.workspace_id.clone(),
         workspace_title: locator(&deps.state, &deps.workspace_id)?
-            .map(|own| own.title)
-            .unwrap_or_default(),
+            .ok_or(MISSING)?
+            .title,
         task_id: task.id.clone(),
         title: task.title.clone(),
         cycle_no: task.cycle_no,
@@ -428,13 +429,16 @@ fn locator(state: &AppState, workspace_id: &str) -> Result<Option<WorkspaceLocat
     Ok(index.locator(workspace_id))
 }
 
-/// Whether each of the two workspaces lists the other.
+/// Whether each of the two workspaces lists the other; an error when one is
+/// missing.
 fn connected(state: &AppState, one: &str, other: &str) -> Result<bool, String> {
     let index = state
         .workspace_index
         .read()
         .map_err(|e| format!("Workspace index lock error: {e}"))?;
-    Ok(index.connected(one).iter().any(|peer| peer.id == other))
+    let one = index.by_id.get(one).ok_or(MISSING)?;
+    let other = index.by_id.get(other).ok_or(MISSING)?;
+    Ok(one.lists(&other.id) && other.lists(&one.id))
 }
 
 /// What another workspace's sessions run with.

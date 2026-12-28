@@ -1149,6 +1149,42 @@ async fn a_follow_up_is_judged_on_the_task_as_it_is_when_written() {
     let world = connected_world().await;
     let id = task_id(&world.send("Review it").await.unwrap());
     world.quiet().await;
+/// One of the two leaves the index while the delivery waits to write, and
+/// comes back because its deletion failed.
+#[tokio::test]
+async fn a_result_outlives_a_failed_deletion_during_its_delivery() {
+    for asker_leaves in [true, false] {
+        let world = connected_world().await;
+        world.undelivered().await;
+        let product = &world.product.workspace_id;
+        let leaving = if asker_leaves {
+            product
+        } else {
+            &world.reviewers.workspace_id
+        };
+        let index = &world.core.state.workspace_index;
+        let lock = hold_write_lock(&root(&world, product)).await;
+        let leave = async {
+            // Time for the delivery to reach the lock.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let locator = index.write().unwrap().remove_workspace(leaving).unwrap();
+            lock.release().await;
+            locator
+        };
+        let (askers, locator) = tokio::join!(deliver_undelivered(&world.reviewers), leave);
+        assert!(askers.is_empty());
+        assert_eq!((world.owed().await, world.results().await.len()), (1, 0));
+
+        index.write().unwrap().insert_locator(locator);
+        for _ in 0..2 {
+            world.resume_reviewers().await;
+            world.quiet().await;
+        }
+        assert_eq!((world.owed().await, world.results().await.len()), (0, 1));
+        assert_eq!(world.wakes().await, 1);
+    }
+}
+
     let pool = &world.reviewers.pool;
     let set = async |conn: &mut sqlx::SqliteConnection, status: &str| {
         sqlx::query("UPDATE workspace_tasks SET status = ? WHERE id = ?")
