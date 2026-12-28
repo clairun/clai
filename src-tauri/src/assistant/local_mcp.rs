@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -8,9 +9,9 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::Router;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ErrorData as McpError, JsonObject, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ProgressToken, ServerCapabilities,
-    ServerInfo, Tool as RmcpTool, ToolAnnotations,
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData as McpError, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
+    ServerCapabilities, ServerInfo, Tool as RmcpTool, ToolAnnotations,
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -22,7 +23,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::assistant::engine::AssistantDeps;
+use crate::assistant::local_agent::resolve_cli_image_parts;
 use crate::assistant::run_context::RunContext;
+use crate::assistant::tools::view_image::{split_picture, VIEW_IMAGE};
 use crate::assistant::tools::{self, ToolExecutionContext};
 use crate::assistant::types::ToolDefinition;
 use crate::db::DbPool;
@@ -344,7 +347,8 @@ impl ServerHandler for ClaiMcpService {
                             let _ = context.peer.notify_tool_list_changed().await;
                         }
                     }
-                    Ok(CallToolResult::structured(value))
+                    let root = &bound.binding.run_context.workspace_root;
+                    Ok(tool_answer(root, &tool_name, value).await)
                 }
                 Err(error) => Ok(CallToolResult::structured_error(serde_json::json!({
                     "error": error,
@@ -352,6 +356,28 @@ impl ServerHandler for ClaiMcpService {
             }
         }
     }
+}
+
+/// The MCP answer for a tool's result. A `view_image` answer adds the picture
+/// and has no structured content: Codex sends its model only the structured
+/// content when there is one, and drops the picture.
+async fn tool_answer(
+    workspace_root: &Path,
+    tool_name: &str,
+    value: serde_json::Value,
+) -> CallToolResult {
+    if tools::strip_local_mcp_qualifier(tool_name) != VIEW_IMAGE {
+        return CallToolResult::structured(value);
+    }
+    let mut content = vec![ContentBlock::text(value.to_string())];
+    let (_, picture) = split_picture(value);
+    let encoded = resolve_cli_image_parts(workspace_root, picture.as_slice()).await;
+    content.extend(
+        encoded
+            .into_iter()
+            .map(|(media_type, data)| ContentBlock::image(data, media_type)),
+    );
+    CallToolResult::success(content)
 }
 
 /// Race an MCP request handler's work against the request-level
@@ -562,6 +588,34 @@ mod tests {
         )
         .iter()
         .any(|tool| tool.name == "ask_user"));
+    }
+
+    #[tokio::test]
+    async fn only_a_view_image_answer_carries_a_picture_and_no_structured_content() {
+        use crate::assistant::tools::view_image::tests::{png, Fixture};
+        let fixture = Fixture::new("codex").await;
+        fixture.write("shot.png", &png(640, 480));
+        let value = fixture.view("shot.png").await.unwrap();
+        let root = fixture.workspace.path();
+
+        let answer = tool_answer(root, VIEW_IMAGE, value.clone()).await;
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(png(640, 480))
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            serde_json::json!({
+                "content": [
+                    { "type": "text", "text": value.to_string() },
+                    { "type": "image", "data": encoded, "mimeType": "image/png" },
+                ],
+                "isError": false,
+            })
+        );
+
+        let other = tool_answer(root, "history_query", value.clone()).await;
+        assert_eq!(other.structured_content, Some(value));
     }
 
     fn test_binding() -> ToolBinding {

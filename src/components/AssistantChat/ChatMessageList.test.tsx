@@ -1181,6 +1181,64 @@ describe('ChatMessageList', () => {
     expect(img).toHaveAttribute('src', 'data:image/png;base64,QUJD');
   });
 
+  describe('view_image', () => {
+    const viewCall = (over: Partial<ToolInvocation>, picture: AssistantMessage['content']) => {
+      const { messages, toolCalls } = singleCall({
+        toolName: 'mcp__clai__view_image',
+        params: { path: 'reports/shot.png' },
+        ...over,
+      });
+      const result = { type: 'tool_result' as const, tool_call_id: 'tc-1', payload: null };
+      const answer = msg({ id: 't1', role: 'tool', content: [result, ...picture] });
+      return { messages: [...messages, answer], toolCalls };
+    };
+    const picture: AssistantMessage['content'] = [
+      {
+        type: 'image',
+        id: 'img-1',
+        path: '.clai/images/abc.png',
+        media_type: 'image/png',
+        filename: 'reports/shot.png',
+      },
+    ];
+
+    it('shows the picture under its own tool line, and enlarges it on click', async () => {
+      const { messages, toolCalls } = viewCall({}, picture);
+      const [call] = messages;
+      const other = { type: 'tool_use' as const, tool_call_id: 'tc-2', tool_name: 'bash_exec', arguments: {} };
+      const withOther = [{ ...call!, content: [...call!.content, other] }, ...messages.slice(1)];
+      const calls = [...toolCalls, { ...toolCalls[0]!, id: 'tc-2', toolName: 'bash_exec', params: { command: 'ls' } }];
+      render(<ChatMessageList workspaceId="ws-1" messages={withOther} toolCalls={calls} />);
+
+      const thumbnail = await screen.findByRole('img', { name: 'reports/shot.png' });
+      const line = screen.getByRole('button', { name: /View image\s*reports\/shot\.png/ });
+      expect(line.parentElement).toContainElement(thumbnail);
+      expect(line).toHaveAttribute('aria-expanded', 'false');
+
+      fireEvent.click(thumbnail);
+      expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    });
+
+    it('shows only the tool line, with its error, for a refused call', () => {
+      const { messages, toolCalls } = viewCall(
+        { status: 'failed', error: 'outside your grants', hasFullResult: false },
+        []
+      );
+      const { container } = render(<ChatMessageList workspaceId="ws-1" messages={messages} toolCalls={toolCalls} />);
+      expect(container.querySelector('[class*="imageAttachment"]')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /View image.*error/ }));
+      expect(screen.getByText('outside your grants')).toBeInTheDocument();
+    });
+
+    it('shows only the tool line when the result has no picture', () => {
+      const { messages, toolCalls } = viewCall({}, []);
+      const { container } = render(<ChatMessageList workspaceId="ws-1" messages={messages} toolCalls={toolCalls} />);
+      expect(screen.getByText('View image')).toBeInTheDocument();
+      expect(container.querySelector('[class*="imageAttachment"]')).toBeNull();
+    });
+  });
+
   it('provides the workspace (root-relative) to markdown so chart links resolve', () => {
     const messages: AssistantMessage[] = [
       msg({ id: 'u1', role: 'user', content: [{ type: 'text', text: 'See ![Q3](charts/q3.vl.json)' }] }),

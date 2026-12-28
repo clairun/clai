@@ -26,7 +26,8 @@ pub use registry::{
 ///    else (default / unknown id) → the provider-level answer
 ///    (`all(models, supports_images)`).
 /// 2. Catalog entries may override the provider-level default when protocol and
-///    brand capabilities differ (e.g. MiniMax uses Anthropic but is non-vision).
+///    brand capabilities differ (e.g. MiniMax uses Anthropic but is non-vision),
+///    and a model they list has its own flag.
 /// 3. API providers (dynamic `/v1/models` lists, user-set base_url → the active
 ///    model can be anything): a best-effort per-protocol constant.
 ///
@@ -36,6 +37,10 @@ pub fn connection_supports_images(connection: &ProviderConnection) -> bool {
     if let Some(entry) = catalog::get_entry(&connection.provider_id) {
         if let Some(caps) = entry.capabilities {
             return caps.supports_images;
+        }
+        let model_id = connection.model_id.trim();
+        if let Some(model) = entry.curated_models.iter().find(|m| m.id == model_id) {
+            return model.supports_images;
         }
     }
 
@@ -368,6 +373,20 @@ mod tests {
             "anthropic",
             "claude-sonnet-4-5"
         )));
+    }
+
+    #[test]
+    fn image_gate_uses_the_flag_of_a_model_the_catalog_lists() {
+        for (brand, model, expected) in [
+            ("deepseek", "deepseek-v4-pro", false),
+            ("deepseek", "deepseek-flash", true),
+            ("zai", "glm-5.3", false),
+            // Not listed: the protocol's answer.
+            ("zai", "glm-9-future", true),
+        ] {
+            let connection = connection("openai", brand, model);
+            assert_eq!(connection_supports_images(&connection), expected, "{model}");
+        }
     }
 
     /// Each catalog entry's final URLs, as a connection saved from the catalog

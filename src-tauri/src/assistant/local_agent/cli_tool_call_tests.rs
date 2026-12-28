@@ -244,8 +244,96 @@ async fn assert_uses_stored(
     assert_eq!(uses, row_calls);
 }
 
+/// The encoded picture in the `view_image` echoes below.
+const ENCODED: &str = "iVBORw0KGgoAAAANSUhEUg";
+
+/// The copy those echoes refer to.
+const COPY: &str = ".clai/images/7f1f7f0e-4a53-4c39-9d0b-2f4f4a0c9f11.png";
+
+/// The text block of a `view_image` echo, with its reference to the copy.
+fn view_image_text() -> Value {
+    let answer = json!({
+        "path": "shot.png", "mediaType": "image/png", "width": 640, "height": 480, "bytes": 24,
+        "image": { "type": "image", "id": "copy", "path": COPY,
+                   "media_type": "image/png", "filename": "shot.png", "width": 640, "height": 480 },
+    });
+    json!({ "type": "text", "text": answer.to_string() })
+}
+
+/// Checks that the only call is a `view_image` stored as an API turn stores
+/// it: the answer, the reference to the copy, and no encoded picture.
+async fn assert_view_image_stored(pool: &DbPool, session: &AssistantSession) {
+    let answer = json!({
+        "path": "shot.png", "mediaType": "image/png", "width": 640, "height": 480, "bytes": 24,
+    });
+    let rows = tool_rows(pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].4, answer);
+
+    let messages = repository::list_messages(pool, &session.id).await.unwrap();
+    let stored = messages
+        .iter()
+        .find(|message| message.role == MessageRole::Tool)
+        .unwrap();
+    let [ContentPart::ToolResult { payload, .. }, ContentPart::Image { path, .. }] =
+        stored.content.as_slice()
+    else {
+        panic!("{stored:?}");
+    };
+    assert_eq!(payload, &answer);
+    assert_eq!(path, COPY);
+    assert!(!serde_json::to_string(&messages).unwrap().contains(ENCODED));
+}
+
 mod claude {
     use super::*;
+
+    #[tokio::test]
+    async fn a_viewed_picture_is_stored_as_a_reference() {
+        let (_tmp, reporter, session) = setup().await;
+        let events = [
+            json!({ "type": "assistant", "message": { "content": [{
+                "type": "tool_use", "id": "toolu_a", "name": "mcp__clai__view_image",
+                "input": { "path": "shot.png" },
+            }]}}),
+            json!({ "type": "user", "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_a", "content": [
+                    view_image_text(),
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": ENCODED,
+                    }},
+                ],
+            }]}}),
+        ];
+        run_claude(&reporter, &session, &[events.as_slice()]).await;
+        assert_view_image_stored(reporter.pool(), &session).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_view_keeps_its_reason_and_no_encoded_picture() {
+        let (_tmp, reporter, session) = setup().await;
+        let reason = json!({ "type": "text", "text": "too large to show" });
+        let events = [
+            json!({ "type": "assistant", "message": { "content": [{
+                "type": "tool_use", "id": "toolu_a", "name": "mcp__clai__view_image",
+                "input": { "path": "shot.png" },
+            }]}}),
+            json!({ "type": "user", "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": [
+                    reason,
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": ENCODED,
+                    }},
+                ],
+            }]}}),
+        ];
+        run_claude(&reporter, &session, &[events.as_slice()]).await;
+
+        assert_eq!(tool_rows(reporter.pool()).await[0].3, "failed");
+        let (_, results) = stored_calls(reporter.pool(), &session.id).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].2, json!([reason]));
+    }
 
     const TOOL: &str = "mcp__clai__history_query";
 
@@ -638,6 +726,39 @@ fn codex_item(kind: &str, id: &str, text: Option<&str>) -> Value {
 
 fn codex_text(text: &str) -> Value {
     json!([{ "type": "text", "text": text }])
+}
+
+/// `codex exec` and the app server echo a picture alike, but for the spelling
+/// of the empty structured content.
+#[tokio::test]
+async fn a_picture_viewed_by_codex_is_stored_as_a_reference() {
+    for structured in ["structured_content", "structuredContent"] {
+        let (_tmp, reporter, session) = setup().await;
+        let mut run = start_run(reporter.pool(), &session, "codex").await;
+        let mut item = codex_item("mcp_tool_call", "item_0", Some(""));
+        item["tool"] = json!("view_image");
+        item["arguments"] = json!({ "path": "shot.png" });
+        item["result"] = json!({
+            "content": [
+                view_image_text(),
+                { "type": "image", "data": ENCODED, "mimeType": "image/png" },
+            ],
+            structured: null,
+        });
+        let handled = handle_codex_item(
+            &reporter,
+            &session,
+            &run.id,
+            &run.assistant_message,
+            &mut CodexStreamState::exec(),
+            &item,
+            true,
+            &mut run.conversation,
+        )
+        .await;
+        assert!(handled.is_ok(), "{structured}");
+        assert_view_image_stored(reporter.pool(), &session).await;
+    }
 }
 
 /// `codex exec` numbers its items, so the item id is not the model's and is

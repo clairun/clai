@@ -4323,7 +4323,7 @@ else:
         );
         assert!(!filesystem.covers(readonly, FilesystemPathAccess::ReadWrite));
         let cwd = filesystem
-            .authorize_cwd(workspace.join("docs").to_str().unwrap())
+            .authorize_read(workspace.join("docs").to_str().unwrap())
             .unwrap();
         let env = SandboxEnv::filtered_from_iter(
             [("PATH", "/usr/bin:/bin")],
