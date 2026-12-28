@@ -29,7 +29,9 @@ const formatQuote = ({ text, source, isCode = false, firstLine }: Quote): string
       lines = first === last ? `, line ${first}` : `, lines ${first}-${last}`;
     }
     // A file name may hold line breaks: a second line could open a fence of its own.
-    from = `From ${source.replace(/[\r\n]+/g, ' ')}${lines}:\n`;
+    // `![` would draw an image in place of the name.
+    const name = source.replace(/[\r\n]+/g, ' ').replaceAll('![', '!\\[');
+    from = `From ${name}${lines}:\n`;
   }
 
   // The cut must not leave half of a surrogate pair: such a message fails to send.
