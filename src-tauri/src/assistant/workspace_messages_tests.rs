@@ -1357,12 +1357,18 @@ async fn a_run_without_a_user_cannot_message_another_workspace() {
         ("member", &member_session),
     ] {
         let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
-        let (exec, tool) = (world.exec(&world.product), "workspace_sendRequest");
-        let sent = world.tool(&exec, agent, session, tool, params).await;
-        assert_eq!(
-            sent.unwrap_err(),
-            "not_allowed: this run cannot message other workspaces."
-        );
+        for (tool, params) in [
+            ("workspace_listTeams", json!({})),
+            ("workspace_sendRequest", params),
+        ] {
+            let exec = world.exec(&world.product);
+            let answer = world.tool(&exec, agent, session, tool, params).await;
+            assert_eq!(
+                answer.unwrap_err(),
+                "not_allowed: this run cannot message other workspaces.",
+                "{tool}"
+            );
+        }
     }
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }

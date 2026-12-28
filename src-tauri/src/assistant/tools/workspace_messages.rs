@@ -31,6 +31,7 @@ use crate::AppState;
 /// Also the answer for a workspace that does not exist: a refusal does not
 /// say which.
 const NOT_CONNECTED: &str = "not_allowed: that workspace is not connected to this one. The user connects workspaces in Settings → General.";
+const NO_PART: &str = "not_allowed: this run cannot message other workspaces.";
 const NO_MODEL: &str = "unavailable: the main agent of the receiving workspace is disabled or has no working model; nothing was stored. Its user can fix this in its settings.";
 /// Keeps a result owed: a workspace missing from the index may be back at the
 /// next start, because its folder could not be read at this one or its deletion
@@ -76,6 +77,9 @@ pub(crate) struct WorkspaceMessage<'a> {
 /// The workspaces connected to the caller's, which agents know as teams. Read
 /// from the index at each call, so a change of the user shows within a run.
 pub(super) fn list_teams(deps: &AssistantDeps) -> Result<serde_json::Value, String> {
+    if !deps.host.serves_connected_workspaces() {
+        return Err(NO_PART.to_string());
+    }
     let index = deps
         .state
         .workspace_index
@@ -102,7 +106,7 @@ pub(super) async fn send(
     params: SendWorkspaceRequestParams,
 ) -> Result<serde_json::Value, String> {
     if !deps.host.serves_connected_workspaces() {
-        return Err("not_allowed: this run cannot message other workspaces.".to_string());
+        return Err(NO_PART.to_string());
     }
     let own = locator(&deps.state, &deps.workspace_id)?
         .filter(|own| own.lists(&params.workspace_id))
