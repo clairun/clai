@@ -1,16 +1,14 @@
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
 use ts_rs::TS;
 
 use crate::assistant::auth::env_vars::validate_env_vars;
 use crate::assistant::auth::ProviderSecretStorage;
-use crate::assistant::providers::catalog::ProviderCatalogEntry;
 use crate::assistant::providers::{self, catalog, cli};
-use crate::assistant::types::{AuthMode, ModelInfo, ProviderConnection, ProviderDescriptor};
+use crate::assistant::types::{AuthMode, ModelInfo, ProviderConnection};
 use crate::config::{ConfigManager, McpEnvVar};
-use crate::AppState;
+use crate::core::methods::Core;
 
 #[derive(Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -92,29 +90,16 @@ pub struct TestResult {
     pub error: Option<String>,
 }
 
-#[tauri::command]
-pub async fn provider_connection_list_available() -> Result<Vec<ProviderDescriptor>, String> {
-    Ok(providers::supported_providers())
-}
-
-/// The bundled predefined-provider catalog (presets with endpoint + logo +
-/// curated models). Frontend uses it to offer a pick-a-provider flow.
-#[tauri::command]
-pub async fn provider_catalog_list() -> Result<Vec<ProviderCatalogEntry>, String> {
-    Ok(catalog::catalog_entries())
-}
-
 /// Probe a provider's live model list at creation time — before a connection
 /// is saved. Builds an ephemeral connection and passes a typed key to the
 /// adapter's one models request; the key is never stored. On failure the
 /// caller falls back to the catalog entry's `curated_models`.
-#[tauri::command]
-pub async fn provider_catalog_probe_models(
+pub async fn probe_catalog_models(
+    core: Core,
     request: ProbeModelsRequest,
-    state: State<'_, AppState>,
 ) -> Result<Vec<ModelInfo>, String> {
     let probe_id = uuid::Uuid::new_v4().to_string();
-    probe_models(&state.config_manager, request, probe_id).await
+    probe_models(&core.state.config_manager, request, probe_id).await
 }
 
 async fn probe_models(
@@ -219,13 +204,12 @@ fn probe_connection(
     Ok(connection)
 }
 
-#[tauri::command]
-pub async fn provider_connection_create(
+pub fn create(
+    core: Core,
     request: CreateProviderConnectionRequest,
-    state: State<'_, AppState>,
 ) -> Result<ProviderConnection, String> {
     let id = uuid::Uuid::new_v4().to_string();
-    create_connection(&state.config_manager, request, id)
+    create_connection(&core.state.config_manager, request, id)
 }
 
 fn create_connection(
@@ -364,15 +348,7 @@ fn store_connection_env(
     cli::connection_env_secrets(connection_id).store(env, previous)
 }
 
-#[tauri::command]
-pub async fn provider_connection_update(
-    request: UpdateProviderConnectionRequest,
-    state: State<'_, AppState>,
-) -> Result<ProviderConnection, String> {
-    update_connection(&state.config_manager, request)
-}
-
-fn update_connection(
+pub fn update_connection(
     config_manager: &Mutex<ConfigManager>,
     request: UpdateProviderConnectionRequest,
 ) -> Result<ProviderConnection, String> {
@@ -467,11 +443,14 @@ fn update_connection(
     Ok(updated)
 }
 
-#[tauri::command]
-pub async fn provider_connection_delete(
+/// The connection to delete, test or show the key hint of.
+#[derive(Deserialize)]
+pub struct OneConnection {
     id: String,
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
+}
+
+pub fn delete(core: Core, OneConnection { id }: OneConnection) -> Result<bool, String> {
+    let state = &core.state;
     let locators = state
         .workspace_index
         .read()
@@ -546,11 +525,9 @@ fn remove_connection(config_manager: &Mutex<ConfigManager>, id: &str) -> Result<
     Ok(removed)
 }
 
-#[tauri::command]
-pub async fn provider_connection_list(
-    state: State<'_, AppState>,
-) -> Result<Vec<ProviderConnection>, String> {
-    Ok(state
+pub fn list(core: Core) -> Result<Vec<ProviderConnection>, String> {
+    Ok(core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?
@@ -561,14 +538,11 @@ pub async fn provider_connection_list(
 /// D12, mirroring the MCP secret hints). Looked up lazily when the user
 /// opens a connection for editing — never for the whole list, so opening
 /// Settings does not fan out a keyring/DBus read per connection.
-#[tauri::command]
-pub async fn provider_connection_secret_hint(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<Option<String>, String> {
+pub fn key_hint(core: Core, OneConnection { id }: OneConnection) -> Result<Option<String>, String> {
     // Copy the connection out, then read the vault OUTSIDE the config lock
     // (keyring reads can be slow; never hold the lock across them).
-    let connection = state
+    let connection = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?
@@ -586,18 +560,22 @@ pub async fn provider_connection_secret_hint(
         .and_then(crate::assistant::auth::secret_hint))
 }
 
-#[tauri::command]
-pub async fn provider_descriptor_models(provider_id: String) -> Result<Vec<ModelInfo>, String> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DescriptorModels {
+    provider_id: String,
+}
+
+pub fn descriptor_models(
+    DescriptorModels { provider_id }: DescriptorModels,
+) -> Result<Vec<ModelInfo>, String> {
     cli::models_for_provider(&provider_id)
         .ok_or_else(|| format!("No static model list for provider '{}'", provider_id))
 }
 
-#[tauri::command]
-pub async fn provider_connection_test(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<TestResult, String> {
-    let connection = state
+pub async fn test(core: Core, OneConnection { id }: OneConnection) -> Result<TestResult, String> {
+    let connection = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?
@@ -848,13 +826,94 @@ async fn test_cli_provider_connection(
 mod tests {
     use super::*;
     use crate::assistant::auth::ProviderSecretStorage;
+    use crate::assistant::host_tests::TestHost;
+    use crate::commands::path_grants::approval_destination_tests::Fixture;
+    use crate::core::methods::tests::call;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
     use axum::Router;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     const VALID_KEY: &str = "sk-or-valid-regression-key";
+
+    /// In tests the vault is in memory. Nothing here reaches the network: a
+    /// CLI provider's models are a static list, and the connection to test
+    /// does not exist.
+    #[tokio::test]
+    async fn the_window_manages_provider_connections_by_method_name() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+
+        assert_eq!(
+            call(&core, "provider_connection_list_available", json!({})).await,
+            Ok(json!(providers::supported_providers()))
+        );
+        assert_eq!(
+            call(&core, "provider_catalog_list", json!({})).await,
+            Ok(json!(catalog::catalog_entries()))
+        );
+        let codex_models = json!(cli::models_for_provider(cli::CODEX_PROVIDER_ID));
+        let codex = json!({ "providerId": cli::CODEX_PROVIDER_ID });
+        assert_eq!(
+            call(&core, "provider_descriptor_models", codex).await,
+            Ok(codex_models.clone())
+        );
+        let probe = json!({ "request": { "protocolId": cli::CODEX_PROVIDER_ID } });
+        assert_eq!(
+            call(&core, "provider_catalog_probe_models", probe).await,
+            Ok(codex_models)
+        );
+
+        let request = json!({
+            "name": "Work", "protocolId": "openai", "apiKey": "sk-route-test-wxyz", "modelId": "m",
+        });
+        let created = call(
+            &core,
+            "provider_connection_create",
+            json!({ "request": request }),
+        )
+        .await
+        .expect("created");
+        let id = json!({ "id": created["id"] });
+        assert_eq!(
+            call(&core, "provider_connection_secret_hint", id.clone()).await,
+            Ok(json!(crate::assistant::auth::secret_hint(
+                "sk-route-test-wxyz"
+            )))
+        );
+
+        let request = json!({
+            "id": created["id"], "name": "Home", "protocolId": "openai", "modelId": "m",
+            "enabled": false,
+        });
+        let updated = call(
+            &core,
+            "provider_connection_update",
+            json!({ "request": request }),
+        )
+        .await
+        .expect("updated");
+        assert_eq!(updated["name"], "Home");
+        assert_eq!(
+            call(&core, "provider_connection_list", json!({})).await,
+            Ok(json!([updated]))
+        );
+
+        assert_eq!(
+            call(&core, "provider_connection_test", json!({ "id": "gone" })).await,
+            Err(json!("Provider connection not found: gone"))
+        );
+        assert_eq!(
+            call(&core, "provider_connection_delete", id).await,
+            Ok(json!(true))
+        );
+        assert_eq!(stored(created["secretRef"].as_str().unwrap()), None);
+    }
 
     /// A local OpenRouter stand-in reproducing the endpoint behavior behind
     /// issue #242: `GET /v1/models` answers 200 WITHOUT credentials, while

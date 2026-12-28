@@ -1283,7 +1283,7 @@ async fn list_workspace_task_responses(
 }
 
 // assign_workspace_agent_row: removed. Workspace agents are created directly
-// by commands::workspace_agents::workspace_create_agent or seeded by
+// by commands::workspace_agents::create_main_agent or seeded by
 // workspace_create's empty-Manager INSERT.
 
 /// Find the canonical session for this workspace's manager in its selected DB.
