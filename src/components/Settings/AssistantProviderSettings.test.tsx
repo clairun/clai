@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ProviderCatalogEntry } from '../../generated/bindings';
+import type { ProviderCatalogEntry, ThinkingLevel } from '../../generated/bindings';
 
 const client = vi.hoisted(() => ({
   listProviderConnections: vi.fn().mockResolvedValue([]),
@@ -473,7 +473,7 @@ describe('provider connection form', () => {
     entry({ id: 'custom-openai', displayName: 'Custom (OpenAI-compatible)', category: 'custom', protocolId: 'openai' }),
     entry({ id: 'custom-anthropic', displayName: 'Custom (Anthropic-compatible)', category: 'custom', protocolId: 'anthropic' }),
   ];
-  const connection = (fields: { id: string; name: string; protocolId: string; providerId: string; baseUrl: string | null }) => ({
+  const connection = (fields: { id: string; name: string; protocolId: string; providerId: string; baseUrl: string | null; thinkingLevel?: ThinkingLevel }) => ({
     authMode: 'developer_api_key',
     secretRef: fields.id,
     modelId: 'some-model',
@@ -699,5 +699,101 @@ describe('provider connection form', () => {
     const row = (await screen.findByText('Old Ollama')).closest<HTMLElement>('[role="button"]')!;
 
     expect(within(row).getByText('http://localhost:11434/v1')).toBeInTheDocument();
+  });
+
+  describe('thinking level', () => {
+    const LEVEL = 'Thinking level';
+    const M4 = connection({
+      id: 'm4', name: 'MiniMax M4', protocolId: 'anthropic', providerId: 'minimax', baseUrl: null, thinkingLevel: 'xhigh',
+    });
+    const PLAIN = connection({ id: 'plain', name: 'Plain', protocolId: 'anthropic', providerId: 'minimax', baseUrl: null });
+    // The form never stores a level here; a hand-edited settings file can.
+    const OPENCODE = {
+      ...connection({
+        id: 'oc', name: 'My OpenCode', protocolId: 'opencode', providerId: 'opencode', baseUrl: null, thinkingLevel: 'high',
+      }),
+      authMode: 'subscription_login',
+    };
+
+    beforeEach(() => {
+      client.listAvailableProviderAdapters.mockResolvedValue([{
+        id: 'opencode',
+        displayName: 'OpenCode',
+        protocolFamily: 'openai',
+        supportedAuthModes: ['subscription_login'],
+        configurableBaseUrl: true,
+        isCliBacked: true,
+      }]);
+      client.listProviderConnections.mockResolvedValue([M4, PLAIN, OPENCODE]);
+    });
+
+    it.each([
+      ['Provider default', undefined],
+      ['High', 'high'],
+      ['Extra high', 'xhigh'],
+    ])('creates a connection at %s', async (label, sent) => {
+      const user = userEvent.setup();
+      openSettings();
+      await pickProvider(user, 'Anthropic');
+
+      const level = screen.getByLabelText(LEVEL);
+      expect(level).toHaveDisplayValue('Provider default');
+      expect(within(level).getAllByRole('option').map((option) => option.textContent))
+        .toEqual(['Provider default', 'Low', 'Medium', 'High', 'Extra high', 'Max']);
+      await user.selectOptions(level, label);
+      await user.type(screen.getByLabelText(/^API Key/), 'sk-test');
+      await user.type(screen.getByLabelText(/^Model ID/), 'some-model');
+      await user.click(screen.getByRole('button', { name: 'Add Connection' }));
+
+      await waitFor(() => expect(client.createProviderConnection).toHaveBeenCalledTimes(1));
+      expect(client.createProviderConnection.mock.calls[0]![0].thinkingLevel).toBe(sent);
+    });
+
+    // The backend clears the stored level when an update leaves it out.
+    it('shows the stored level and sends it again when it is not touched', async () => {
+      const user = userEvent.setup();
+      openSettings();
+      await user.click(await screen.findByText('MiniMax M4'));
+
+      expect(screen.getByLabelText(LEVEL)).toHaveDisplayValue('Extra high');
+      await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+
+      await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(1));
+      expect(client.updateProviderConnection.mock.calls[0]![0].thinkingLevel).toBe('xhigh');
+    });
+
+    it('sends no level after choosing Provider default', async () => {
+      const user = userEvent.setup();
+      openSettings();
+      await user.click(await screen.findByText('MiniMax M4'));
+
+      await user.selectOptions(screen.getByLabelText(LEVEL), 'Provider default');
+      await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+
+      await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(1));
+      expect(client.updateProviderConnection.mock.calls[0]![0].thinkingLevel).toBeUndefined();
+    });
+
+    it('has no field for OpenCode and sends no level', async () => {
+      const user = userEvent.setup();
+      openSettings();
+      await user.click(await screen.findByText('My OpenCode'));
+
+      expect(screen.queryByLabelText(LEVEL)).toBeNull();
+      await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+
+      await waitFor(() => expect(client.updateProviderConnection).toHaveBeenCalledTimes(1));
+      expect(client.updateProviderConnection.mock.calls[0]![0].thinkingLevel).toBeUndefined();
+    });
+
+    it('lists the level beside the model only when one is set', async () => {
+      openSettings();
+      const details = async (name: string) =>
+        [...(await screen.findByText(name)).closest('[role="button"]')!.querySelectorAll('code')]
+          .map((code) => code.textContent);
+
+      expect(await details('MiniMax M4')).toEqual(['some-model', 'Extra high', 'https://api.minimax.io/anthropic']);
+      expect(await details('Plain')).toEqual(['some-model', 'https://api.minimax.io/anthropic']);
+    });
   });
 });
