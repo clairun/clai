@@ -2682,27 +2682,17 @@ fn sanitize_mcp_selection(request: &WorkspaceUpdateMcpRequest) -> (Vec<String>, 
 // MCP & provider selection — session MCP toggles, default provider
 // ===============================================================================
 
+/// Returned by methods that write the Main's settings when there is no Main.
+const NO_MAIN_AGENT: &str = "Set up a main agent for this workspace first.";
+
 /// Update the workspace conversation's MCP selection.
 ///
 /// The selection lives on the Main's `selected_mcp_servers`: every attached
 /// server, with toggled-off ones carrying `disabled: true`. Runs read it when
 /// they start, so no session is touched here.
-#[tauri::command]
-pub async fn workspace_update_session_mcp(
-    request: WorkspaceUpdateMcpRequest,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    update_main_mcp_selection(state.inner(), &request)
-}
-
-/// Returned by commands that write the Main's settings when there is no Main.
-const NO_MAIN_AGENT: &str = "Set up a main agent for this workspace first.";
-
-fn update_main_mcp_selection(
-    state: &AppState,
-    request: &WorkspaceUpdateMcpRequest,
-) -> Result<(), String> {
-    let (enabled_mcp_ids, disabled_mcp_ids) = sanitize_mcp_selection(request);
+pub fn update_session_mcp(core: Core, request: WorkspaceUpdateMcpRequest) -> Result<(), String> {
+    let (enabled_mcp_ids, disabled_mcp_ids) = sanitize_mcp_selection(&request);
+    let state = &core.state;
     state.update_workspace_config(&request.workspace_id, |config| {
         let main = config
             .main_agent
@@ -2727,27 +2717,22 @@ fn update_main_mcp_selection(
     Ok(())
 }
 
-/// Set the manager agent's provider connection.
-#[tauri::command]
-pub async fn workspace_set_provider(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProvider {
     workspace_id: String,
     provider_connection_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    set_main_provider(state.inner(), &workspace_id, provider_connection_id)
 }
 
-fn set_main_provider(
-    state: &AppState,
-    workspace_id: &str,
-    provider_connection_id: String,
-) -> Result<(), String> {
-    state.update_workspace_config(workspace_id, |config| {
+/// Set the manager agent's provider connection.
+pub fn set_provider(core: Core, params: SetProvider) -> Result<(), String> {
+    let state = &core.state;
+    state.update_workspace_config(&params.workspace_id, |config| {
         let main = config
             .main_agent
             .as_mut()
             .ok_or_else(|| NO_MAIN_AGENT.to_string())?;
-        main.provider_connection_ids = vec![provider_connection_id];
+        main.provider_connection_ids = vec![params.provider_connection_id];
         let now = chrono::Utc::now().timestamp_millis();
         main.touch(now);
         config.updated_at = now;
@@ -2760,13 +2745,17 @@ fn set_main_provider(
 // Agent & task helpers — list agents, set default, acknowledge task
 // ===============================================================================
 
+/// The parameters of a method that needs nothing but a workspace.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ListAgents {
+pub struct OneWorkspace {
     workspace_id: String,
 }
 
-pub fn list_agents(core: Core, params: ListAgents) -> Result<Vec<WorkspaceAgentResponse>, String> {
+pub fn list_agents(
+    core: Core,
+    params: OneWorkspace,
+) -> Result<Vec<WorkspaceAgentResponse>, String> {
     let workspace_id = resolve_workspace_id(&core.state, Some(params.workspace_id))?;
     let (agents, _) = list_workspace_agent_responses(&core.state, &workspace_id)?;
     Ok(agents)
@@ -2910,20 +2899,17 @@ pub struct WorkspaceListEntry {
     pub unavailable: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct CreateWorkspace {
+    pub title: Option<String>,
+}
+
 /// Create a new general workspace with a UUID and filesystem root.
 ///
 /// Per the workspace-local-agents refactor, every new workspace gets an
 /// **empty Manager** agent: no system prompt, no skills, no MCP servers, no
 /// provider connection, default execution policy. The user must configure
 /// at least a provider before chatting.
-#[tauri::command]
-pub async fn workspace_create(
-    title: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    create_workspace(title, state.inner()).await
-}
-
 pub(crate) async fn create_workspace(
     title: Option<String>,
     state: &AppState,
@@ -3203,13 +3189,9 @@ async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, St
 /// workspace id (rather than the manager agent's id) so the Fleet UI's
 /// workspace cards — which don't carry the manager agent id in the list
 /// payload — can wire a "run now" action without an extra lookup.
-#[tauri::command]
-pub async fn workspace_run_now(
-    workspace_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
-    let (_root, config) = load_workspace_config_for_id(state.inner(), &workspace_id)?;
+pub async fn run_now(core: Core, params: OneWorkspace) -> Result<(), String> {
+    let workspace_id = resolve_workspace_id(&core.state, Some(params.workspace_id))?;
+    let (_root, config) = load_workspace_config_for_id(&core.state, &workspace_id)?;
     let manager = config
         .main_agent
         .as_ref()
@@ -3230,12 +3212,19 @@ pub async fn workspace_run_now(
         return Err("Manager agent is disabled. Enable it first.".to_string());
     }
 
-    let mut scheduler = state.scheduler.lock().await;
+    let mut scheduler = core.state.scheduler.lock().await;
     if scheduler.force_ready(&manager_id) {
         Ok(())
     } else {
         Err("Agent is currently running or is not scheduled.".to_string())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSchedule {
+    workspace_id: String,
+    kind: Option<workspace_config::ScheduleKind>,
 }
 
 /// Set the workspace's schedule (enable / disable + mode).
@@ -3248,15 +3237,11 @@ pub async fn workspace_run_now(
 /// instead of silently breaking the scheduler. The persisted
 /// `next_run_at_unix_ms` is recomputed against the new mode so the
 /// schedule is exact ("next run at ...") from the user's perspective.
-#[tauri::command]
-pub async fn workspace_set_schedule(
-    workspace_id: String,
-    kind: Option<crate::config::workspace_config::ScheduleKind>,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
+pub async fn set_schedule(core: Core, params: SetSchedule) -> Result<(), String> {
+    let state = &core.state;
+    let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
-        match kind {
+        match params.kind {
             None => {
                 // Disabling clears the pause + next-run anchor so a future
                 // re-enable starts from a fresh schedule.
@@ -3324,23 +3309,26 @@ pub fn workspace_host_timezone() -> String {
     crate::agents::schedule::host_timezone()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSchedulePaused {
+    workspace_id: String,
+    paused: bool,
+}
+
 /// Pause or resume the workspace's periodic schedule.
 ///
 /// Pausing keeps `schedule.enabled` true (interval is preserved) but
 /// disables the live scheduler instance so the runner skips it until
 /// resumed.
-#[tauri::command]
-pub async fn workspace_set_schedule_paused(
-    workspace_id: String,
-    paused: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
+pub async fn set_schedule_paused(core: Core, params: SetSchedulePaused) -> Result<(), String> {
+    let state = &core.state;
+    let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
         if !config.schedule.enabled {
             return Err("Workspace is not periodic.".to_string());
         }
-        config.schedule.paused = paused;
+        config.schedule.paused = params.paused;
         config.updated_at = now_millis();
         Ok(())
     })?;
@@ -3673,20 +3661,17 @@ pub async fn workspace_set_title(
 /// "unread" indicator in the rail. Touches only `last_opened_at` — NOT
 /// `updated_at` — so looking at a workspace never reorders the
 /// recency-sorted list.
-#[tauri::command]
-pub async fn workspace_mark_opened(
-    workspace_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
-    // Atomic RMW: this command fires on run-ends-while-viewing, i.e. at
+pub fn mark_opened(core: Core, params: OneWorkspace) -> Result<(), String> {
+    let workspace_id = resolve_workspace_id(&core.state, Some(params.workspace_id))?;
+    // Atomic RMW: this method is called on run-ends-while-viewing, i.e. at
     // the same instant the runner persists the schedule's next-run
     // anchor — a bare load→save here clobbered that anchor and made the
     // schedule re-fire on every app restart.
-    state.update_workspace_config(&workspace_id, |config| {
-        config.last_opened_at = now_millis();
-        Ok(())
-    })?;
+    core.state
+        .update_workspace_config(&workspace_id, |config| {
+            config.last_opened_at = now_millis();
+            Ok(())
+        })?;
 
     Ok(())
 }
@@ -3697,13 +3682,10 @@ fn locator_is_unread(locator: &WorkspaceLocator) -> bool {
 
 /// Cheap read for visible views to reconcile completions after missed native
 /// minimize/restore events. Uses the same index fields as `workspace_list`.
-#[tauri::command]
-pub fn workspace_is_unread(
-    workspace_id: String,
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
-    let locator = state
+pub fn is_unread(core: Core, params: OneWorkspace) -> Result<bool, String> {
+    let workspace_id = resolve_workspace_id(&core.state, Some(params.workspace_id))?;
+    let locator = core
+        .state
         .workspace_index
         .read()
         .map_err(|e| format!("Workspace index lock error: {}", e))?
@@ -3712,26 +3694,29 @@ pub fn workspace_is_unread(
     Ok(locator_is_unread(&locator))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetStarred {
+    workspace_id: String,
+    starred: bool,
+}
+
 /// Star or unstar a workspace (the rail pins starred workspaces in a
 /// dedicated section). Persists a timestamp (0 = unstarred). Deliberately
 /// does NOT bump `updated_at`, so starring never reorders the
 /// recency-sorted workspace list.
-#[tauri::command]
-pub async fn workspace_set_starred(
-    workspace_id: String,
-    starred: bool,
-    state: State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(workspace_id))?;
+pub fn set_starred(core: Core, params: SetStarred) -> Result<Option<String>, String> {
+    let state = &core.state;
+    let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
     state.update_workspace_config(&workspace_id, |config| {
-        config.starred_at = if starred { now_millis() } else { 0 };
+        config.starred_at = if params.starred { now_millis() } else { 0 };
         Ok(())
     })?;
     #[cfg(target_os = "linux")]
     let warning = crate::linux_launchers::warning(
         &workspace_id,
         "Workspace star",
-        crate::linux_launchers::sync_workspace(state.inner(), &workspace_id),
+        crate::linux_launchers::sync_workspace(state, &workspace_id),
     );
     #[cfg(not(target_os = "linux"))]
     let warning = None;
@@ -4883,6 +4868,202 @@ mod tests {
         assert_eq!(times(preview(cron, Value::Null).await), 3);
         let interval = json!({ "type": "interval", "intervalMinutes": 5 });
         assert_eq!(times(preview(interval, json!(3)).await), 1);
+    }
+
+    #[tokio::test]
+    async fn model_and_mcp_picks_change_the_main_and_fail_without_one() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let pick_mcp = || {
+            let request = json!({
+                "workspaceId": WORKSPACE_ID,
+                "mcpServerIds": ["a", "b"],
+                "disabledMcpServerIds": ["b"],
+            });
+            send(&core, "workspace_update_session_mcp", request)
+        };
+        let pick_provider = || {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "providerConnectionId": "conn-b" });
+            call(&core, "workspace_set_provider", params)
+        };
+
+        assert_eq!(pick_mcp().await, Ok(Value::Null));
+        assert_eq!(pick_provider().await, Ok(Value::Null));
+        let main = fixture.config().main_agent.unwrap();
+        let refs = &main.selected_mcp_servers;
+        assert_eq!(workspace_config::enabled_mcp_ids(refs), ["a"]);
+        assert_eq!(workspace_config::disabled_mcp_ids(refs), ["b"]);
+        assert_eq!(main.provider_connection_ids, ["conn-b"]);
+
+        fixture
+            .state
+            .update_workspace_config(WORKSPACE_ID, |config| {
+                config.main_agent = None;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pick_mcp().await, Err(json!(NO_MAIN_AGENT)));
+        assert_eq!(pick_provider().await, Err(json!(NO_MAIN_AGENT)));
+    }
+
+    #[tokio::test]
+    async fn the_window_creates_a_workspace_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        for (title, expected) in [(json!("Notes"), "Notes"), (Value::Null, "New Workspace")] {
+            let id = call(&core, "workspace_create", json!({ "title": title }))
+                .await
+                .unwrap();
+            let id = id.as_str().unwrap();
+            let root = fixture.root.parent().unwrap().join(id);
+            assert_eq!(fixture.state.workspace_root(id), Some(root.clone()));
+            assert_eq!(workspace_config::load(&root).unwrap().title, expected);
+            assert!(workspace_config::data_path(&root).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_controls_a_schedule_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let set = |kind: Value| {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "kind": kind });
+            call(&core, "workspace_set_schedule", params)
+        };
+        let pause = |paused: bool| {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "paused": paused });
+            call(&core, "workspace_set_schedule_paused", params)
+        };
+        let run_now = || {
+            let params = json!({ "workspaceId": WORKSPACE_ID });
+            call(&core, "workspace_run_now", params)
+        };
+        // Whether the scheduler would run the main agent on its schedule, and
+        // whether it was asked to run it now. `None` when it is not scheduled.
+        let scheduled = || async {
+            let scheduler = core.state.scheduler.lock().await;
+            let instance = scheduler.all_instances().next();
+            instance.map(|instance| (instance.enabled, instance.manual_run_pending))
+        };
+
+        assert_eq!(pause(true).await, Err(json!("Workspace is not periodic.")));
+        assert_eq!(
+            run_now().await,
+            Err(json!("Agent is currently running or is not scheduled."))
+        );
+
+        let interval = json!({ "type": "interval", "intervalMinutes": 5 });
+        assert_eq!(set(interval).await, Ok(Value::Null));
+        assert!(fixture.config().schedule.enabled);
+        assert_eq!(scheduled().await, Some((true, false)));
+
+        let nowhere = json!({ "type": "cron", "expression": "0 9 * * *", "timezone": "Nowhere" });
+        assert_eq!(
+            set(nowhere).await,
+            Err(json!("Unknown IANA timezone: `Nowhere`"))
+        );
+        let kept = fixture.config().schedule.kind;
+        assert!(matches!(
+            kept,
+            workspace_config::ScheduleKind::Interval {
+                interval_minutes: 5
+            }
+        ));
+
+        assert_eq!(pause(true).await, Ok(Value::Null));
+        assert!(fixture.config().schedule.paused);
+        assert_eq!(scheduled().await, Some((false, false)));
+        // A paused schedule can still be run by hand.
+        assert_eq!(run_now().await, Ok(Value::Null));
+        assert_eq!(scheduled().await, Some((false, true)));
+        assert_eq!(pause(false).await, Ok(Value::Null));
+        assert!(!fixture.config().schedule.paused);
+        // Resuming keeps the run that was asked for.
+        assert_eq!(scheduled().await, Some((true, true)));
+
+        assert_eq!(set(Value::Null).await, Ok(Value::Null));
+        assert!(!fixture.config().schedule.enabled);
+        assert_eq!(scheduled().await, None);
+
+        fixture
+            .state
+            .update_workspace_config(WORKSPACE_ID, |config| {
+                config.main_agent.as_mut().unwrap().enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            run_now().await,
+            Err(json!("Manager agent is disabled. Enable it first."))
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_a_workspace_marks_only_that_one_as_read() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        for id in [WORKSPACE_ID, OTHER_WORKSPACE_ID] {
+            fixture
+                .state
+                .update_workspace_config(id, |config| {
+                    config.last_run_completed_at = 2_000;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let ask = |method: &'static str, id: &str| {
+            let params = json!({ "workspaceId": id });
+            call(&core, method, params)
+        };
+
+        assert_eq!(
+            ask("workspace_is_unread", WORKSPACE_ID).await,
+            Ok(json!(true))
+        );
+        assert_eq!(
+            ask("workspace_mark_opened", WORKSPACE_ID).await,
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            ask("workspace_is_unread", WORKSPACE_ID).await,
+            Ok(json!(false))
+        );
+        assert_eq!(
+            ask("workspace_is_unread", OTHER_WORKSPACE_ID).await,
+            Ok(json!(true))
+        );
+        for method in ["workspace_is_unread", "workspace_mark_opened"] {
+            assert_eq!(
+                ask(method, "gone").await,
+                Err(json!("Workspace not found: gone")),
+                "{method}"
+            );
+        }
+    }
+
+    /// On Linux a star also adds the workspace to the user's app menu. This
+    /// workspace's id cannot name a menu entry, so the test leaves the real
+    /// menu alone.
+    #[tokio::test]
+    async fn the_window_stars_a_workspace_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let root = fixture._temp.path().join("starred");
+        let config = WorkspaceConfig::new("starred".into(), "S".into(), 1_000, MAIN_ID.into());
+        workspace_config::save(&root, &config).unwrap();
+        fixture
+            .state
+            .workspace_index
+            .write()
+            .unwrap()
+            .insert_config(root.clone(), &config);
+
+        for starred in [true, false] {
+            let params = json!({ "workspaceId": "starred", "starred": starred });
+            call(&core, "workspace_set_starred", params).await.unwrap();
+            let saved = workspace_config::load(&root).unwrap();
+            assert_eq!(saved.starred_at > 0, starred);
+        }
     }
 
     #[test]
@@ -6282,66 +6463,6 @@ mod tests {
         let scheduler = state.scheduler.lock().await;
         assert_eq!(scheduler.instance_count(), 0);
         assert!(scheduler.get_definition(DETAILS_MANAGER_ID).is_none());
-    }
-
-    #[tokio::test]
-    async fn mcp_toggle_writes_the_main_refs_and_fails_without_a_main() {
-        let workspace = DetailsWorkspace::new().await;
-        let request = WorkspaceUpdateMcpRequest {
-            workspace_id: DETAILS_WORKSPACE_ID.to_string(),
-            mcp_server_ids: vec!["a".into(), "b".into()],
-            disabled_mcp_server_ids: vec!["b".into()],
-        };
-        update_main_mcp_selection(&workspace.state, &request).expect("toggle");
-        let (config, _) = workspace
-            .state
-            .resolve_workspace_roster(DETAILS_WORKSPACE_ID)
-            .expect("config");
-        let refs = &config.main_agent.expect("main").selected_mcp_servers;
-        assert_eq!(
-            workspace_config::enabled_mcp_ids(refs),
-            vec!["a".to_string()]
-        );
-        assert_eq!(
-            workspace_config::disabled_mcp_ids(refs),
-            vec!["b".to_string()]
-        );
-
-        workspace
-            .state
-            .update_workspace_config(DETAILS_WORKSPACE_ID, |config| {
-                config.main_agent = None;
-                Ok(())
-            })
-            .expect("drop main");
-        let error = update_main_mcp_selection(&workspace.state, &request).unwrap_err();
-        assert!(error.contains("main agent"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn provider_pick_writes_the_main_and_fails_without_a_main() {
-        let workspace = DetailsWorkspace::new().await;
-        set_main_provider(&workspace.state, DETAILS_WORKSPACE_ID, "conn-b".into())
-            .expect("set provider");
-        let (config, _) = workspace
-            .state
-            .resolve_workspace_roster(DETAILS_WORKSPACE_ID)
-            .expect("config");
-        assert_eq!(
-            config.main_agent.expect("main").provider_connection_ids,
-            vec!["conn-b".to_string()]
-        );
-
-        workspace
-            .state
-            .update_workspace_config(DETAILS_WORKSPACE_ID, |config| {
-                config.main_agent = None;
-                Ok(())
-            })
-            .expect("drop main");
-        let error =
-            set_main_provider(&workspace.state, DETAILS_WORKSPACE_ID, "conn-c".into()).unwrap_err();
-        assert_eq!(error, NO_MAIN_AGENT);
     }
 
     /// The command's own wiring: the file walk is opt-in, and the opting in

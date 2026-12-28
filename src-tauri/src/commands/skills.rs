@@ -16,6 +16,7 @@ use crate::config::{
     discover_skills, discover_skills_with_diagnostics, SkillDefinition, SkillSourceConfig,
     SkillSourceDiagnostic, SkillSourceKind,
 };
+use crate::core::methods::Core;
 use crate::windows_console::HideConsoleWindow;
 use crate::AppState;
 
@@ -158,6 +159,12 @@ impl From<SkillSourceConfig> for SkillSourceResponse {
     }
 }
 
+/// The parameters of a method that works on one skill source.
+#[derive(Deserialize)]
+pub struct OneSource {
+    id: String,
+}
+
 #[tauri::command]
 pub fn skills_list(state: State<'_, AppState>) -> Result<Vec<SkillDefinition>, String> {
     let config = {
@@ -193,10 +200,9 @@ pub fn skills_catalog(state: State<'_, AppState>) -> Result<SkillCatalogResponse
     })
 }
 
-#[tauri::command]
-pub async fn skill_source_add(
+pub async fn add_source(
+    core: Core,
     request: AddSkillSourceRequest,
-    state: State<'_, AppState>,
 ) -> Result<SkillSourceConfig, String> {
     let name = request.name.trim();
     if name.is_empty() {
@@ -248,7 +254,8 @@ pub async fn skill_source_add(
     };
     source.updated_at = chrono::Utc::now().to_rfc3339();
 
-    let config_manager = state
+    let config_manager = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?;
@@ -259,13 +266,11 @@ pub async fn skill_source_add(
     Ok(source)
 }
 
-#[tauri::command]
-pub async fn skill_source_refresh(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<SkillSourceConfig, String> {
+pub async fn refresh_source(core: Core, params: OneSource) -> Result<SkillSourceConfig, String> {
+    let OneSource { id } = params;
     let mut source = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -281,7 +286,8 @@ pub async fn skill_source_refresh(
     }
     source.updated_at = chrono::Utc::now().to_rfc3339();
 
-    let config_manager = state
+    let config_manager = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?;
@@ -327,10 +333,11 @@ pub fn skill_source_set_enabled(
     updated.ok_or_else(|| format!("Skill source not found: {}", request.id))
 }
 
-#[tauri::command]
-pub async fn skill_source_delete(id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub fn delete_source(core: Core, params: OneSource) -> Result<(), String> {
+    let OneSource { id } = params;
     let source = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -350,10 +357,11 @@ pub async fn skill_source_delete(id: String, state: State<'_, AppState>) -> Resu
 
     // Sweep while the source is still present in AppConfig so stable skill refs
     // can be resolved back to the frontend `sourceId:slug` form.
-    sweep_workspace_agent_skill_ids(state.inner(), &id)?;
+    sweep_workspace_agent_skill_ids(&core.state, &id)?;
 
     let removed = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -423,7 +431,7 @@ async fn sync_git_skill_source_blocking(
     cleanup_on_error: bool,
 ) -> Result<SkillSourceConfig, String> {
     let source_for_cleanup = source.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         sync_git_skill_source(&mut source)?;
         Ok(source)
     })
@@ -652,7 +660,13 @@ fn remove_git_cache_if_owned(source: &SkillSourceConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
+    use crate::assistant::host_tests::TestHost;
+    use crate::commands::path_grants::approval_destination_tests::{Fixture, WORKSPACE_ID};
+    use crate::config::workspace_config::skill_ids_to_refs;
+    use crate::core::methods::tests::call;
 
     fn command_env_value<'a>(command: &'a Command, key: &str) -> Option<&'a OsStr> {
         command
@@ -725,5 +739,142 @@ mod tests {
         // The wrapper's own cwd must NOT be set — that would only move
         // flatpak-spawn, not the host git.
         assert_eq!(command.get_current_dir(), None);
+    }
+
+    fn core(fixture: &Fixture) -> Core {
+        Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_manages_a_skill_source_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let folder = fixture._temp.path().join("skills");
+
+        let request = json!({ "kind": "local", "name": " Mine ", "path": folder });
+        let added = call(&core, "skill_source_add", json!({ "request": request }))
+            .await
+            .unwrap();
+        assert_eq!(added["name"], "Mine");
+        assert_eq!(added["source"], json!({ "kind": "local", "path": folder }));
+        let id = &added["id"];
+
+        let stored = || {
+            fixture
+                .state
+                .config_manager
+                .lock()
+                .unwrap()
+                .get()
+                .skill_sources
+        };
+        fixture
+            .state
+            .config_manager
+            .lock()
+            .unwrap()
+            .update(|config| config.skill_sources[0].updated_at = "long ago".into())
+            .unwrap();
+        let refreshed = call(&core, "skill_source_refresh", json!({ "id": id }))
+            .await
+            .unwrap();
+        assert_ne!(refreshed["updatedAt"], "long ago");
+        assert_eq!(json!(stored()), json!([refreshed]));
+
+        assert_eq!(
+            call(&core, "skill_source_delete", json!({ "id": id })).await,
+            Ok(Value::Null)
+        );
+        assert!(stored().is_empty());
+    }
+
+    /// The source is a repository that was never cloned: there is no cache
+    /// folder to delete, and its skills are found by the repository's address.
+    #[tokio::test]
+    async fn deleting_a_skill_source_takes_its_skills_from_every_agent() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let uri = "https://example.test/skills".to_string();
+        let source = SkillSourceConfig::new_git("Team".into(), uri, None, None);
+        let id = source.id.clone();
+        {
+            let manager = fixture.state.config_manager.lock().unwrap();
+            manager.add_skill_source(source).unwrap();
+            let refs = skill_ids_to_refs(&manager.get(), &[format!("{id}:writer")]);
+            manager
+                .update(|config| {
+                    config.agent_definitions[0].behavior.selected_skills = refs.clone();
+                })
+                .unwrap();
+            fixture
+                .state
+                .update_workspace_config(WORKSPACE_ID, |config| {
+                    config.main_agent.as_mut().unwrap().selected_skills = refs;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let deleted = call(&core, "skill_source_delete", json!({ "id": id })).await;
+
+        assert_eq!(deleted, Ok(Value::Null));
+        let main = fixture.config().main_agent.unwrap();
+        assert!(main.selected_skills.is_empty());
+        assert!(fixture.definition().behavior.selected_skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn skill_methods_refuse_a_source_they_cannot_use() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let uri = "https://github.com/clairun/clai-skills".to_string();
+        let default = SkillSourceConfig::new_git("CLAI".into(), uri, None, None);
+        fixture
+            .state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_skill_source(default.clone())
+            .unwrap();
+
+        let add = |request: Value| ("skill_source_add", json!({ "request": request }));
+        for ((method, params), error) in [
+            (
+                add(json!({ "name": " ", "path": "/skills" })),
+                "Skill source name is required.",
+            ),
+            (
+                add(json!({ "name": "Mine" })),
+                "Skill source path is required.",
+            ),
+            (
+                add(json!({ "name": "Mine", "kind": "git", "uri": " " })),
+                "Git skill source URI is required.",
+            ),
+            (
+                add(json!({ "name": "Mine", "kind": "ftp" })),
+                "Unsupported skill source kind 'ftp'. Expected 'local' or 'git'.",
+            ),
+            (
+                ("skill_source_refresh", json!({ "id": "gone" })),
+                "Skill source not found: gone",
+            ),
+            (
+                ("skill_source_delete", json!({ "id": "gone" })),
+                "Skill source not found: gone",
+            ),
+            (
+                ("skill_source_delete", json!({ "id": default.id })),
+                "The default CLAI skills source is app-managed and cannot be deleted.",
+            ),
+        ] {
+            let answer = call(&core, method, params.clone()).await;
+            assert_eq!(answer, Err(json!(error)), "{method} {params}");
+        }
+        let stored = fixture.state.config_manager.lock().unwrap().get();
+        assert_eq!(stored.skill_sources, [default]);
     }
 }
