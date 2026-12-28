@@ -91,7 +91,7 @@ impl Scheduler {
     /// most one instance, so registering one twice keeps the first.
     pub fn create_instance(&mut self, agent_id: &str) -> Option<String> {
         let definition = self.definitions.get(agent_id)?;
-        let instance = AgentInstance::new(definition);
+        let mut instance = AgentInstance::new(definition);
         let instance_id = instance.instance_id.clone();
 
         // Don't overwrite existing instances
@@ -99,6 +99,8 @@ impl Scheduler {
             return Some(instance_id);
         }
 
+        // Its schedule may have been turned off and on again during a run.
+        instance.is_running = self.running.as_ref() == Some(&instance_id);
         self.instances.insert(instance_id.clone(), instance);
 
         Some(instance_id)
@@ -112,25 +114,15 @@ impl Scheduler {
         }
     }
 
-    /// Removes all instances for a given agent ID.
+    /// Removes all instances for a given agent ID. A run in progress keeps
+    /// the running slot until it completes.
     ///
     /// Returns the number of instances removed.
     pub fn remove_instances_for_agent(&mut self, agent_id: &str) -> usize {
-        // Match on the instance's own `agent_id` rather than on the shape of
-        // the key: this survives the key format changing, which the old
-        // `"{agent_id}:"` prefix test did not.
-        let to_remove: Vec<String> = self
-            .instances
-            .values()
-            .filter(|instance| instance.agent_id == agent_id)
-            .map(|instance| instance.instance_id.clone())
-            .collect();
-
-        let count = to_remove.len();
-        for id in to_remove {
-            self.remove_instance(&id);
-        }
-        count
+        let before = self.instances.len();
+        self.instances
+            .retain(|_, instance| instance.agent_id != agent_id);
+        before - self.instances.len()
     }
 
     /// Removes every definition and instance registered for `workspace_id`.
@@ -281,6 +273,8 @@ impl Scheduler {
     /// so the next `is_ready` check passes once. Cleared by
     /// `complete_agent` so a paused schedule resumes its pause after the
     /// one-shot manual run, instead of going back to ticking on its own.
+    /// Schedule edits, pause and resume keep the request; turning the
+    /// schedule off drops it.
     pub fn force_ready(&mut self, agent_id: &str) -> bool {
         for instance in self.instances.values_mut() {
             if instance.agent_id == agent_id && !instance.is_running {
