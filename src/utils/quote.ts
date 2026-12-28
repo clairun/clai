@@ -1,3 +1,5 @@
+import { guessLang } from '../components/AssistantChat/toolDisplay';
+
 export interface Quote {
   /** The selected text, as Copy gives it. */
   text: string;
@@ -26,7 +28,8 @@ const formatQuote = ({ text, source, isCode = false, firstLine }: Quote): string
       const last = first + countNewlines(body);
       lines = first === last ? `, line ${first}` : `, lines ${first}-${last}`;
     }
-    from = `From ${source}${lines}:\n`;
+    // A file name may hold line breaks: a second line could open a fence of its own.
+    from = `From ${source.replace(/[\r\n]+/g, ' ')}${lines}:\n`;
   }
 
   // The cut must not leave half of a surrogate pair: such a message fails to send.
@@ -39,7 +42,7 @@ const formatQuote = ({ text, source, isCode = false, firstLine }: Quote): string
   // Longer than any run of backticks inside, which would otherwise close it.
   const runs = (passage.match(/`+/g) ?? []).map((run) => run.length);
   const fence = '`'.repeat(Math.max(2, ...runs) + 1);
-  return `${from}${fence}\n${passage}\n${fence}\n\n`;
+  return `${from}${fence}${guessLang(source)}\n${passage}\n${fence}\n\n`;
 };
 
 /** Adds the quote after the draft, one blank line apart, ready for the reply under it. */

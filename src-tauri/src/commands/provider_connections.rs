@@ -6,7 +6,7 @@ use ts_rs::TS;
 use crate::assistant::auth::env_vars::validate_env_vars;
 use crate::assistant::auth::ProviderSecretStorage;
 use crate::assistant::providers::{self, catalog, cli};
-use crate::assistant::types::{AuthMode, ModelInfo, ProviderConnection};
+use crate::assistant::types::{AuthMode, ModelInfo, ProviderConnection, ThinkingLevel};
 use crate::config::{ConfigManager, McpEnvVar};
 use crate::core::methods::Core;
 
@@ -26,6 +26,9 @@ pub struct CreateProviderConnectionRequest {
     #[serde(default)]
     pub base_url: Option<String>,
     pub model_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     pub account_label: Option<String>,
     /// Env vars for a CLI-backed connection's process. A secret entry sends
@@ -52,6 +55,10 @@ pub struct UpdateProviderConnectionRequest {
     #[serde(default)]
     pub base_url: Option<String>,
     pub model_id: String,
+    /// Replaces the connection's level; omitted clears it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     pub account_label: Option<String>,
     pub enabled: bool,
@@ -194,6 +201,7 @@ fn probe_connection(
             base_url,
             secret_ref: probe_secret_ref,
             model_id: String::new(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -272,6 +280,7 @@ fn create_connection(
         base_url,
         secret_ref,
         model_id: request.model_id.trim().to_string(),
+        thinking_level: request.thinking_level,
         account_label: request
             .account_label
             .map(|v| v.trim().to_string())
@@ -425,6 +434,7 @@ pub fn update_connection(
         base_url,
         secret_ref: existing.secret_ref,
         model_id: request.model_id.trim().to_string(),
+        thinking_level: request.thinking_level,
         account_label: request
             .account_label
             .map(|v| v.trim().to_string())
@@ -964,6 +974,7 @@ mod tests {
             base_url: Some(base_url),
             secret_ref: format!("provider-connection::{id}"),
             model_id: "openrouter/auto".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -991,6 +1002,7 @@ mod tests {
             base_url: None,
             secret_ref: format!("provider-connection::{id}"),
             model_id: "default".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -1078,6 +1090,7 @@ mod tests {
             auth_mode: None,
             base_url: None,
             model_id: connection.model_id.clone(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             env,
@@ -1215,6 +1228,7 @@ mod tests {
             auth_mode: None,
             base_url: base_url.map(Into::into),
             model_id: "m".into(),
+            thinking_level: None,
             account_label: None,
             env: Vec::new(),
         }
@@ -1225,6 +1239,30 @@ mod tests {
             crate::AppConfig::default(),
             dir.path().join("config.json"),
         ))
+    }
+
+    #[test]
+    fn create_and_update_store_the_requested_thinking_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = empty_config(&dir);
+        let id = "thinking-level";
+        let saved = || {
+            let connection = config.lock().unwrap().get_provider_connection(id);
+            connection.unwrap().thinking_level
+        };
+
+        let mut request = create_request("anthropic", "minimax", None);
+        request.thinking_level = Some(ThinkingLevel::High);
+        let connection = create_connection(&config, request, id.into()).unwrap();
+        assert_eq!(saved(), Some(ThinkingLevel::High));
+
+        let mut request = update_request(&connection, None);
+        request.thinking_level = Some(ThinkingLevel::Low);
+        update_connection(&config, request).unwrap();
+        assert_eq!(saved(), Some(ThinkingLevel::Low));
+
+        update_connection(&config, update_request(&connection, None)).unwrap();
+        assert_eq!(saved(), None, "an update without a level clears it");
     }
 
     /// A custom brand has no catalog base, so without its own URL its key

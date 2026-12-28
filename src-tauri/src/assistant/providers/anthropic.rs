@@ -293,6 +293,10 @@ pub(in crate::assistant) fn build_request_body(
         body["temperature"] = json!(temp);
     }
 
+    if let Some(level) = connection.thinking_level {
+        body["output_config"] = json!({ "effort": level });
+    }
+
     body
 }
 
@@ -783,7 +787,7 @@ mod tests {
     use super::*;
     use crate::assistant::providers::failure::FailureKind;
     use crate::assistant::providers::retry::until_first_output;
-    use crate::assistant::types::{ContentPart, MessageRole, ProviderInputMessage};
+    use crate::assistant::types::{ContentPart, MessageRole, ProviderInputMessage, ThinkingLevel};
     use futures::StreamExt;
 
     #[test]
@@ -979,6 +983,7 @@ mod tests {
             base_url: base_url.map(Into::into),
             secret_ref: "provider-connection::conn".into(),
             model_id: "m".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -1506,6 +1511,27 @@ data: {"type":"message_stop"}
                 connection.base_url
             );
         }
+    }
+
+    #[test]
+    fn thinking_level_is_the_effort_and_absent_by_default() {
+        let request = CompletionRequest {
+            run_id: "run_1".into(),
+            session_id: "sess_1".into(),
+            model_id: "m".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            images: Default::default(),
+        };
+        let mut connection = connection_at("minimax", None);
+        let body = build_request_body(&connection, &request);
+        assert!(body.get("output_config").is_none(), "{body}");
+
+        connection.thinking_level = Some(ThinkingLevel::XHigh);
+        let body = build_request_body(&connection, &request);
+        assert_eq!(body["output_config"], json!({ "effort": "xhigh" }));
     }
 
     #[test]

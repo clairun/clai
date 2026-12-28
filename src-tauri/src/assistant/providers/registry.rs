@@ -68,6 +68,7 @@ mod tests {
             base_url: None,
             secret_ref: "test".into(),
             model_id: "test".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

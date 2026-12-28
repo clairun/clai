@@ -122,6 +122,7 @@ fn connection(protocol_id: &str) -> ProviderConnection {
         base_url: None,
         secret_ref: "provider-connection::conn".into(),
         model_id: "m".into(),
+        thinking_level: None,
         account_label: None,
         enabled: true,
         created_at: 0,

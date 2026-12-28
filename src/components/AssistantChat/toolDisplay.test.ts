@@ -233,6 +233,9 @@ describe('guessLang', () => {
     expect(guessLang(undefined)).toBe('');
     expect(guessLang('Makefile')).toBe('');
   });
+  it.each(['notes.constructor', 'notes.__proto__', 'x.toString'])('returns empty for %s, a name every object has', (path) => {
+    expect(guessLang(path)).toBe('');
+  });
 });
 
 describe('cleanToolName', () => {

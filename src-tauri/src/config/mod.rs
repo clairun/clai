@@ -998,6 +998,7 @@ mod tests {
             base_url: None,
             secret_ref: "provider-connection::x".into(),
             model_id: String::new(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

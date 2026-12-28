@@ -40,6 +40,31 @@ impl std::fmt::Display for AuthMode {
     }
 }
 
+/// How hard a model thinks before it answers. The settings file and every
+/// provider CLAI sends a level to use these same words.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "bindings.ts")]
+pub enum ThinkingLevel {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl std::fmt::Display for ThinkingLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::XHigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "bindings.ts")]
@@ -474,6 +499,11 @@ pub struct ProviderConnection {
     pub base_url: Option<String>,
     pub secret_ref: String,
     pub model_id: String,
+    /// Sent with every request of the connection, except OpenCode's. `None`
+    /// sends nothing, which leaves the provider's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     pub enabled: bool,
@@ -650,8 +680,8 @@ pub enum ProviderEvent {
 mod tests {
     use super::*;
 
-    /// Connections saved before `env` existed load with no env, and saving
-    /// them again writes them back without the field.
+    /// Connections saved before `env` and `thinkingLevel` existed load with
+    /// neither, and saving them again writes them back without the fields.
     #[test]
     fn provider_connection_without_env_round_trips_unchanged() {
         let stored = serde_json::json!({
@@ -668,7 +698,30 @@ mod tests {
         });
         let connection: ProviderConnection = serde_json::from_value(stored.clone()).unwrap();
         assert!(connection.env.is_empty());
+        assert!(connection.thinking_level.is_none());
         assert_eq!(serde_json::to_value(&connection).unwrap(), stored);
+    }
+
+    #[test]
+    fn provider_connection_thinking_level_round_trips() {
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            let stored = serde_json::json!({
+                "id": "abc",
+                "name": "Claude Code",
+                "protocolId": "claude-code",
+                "providerId": "claude-code",
+                "authMode": "subscription_login",
+                "secretRef": "provider-connection::abc",
+                "modelId": "default",
+                "thinkingLevel": level,
+                "enabled": true,
+                "createdAt": 1,
+                "updatedAt": 2
+            });
+            let connection: ProviderConnection = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(connection.thinking_level.unwrap().to_string(), level);
+            assert_eq!(serde_json::to_value(&connection).unwrap(), stored);
+        }
     }
 
     /// Tool calls stored before thought signatures existed load without

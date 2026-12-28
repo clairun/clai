@@ -198,7 +198,7 @@ export type CreateProviderConnectionRequest = { name: string, protocolId: string
 /**
  * Brand/catalog id. Defaults to `protocol_id` when omitted.
  */
-providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, 
+providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, thinkingLevel?: ThinkingLevel, accountLabel: string | null, 
 /**
  * Env vars for a CLI-backed connection's process. A secret entry sends
  * its value once; it is stored in the vault and never returned.
@@ -674,7 +674,12 @@ protocolId: string,
  * Drives the logo, display grouping, and per-provider quirk data. For a
  * vanilla OpenAI/Anthropic or CLI connection, brand == protocol value.
  */
-providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, modelId: string, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
+providerId: string, authMode: AuthMode, baseUrl: string | null, secretRef: string, modelId: string, 
+/**
+ * Sent with every request of the connection, except OpenCode's. `None`
+ * sends nothing, which leaves the provider's own default.
+ */
+thinkingLevel?: ThinkingLevel, accountLabel: string | null, enabled: boolean, createdAt: bigint, updatedAt: bigint, 
 /**
  * Environment variables for a CLI-backed connection's process (e.g.
  * `CLAUDE_CONFIG_DIR` to pick an account). Secret entries carry only a
@@ -879,6 +884,12 @@ export type TaskStatus = "queued" | "running" | "stopping" | "stopped" | "comple
 
 export type TestResult = { success: boolean, error: string | null, };
 
+/**
+ * How hard a model thinks before it answers. The settings file and every
+ * provider CLAI sends a level to use these same words.
+ */
+export type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "max";
+
 export type ToolCallStatus = "pending" | "running" | "completed" | "failed";
 
 export type ToolInvocation = { id: string, runId: string, sessionId: string, toolName: string, params: JsonValue, status: ToolCallStatus, result: JsonValue | null, resultSummary?: ToolResultSummary | null, hasFullResult: boolean, hasFullInput: boolean, error: string | null, startedAt: bigint, completedAt: bigint | null, };
@@ -891,7 +902,11 @@ export type UpdateProviderConnectionRequest = { id: string, name: string, protoc
 /**
  * Brand/catalog id. Defaults to `protocol_id` when omitted.
  */
-providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, accountLabel: string | null, enabled: boolean, 
+providerId: string | null, apiKey: string | null, authMode: AuthMode | null, baseUrl: string | null, modelId: string, 
+/**
+ * Replaces the connection's level; omitted clears it.
+ */
+thinkingLevel?: ThinkingLevel, accountLabel: string | null, enabled: boolean, 
 /**
  * Replaces the connection's env vars; omitted keeps them. A secret
  * entry sent without a value keeps its stored secret.
