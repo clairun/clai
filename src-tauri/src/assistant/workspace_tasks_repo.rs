@@ -290,6 +290,41 @@ pub(crate) async fn list_recent_tasks(
     rows.iter().map(WorkspaceTaskRow::from_sql).collect()
 }
 
+/// One page of tasks at or below `(updated_at, created_at)`, newest first. The
+/// bound is inclusive because the order has no unique tiebreak: a task tied
+/// with the last row of the page before would otherwise be skipped. The caller
+/// already holds that row and keeps one copy per task id.
+pub(crate) async fn list_tasks_before(
+    pool: &DbPool,
+    updated_at: i64,
+    created_at: i64,
+    limit: i64,
+) -> Result<Vec<WorkspaceTaskRow>, String> {
+    let rows = sqlx::query(&list_tasks_before_sql())
+        .bind(updated_at)
+        .bind(created_at)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Failed to load older workspace tasks: {}", e))?;
+    rows.iter().map(WorkspaceTaskRow::from_sql).collect()
+}
+
+pub(super) fn list_tasks_before_sql() -> String {
+    format!(
+        "SELECT {TASK_COLUMNS} FROM workspace_tasks WHERE (updated_at, created_at) <= (?, ?) \
+         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+    )
+}
+
+/// How many tasks this workspace database holds.
+pub(crate) async fn count_tasks(pool: &DbPool) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM workspace_tasks")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("Failed to count workspace tasks: {}", e))
+}
+
 /// Unfinished tasks in this workspace database.
 pub(crate) async fn open_task_ids(pool: &DbPool) -> Result<Vec<String>, String> {
     sqlx::query_scalar(
@@ -827,6 +862,37 @@ mod tests {
             .collect();
 
         assert_eq!(ids, ["new", "mid"]);
+    }
+
+    #[tokio::test]
+    async fn older_pages_reach_every_task_even_when_timestamps_tie() {
+        let (_tmp, pool) = workspace_pool().await;
+        // Three tasks per timestamp, so every page boundary falls inside a tie.
+        for n in 0..10 {
+            insert_task(&pool, &format!("task-{n}"), "completed", None, None).await;
+            sqlx::query("UPDATE workspace_tasks SET updated_at = ?, created_at = ? WHERE id = ?")
+                .bind(n / 3)
+                .bind(n / 3)
+                .bind(format!("task-{n}"))
+                .execute(&pool)
+                .await
+                .expect("touch");
+        }
+        assert_eq!(count_tasks(&pool).await.expect("count"), 10);
+
+        let mut page = list_recent_tasks(&pool, 4).await.expect("list");
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            seen.extend(page.iter().map(|row| row.id.clone()));
+            let Some(last) = page.last().filter(|_| page.len() == 4) else {
+                break;
+            };
+            page = list_tasks_before(&pool, last.updated_at, last.created_at, 4)
+                .await
+                .expect("page");
+        }
+
+        assert_eq!(seen.len(), 10);
     }
 
     #[tokio::test]

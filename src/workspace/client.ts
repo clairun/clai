@@ -268,6 +268,20 @@ export async function getWorkspaceTask(
 }
 
 /**
+ * The next page of the task list, from the oldest task already loaded. That
+ * task comes back with it; a page that brings nothing else is the end.
+ */
+export async function getWorkspaceTasksBefore(
+  workspaceId: string,
+  updatedAt: bigint,
+  createdAt: bigint
+): Promise<WorkspaceTaskResponse[]> {
+  return invoke('workspace_tasks_before', {
+    request: { workspaceId, updatedAt, createdAt },
+  });
+}
+
+/**
  * Stop a task's current cycle. Resolves with the task as it now is:
  * `stopping` until its run winds down, `stopped` when no run was active, and
  * unchanged (not an error) when it had already ended.

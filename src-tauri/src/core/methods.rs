@@ -229,6 +229,9 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "workspace_task_by_id" => answer(method, params, |Request { request }| {
             workspace::task_by_id(core, request)
         }),
+        "workspace_tasks_before" => answer(method, params, |Request { request }| {
+            workspace::tasks_before(core, request)
+        }),
         "workspace_preview_schedule" => answer(method, params, |params| async move {
             workspace::preview_schedule(params)
         }),

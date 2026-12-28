@@ -13,7 +13,8 @@ import TaskList from '../components/Agents/TaskList';
 import AgentFacepile from '../components/Agents/AgentFacepile';
 import { useStableRoster } from '../components/Agents/useStableRoster';
 import { useOpenTask, type TaskView } from './useOpenTask';
-import { useTask, useTaskStore, useWorkspaceTasks } from '../workspace/taskStore';
+import { useTaskList } from './useTaskList';
+import { useTask, useTaskStore } from '../workspace/taskStore';
 import * as assistantClient from '../assistant/client';
 import useAssistantStore, { activeRunStartedAt, isRunActive, type RunRetry } from '../assistant/sessionStore';
 import AskUserPanel from '../components/AskUserPanel/AskUserPanel';
@@ -1099,7 +1100,7 @@ const WorkspaceHeader = ({
   // Count includes the main (default) agent — the manager is now a
   // first-class entry in the workspace's agent list.
   const assignedAgentCount = (details?.assignedAgents || []).length;
-  const taskCount = details?.tasks?.length || 0;
+  const taskCount = Number(details?.taskTotal ?? 0);
   const activeTaskCount = (details?.tasks || []).filter(isTaskActive).length;
 
   // ── Inline title rename ────────────────────────────────────────────
@@ -2322,13 +2323,7 @@ const Workspace = () => {
     };
   }, [loadDetails, details, setError, workspaceId]);
 
-  // The details' window and order, each task at its newest known copy.
-  const storedTasks = useWorkspaceTasks(workspaceId);
-  const detailsTasks = details?.tasks;
-  const tasks = useMemo(
-    () => (detailsTasks || EMPTY_TASKS).map((task) => storedTasks?.[task.id] ?? task),
-    [detailsTasks, storedTasks]
-  );
+  const { tasks, hasOlder, loadingOlder, loadOlder } = useTaskList(workspaceId, details);
 
   // The chat's delegated-task cards are frozen at the moment of their tool
   // call — the tasks drawer owns what is happening now. So the chat gets no
@@ -2860,6 +2855,8 @@ const Workspace = () => {
                   tasks={tasks}
                   roster={details.assignedAgents}
                   onViewTask={openTaskTranscript}
+                  onLoadOlder={hasOlder ? loadOlder : undefined}
+                  loadingOlder={loadingOlder}
                 />
               )}
 

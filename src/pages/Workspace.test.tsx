@@ -206,6 +206,7 @@ const detailsFor = (
   agentId: null,
   assignedAgents: [],
   tasks: [],
+  taskTotal: 0n,
   defaultWorkspaceAgentId: null,
   rootPath: '/tmp/a',
   providerConnectionIds: [],
@@ -1078,7 +1079,13 @@ const ACTIVE_RUN = {
 describe('Workspace header', () => {
   it('keeps every panel counter a named toggle whose label the compact layout can hide', async () => {
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
-      detailsFor(options, { artifactCount: 21725n, artifactCountCapped: true, tasks: [FAILED_TASK] })
+      // The tasks counter is the workspace's total, not the page the details carry.
+      detailsFor(options, {
+        artifactCount: 21725n,
+        artifactCountCapped: true,
+        tasks: [FAILED_TASK],
+        taskTotal: 130n,
+      })
     );
     renderWorkspace();
     const artifacts = await screen.findByRole('button', { name: /artifacts/ });
@@ -1086,7 +1093,7 @@ describe('Workspace header', () => {
     // (Chromium screenshots cover that); this pins the structure it relies on.
     for (const [name, count] of [
       ['agents', '0'],
-      ['tasks', '1'],
+      ['tasks', '130'],
       ['memories', '1'],
       ['artifacts', `${(21725).toLocaleString()}+`],
     ] as const) {
