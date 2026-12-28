@@ -679,7 +679,7 @@ async fn prepare_api_request<H: ApiTurnHost>(
     // valid for the current provider. CLI providers already render images as
     // a text placeholder upstream, so this only bites the HTTP path.
     let normalized = if supports_images {
-        normalized
+        drop_older_viewed_pictures(normalized)
     } else {
         strip_unsupported_images(normalized)
     };
@@ -3243,6 +3243,45 @@ async fn resolve_request_images(
     out
 }
 
+/// How many of the pictures `view_image` showed stay in a request, which
+/// bounds its size however often an agent looks.
+const VIEWED_PICTURES_SENT: usize = 3;
+
+/// Replace viewed pictures, the image parts of Tool messages, with a line
+/// that says so, except the newest of the current turn. A picture the
+/// provider refuses then fails that turn only. User attachments stay.
+///
+/// This edits history already sent, while the Anthropic adapter replays signed
+/// thinking from after the edit. Whether a provider refuses that is not known.
+fn drop_older_viewed_pictures(
+    mut messages: Vec<ProviderInputMessage>,
+) -> Vec<ProviderInputMessage> {
+    let mut room = VIEWED_PICTURES_SENT;
+    for message in messages.iter_mut().rev() {
+        match message.role {
+            // What precedes it belongs to earlier turns.
+            MessageRole::User => room = 0,
+            MessageRole::Tool => {
+                for part in message.content.iter_mut().rev() {
+                    let ContentPart::Image { id, filename, .. } = part else {
+                        continue;
+                    };
+                    if room > 0 {
+                        room -= 1;
+                        continue;
+                    }
+                    let file = filename.as_deref().unwrap_or(id);
+                    let text =
+                        format!("[picture {file} no longer attached; view it again if needed]");
+                    *part = ContentPart::Text { text };
+                }
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn strip_unsupported_images(messages: Vec<ProviderInputMessage>) -> Vec<ProviderInputMessage> {
     messages
         .into_iter()
@@ -3615,3 +3654,5 @@ fn provider_error_with_compaction_context(
 
 #[cfg(test)]
 mod tool_call_id_tests;
+#[cfg(test)]
+mod view_image_tests;

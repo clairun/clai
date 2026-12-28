@@ -183,7 +183,8 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<i64>,
     },
-    /// A user-attached image. Bytes live on disk (see `assistant::images`);
+    /// An image: attached by the user, or in a Tool message the picture
+    /// `view_image` showed. Bytes live on disk (see `assistant::images`);
     /// this part only carries a lightweight reference so `content_json` and
     /// the DB stay small and history replay does not re-embed megabytes of
     /// base64. CLI transports pass `path` directly (codex `--image`, claude

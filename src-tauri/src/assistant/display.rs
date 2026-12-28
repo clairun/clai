@@ -15,7 +15,9 @@ fn clean_tool_name(name: &str) -> &str {
     name
 }
 
-fn payload_object(value: &Value) -> Option<Map<String, Value>> {
+/// The JSON object a tool answered with, bare or inside an MCP or CLI
+/// envelope.
+pub(super) fn payload_object(value: &Value) -> Option<Map<String, Value>> {
     match value {
         Value::Object(object) => {
             if let Some(structured) = object.get("structuredContent").and_then(Value::as_object) {
