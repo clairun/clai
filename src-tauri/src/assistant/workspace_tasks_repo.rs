@@ -881,7 +881,8 @@ mod tests {
 
         let mut page = list_recent_tasks(&pool, 4).await.expect("list");
         let mut seen = std::collections::BTreeSet::new();
-        loop {
+        // Bounded, so a cursor that stalls fails below instead of hanging.
+        for _ in 0..10 {
             seen.extend(page.iter().map(|row| row.id.clone()));
             let Some(last) = page.last().filter(|_| page.len() == 4) else {
                 break;
