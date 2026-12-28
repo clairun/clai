@@ -1105,6 +1105,23 @@ async fn a_result_waits_for_a_missing_workspace_until_new_input_arrives() {
     let world = connected_world().await;
     let id = world.undelivered().await;
     let index = &world.core.state.workspace_index;
+/// The new conversation has no model connection until the user writes in it,
+/// so the result waits there without a run.
+#[tokio::test]
+async fn the_answer_goes_to_the_conversation_that_replaced_a_cleared_one() {
+    let world = connected_world().await;
+    world.undelivered().await;
+    let pool = &world.product.pool;
+    assert!(repository::delete_session(pool, &world.asking)
+        .await
+        .unwrap());
+    let replacement = repository::find_or_create_manager_session(pool, "main-of-Product").await;
+    let replacement = replacement.unwrap().id;
+    world.resume_reviewers().await;
+    assert_eq!(results(pool, &replacement).await.len(), 1);
+    assert_eq!((world.owed().await, runs(pool, &replacement).await), (0, 0));
+}
+
     let product = &world.product.workspace_id;
     let locator = index.write().unwrap().remove_workspace(product).unwrap();
     assert!(deliver_undelivered(&world.reviewers).await.is_empty());
