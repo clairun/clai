@@ -3251,9 +3251,8 @@ const VIEWED_PICTURES_SENT: usize = 3;
 /// that says so, except the newest of the current turn. A picture the
 /// provider refuses then fails that turn only. User attachments stay.
 ///
-/// This edits history already sent. A provider that checks signed thinking
-/// against what came before it would refuse that, if CLAI ever replayed such
-/// blocks from after the edit; today it does not.
+/// This edits history already sent, while the Anthropic adapter replays signed
+/// thinking from after the edit. Whether a provider refuses that is not known.
 fn drop_older_viewed_pictures(
     mut messages: Vec<ProviderInputMessage>,
 ) -> Vec<ProviderInputMessage> {
