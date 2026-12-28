@@ -90,7 +90,7 @@ pub(super) fn list_teams(deps: &AssistantDeps) -> Result<serde_json::Value, Stri
         .map(|other| {
             let mut team = serde_json::json!({ "workspaceId": other.id, "name": other.title });
             if !other.service_description.is_empty() {
-                team["description"] = other.service_description.into();
+                team["description"] = other.service_description.as_str().into();
             }
             team
         })

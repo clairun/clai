@@ -48,15 +48,6 @@ impl WorkspaceLocator {
     }
 }
 
-/// A connected workspace, as the agents are told about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectedWorkspace {
-    pub id: String,
-    pub title: String,
-    /// Empty when it has none.
-    pub service_description: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct WorkspaceLoadFailure {
     pub path: PathBuf,
@@ -241,18 +232,13 @@ impl WorkspaceIndex {
     }
 
     /// The workspaces connected to `id`: each lists the other.
-    pub fn connected(&self, id: &str) -> Vec<ConnectedWorkspace> {
+    pub fn connected(&self, id: &str) -> Vec<&WorkspaceLocator> {
         let listed = self.by_id.get(id).map(|own| &own.connected_workspace_ids);
         listed
             .into_iter()
             .flatten()
             .filter_map(|other| self.by_id.get(other))
             .filter(|other| other.lists(id))
-            .map(|other| ConnectedWorkspace {
-                id: other.id.clone(),
-                title: other.title.clone(),
-                service_description: other.service_description.clone(),
-            })
             .collect()
     }
 

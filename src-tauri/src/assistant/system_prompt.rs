@@ -159,11 +159,9 @@ pub(crate) fn build_system_prompt(
     }
 
     if !context.connected_workspaces.is_empty() {
-        let teams = context.connected_workspaces.iter();
-        let names: Vec<&str> = teams.map(|team| team.title.as_str()).collect();
         prompt.push_str(&format!(
             "Connected teams: {}. `workspace_listTeams` shows what each does and what to send it; `workspace_sendRequest` asks one, and the answer arrives in this conversation.\n\n",
-            names.join(", ")
+            context.connected_workspaces.join(", ")
         ));
     }
 

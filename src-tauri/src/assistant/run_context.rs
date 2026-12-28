@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use crate::assistant::types::WorkspaceAgentSummary;
 use crate::config::global_agents::AgentSource;
 use crate::config::{workspace_config, ExecutionCapabilityConfig};
-use crate::workspace_index::ConnectedWorkspace;
 use crate::AppState;
 
 #[derive(Debug, Clone, Default)]
@@ -24,8 +23,9 @@ pub struct RunContext {
     pub mcp_server_ids: Vec<String>,
     pub execution: ExecutionCapabilityConfig,
     pub workspace_agents: Vec<WorkspaceAgentSummary>,
-    /// Workspaces the agent may message: none while it is disabled.
-    pub connected_workspaces: Vec<ConnectedWorkspace>,
+    /// Titles of the workspaces the agent may message: none while it is
+    /// disabled.
+    pub connected_workspaces: Vec<String>,
     /// The run's workspace directory, resolved with the rest of the config.
     pub workspace_root: PathBuf,
     /// A member's craft, shared by every workspace that assigns its
@@ -99,6 +99,9 @@ pub fn resolve_run_context(
             .read()
             .map_err(|e| format!("Workspace index lock error: {e}"))?
             .connected(workspace_id)
+            .into_iter()
+            .map(|other| other.title.clone())
+            .collect()
     } else {
         Vec::new()
     };
