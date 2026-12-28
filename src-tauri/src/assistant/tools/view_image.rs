@@ -259,7 +259,6 @@ pub(crate) mod tests {
     use crate::assistant::repository::CreateRunParams;
     use crate::assistant::run_context::RunContext;
     use crate::assistant::types::{ProviderConnection, RunStatus, RunTrigger};
-    use crate::config::{FilesystemPathAccess, FilesystemPathGrant};
     use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
     use std::sync::Arc;
 
@@ -515,6 +514,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_link_out_of_the_workspace_needs_a_grant_on_its_target() {
+        use crate::config::{FilesystemPathAccess, FilesystemPathGrant};
         let fixture = Fixture::new("anthropic").await;
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("secret.png");
