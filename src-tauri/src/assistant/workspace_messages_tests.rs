@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
+use crate::assistant::host::EngineHost;
 use crate::assistant::host_tests::{calling, eventually, provider, reply, until_quiet, TestHost};
+use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_context::resolve_run_context;
 use crate::assistant::system_prompt::build_system_prompt;
@@ -21,7 +23,7 @@ use crate::assistant::tools::workspace_messages::{
 use crate::assistant::tools::workspace_tasks::{send_task_message, stop_task};
 use crate::assistant::tools::{available_tools, execute_tool, ToolExecutionContext};
 use crate::assistant::types::{
-    AgentRefSnapshot, ContentPart, MessageOrigin, RunStatus, RunTrigger,
+    AgentRefSnapshot, ContentPart, MessageOrigin, RunStatus, RunTrigger, SessionContext,
 };
 use crate::assistant::workspace_agents::load_workspace_agent_rows;
 use crate::assistant::workspace_tasks_repo::{self, FailureReason, TaskStatus, WorkspaceTaskRow};
@@ -963,4 +965,62 @@ async fn only_a_connection_changes_what_the_main_agent_is_given() {
 
     world.connect(false).await;
     assert_eq!(given(), (tools, prompt));
+}
+
+/// `clai exec` would exit before the other workspace answers.
+#[tokio::test]
+async fn a_run_without_a_user_is_given_nothing_for_connected_workspaces() {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let url = provider({
+        let requests = requests.clone();
+        move |body: String| {
+            let request = serde_json::from_str(&body).unwrap();
+            requests.lock().unwrap().push(request);
+            async { reply(json!({ "role": "assistant", "content": "Done." }), "stop") }
+        }
+    })
+    .await;
+    let model = Model {
+        asked: Arc::default(),
+        verdict: Arc::default(),
+        held: Arc::default(),
+        release: Arc::new(Semaphore::new(0)),
+    };
+    let world = world_with(model, url).await;
+    // The tools and the system prompt of a run of Product's main agent.
+    let given = async |host: Arc<dyn EngineHost>| {
+        let deps = AssistantDeps {
+            host,
+            ..world.product.clone()
+        };
+        let context = SessionContext {
+            automation_id: Some("main-of-Product".to_string()),
+            ..SessionContext::default()
+        };
+        let session = repository::create_session(&deps.pool, context)
+            .await
+            .unwrap();
+        let text = "Hello".to_string();
+        dispatcher::send_message(&deps, &session, vec![ContentPart::Text { text }], "conn")
+            .await
+            .unwrap();
+        assert!(until_quiet(&deps).await.is_empty());
+        let request = requests.lock().unwrap().pop().expect("the model was asked");
+        assert_eq!(request["messages"][0]["role"], "system");
+        let mut prompt: Vec<_> = request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        prompt.retain(|line| !line.starts_with("Current local date and time"));
+        (request["tools"].to_string(), prompt)
+    };
+    let without = given(world.core.host.clone()).await;
+
+    world.connect(true).await;
+    let with = given(world.core.host.clone()).await;
+    assert!(with.0.contains("workspace_sendMessage"));
+    assert_ne!(with.1, without.1);
+    assert_eq!(given(Arc::new(NoUserHost)).await, without);
 }
