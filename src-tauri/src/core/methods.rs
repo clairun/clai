@@ -8,7 +8,6 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agents::schedule;
 use crate::assistant::host::EngineHost;
 use crate::assistant::{providers, runtime};
 use crate::commands::{
@@ -256,9 +255,6 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "workspace_set_schedule_paused" => answer(method, params, |params| {
             workspace::set_schedule_paused(core, params)
-        }),
-        "workspace_host_timezone" => answer(method, params, |_: IgnoredAny| async {
-            Ok::<_, String>(schedule::host_timezone())
         }),
         "workspace_mark_opened" => answer(method, params, |params| async move {
             workspace::mark_opened(core, params)

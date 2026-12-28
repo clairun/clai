@@ -3269,6 +3269,14 @@ pub fn preview_schedule(params: PreviewSchedule) -> Result<Vec<i64>, String> {
     }
 }
 
+/// Best-effort detection of the host's IANA timezone for use as the
+/// default value when the user first switches to cron mode. Falls back
+/// to `"UTC"` if the platform can't resolve.
+#[tauri::command]
+pub fn workspace_host_timezone() -> String {
+    crate::agents::schedule::host_timezone()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetSchedulePaused {

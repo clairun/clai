@@ -38,7 +38,7 @@ mod tests {
     use crate::core::methods::Core;
 
     #[tokio::test]
-    async fn the_window_reads_the_app_and_its_computer_by_method_name() {
+    async fn the_window_reads_the_app_by_method_name() {
         let fixture = Fixture::new();
         let core = Core {
             state: fixture.state.clone(),
@@ -54,10 +54,6 @@ mod tests {
         let _run = register_run(LiveRunKey::new(WORKSPACE_ID, "session"), "run");
         let live = read("app_live_run_count").await.unwrap();
         assert!(live.as_u64().unwrap() >= 1, "{live}");
-        assert_eq!(
-            read("workspace_host_timezone").await,
-            Ok(json!(crate::agents::schedule::host_timezone()))
-        );
     }
 
     #[test]

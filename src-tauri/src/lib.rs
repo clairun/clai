@@ -553,6 +553,7 @@ pub fn run() {
             commands::workspace::workspace_list,
             commands::workspace::set_scheduler_paused,
             commands::workspace::get_scheduler_paused,
+            commands::workspace::workspace_host_timezone,
             commands::workspace::workspace_delete,
             commands::workspace::workspace_set_title,
             commands::sandbox::get_sandbox_status,
