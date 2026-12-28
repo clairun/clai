@@ -365,19 +365,8 @@ async fn complete_tick(
     ran: bool,
     agent_config: &AgentConfig,
 ) {
-    let workspace_id = &agent_config.workspace_id;
     let mut sched = state.scheduler.lock().await;
-    let next_run_at_unix_ms = persist_workspace_run_completion(state, workspace_id, ran)
-        .unwrap_or_else(|e| {
-            // Best-effort: the slot must be released even so. The next
-            // successful tick writes the config again.
-            tracing::warn!(
-                workspace_id = %workspace_id,
-                error = %e,
-                "Failed to persist run completion to workspace config"
-            );
-            next_run_from_now(workspace_id, &agent_config.schedule_kind)
-        });
+    let next_run_at_unix_ms = persist_workspace_run_completion(state, agent_config, ran);
     // When we can't compute a next time, pass `i64::MAX` so the
     // scheduler parks the instance indefinitely. The user has to
     // fix the schedule via the UI before it ticks again.
@@ -478,28 +467,43 @@ async fn start_tick_run(
 /// skipped tick produced nothing to read. Refreshes the in-memory workspace
 /// index so subsequent loads see both. Failed runs stamp completion too — a
 /// failure the user hasn't seen is exactly the kind of activity the unread
-/// marker exists for. Returns the next fire it stored.
+/// marker exists for.
+///
+/// Returns the next fire. Best-effort: a failed save is logged and the next
+/// successful tick writes the config again. The schedule loaded before the run
+/// (`agent_config`) is used only when the stored one cannot be read.
 fn persist_workspace_run_completion(
     state: &AppState,
-    workspace_id: &str,
+    agent_config: &AgentConfig,
     ran: bool,
-) -> Result<Option<i64>, String> {
+) -> Option<i64> {
+    let workspace_id = &agent_config.workspace_id;
     let now = chrono::Utc::now().timestamp_millis();
     // Atomic RMW: `workspace_mark_opened` fires from the FE the moment a
     // run ends while the user is viewing the workspace, so a bare
     // load→save here raced it and the anchor written below could be
     // clobbered by the other writer's stale copy (the schedule then
     // re-fired on every app restart).
-    let (next_run_at_unix_ms, _) = state.update_workspace_config(workspace_id, |config| {
+    let mut from_stored_schedule = None;
+    let saved = state.update_workspace_config(workspace_id, |config| {
         let next_run_at_unix_ms = next_run_from_now(workspace_id, &config.schedule.kind);
+        from_stored_schedule = Some(next_run_at_unix_ms);
         config.schedule.next_run_at_unix_ms = next_run_at_unix_ms;
         if ran {
             config.last_run_completed_at = now;
         }
         config.updated_at = now;
-        Ok(next_run_at_unix_ms)
-    })?;
-    Ok(next_run_at_unix_ms)
+        Ok(())
+    });
+    if let Err(e) = saved {
+        tracing::warn!(
+            workspace_id = %workspace_id,
+            error = %e,
+            "Failed to persist run completion to workspace config"
+        );
+    }
+    from_stored_schedule
+        .unwrap_or_else(|| next_run_from_now(workspace_id, &agent_config.schedule_kind))
 }
 
 // =============================================================================
@@ -866,24 +870,15 @@ mod tests {
             scheduler.next_due_ms()
         }
 
-        /// Claims the due run, changes the schedule from `from` to `to` while
-        /// it is in progress, and completes it.
-        async fn run_with_edit(
-            from: ScheduleKind,
-            to: ScheduleKind,
-        ) -> (tempfile::TempDir, AppState) {
-            let (temp, state) = scheduled_workspace(from).await;
-            let id = claim_next_instance(&state.scheduler).await.expect("due");
-            let agent = agent_config(&state);
-            set_kind(&state, to).await;
-            complete_tick(&state, &id, true, true, &agent).await;
-            (temp, state)
-        }
-
         #[tokio::test]
         async fn a_shorter_schedule_set_during_a_run_applies_when_it_ends() {
+            let (_temp, state) = scheduled_workspace(weekly()).await;
+            let id = claim_next_instance(&state.scheduler).await.expect("due");
+            let agent = agent_config(&state);
+            set_kind(&state, every_15_seconds()).await;
+
             let before = chrono::Utc::now().timestamp_millis();
-            let (_temp, state) = run_with_edit(weekly(), every_15_seconds()).await;
+            complete_tick(&state, &id, true, true, &agent).await;
             let latest = chrono::Utc::now().timestamp_millis() + 15_000;
 
             let next = next_due_ms(&state).await.expect("scheduled");
@@ -896,12 +891,31 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_longer_schedule_set_during_a_run_adds_no_extra_run() {
-            let (_temp, state) = run_with_edit(every_15_seconds(), weekly()).await;
+        async fn a_longer_interval_set_during_a_run_is_measured_from_its_end() {
+            const FIVE_MINUTES_MS: i64 = 5 * 60_000;
+            let (_temp, state) = scheduled_workspace(every_15_seconds()).await;
+            let id = claim_next_instance(&state.scheduler).await.expect("due");
+            let agent = agent_config(&state);
+            // Edited four minutes ago, so the edit stored a time a minute away.
+            let stored = chrono::Utc::now().timestamp_millis() + 60_000;
+            edit(&state, |schedule| {
+                schedule.kind = ScheduleKind::Interval {
+                    interval_minutes: 5,
+                };
+                schedule.next_run_at_unix_ms = Some(stored);
+            })
+            .await;
 
-            let soon = chrono::Utc::now().timestamp_millis() + 20_000;
-            assert!(next_due_ms(&state).await.expect("scheduled") > soon);
-            assert!(due_after_restart(&state).expect("scheduled") > soon);
+            let before = chrono::Utc::now().timestamp_millis();
+            complete_tick(&state, &id, true, true, &agent).await;
+            let after = chrono::Utc::now().timestamp_millis();
+
+            let next = next_due_ms(&state).await.expect("scheduled");
+            assert!((before..=after).contains(&(next - FIVE_MINUTES_MS)));
+            assert_eq!(
+                stored_config(&state).schedule.next_run_at_unix_ms,
+                Some(next)
+            );
         }
 
         #[tokio::test]
@@ -967,6 +981,11 @@ mod tests {
             let agent = agent_config(&state);
 
             turn_off(&state).await;
+            assert_eq!(
+                state.scheduler.lock().await.running_instance(),
+                Some(&id),
+                "still running until it ends"
+            );
             complete_tick(&state, &id, true, true, &agent).await;
 
             let sched = state.scheduler.lock().await;
@@ -995,7 +1014,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_failed_config_write_still_frees_the_slot_and_schedules() {
+        async fn an_unreadable_config_still_frees_the_slot_and_schedules() {
             let (_temp, state) = scheduled_workspace(every_15_seconds()).await;
             let id = claim_next_instance(&state.scheduler).await.expect("due");
             let agent = agent_config(&state);
@@ -1006,6 +1025,27 @@ mod tests {
             complete_tick(&state, &id, true, true, &agent).await;
 
             assert!(next_due_ms(&state).await.expect("scheduled") > before);
+        }
+
+        #[tokio::test]
+        async fn a_failed_config_write_still_frees_the_slot_and_follows_the_edit() {
+            let (_temp, state) = scheduled_workspace(weekly()).await;
+            let id = claim_next_instance(&state.scheduler).await.expect("due");
+            let agent = agent_config(&state);
+            set_kind(&state, every_15_seconds()).await;
+            // A directory where the save creates its temporary file.
+            let root = state.workspace_root("ws").unwrap();
+            let config_path = workspace_config::config_path(&root);
+            std::fs::create_dir(config_path.with_extension("json.tmp")).unwrap();
+
+            let before = chrono::Utc::now().timestamp_millis();
+            complete_tick(&state, &id, true, true, &agent).await;
+            let latest = chrono::Utc::now().timestamp_millis() + 15_000;
+
+            let next = next_due_ms(&state).await.expect("scheduled");
+            assert!(before < next && next <= latest, "{next} > {latest}");
+            let stored = stored_config(&state);
+            assert_eq!(stored.last_run_completed_at, 0, "the write must fail");
         }
 
         #[tokio::test]
