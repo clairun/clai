@@ -157,6 +157,8 @@ export async function renderPdfText(page: PDFPageProxy, signal: AbortSignal): Pr
   const layer = new TextLayer({ textContentSource, container, viewport: page.getViewport({ scale: 1 }) });
   signal.addEventListener('abort', () => layer.cancel(), { once: true });
   await layer.render();
+  // Nothing else separates a page's last text from the next page's in a selection.
+  container.append(document.createElement('br'));
   return container;
 }
 

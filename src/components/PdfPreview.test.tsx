@@ -483,7 +483,7 @@ describe('PDF preview', () => {
 
       const [layer] = layers();
       expect(layer).toHaveTextContent(`${hostile}eective`);
-      expect(new Set([...(layer?.querySelectorAll('*') ?? [])].map(({ tagName }) => tagName))).toEqual(new Set(['SPAN']));
+      expect([...(layer?.querySelectorAll('*') ?? [])].map(({ tagName }) => tagName)).toEqual(['SPAN', 'SPAN', 'BR']);
       // The Quote button names the file by this.
       expect(layer?.closest('[data-quote-source]')).toHaveAttribute('data-quote-source', 'out/report.pdf');
       expect(screen.getByText('1 page').closest('[data-quote-source]')).toBeNull();
