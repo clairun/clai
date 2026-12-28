@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use tauri::{AppHandle, State, Window};
 
+use crate::commands::artifact_open;
 use crate::commands::workspace::resolve_workspace_descriptor;
 use crate::system_apps::{self, resolve_contained_path, SystemAppsConfig, SystemAppsStatus};
 use crate::AppState;
@@ -59,28 +60,63 @@ pub fn set_system_apps_settings(
 /// `rel_path: None` targets the workspace root. Paths are contained to
 /// the workspace root (canonicalized on both sides).
 #[tauri::command]
-pub fn open_workspace_path(
+pub async fn open_workspace_path(
     workspace_id: Option<String>,
     rel_path: Option<String>,
     target: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let root = workspace_root(state.inner(), workspace_id)?;
-    let path = resolve_contained_path(&root, rel_path.as_deref())?;
-    let is_dir = path.is_dir();
     let config = system_apps_config(state.inner())?;
-    match target.as_str() {
-        "editor" => system_apps::open_in_editor(&config, &path, is_dir),
-        "system" => system_apps::open_with_system(&path),
-        "terminal" => {
+    // Finding and starting the app runs host commands: keep them off the UI.
+    tokio::task::spawn_blocking(move || {
+        open_path_in(
+            &root,
+            rel_path.as_deref(),
+            &target,
+            &config,
+            system_apps::open_in_system_text_editor,
+        )
+    })
+    .await
+    .map_err(|error| format!("Open task did not complete: {}", error))?
+}
+
+fn open_path_in(
+    root: &Path,
+    rel_path: Option<&str>,
+    target: &str,
+    config: &SystemAppsConfig,
+    open_in_text_editor: impl FnOnce(&Path) -> Result<bool, String>,
+) -> Result<(), String> {
+    let path = resolve_contained_path(root, rel_path)?;
+    let is_dir = path.is_dir();
+    // Only the workspace root (no path) is opened as a folder by the system.
+    // A given path is a file, with the checks of "Open in default app": a
+    // program is refused whatever it is named, and so is a folder, which
+    // macOS would launch when it is an application bundle.
+    match (target, rel_path) {
+        // A text editor shows a file whatever it is. A host that names none
+        // falls back to the checked system app.
+        ("editor", Some(rel)) if system_apps::uses_system_editor(config) => {
+            if path.is_file() && open_in_text_editor(&path)? {
+                Ok(())
+            } else {
+                artifact_open::open_file_with_system(root, rel)
+            }
+        }
+        ("editor", _) => system_apps::open_in_editor(config, &path, is_dir),
+        ("system", Some(rel)) => artifact_open::open_file_with_system(root, rel),
+        ("system", None) => system_apps::open_with_system(&path),
+        ("terminal", _) => {
             let dir = if is_dir {
                 path.as_path()
             } else {
-                path.parent().unwrap_or(root.as_path())
+                path.parent().unwrap_or(root)
             };
-            system_apps::open_terminal(&config, dir)
+            system_apps::open_terminal(config, dir)
         }
-        other => Err(format!("Unknown open target `{}`.", other)),
+        (other, _) => Err(format!("Unknown open target `{}`.", other)),
     }
 }
 
@@ -282,6 +318,78 @@ fn unique_destination(dir: &Path, name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REFUSAL: &str = "CLAI does not open programs, scripts, installers or shortcuts";
+
+    fn open(root: &Path, rel: &str, target: &str, editor: Option<&str>) -> Result<(), String> {
+        let config = SystemAppsConfig {
+            editor: editor.map(str::to_string),
+            ..SystemAppsConfig::default()
+        };
+        // A host with no text editor: the route falls back to the system app.
+        open_path_in(root, Some(rel), target, &config, |_| Ok(false))
+    }
+
+    #[test]
+    fn the_system_target_refuses_a_program_named_as_an_image() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("x.png"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let err = open(workspace.path(), "x.png", "system", None).unwrap_err();
+
+        assert_eq!(err, format!("{REFUSAL}: x.png"));
+    }
+
+    #[test]
+    fn the_system_editor_gets_a_script_and_a_renamed_program_unchecked() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("deploy.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(workspace.path().join("notes.txt"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        for editor in [None, Some("system")] {
+            for rel in ["deploy.sh", "notes.txt"] {
+                let config = SystemAppsConfig {
+                    editor: editor.map(str::to_string),
+                    ..SystemAppsConfig::default()
+                };
+                let mut shown = None;
+                open_path_in(workspace.path(), Some(rel), "editor", &config, |path| {
+                    shown = Some(path.to_path_buf());
+                    Ok(true)
+                })
+                .unwrap();
+                assert_eq!(
+                    shown,
+                    Some(workspace.path().canonicalize().unwrap().join(rel))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_system_text_editor_the_editor_route_is_checked() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("notes.txt"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let err = open(workspace.path(), "notes.txt", "editor", None).unwrap_err();
+
+        assert_eq!(err, format!("{REFUSAL}: notes.txt"));
+    }
+
+    #[test]
+    fn a_folder_given_as_a_file_is_never_handed_to_the_system() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("Tool.app")).unwrap();
+
+        for target in ["system", "editor"] {
+            let config = SystemAppsConfig::default();
+            let err = open_path_in(workspace.path(), Some("Tool.app"), target, &config, |_| {
+                panic!("a folder is not shown in the text editor")
+            })
+            .unwrap_err();
+            assert_eq!(err, "Tool.app is not a regular file.", "{target}");
+        }
+    }
 
     #[test]
     fn unique_destination_suffixes_collisions() {
