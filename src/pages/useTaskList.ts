@@ -1,64 +1,74 @@
 import { useMemo, useState } from 'react';
 import type { WorkspaceDetails, WorkspaceTaskResponse } from '../generated/bindings';
 import { getWorkspaceTasksBefore } from '../workspace/client';
-import { useTaskStore, useWorkspaceTasks } from '../workspace/taskStore';
-
-type Floor = Pick<WorkspaceTaskResponse, 'updatedAt' | 'createdAt'>;
+import { mergeTasks, useWorkspaceTasks } from '../workspace/taskStore';
 
 /** The server's order: most recently touched first. */
-const newestFirst = (a: Floor, b: Floor): number =>
+const newestFirst = (a: WorkspaceTaskResponse, b: WorkspaceTaskResponse): number =>
   Number(b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+
+const startVisit = (workspaceId: string) => ({
+  workspaceId,
+  loaded: [] as readonly WorkspaceTaskResponse[],
+  ended: false,
+  loading: false,
+});
 
 /**
  * The Tasks drawer's list: the newest page the details poll carries, and the
  * older pages the reader asked for.
  *
- * The list is every stored task at or above a floor. The floor is the oldest
+ * The list is every known task at or above a floor. The floor is the oldest
  * task of the latest poll until a page is loaded, then the oldest task of the
- * last page. Polls still feed the store but no longer decide where the list
- * ends, so a task pushed out of the newest page by newer ones stays listed.
- * Leaving the workspace forgets the pages.
+ * last page, so a task pushed out of the newest page by newer ones stays
+ * listed. The pages stay here, not in the task store, because the Fleet page
+ * works through every task in the store. Leaving the workspace forgets them.
  */
 export const useTaskList = (
   workspaceId: string,
   details: Pick<WorkspaceDetails, 'tasks' | 'taskTotal'> | null
 ) => {
   const stored = useWorkspaceTasks(workspaceId);
-  const [older, setOlder] = useState({ workspaceId, floor: null as Floor | null, loading: false });
-  if (older.workspaceId !== workspaceId) setOlder({ workspaceId, floor: null, loading: false });
+  const [older, setOlder] = useState(() => startVisit(workspaceId));
+  if (older.workspaceId !== workspaceId) setOlder(startVisit(workspaceId));
 
-  const floor = older.floor ?? details?.tasks.at(-1);
+  const { loaded } = older;
+  const floor = loaded.at(-1) ?? details?.tasks.at(-1);
   const tasks = useMemo(
     () =>
       floor
-        ? Object.values(stored ?? {})
+        ? Object.values(mergeTasks(stored, loaded))
             .filter((task) => newestFirst(task, floor) <= 0)
             .sort(newestFirst)
         : [],
-    [stored, floor]
+    [stored, loaded, floor]
   );
 
   const loadOlder = async () => {
-    if (!floor) return;
-    setOlder((current) => ({ ...current, loading: true }));
-    let next: Floor | undefined;
+    if (!floor || older.loading) return;
+    const asked = { ...older, loading: true };
+    setOlder(asked);
+    let next = older;
     try {
       const page = await getWorkspaceTasksBefore(workspaceId, floor.updatedAt, floor.createdAt);
-      useTaskStore.getState().seedTasks(workspaceId, page);
-      next = page.at(-1);
+      const last = page.at(-1);
+      next = {
+        ...older,
+        // The floor itself, so that an empty page still fixes where the list ends.
+        loaded: [...loaded, floor, ...page],
+        // A page that does not move the floor has nothing older to offer.
+        ended: !last || newestFirst(last, floor) === 0,
+      };
     } catch (err) {
       console.error('[Workspace] Failed to load older tasks:', err);
     }
-    setOlder((current) =>
-      current.workspaceId === workspaceId
-        ? { workspaceId, floor: next ?? current.floor, loading: false }
-        : current
-    );
+    // Leaving the workspace replaces `asked`, so a reply from an earlier visit is dropped.
+    setOlder((current) => (current === asked ? next : current));
   };
 
   return {
     tasks,
-    hasOlder: tasks.length < Number(details?.taskTotal ?? 0),
+    hasOlder: !older.ended && tasks.length < Number(details?.taskTotal ?? 0),
     loadingOlder: older.loading,
     loadOlder,
   };
