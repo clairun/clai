@@ -958,7 +958,11 @@ export type WorkspaceAgentUpdateRequest = { workspaceId: string, agentId: string
  */
 expectedUpdatedAt: number, };
 
-export type WorkspaceDetails = { workspaceId: string, kind: string, title: string, agentId: string | null, assignedAgents: Array<WorkspaceAgentResponse>, tasks: Array<WorkspaceTaskResponse>, defaultWorkspaceAgentId: string | null, rootPath: string | null, providerConnectionIds: Array<string>, providerConnectionNames: Array<string>, selectedMcpServerIds: Array<string>, 
+export type WorkspaceDetails = { workspaceId: string, kind: string, title: string, agentId: string | null, assignedAgents: Array<WorkspaceAgentResponse>, tasks: Array<WorkspaceTaskResponse>, 
+/**
+ * Every task the workspace holds, not only the ones in `tasks`.
+ */
+taskTotal: bigint, defaultWorkspaceAgentId: string | null, rootPath: string | null, providerConnectionIds: Array<string>, providerConnectionNames: Array<string>, selectedMcpServerIds: Array<string>, 
 /**
  * Attached-but-toggled-off MCP servers for the workspace conversation,
  * sourced from the manager row's `disabled` ref flags in the workspace

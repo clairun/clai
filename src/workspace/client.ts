@@ -267,6 +267,16 @@ export async function getWorkspaceTask(
   });
 }
 
+/** The page of the task list that follows `last`; empty at the end. */
+export async function getWorkspaceTasksBefore(
+  last: WorkspaceTaskResponse
+): Promise<WorkspaceTaskResponse[]> {
+  const { workspaceId, id: taskId, updatedAt, createdAt } = last;
+  return invoke('workspace_tasks_before', {
+    request: { workspaceId, taskId, updatedAt, createdAt },
+  });
+}
+
 /**
  * Stop a task's current cycle. Resolves with the task as it now is:
  * `stopping` until its run winds down, `stopped` when no run was active, and

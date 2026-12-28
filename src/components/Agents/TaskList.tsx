@@ -25,7 +25,13 @@ export interface TaskListProps {
   /** The crew, for faces and names; tasks from agents that left still resolve. */
   roster: readonly WorkspaceAgentResponse[];
   onViewTask?: (task: WorkspaceTaskResponse) => void;
+  /** Fetch the next older tasks; absent once every task is listed. */
+  onLoadOlder?: () => void;
+  loadingOlder?: boolean;
 }
+
+/** How close to the end of the list (px) a scroll asks for the older tasks. */
+const LOAD_OLDER_WITHIN = 300;
 
 /**
  * Whether a click on a row is a click on the row. A control in the row owns
@@ -87,7 +93,7 @@ export const filterFaces = (
   return [...faces.values()];
 };
 
-const TaskList = ({ tasks, roster, onViewTask }: TaskListProps) => {
+const TaskList = ({ tasks, roster, onViewTask, onLoadOlder, loadingOlder }: TaskListProps) => {
   const [selectedAgents, setSelectedAgents] = useState<ReadonlySet<string>>(() => new Set());
 
   const faces = useMemo(() => filterFaces(tasks, roster), [tasks, roster]);
@@ -168,7 +174,18 @@ const TaskList = ({ tasks, roster, onViewTask }: TaskListProps) => {
       )}
 
       {visible.length > 0 ? (
-        <ul className={styles.list}>
+        <ul
+          className={styles.list}
+          // Only a scroll asks, never the mount: opening the drawer loads nothing.
+          onScroll={
+            onLoadOlder && !loadingOlder
+              ? ({ currentTarget: list }) => {
+                  const left = list.scrollHeight - list.scrollTop - list.clientHeight;
+                  if (left < LOAD_OLDER_WITHIN) onLoadOlder();
+                }
+              : undefined
+          }
+        >
           {rows.map(({ task, depth, childCount }) => {
             const stopped = task.status === 'stopped';
             // A restart stops a task with an error; that is the whole story.
@@ -266,6 +283,13 @@ const TaskList = ({ tasks, roster, onViewTask }: TaskListProps) => {
               </li>
             );
           })}
+          {onLoadOlder && (
+            <li className={styles.older}>
+              <button type="button" onClick={onLoadOlder} disabled={loadingOlder}>
+                {loadingOlder ? 'Loading…' : 'Load older tasks'}
+              </button>
+            </li>
+          )}
         </ul>
       ) : (
         <div className={styles.empty}>
