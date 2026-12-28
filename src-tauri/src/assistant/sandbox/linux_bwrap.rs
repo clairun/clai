@@ -21,7 +21,7 @@ fn launch_argv(bwrap_args: Vec<OsString>) -> (&'static str, Vec<OsString>) {
 }
 
 pub async fn run(mut command: SandboxCommand) -> Result<SandboxCommandOutput, String> {
-    prune_missing_grants(&mut command).await;
+    prune_missing_grants(&mut command);
     let args = bwrap_args(&command)?;
     let (program, launch_args) = launch_argv(args);
     let mut child_command = Command::new(program);
@@ -558,7 +558,7 @@ fn validate_profile_paths(command: &SandboxCommand) -> Result<(), String> {
 /// `*-bind-try`, so bwrap itself never aborts on them. Pruning can only ever
 /// REMOVE access, never widen it. Each pruned grant is logged so the stale
 /// entry can be cleaned from agent settings.
-async fn prune_missing_grants(command: &mut SandboxCommand) {
+fn prune_missing_grants(command: &mut SandboxCommand) {
     let mut kept = Vec::with_capacity(command.profile.filesystem.path_grants.len());
     for grant in command.profile.filesystem.path_grants.drain(..) {
         if grant.host_path.exists() {
@@ -2886,8 +2886,8 @@ else:
     // the user deleted) is PRUNED so the command still runs; live grants are
     // kept. Previously this aborted every bash_exec up front with
     // "Sandbox path grant does not exist".
-    #[tokio::test]
-    async fn prune_missing_grants_drops_stale_grant_and_keeps_live_ones() {
+    #[test]
+    fn prune_missing_grants_drops_stale_grant_and_keeps_live_ones() {
         let workspace = tempfile::tempdir().unwrap();
         let live = tempfile::tempdir().unwrap();
         let live_grant = SandboxPathGrant {
@@ -2919,7 +2919,7 @@ else:
             ),
         };
 
-        prune_missing_grants(&mut command).await;
+        prune_missing_grants(&mut command);
 
         assert_eq!(
             command.profile.filesystem.path_grants,

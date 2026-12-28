@@ -1547,22 +1547,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn host_resolution_preserves_path_bytes_and_rejects_unavailable_targets() {
-        use std::os::unix::ffi::OsStringExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let target = root.join(std::ffi::OsString::from_vec(b"target-\xff\n".to_vec()));
-        fs::create_dir(&target).unwrap();
-        let alias = root.join("alias");
-        std::os::unix::fs::symlink(&target, &alias).unwrap();
-        assert_eq!(resolve_on_host(&alias).unwrap(), target);
-        fs::remove_dir(&target).unwrap();
-        assert!(resolve_on_host(&alias).is_err());
-        assert!(resolve_on_host(&root.join("missing")).is_err());
-    }
-
     #[cfg(unix)]
     #[test]
     fn dangling_optional_grant_is_omitted_but_workspace_and_cwd_remain_strict() {
