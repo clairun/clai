@@ -801,6 +801,7 @@ mod tests {
             base_url: None,
             secret_ref: "unused".into(),
             model_id: "model-1".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

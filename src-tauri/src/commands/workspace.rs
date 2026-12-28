@@ -4928,7 +4928,8 @@ mod tests {
         assert_eq!(scheduled().await, Some((false, true)));
         assert_eq!(pause(false).await, Ok(Value::Null));
         assert!(!fixture.config().schedule.paused);
-        assert_eq!(scheduled().await, Some((true, false)));
+        // Resuming keeps the run that was asked for.
+        assert_eq!(scheduled().await, Some((true, true)));
 
         assert_eq!(set(Value::Null).await, Ok(Value::Null));
         assert!(!fixture.config().schedule.enabled);

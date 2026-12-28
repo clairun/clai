@@ -524,6 +524,25 @@ async fn a_teammate_without_a_connection_is_not_waited_for() {
     );
 }
 
+#[test]
+fn a_turn_is_sent_with_the_connections_thinking_level() {
+    let (sent, bodies) = std::sync::mpsc::channel();
+    let server = provider(move |body| {
+        sent.send(body.to_string()).unwrap();
+        says("done")
+    });
+    let profile = Profile::new(&server.url);
+    profile.edit_config(|config| {
+        config["providerConnections"][0]["thinkingLevel"] = json!("medium");
+    });
+
+    let ended = run(profile.exec(), "go");
+
+    assert_eq!(ended.code, 0, "{}", ended.line);
+    let body: Value = serde_json::from_str(&bodies.try_recv().unwrap()).unwrap();
+    assert_eq!(body["reasoning_effort"], "medium");
+}
+
 /// Checks that `command` ends before anything starts: exit 2, the line says
 /// why, and no provider is asked.
 fn refused(command: Command, instruction: &str, code: &str) {

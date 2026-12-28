@@ -290,10 +290,14 @@ pub fn catalog_entries() -> Vec<ProviderCatalogEntry> {
         base_url_locked: true,
         requires_api_key: true,
         logo_asset: "provider-catalog/minimax.svg".to_string(),
-        // Source: https://platform.minimax.io/docs/faq/models, checked 2026-11-19.
-        // Both accept images, but `capabilities` below gates images off for
-        // the brand; keep these flags in step with it.
-        curated_models: vec![text_model("MiniMax-M3"), text_model("MiniMax-M3.1-Flash")],
+        // Source: https://platform.minimax.io/docs/guides/text-models-matrix,
+        // checked 2026-12-28. All accept images, but `capabilities` below
+        // gates images off for the brand; keep these flags in step with it.
+        curated_models: vec![
+            text_model("MiniMax-M4"),
+            text_model("MiniMax-M3"),
+            text_model("MiniMax-M3.1-Flash"),
+        ],
         docs_url: Some("https://www.minimax.io/platform".to_string()),
         extra_headers: Vec::new(),
         models_endpoint_style: ModelsEndpointStyle::OpenAiCompatible {
@@ -306,7 +310,8 @@ pub fn catalog_entries() -> Vec<ProviderCatalogEntry> {
         }),
         // Thinking counts toward `max_tokens` and M3.1-Flash thinks at
         // effort `max` by default; 131072 is the documented recommendation
-        // for both models (CreateMessageReq.max_tokens, checked 2026-11-20).
+        // for M3 and M3.1-Flash (CreateMessageReq.max_tokens, checked
+        // 2026-11-20).
         default_max_output_tokens: Some(131_072),
     });
 
@@ -536,6 +541,7 @@ mod tests {
             base_url: base_url.map(Into::into),
             secret_ref: "provider-connection::test".into(),
             model_id: "m".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
