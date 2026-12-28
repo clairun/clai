@@ -267,14 +267,13 @@ export async function getWorkspaceTask(
   });
 }
 
-/** The next page of the task list, from the oldest task already loaded, which comes back with it. */
+/** The page of the task list that follows `last`; empty at the end. */
 export async function getWorkspaceTasksBefore(
-  workspaceId: string,
-  updatedAt: bigint,
-  createdAt: bigint
+  last: WorkspaceTaskResponse
 ): Promise<WorkspaceTaskResponse[]> {
+  const { workspaceId, id: taskId, updatedAt, createdAt } = last;
   return invoke('workspace_tasks_before', {
-    request: { workspaceId, updatedAt, createdAt },
+    request: { workspaceId, taskId, updatedAt, createdAt },
   });
 }
 

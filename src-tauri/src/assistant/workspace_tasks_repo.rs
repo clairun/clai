@@ -273,7 +273,7 @@ pub(crate) async fn load_task_for_session(
 pub(super) fn list_recent_tasks_sql() -> String {
     format!(
         "SELECT {TASK_COLUMNS} FROM workspace_tasks \
-         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+         ORDER BY updated_at DESC, created_at DESC, rowid ASC LIMIT ?"
     )
 }
 
@@ -290,19 +290,20 @@ pub(crate) async fn list_recent_tasks(
     rows.iter().map(WorkspaceTaskRow::from_sql).collect()
 }
 
-/// One page of tasks at or below `(updated_at, created_at)`, newest first. The
-/// bound is inclusive because the order has no unique tiebreak: a task tied
-/// with the last row of the page before would otherwise be skipped. The caller
-/// already holds that row and keeps one copy per task id.
+/// The page of `list_recent_tasks` that follows `task_id`. The timestamps are
+/// the ones the caller holds: the task may have been touched since, which would
+/// move the boundary. Tasks tied with an unknown id are left out.
 pub(crate) async fn list_tasks_before(
     pool: &DbPool,
     updated_at: i64,
     created_at: i64,
+    task_id: &str,
     limit: i64,
 ) -> Result<Vec<WorkspaceTaskRow>, String> {
     let rows = sqlx::query(&list_tasks_before_sql())
         .bind(updated_at)
         .bind(created_at)
+        .bind(task_id)
         .bind(limit)
         .fetch_all(pool)
         .await
@@ -312,8 +313,10 @@ pub(crate) async fn list_tasks_before(
 
 pub(super) fn list_tasks_before_sql() -> String {
     format!(
-        "SELECT {TASK_COLUMNS} FROM workspace_tasks WHERE (updated_at, created_at) <= (?, ?) \
-         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        "SELECT {TASK_COLUMNS} FROM workspace_tasks \
+         WHERE (updated_at, created_at, -rowid) \
+             < (?, ?, -(SELECT rowid FROM workspace_tasks WHERE id = ?)) \
+         ORDER BY updated_at DESC, created_at DESC, rowid ASC LIMIT ?"
     )
 }
 
@@ -864,35 +867,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn older_pages_reach_every_task_even_when_timestamps_tie() {
+    async fn older_pages_walk_every_task_once_through_tied_timestamps() {
         let (_tmp, pool) = workspace_pool().await;
-        // Three tasks per timestamp, so every page boundary falls inside a tie.
-        for n in 0..10 {
+        // Nine tied tasks, more than two full pages of them, then three older.
+        for n in 0..12 {
             insert_task(&pool, &format!("task-{n}"), "completed", None, None).await;
-            sqlx::query("UPDATE workspace_tasks SET updated_at = ?, created_at = ? WHERE id = ?")
-                .bind(n / 3)
-                .bind(n / 3)
-                .bind(format!("task-{n}"))
-                .execute(&pool)
-                .await
-                .expect("touch");
         }
-        assert_eq!(count_tasks(&pool).await.expect("count"), 10);
+        sqlx::query("UPDATE workspace_tasks SET updated_at = 0 WHERE rowid > 9")
+            .execute(&pool)
+            .await
+            .expect("touch");
+        assert_eq!(count_tasks(&pool).await.expect("count"), 12);
 
-        let mut page = list_recent_tasks(&pool, 4).await.expect("list");
-        let mut seen = std::collections::BTreeSet::new();
-        // Bounded, so a cursor that stalls fails below instead of hanging.
-        for _ in 0..10 {
-            seen.extend(page.iter().map(|row| row.id.clone()));
-            let Some(last) = page.last().filter(|_| page.len() == 4) else {
-                break;
-            };
-            page = list_tasks_before(&pool, last.updated_at, last.created_at, 4)
+        let mut pages = vec![list_recent_tasks(&pool, 4).await.expect("list")];
+        for _ in 0..3 {
+            let last = pages.last().and_then(|page| page.last()).expect("a task");
+            let page = list_tasks_before(&pool, last.updated_at, last.created_at, &last.id, 4)
                 .await
                 .expect("page");
+            pages.push(page);
         }
 
-        assert_eq!(seen.len(), 10);
+        let sizes: Vec<_> = pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [4, 4, 4, 0]);
+        let walked: Vec<_> = pages.iter().flatten().map(|row| row.id.clone()).collect();
+        let expected: Vec<_> = (0..12).map(|n| format!("task-{n}")).collect();
+        assert_eq!(walked, expected);
     }
 
     #[tokio::test]

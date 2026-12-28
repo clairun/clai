@@ -50,14 +50,13 @@ export const useTaskList = (
     setOlder(asked);
     let next = older;
     try {
-      const page = await getWorkspaceTasksBefore(workspaceId, floor.updatedAt, floor.createdAt);
-      const last = page.at(-1);
+      const page = await getWorkspaceTasksBefore(floor);
       next = {
         ...older,
-        // The floor itself, so that an empty page still fixes where the list ends.
+        // With the floor, so an empty first page still fixes it: following the
+        // poll up, it would hide listed tasks once nothing more can be loaded.
         loaded: [...loaded, floor, ...page],
-        // A page that does not move the floor has nothing older to offer.
-        ended: !last || newestFirst(last, floor) === 0,
+        ended: page.length === 0,
       };
     } catch (err) {
       console.error('[Workspace] Failed to load older tasks:', err);

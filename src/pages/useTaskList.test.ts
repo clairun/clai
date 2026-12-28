@@ -36,22 +36,29 @@ describe('useTaskList', () => {
       initialProps: initial,
     });
 
-  it('keeps loaded tasks when a later poll pushes them out of the newest page', async () => {
-    const { result, rerender } = mount(poll([task(6), task(5), task(4)], 6));
-    // The page starts at the floor task, which comes back with it.
-    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(4), task(3), task(2)]);
+  it('keeps every loaded page when a later poll pushes its tasks out of the newest page', async () => {
+    // An earlier visit left t2 in the store; it is older than the list goes.
+    useTaskStore.getState().upsertTask(task(2));
+    const { result, rerender } = mount(poll([task(7), task(6), task(5)], 7));
+    expect(listed(result.current.tasks)).toEqual(['t7', 't6', 't5']);
+
+    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(4), task(3)]);
     await act(() => result.current.loadOlder());
-    expect(result.current.tasks).toHaveLength(5);
     // Once: the mount asked for nothing.
-    expect(api.getWorkspaceTasksBefore).toHaveBeenCalledExactlyOnceWith('ws-1', 4n, 4n);
-    expect(result.current.hasOlder).toBe(true);
+    expect(api.getWorkspaceTasksBefore).toHaveBeenCalledExactlyOnceWith(task(5));
     // The Fleet page reads the whole store, so the page stays out of it.
-    expect(Object.keys(useTaskStore.getState().tasks['ws-1'] ?? {})).toEqual(['t6', 't5', 't4']);
+    expect(Object.keys(useTaskStore.getState().tasks['ws-1'] ?? {})).not.toContain('t4');
 
-    // The one unloaded task is touched: the poll's page is now t1, t6, t5.
-    rerender(poll([task(1, 7), task(6), task(5)], 6));
+    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(2)]);
+    await act(() => result.current.loadOlder());
+    expect(api.getWorkspaceTasksBefore).toHaveBeenLastCalledWith(task(3));
+    expect(listed(result.current.tasks)).toEqual(['t7', 't6', 't5', 't4', 't3', 't2']);
+    expect(result.current.hasOlder).toBe(true);
 
-    expect(listed(result.current.tasks)).toEqual(['t1', 't6', 't5', 't4', 't3', 't2']);
+    // The one unloaded task is touched: the poll's page is now t1, t7, t6.
+    rerender(poll([task(1, 8), task(7), task(6)], 7));
+
+    expect(listed(result.current.tasks)).toEqual(['t1', 't7', 't6', 't5', 't4', 't3', 't2']);
     expect(result.current.hasOlder).toBe(false);
   });
 
@@ -60,7 +67,7 @@ describe('useTaskList', () => {
     // Left in the store by an earlier visit; t3 has been touched since.
     useTaskStore.getState().upsertTask(task(3, 2));
     const { result } = mount(first);
-    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(5), task(4), task(3)]);
+    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(4), task(3)]);
     await act(() => result.current.loadOlder());
     expect(listed(result.current.tasks)).toEqual(['t6', 't5', 't4', 't3']);
 
@@ -68,14 +75,16 @@ describe('useTaskList', () => {
     expect(listed(result.current.tasks)).toEqual(['t4', 't6', 't5', 't3']);
   });
 
-  it('ends the list when a page brings nothing below the floor', async () => {
+  it('ends at an empty page, and hides nothing after it', async () => {
     // The total counts a task that neither a poll nor an event brought.
-    const { result } = mount(poll([task(3), task(2)], 3));
+    const { result, rerender } = mount(poll([task(3), task(2)], 3));
     expect(result.current.hasOlder).toBe(true);
-    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(2)]);
+    api.getWorkspaceTasksBefore.mockResolvedValueOnce([]);
     await act(() => result.current.loadOlder());
-
     expect(result.current.hasOlder).toBe(false);
+
+    rerender(poll([task(4), task(3)], 4));
+    expect(listed(result.current.tasks)).toEqual(['t4', 't3', 't2']);
   });
 
   it('keeps the list and allows a retry when a page fails', async () => {
@@ -93,7 +102,7 @@ describe('useTaskList', () => {
   it('forgets the older pages on leaving the workspace', async () => {
     const first = poll([task(4), task(3)], 4);
     const { result, rerender } = mount(first);
-    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(3), task(2), task(1)]);
+    api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(2), task(1)]);
     await act(() => result.current.loadOlder());
     expect(result.current.tasks).toHaveLength(4);
 
@@ -117,12 +126,12 @@ describe('useTaskList', () => {
     expect(result.current.loadingOlder).toBe(false);
     act(() => void result.current.loadOlder());
 
-    await act(async () => replies[0]?.([task(3), task(2)]));
+    await act(async () => replies[0]?.([task(2)]));
     expect(listed(result.current.tasks)).toEqual(['t4', 't3']);
     // The new visit's own request is still out.
     expect(result.current.loadingOlder).toBe(true);
 
-    await act(async () => replies[1]?.([task(3), task(2), task(1)]));
+    await act(async () => replies[1]?.([task(2), task(1)]));
     expect(result.current.tasks).toHaveLength(4);
     expect(result.current.loadingOlder).toBe(false);
   });

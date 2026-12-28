@@ -381,11 +381,12 @@ pub struct WorkspaceTaskActionRequest {
     pub task_id: String,
 }
 
-/// The oldest task the caller holds, by the list's order.
+/// The last task the caller lists, with the timestamps it holds for it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceTasksBeforeRequest {
     pub workspace_id: String,
+    pub task_id: String,
     pub updated_at: i64,
     pub created_at: i64,
 }
@@ -2792,8 +2793,7 @@ pub async fn task_by_id(
         .map(|task| task.into_response(&workspace_id, &agent_names)))
 }
 
-/// The next page of the task list. It starts with the task the caller already
-/// holds (see `list_tasks_before`).
+/// The page of the task list that follows the given task; empty at the end.
 pub async fn tasks_before(
     core: Core,
     request: WorkspaceTasksBeforeRequest,
@@ -2804,6 +2804,7 @@ pub async fn tasks_before(
         &pool,
         request.updated_at,
         request.created_at,
+        &request.task_id,
         TASK_PAGE_SIZE,
     )
     .await?;
@@ -4862,13 +4863,15 @@ mod tests {
         assert_eq!(task("task-1").await.unwrap()["id"], "task-1");
         assert_eq!(task("gone").await, Ok(Value::Null));
 
-        // `insert_task` stamps every task (1, 1): the bound includes its own row.
+        // `insert_task` stamps every task (1, 1).
         let before = |at: i64| {
-            let request = json!({ "workspaceId": WORKSPACE_ID, "updatedAt": at, "createdAt": at });
+            let request = json!({
+                "workspaceId": WORKSPACE_ID, "taskId": "task-1", "updatedAt": at, "createdAt": at
+            });
             send(&core, "workspace_tasks_before", request)
         };
-        assert_eq!(before(1).await.unwrap()[0]["id"], "task-1");
-        assert_eq!(before(0).await, Ok(json!([])));
+        assert_eq!(before(2).await.unwrap()[0]["id"], "task-1");
+        assert_eq!(before(1).await, Ok(json!([])));
 
         let preview = |kind: Value, count: Value| {
             let params = json!({ "kind": kind, "count": count });
