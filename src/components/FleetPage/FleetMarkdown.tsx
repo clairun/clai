@@ -1,6 +1,6 @@
 import { createContext, useContext, type ReactNode } from 'react';
 import type { Components } from 'react-markdown';
-import { MarkdownBlock } from '../Chat/MarkdownMessage';
+import { ExternalImageLink, MarkdownBlock } from '../Chat/MarkdownMessage';
 import { isWorkspaceRelativeHref } from '../../utils/htmlBundle';
 import styles from './FleetPage.module.css';
 
@@ -44,9 +44,9 @@ const textOf = (node: Hast | undefined): string => node?.value ?? (node?.childre
  * its text changes.
  */
 export const MINIATURE: Components = {
-  img: ({ src, alt, title }) => {
+  img: ({ src, alt }) => {
     const source = typeof src === 'string' ? src : undefined;
-    return source && isWorkspaceRelativeHref(source) ? <Chip title={alt || source} /> : <img src={source} alt={alt} title={title} />;
+    return source && isWorkspaceRelativeHref(source) ? <Chip title={alt || source} /> : <ExternalImageLink src={source} alt={alt} />;
   },
   pre: ({ node }) => (
     <pre className={styles.source}>

@@ -105,3 +105,25 @@ describe('WorkspaceFilePreviewPanel highlighting', () => {
     await waitFor(() => expect(shownSource(container)).toBe('{"marker":"json-value"}'));
   });
 });
+
+describe('WorkspaceFilePreviewPanel Markdown preview', () => {
+  it('draws the external images of the file', async () => {
+    readWorkspaceFile.mockResolvedValue({
+      path: 'notes/a.md',
+      viewer: 'markdown',
+      content: '![remote](https://example.com/a.png)',
+    });
+    const entry: WorkspaceFileEntry = {
+      path: 'notes/a.md',
+      relativePath: 'notes/a.md',
+      name: 'a.md',
+      viewer: 'markdown',
+      size: null,
+      updatedAt: null,
+      preview: null,
+    };
+    render(<WorkspaceFilePreviewPanel workspaceId="ws-1" kind="artifact" entry={entry} onClose={() => {}} />);
+
+    expect(await screen.findByAltText('remote')).toHaveAttribute('src', 'https://example.com/a.png');
+  });
+});

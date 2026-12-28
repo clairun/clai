@@ -341,7 +341,7 @@ const renderBody = (
     return (
       <div className={styles.markdownBody}>
         <WorkspaceFileContext.Provider value={fileLocation}>
-          <MarkdownMessage content={file.content} />
+          <MarkdownMessage content={file.content} loadExternalImages />
         </WorkspaceFileContext.Provider>
       </div>
     );
