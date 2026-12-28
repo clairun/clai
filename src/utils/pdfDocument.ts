@@ -133,9 +133,13 @@ export async function openPdf(
  * The strings are untrusted: pdf.js sets them as text, and takes only position,
  * size, font family and direction from the document. To measure text it adds a
  * hidden canvas to the app's page, which it removes with the document.
+ *
+ * Abort `signal` when the text is no longer wanted: pdf.js holds an unfinished
+ * layer for as long as the app runs, even if the document's worker is gone.
  */
-export async function renderPdfText(page: PDFPageProxy): Promise<HTMLElement> {
+export async function renderPdfText(page: PDFPageProxy, signal: AbortSignal): Promise<HTMLElement> {
   const { TextLayer } = await loadLibrary();
+  signal.throwIfAborted();
   let items = 0;
   // A stream, not getTextContent(): TextLayer wraps an object in a stream of its
   // own that refers back to the layer, and WebKit never frees such a cycle.
@@ -147,7 +151,9 @@ export async function renderPdfText(page: PDFPageProxy): Promise<HTMLElement> {
     },
   }));
   const container = document.createElement('div');
-  await new TextLayer({ textContentSource, container, viewport: page.getViewport({ scale: 1 }) }).render();
+  const layer = new TextLayer({ textContentSource, container, viewport: page.getViewport({ scale: 1 }) });
+  signal.addEventListener('abort', () => layer.cancel(), { once: true });
+  await layer.render();
   return container;
 }
 

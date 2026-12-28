@@ -98,16 +98,16 @@ function PdfPage({ page, label, width, scrollerRef, queueRef }: PdfPageProps) {
   useEffect(() => {
     const host = textRef.current;
     if (!host || !page || !near) return undefined;
-    let outdated = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     const addText = async () => {
-      if (outdated) return;
       // Without its text the page is still shown, just not selectable.
-      const text = await renderPdfText(page).catch(() => null);
-      if (text && !outdated) host.replaceChildren(text);
+      const text = await renderPdfText(page, signal).catch(() => null);
+      if (text && !signal.aborted) host.replaceChildren(text);
     };
     void queueRef.current.then(addText);
     return () => {
-      outdated = true;
+      controller.abort();
       host.replaceChildren();
     };
   }, [page, near, queueRef]);

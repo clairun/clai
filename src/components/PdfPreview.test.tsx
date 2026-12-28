@@ -426,10 +426,15 @@ describe('PDF preview', () => {
 
     // A page whose text arrives when the test sends it. It has no
     // getTextContent: layers made from that are never freed in WebKit.
-    const textPage = () => {
-      const { page } = pageOf();
+    const textPage = (draw?: () => Promise<void>) => {
+      const { page } = pageOf(200, 300, draw);
       const readers: ReadableStreamDefaultController[] = [];
-      const streamTextContent = vi.fn(() => new ReadableStream({ start: (controller) => { readers.push(controller); } }));
+      // Like a worker that was killed, it never confirms.
+      const cancelled = vi.fn(() => new Promise<void>(() => {}));
+      const streamTextContent = vi.fn(() => new ReadableStream({
+        start: (controller) => { readers.push(controller); },
+        cancel: cancelled,
+      }));
       Object.assign(page, {
         streamTextContent,
         getViewport: ({ scale }: { scale: number }) => ({
@@ -437,14 +442,17 @@ describe('PDF preview', () => {
           rawDims: { pageWidth: 200, pageHeight: 300, pageX: 0, pageY: 0 },
         }),
       });
-      const send = (...chunks: unknown[][]) => act(async () => {
-        const reader = readers.at(-1);
-        for (const items of chunks) reader?.enqueue(chunkOf(items));
-        reader?.close();
+      const sendPart = (...chunks: unknown[][]) => act(async () => {
+        for (const items of chunks) readers.at(-1)?.enqueue(chunkOf(items));
         // The library loads on first use, and streams take several turns.
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
-      return { page, streamTextContent, send };
+      const send = async (...chunks: unknown[][]) => {
+        const sent = sendPart(...chunks);
+        readers.at(-1)?.close();
+        await sent;
+      };
+      return { page, streamTextContent, cancelled, send, sendPart };
     };
     const layers = () => [...(screen.getByRole('region', { name: 'PDF pages' })
       .querySelectorAll<HTMLElement>('[data-main-rotation]'))];
@@ -461,9 +469,9 @@ describe('PDF preview', () => {
     beforeEach(() => {
       URL.createObjectURL = vi.fn(() => 'blob:worker');
       // pdf.js measures the text with it; jsdom has none.
-      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-        measureText: () => ({ width: 40, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }),
-      } as never);
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+        return { canvas: this, measureText: () => ({ width: 40, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }) } as never;
+      });
     });
     afterEach(() => vi.restoreAllMocks());
 
@@ -494,11 +502,35 @@ describe('PDF preview', () => {
       expect(layers().map(({ textContent }) => textContent)).toEqual(['second']);
     });
 
-    it('drops text that arrives after the page was scrolled away', async () => {
-      const { send } = await showNearPage();
+    it.each([
+      { when: 'the page is scrolled away', leave: () => setNear('Page 1 of 1', false) },
+      { when: 'the preview closes', leave: async () => cleanup() },
+    ])('stops reading the text and lets go of it when $when', async ({ leave }) => {
+      const { TextLayer } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const { sendPart, cancelled } = await showNearPage();
+      await sendPart(itemsOf('part'));
+      const measuringCanvas = () => document.querySelector('body > canvas');
+      expect(measuringCanvas()).not.toBeNull();
+
+      await leave();
+      await waitFor(() => expect(cancelled).toHaveBeenCalled());
+      expect(document.querySelector('[data-main-rotation]')).toBeNull();
+      // pdf.js removes this canvas only when it holds no unfinished layer.
+      TextLayer.cleanup();
+      expect(measuringCanvas()).toBeNull();
+    });
+
+    it('reads no text for a page scrolled away while it was drawn', async () => {
+      let finish = () => {};
+      const { page, streamTextContent, sendPart } = textPage(() => new Promise((resolve) => { finish = resolve; }));
+      openPdf.mockResolvedValue({ pageCount: 1, pages: [page] });
+      render(<Page />);
+      await screen.findByText('1 page');
+      await setNear('Page 1 of 1', true);
       await setNear('Page 1 of 1', false);
-      await send(itemsOf('late'));
-      expect(layers()).toEqual([]);
+      finish();
+      await sendPart();
+      expect(streamTextContent).not.toHaveBeenCalled();
     });
 
     it('draws the next page while the text of this one is still being read', async () => {
