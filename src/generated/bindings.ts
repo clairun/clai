@@ -1087,7 +1087,12 @@ connectedWorkspaceIds: Array<string>,
 /**
  * The user paused work from connected workspaces.
  */
-refusesWorkspaceWork: boolean, updatedAt: bigint, 
+refusesWorkspaceWork: boolean, 
+/**
+ * What the agents of connected workspaces are told this one does. Empty
+ * when there is none.
+ */
+serviceDescription: string, updatedAt: bigint, 
 /**
  * Why the workspace's database could not be opened. The rail
  * still lists the workspace, so one damaged database does not hide the

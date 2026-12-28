@@ -248,6 +248,10 @@ pub struct WorkspaceConfig {
     /// The user paused work from connected workspaces. The connections stay.
     #[serde(default)]
     pub refuses_workspace_work: bool,
+    /// What the workspace does and what to send it, in the user's words, for
+    /// the agents of connected workspaces. Empty when there is none.
+    #[serde(default)]
+    pub service_description: String,
 }
 
 /// A teammate definition made callable inside one workspace.
@@ -317,6 +321,8 @@ struct WorkspaceConfigFile {
     connected_workspace_ids: Vec<String>,
     #[serde(default)]
     refuses_workspace_work: bool,
+    #[serde(default)]
+    service_description: String,
 }
 
 /// Distinguishes an absent key from an explicit `null`: serde only calls a
@@ -390,6 +396,7 @@ impl From<WorkspaceConfigFile> for WorkspaceConfig {
             filesystem_grants: file.filesystem_grants,
             connected_workspace_ids: file.connected_workspace_ids,
             refuses_workspace_work: file.refuses_workspace_work,
+            service_description: file.service_description,
         }
     }
 }
@@ -420,6 +427,7 @@ impl From<WorkspaceConfig> for WorkspaceConfigFile {
             filesystem_grants: config.filesystem_grants,
             connected_workspace_ids: config.connected_workspace_ids,
             refuses_workspace_work: config.refuses_workspace_work,
+            service_description: config.service_description,
         }
     }
 }
@@ -516,6 +524,7 @@ impl WorkspaceConfig {
             filesystem_grants: Vec::new(),
             connected_workspace_ids: Vec::new(),
             refuses_workspace_work: false,
+            service_description: String::new(),
         }
     }
 

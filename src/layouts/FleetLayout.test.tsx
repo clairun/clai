@@ -112,6 +112,7 @@ const entry = (
   starred: false,
   connectedWorkspaceIds: [],
   refusesWorkspaceWork: false,
+  serviceDescription: '',
   updatedAt: 1n,
   ...overrides,
 });

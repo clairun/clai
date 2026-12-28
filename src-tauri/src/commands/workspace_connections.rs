@@ -54,3 +54,31 @@ pub fn set_refuses_work(core: Core, params: SetRefusesWork) -> Result<(), String
         })?;
     Ok(())
 }
+
+const MAX_SERVICE_DESCRIPTION_CHARS: usize = 300;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetServiceDescription {
+    workspace_id: String,
+    description: String,
+}
+
+/// Saves what the agents of connected workspaces are told this one does, on
+/// one line because it becomes part of a line of their prompt. Blank text
+/// clears it.
+pub fn set_service_description(core: Core, params: SetServiceDescription) -> Result<(), String> {
+    let words: Vec<&str> = params.description.split_whitespace().collect();
+    let description = words.join(" ");
+    if description.chars().count() > MAX_SERVICE_DESCRIPTION_CHARS {
+        return Err(format!(
+            "The service description can have at most {MAX_SERVICE_DESCRIPTION_CHARS} characters."
+        ));
+    }
+    core.state
+        .update_workspace_config(&params.workspace_id, |config| {
+            config.service_description = description;
+            Ok(())
+        })?;
+    Ok(())
+}

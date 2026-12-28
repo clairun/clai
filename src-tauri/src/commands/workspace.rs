@@ -2874,6 +2874,9 @@ pub struct WorkspaceListEntry {
     pub connected_workspace_ids: Vec<String>,
     /// The user paused work from connected workspaces.
     pub refuses_workspace_work: bool,
+    /// What the agents of connected workspaces are told this one does. Empty
+    /// when there is none.
+    pub service_description: String,
     pub updated_at: i64,
     /// Why the workspace's database could not be opened. The rail
     /// still lists the workspace, so one damaged database does not hide the
@@ -3055,9 +3058,11 @@ pub(crate) async fn fork_workspace(
         main_agent,
         assignments,
         filesystem_grants: forkable_grants(&source_config.filesystem_grants, &source_root),
-        // The user connects each workspace himself, and a new one takes work.
+        // The user connects and describes each workspace himself, and a new
+        // one takes work.
         connected_workspace_ids: Vec::new(),
         refuses_workspace_work: false,
+        service_description: String::new(),
         // Carries version (+ any future top-level config fields) over unchanged.
         ..source_config.clone()
     };
@@ -3173,6 +3178,7 @@ async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, St
             starred: locator.starred_at > 0,
             connected_workspace_ids: locator.connected_workspace_ids,
             refuses_workspace_work: locator.refuses_workspace_work,
+            service_description: locator.service_description,
             updated_at: locator.updated_at,
             unavailable,
         });
@@ -3806,6 +3812,7 @@ mod tests {
             schedule: ScheduleSurface::default(),
             connected_workspace_ids: Vec::new(),
             refuses_workspace_work: false,
+            service_description: String::new(),
         }
     }
 

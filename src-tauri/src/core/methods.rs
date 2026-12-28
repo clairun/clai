@@ -166,6 +166,9 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "workspace_set_refuses_work" => answer(method, params, |params| async move {
             workspace_connections::set_refuses_work(core, params)
         }),
+        "workspace_set_service_description" => answer(method, params, |params| async move {
+            workspace_connections::set_service_description(core, params)
+        }),
         "assistant_get_session" => answer(method, params, |params| {
             assistant::get_session(core, params)
         }),

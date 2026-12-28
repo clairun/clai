@@ -34,6 +34,8 @@ pub struct WorkspaceLocator {
     pub connected_workspace_ids: Vec<String>,
     /// Mirrors `WorkspaceConfig::refuses_workspace_work`.
     pub refuses_workspace_work: bool,
+    /// Mirrors `WorkspaceConfig::service_description`.
+    pub service_description: String,
 }
 
 impl WorkspaceLocator {
@@ -51,6 +53,8 @@ impl WorkspaceLocator {
 pub struct ConnectedWorkspace {
     pub id: String,
     pub title: String,
+    /// Empty when it has none.
+    pub service_description: String,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +236,7 @@ impl WorkspaceIndex {
             schedule: config.schedule.surface(),
             connected_workspace_ids: config.connected_workspace_ids.clone(),
             refuses_workspace_work: config.refuses_workspace_work,
+            service_description: config.service_description.clone(),
         });
     }
 
@@ -246,6 +251,7 @@ impl WorkspaceIndex {
             .map(|other| ConnectedWorkspace {
                 id: other.id.clone(),
                 title: other.title.clone(),
+                service_description: other.service_description.clone(),
             })
             .collect()
     }

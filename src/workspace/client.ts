@@ -333,6 +333,14 @@ export async function setRefusesWorkspaceWork(
   return invoke('workspace_set_refuses_work', { workspaceId, refuses });
 }
 
+/** Save what connected workspaces' agents are told this one does; blank text clears it. */
+export async function setWorkspaceServiceDescription(
+  workspaceId: string,
+  description: string,
+): Promise<void> {
+  return invoke('workspace_set_service_description', { workspaceId, description });
+}
+
 export async function listWorkspaces(): Promise<WorkspaceListEntry[]> {
   return invoke('workspace_list');
 }
