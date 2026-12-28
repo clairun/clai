@@ -1,4 +1,4 @@
-import React, { memo, useMemo } from 'react';
+import React, { createContext, memo, useContext, useMemo } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type Options, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import CodeBlock from './CodeBlock';
@@ -20,6 +20,9 @@ interface MarkdownMessageProps {
   // content is still arriving; all other elements render the same
   // regardless of streaming state.
   isStreaming?: boolean;
+  // Draws external images, which requests their address. Without it, as for
+  // every message, they are links.
+  loadExternalImages?: boolean;
   // Renderers that replace the defaults for some elements. Pass a stable
   // object: a new one re-renders the whole block.
   components?: Components;
@@ -32,8 +35,8 @@ const remarkPlugins = [remarkGfm];
 
 // `![title](charts/q3.vl.json)` embeds a Vega-Lite spec file as a live chart
 // and `![shot](screens/1.png)` a workspace image, both resolved relative to
-// the enclosing document (see WorkspaceFileContext); `http(s):`/`data:`
-// images render as usual.
+// the enclosing document (see WorkspaceFileContext). An external image is a
+// link unless `loadExternalImages` is set.
 const isVegaLiteSpecLink = (src: string | undefined): src is string =>
   !!src && isWorkspaceRelativeHref(src) && isVegaLiteSpecPath(src);
 
@@ -68,6 +71,24 @@ const containsImage = (node: HastNodeLike | undefined): boolean =>
   (node?.children ?? []).some(
     (child) => (child.type === 'element' && child.tagName === 'img') || containsImage(child),
   );
+
+const ExternalLink = ({ href, children }: { href?: string; children: React.ReactNode }) => (
+  <a href={href} className={styles.link} target="_blank" rel="noopener noreferrer">
+    {children}
+  </a>
+);
+
+const InsideLink = createContext(false);
+
+/**
+ * An external image as a link, so that displaying it requests nothing. Only
+ * its text inside another link, or when the sanitizer dropped its address.
+ */
+export const ExternalImageLink = ({ src, alt }: { src?: string; alt?: string }) => {
+  const insideLink = useContext(InsideLink);
+  const text = alt?.trim() ? alt : src;
+  return src && !insideLink ? <ExternalLink href={src}>{text}</ExternalLink> : <>{text}</>;
+};
 
 const preventRepeatedEnter = (event: React.KeyboardEvent) => {
   if (event.key === 'Enter' && event.repeat) event.preventDefault();
@@ -152,7 +173,7 @@ const WorkspaceLink = ({
  * The components object is also memoized to prevent ReactMarkdown from
  * re-processing on every render.
  */
-const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Components =>
+const useMarkdownComponents = (isStreaming: boolean, loadExternalImages: boolean, overrides?: Components): Components =>
   useMemo<Components>(() => ({
     code: ({ className, children, ...props }) => {
       // react-markdown v10 no longer tells inline and block code apart. Block
@@ -219,22 +240,20 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
       if (source && isWorkspaceRelativeHref(source)) {
         return <WorkspaceImage path={source} alt={alt} title={title} />;
       }
+      if (!loadExternalImages) return <ExternalImageLink src={source} alt={alt} />;
       return <img className={styles.image} src={source} alt={alt} title={title} />;
     },
     a: ({ href, children, node }) => {
       if (containsChartLink(node)) return <>{children}</>;
+      const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
       if (href && (isWorkspaceRelativeHref(href) || isBareFileLineHref(href))) {
         return (
           <WorkspaceLink href={href} wrapsImage={containsImage(node)}>
-            {children}
+            {label}
           </WorkspaceLink>
         );
       }
-      return (
-        <a href={href} className={styles.link} target="_blank" rel="noopener noreferrer">
-          {children}
-        </a>
-      );
+      return <ExternalLink href={href}>{label}</ExternalLink>;
     },
     table: ({ children }) => (
       <div className={styles.tableWrapper}>
@@ -251,7 +270,7 @@ const useMarkdownComponents = (isStreaming: boolean, overrides?: Components): Co
     del: ({ children }) => <del className={styles.strikethrough}>{children}</del>,
     hr: () => <hr className={styles.horizontalRule} />,
     ...overrides,
-  }), [isStreaming, overrides]); // styles object is stable; isStreaming feeds mermaid/vega-lite blocks
+  }), [isStreaming, loadExternalImages, overrides]); // styles object is stable; isStreaming feeds mermaid/vega-lite blocks
 
 // The default sanitizing, except that a link whose whole target is a bare
 // file name and line (`plot.png:2`) survives where chat activation can open
@@ -263,8 +282,8 @@ const chatUrlTransform: UrlTransform = (value, key, node) => {
   return value;
 };
 
-export const MarkdownBlock = memo(({ content, isStreaming = false, components: overrides, rehypePlugins }: MarkdownMessageProps) => {
-  const components = useMarkdownComponents(isStreaming, overrides);
+export const MarkdownBlock = memo(({ content, isStreaming = false, loadExternalImages = false, components: overrides, rehypePlugins }: MarkdownMessageProps) => {
+  const components = useMarkdownComponents(isStreaming, loadExternalImages, overrides);
   const activates = !!useWorkspaceFileLocation()?.activateFile;
 
   return (
@@ -281,10 +300,15 @@ export const MarkdownBlock = memo(({ content, isStreaming = false, components: o
 
 MarkdownBlock.displayName = 'MarkdownBlock';
 
-const MarkdownMessage = memo(({ content, isStreaming = false, components }: MarkdownMessageProps) => {
+const MarkdownMessage = memo(({ content, isStreaming = false, loadExternalImages, components }: MarkdownMessageProps) => {
   return (
     <div className={styles.markdownContainer}>
-      <MarkdownBlock content={content} isStreaming={isStreaming} components={components} />
+      <MarkdownBlock
+        content={content}
+        isStreaming={isStreaming}
+        loadExternalImages={loadExternalImages}
+        components={components}
+      />
     </div>
   );
 });

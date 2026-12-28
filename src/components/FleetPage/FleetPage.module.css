@@ -596,11 +596,6 @@ button.crewButton {
   padding: 0 6px;
 }
 
-.speechText img {
-  max-width: 100%;
-  max-height: calc(3 * 1lh);
-}
-
 /* A code block in a bubble: its source, never drawn or highlighted. */
 .source {
   margin: 0 0 12px;
