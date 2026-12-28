@@ -50,9 +50,6 @@ export interface SessionState {
   toolCalls: ToolInvocation[];
   /** True while a run is queued/running/waiting_for_tool. Drives the chat activity indicator. */
   isStreaming: boolean;
-  /** Epoch ms (client clock) when the current run started running, for the
-   * running indicator's elapsed-time readout. Null when no run is active. */
-  runStartedAt: number | null;
   /** Non-null while the agent is blocked on an ask_user question. */
   pendingAskUser: PendingAskUser | null;
   /** Non-null while the run waits to retry a failed provider request; cleared
@@ -162,7 +159,6 @@ const createInitialSessionState = (session: AssistantSession): SessionState => (
   runs: [],
   toolCalls: [],
   isStreaming: false,
-  runStartedAt: null,
   pendingAskUser: null,
   runRetry: null,
   queuedMessageIds: [],
@@ -182,13 +178,28 @@ const ACTIVE_STATUSES = ['queued', 'running', 'waiting_for_tool'] as const;
 export const isRunActive = (run: AssistantRun): boolean =>
   (ACTIVE_STATUSES as readonly string[]).includes(run.status);
 
+const newestActiveRun = (runs: AssistantRun[] = []): AssistantRun | undefined =>
+  runs
+    .filter(isRunActive)
+    .reduce<AssistantRun | undefined>(
+      (newest, r) => (newest && newest.startedAt >= r.startedAt ? newest : r),
+      undefined,
+    );
+
+/** Epoch ms when the session's active run was created, for the running
+ *  indicator's elapsed time; null when the session holds no active run. Read
+ *  from the run record, so it is right however late this window met the run. */
+export const activeRunStartedAt = (s: SessionState | undefined): number | null => {
+  const run = newestActiveRun(s?.runs);
+  return run ? Number(run.startedAt) : null;
+};
+
 /** Clears the FE-only state of a session's live run once that run is over. */
 const endLiveRun = (state: AssistantStoreState, sessionId: string) => {
   const s = state.sessions[sessionId];
   if (!s) return;
   s.isStreaming = false;
   delete state.streamingText[sessionId];
-  s.runStartedAt = null;
   s.pendingAskUser = null;
   s.runRetry = null;
 };
@@ -407,12 +418,6 @@ const useAssistantStore = create<AssistantStoreState>()(
             endLiveRun(state, sessionId);
           } else if ((ACTIVE_STATUSES as readonly string[]).includes(run.status)) {
             s.isStreaming = true;
-            // Stamp the start the first time this run is seen running, so the
-            // elapsed timer measures from the real run start (a fresh run
-            // cleared runStartedAt on the previous terminal transition).
-            if (run.status === 'running' && s.runStartedAt == null) {
-              s.runStartedAt = Date.now();
-            }
           }
         }),
 
@@ -475,12 +480,7 @@ const useAssistantStore = create<AssistantStoreState>()(
           // terminal event cannot leave the run timer ticking. The snapshot
           // may predate a run that started while it was in flight; it only
           // ends the live run if it contains that run or a newer one.
-          const live = existing?.runs
-            .filter(isRunActive)
-            .reduce<AssistantRun | undefined>(
-              (newest, r) => (newest && newest.startedAt >= r.startedAt ? newest : r),
-              undefined,
-            );
+          const live = newestActiveRun(existing?.runs);
           const snapshotCoversLive =
             !live || runs.some((r) => r.id === live.id || r.startedAt > live.startedAt);
           const endLive = snapshotCoversLive && !runs.some(isRunActive);
@@ -523,9 +523,6 @@ const useAssistantStore = create<AssistantStoreState>()(
             // `streamingText` map, so a session replacement here cannot wipe
             // it by construction.)
             isStreaming: !!existing?.isStreaming,
-            // Run start is FE-only live state the BE snapshot doesn't carry;
-            // preserve it so a poll tick mid-run doesn't reset the elapsed timer.
-            runStartedAt: existing?.runStartedAt ?? null,
             // Same rationale for the pending ask_user request: it's
             // FE-only state that the BE snapshot doesn't carry, so a
             // poll tick landing while a question is open would unmount

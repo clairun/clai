@@ -769,6 +769,28 @@ describe('Workspace session hydration', () => {
     expect(await screen.findByText('answer from the background run')).toBeInTheDocument();
   });
 
+  it('shows the elapsed time of a run the window never saw start', async () => {
+    // After a restart or reload there is no run_started event: the snapshot
+    // carries the run and a delta turns the indicator on.
+    loadSessionMessagesPage.mockResolvedValue(
+      messagePage([
+        userMessage('sess-a', 'm-1', 'first question'),
+        streamingAssistantMessage('sess-a', 'm-2'),
+      ])
+    );
+    listRuns.mockResolvedValue([
+      { ...runFor('sess-a', 'running'), startedAt: BigInt(Date.now() - 8000) },
+    ]);
+    renderWorkspace();
+    expect(await screen.findByText('first question')).toBeInTheDocument();
+
+    act(() => {
+      useAssistantStore.getState().appendDelta('sess-a', 'm-2', 'half an answer so far');
+    });
+
+    expect(await screen.findByText(/^0:0[89]$/)).toBeInTheDocument();
+  });
+
   it('leaves a streaming session alone when a poll sees it advance', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     loadSessionMessagesPage.mockResolvedValue(
@@ -820,7 +842,7 @@ describe('Workspace session hydration', () => {
     act(() => {
       useAssistantStore.getState().setRunStatus('sess-a', runFor('sess-a', 'running'));
     });
-    expect(useAssistantStore.getState().sessions['sess-a']!.runStartedAt).not.toBeNull();
+    expect(useAssistantStore.getState().sessions['sess-a']!.isStreaming).toBe(true);
 
     // The run finished but its run_completed event never reached the page.
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
@@ -841,7 +863,6 @@ describe('Workspace session hydration', () => {
     expect(await screen.findByText('the finished answer')).toBeInTheDocument();
     const session = useAssistantStore.getState().sessions['sess-a']!;
     expect(session.isStreaming).toBe(false);
-    expect(session.runStartedAt).toBeNull();
   });
 });
 
@@ -2753,7 +2774,7 @@ describe('Workspace nested task logs', () => {
     useAssistantStore.setState((state) => ({
       sessions: {
         ...state.sessions,
-        [sessionId]: { messages, toolCalls: [], isStreaming: false, runStartedAt: null },
+        [sessionId]: { messages, toolCalls: [], isStreaming: false },
       },
     }) as never);
 

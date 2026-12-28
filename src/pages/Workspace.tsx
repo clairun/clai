@@ -15,7 +15,7 @@ import { useStableRoster } from '../components/Agents/useStableRoster';
 import { useOpenTask, type TaskView } from './useOpenTask';
 import { useTask, useTaskStore, useWorkspaceTasks } from '../workspace/taskStore';
 import * as assistantClient from '../assistant/client';
-import useAssistantStore, { isRunActive, type RunRetry } from '../assistant/sessionStore';
+import useAssistantStore, { activeRunStartedAt, isRunActive, type RunRetry } from '../assistant/sessionStore';
 import AskUserPanel from '../components/AskUserPanel/AskUserPanel';
 import { restorePendingAsk } from '../assistant/pendingAsks';
 import { hydrateSession, useSessionChatActions } from '../assistant/sessionChat';
@@ -1858,7 +1858,7 @@ const Workspace = () => {
     sessionId ? state.sessions[sessionId]?.isStreaming || false : false
   );
   const runStartedAt = useAssistantStore((state) =>
-    sessionId ? state.sessions[sessionId]?.runStartedAt ?? null : null
+    sessionId ? activeRunStartedAt(state.sessions[sessionId]) : null
   );
   const runRetry = useAssistantStore((state) =>
     sessionId ? state.sessions[sessionId]?.runRetry ?? null : null

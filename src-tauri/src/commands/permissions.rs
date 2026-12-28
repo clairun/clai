@@ -310,7 +310,7 @@ mod approval_routing_tests {
     use crate::assistant::approvals::permissions::AskFirstRow;
     use crate::assistant::host_tests::{Published, TestHost};
     use crate::commands::path_grants::approval_destination_tests::*;
-    use crate::core::methods;
+    use crate::core::methods::tests::call;
 
     fn git_push() -> Vec<String> {
         vec!["git push".to_string()]
@@ -586,13 +586,6 @@ mod approval_routing_tests {
         assert!(pending.list_for_workspace(WORKSPACE_ID).await.is_empty());
     }
 
-    /// Calls a core method with the arguments the window sends.
-    async fn call(core: &Core, method: &str, params: Value) -> Result<Value, Value> {
-        methods::call(core, method, &params)
-            .expect("a core method")
-            .await
-    }
-
     #[tokio::test]
     async fn the_window_lists_and_answers_a_request_by_method_name() {
         let fixture = Fixture::new();
@@ -639,6 +632,7 @@ mod approval_routing_tests {
         let resolved = [Published::Resolved(
             ApprovalKind::Permission,
             request.request_id.clone(),
+            Some(WORKSPACE_ID.to_string()),
             0,
         )];
         assert_eq!(host.published(), resolved);

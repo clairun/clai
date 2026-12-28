@@ -1,4 +1,4 @@
-//! Commands for the app-level agent library and for assigning its definitions
+//! Core methods for the app-level agent library and for assigning its definitions
 //! to workspaces.
 //!
 //! The split this file enforces: a definition is *behavior* the whole app
@@ -9,13 +9,13 @@
 //! the assignment and reaches nobody else.
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
 
 use crate::config::global_agents::AgentDefinition;
 use crate::config::workspace_config::{self, AgentAvatarRef, WorkspaceAssignment};
 use crate::config::{
     ExecutionCapabilityConfig, FilesystemPathGrant, WorkspaceAgent, WorkspaceConfig,
 };
+use crate::core::methods::Core;
 use crate::AppState;
 
 fn now_millis() -> i64 {
@@ -98,10 +98,8 @@ pub struct WorkspaceTeamPolicy {
     pub assignments: Vec<WorkspaceAssignment>,
 }
 
-#[tauri::command]
-pub async fn agent_definitions_list(
-    state: State<'_, AppState>,
-) -> Result<Vec<AgentDefinitionDetail>, String> {
+pub fn list_definitions(core: Core) -> Result<Vec<AgentDefinitionDetail>, String> {
+    let state = &core.state;
     let app = state
         .config_manager
         .lock()
@@ -141,13 +139,10 @@ pub async fn agent_definitions_list(
         .collect())
 }
 
-#[tauri::command]
-pub async fn agent_definition_save(
-    request: AgentDefinitionSaveRequest,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
+pub fn save_definition(core: Core, request: AgentDefinitionSaveRequest) -> Result<String, String> {
     let now = now_millis();
-    let manager = state
+    let manager = core
+        .state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?;
@@ -243,14 +238,23 @@ fn upsert_definition(
     Ok(id)
 }
 
-/// Assign a shared definition to a workspace, creating the local identity that
-/// tools address.
-#[tauri::command]
-pub async fn workspace_assign_agent(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignAgent {
     workspace_id: String,
     definition_id: String,
-    state: State<'_, AppState>,
+}
+
+/// Assign a shared definition to a workspace, creating the local identity that
+/// tools address.
+pub fn assign_agent(
+    core: Core,
+    AssignAgent {
+        workspace_id,
+        definition_id,
+    }: AssignAgent,
 ) -> Result<String, String> {
+    let state = &core.state;
     let definitions = state
         .config_manager
         .lock()
@@ -308,13 +312,22 @@ fn add_assignment(
     Ok(())
 }
 
-/// Edit the local overlays of one assignment. Never touches shared behavior.
-#[tauri::command]
-pub async fn workspace_configure_assignment(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureAssignment {
     workspace_id: String,
     assignment: WorkspaceAssignment,
-    state: State<'_, AppState>,
+}
+
+/// Edit the local overlays of one assignment. Never touches shared behavior.
+pub fn configure_assignment(
+    core: Core,
+    ConfigureAssignment {
+        workspace_id,
+        assignment,
+    }: ConfigureAssignment,
 ) -> Result<(), String> {
+    let state = &core.state;
     state.update_workspace_config(&workspace_id, |config| {
         apply_assignment_edit(config, &assignment, now_millis())
     })?;
@@ -359,12 +372,18 @@ fn apply_assignment_edit(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn workspace_team_policy(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPolicy {
     workspace_id: String,
-    state: State<'_, AppState>,
+}
+
+pub fn team_policy(
+    core: Core,
+    TeamPolicy { workspace_id }: TeamPolicy,
 ) -> Result<WorkspaceTeamPolicy, String> {
-    let root = state
+    let root = core
+        .state
         .workspace_root(&workspace_id)
         .ok_or_else(|| format!("Workspace not found: {}", workspace_id))?;
     let config = workspace_config::load(&root).map_err(|e| e.to_string())?;
@@ -375,13 +394,23 @@ pub async fn workspace_team_policy(
     })
 }
 
-#[tauri::command]
-pub async fn workspace_save_team_policy(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveTeamPolicy {
     workspace_id: String,
     context: String,
     filesystem_grants: Vec<FilesystemPathGrant>,
-    state: State<'_, AppState>,
+}
+
+pub fn save_team_policy(
+    core: Core,
+    SaveTeamPolicy {
+        workspace_id,
+        context,
+        filesystem_grants,
+    }: SaveTeamPolicy,
 ) -> Result<(), String> {
+    let state = &core.state;
     state.update_workspace_config(&workspace_id, |config| {
         config.context = context.clone();
         config.filesystem_grants = filesystem_grants.clone();
@@ -452,8 +481,13 @@ fn detail_from_definition(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
+    use crate::assistant::host_tests::TestHost;
+    use crate::commands::path_grants::approval_destination_tests::{Fixture, WORKSPACE_ID};
     use crate::config::AppConfig;
+    use crate::core::methods::tests::call;
 
     fn save_request(name: &str) -> AgentDefinitionSaveRequest {
         AgentDefinitionSaveRequest {
@@ -710,6 +744,62 @@ mod tests {
             .expect_err("an id already used by tasks cannot change who answers it");
         assert!(error.contains("Remove it"), "{error}");
         assert_eq!(workspace.assignments[0].agent_definition_id, "def-1");
+    }
+
+    #[tokio::test]
+    async fn the_window_adds_a_library_agent_to_a_team_by_method_name() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let policy = || {
+            let params = json!({ "workspaceId": WORKSPACE_ID });
+            call(&core, "workspace_team_policy", params)
+        };
+
+        let request = json!({ "request": { "name": "Writer" } });
+        let writer = call(&core, "agent_definition_save", request)
+            .await
+            .expect("saved");
+        let assign = json!({ "workspaceId": WORKSPACE_ID, "definitionId": writer });
+        let assignment_id = call(&core, "workspace_assign_agent", assign)
+            .await
+            .expect("assigned");
+
+        let library = call(&core, "agent_definitions_list", json!({}))
+            .await
+            .expect("library");
+        assert_eq!(library[1]["id"], writer);
+        assert_eq!(library[1]["name"], "Writer");
+        assert_eq!(
+            library[1]["assignedWorkspaces"][0]["workspaceAgentId"],
+            assignment_id
+        );
+
+        let mut assignment = policy().await.expect("policy")["assignments"][1].take();
+        assert_eq!(assignment["id"], assignment_id);
+        assignment["context"] = json!("docs only");
+        let configure = json!({ "workspaceId": WORKSPACE_ID, "assignment": assignment });
+        assert_eq!(
+            call(&core, "workspace_configure_assignment", configure).await,
+            Ok(Value::Null)
+        );
+        let grants = json!([{ "path": "/srv/data", "access": "read_only" }]);
+        let team = json!({
+            "workspaceId": WORKSPACE_ID,
+            "context": "House rules",
+            "filesystemGrants": grants,
+        });
+        assert_eq!(
+            call(&core, "workspace_save_team_policy", team).await,
+            Ok(Value::Null)
+        );
+
+        let saved = policy().await.expect("policy");
+        assert_eq!(saved["context"], "House rules");
+        assert_eq!(saved["filesystemGrants"], grants);
+        assert_eq!(saved["assignments"][1]["context"], "docs only");
     }
 
     #[test]

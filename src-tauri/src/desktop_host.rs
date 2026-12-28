@@ -3,7 +3,7 @@
 //! the core first.
 
 use serde::Serialize;
-use tauri::ipc::{Invoke, InvokeBody, InvokeError};
+use tauri::ipc::{Invoke, InvokeBody, InvokeError, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::assistant::approvals::network_access::{
@@ -41,9 +41,12 @@ pub fn core_first<R: Runtime>(
         let Some(reply) = reply else {
             return window_commands(invoke);
         };
-        invoke
-            .resolver
-            .respond_async(async move { reply.await.map_err(InvokeError) });
+        invoke.resolver.respond_async(async move {
+            reply
+                .await
+                .map(InvokeResponseBody::Json)
+                .map_err(InvokeError)
+        });
         true
     }
 }
@@ -186,7 +189,8 @@ mod core_first_tests {
 
     use super::*;
     use crate::assistant::host_tests::TestHost;
-    use crate::commands::path_grants::approval_destination_tests::Fixture;
+    use crate::commands::global_agents::WorkspaceTeamPolicy;
+    use crate::commands::path_grants::approval_destination_tests::{Fixture, WORKSPACE_ID};
 
     #[tauri::command]
     fn window_command(some_text: String) -> String {
@@ -195,9 +199,10 @@ mod core_first_tests {
 
     #[test]
     fn a_command_goes_to_the_core_or_else_to_the_window() {
+        let fixture = Fixture::new();
         let app = mock_builder()
             .manage(Core {
-                state: Fixture::new().state,
+                state: fixture.state.clone(),
                 host: TestHost::without_user(),
             })
             .invoke_handler(core_first(tauri::generate_handler![window_command]))
@@ -206,6 +211,7 @@ mod core_first_tests {
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
+        // What the webview receives: the result's JSON text, or the error.
         let invoke = |command: &str, args: Value| {
             let request = InvokeRequest {
                 cmd: command.to_string(),
@@ -216,12 +222,41 @@ mod core_first_tests {
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),
             };
-            get_ipc_response(&webview, request).map(|body| body.deserialize::<Value>().unwrap())
+            get_ipc_response(&webview, request).map(|body| match body {
+                InvokeResponseBody::Json(text) => text,
+                InvokeResponseBody::Raw(_) => panic!("{command} answered with bytes"),
+            })
         };
 
         assert_eq!(
             invoke("list_pending_permission_counts", json!({})),
-            Ok(json!({}))
+            Ok("{}".to_string())
+        );
+        assert_eq!(
+            invoke(
+                "workspace_save_team_policy",
+                json!({
+                    "workspaceId": WORKSPACE_ID,
+                    "context": "House rules",
+                    "filesystemGrants": [{ "path": "/srv/data", "access": "read_only" }],
+                })
+            ),
+            Ok("null".to_string())
+        );
+        // The text Tauri makes of a command's result: fields in the order the
+        // type declares them, which settings pages compare.
+        let config = fixture.config();
+        let policy = WorkspaceTeamPolicy {
+            context: config.context,
+            filesystem_grants: config.filesystem_grants,
+            assignments: config.assignments,
+        };
+        assert_eq!(
+            invoke(
+                "workspace_team_policy",
+                json!({ "workspaceId": WORKSPACE_ID })
+            ),
+            Ok(serde_json::to_string(&policy).unwrap())
         );
         assert_eq!(
             invoke(
@@ -234,7 +269,7 @@ mod core_first_tests {
         );
         assert_eq!(
             invoke("window_command", json!({ "someText": "hi" })),
-            Ok(json!("window: hi"))
+            Ok(r#""window: hi""#.to_string())
         );
         assert_eq!(
             invoke("no_such_command", json!({})),
