@@ -317,7 +317,6 @@ pub(super) fn list_tasks_before_sql() -> String {
     )
 }
 
-/// How many tasks this workspace database holds.
 pub(crate) async fn count_tasks(pool: &DbPool) -> Result<i64, String> {
     sqlx::query_scalar("SELECT COUNT(*) FROM workspace_tasks")
         .fetch_one(pool)

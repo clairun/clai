@@ -193,8 +193,6 @@ pub struct WorkspaceDetails {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub assigned_agents: Vec<WorkspaceAgentResponse>,
-    /// The most recently touched tasks, one page; older pages come from
-    /// `workspace_tasks_before`.
     #[serde(default)]
     pub tasks: Vec<WorkspaceTaskResponse>,
     /// Every task the workspace holds, not only the ones in `tasks`.
@@ -1283,20 +1281,17 @@ fn list_workspace_agent_responses(
     Ok((responses, default_workspace_agent_id))
 }
 
-/// Tasks per page, for the details and for each older page.
 const TASK_PAGE_SIZE: i64 = 50;
 
-async fn list_workspace_task_responses(
-    pool: &DbPool,
+fn task_responses(
     state: &AppState,
     workspace_id: &str,
-) -> Result<Vec<WorkspaceTaskResponse>, String> {
+    rows: Vec<workspace_tasks_repo::WorkspaceTaskRow>,
+) -> Vec<WorkspaceTaskResponse> {
     let agent_names = workspace_agent_display_names(state, workspace_id);
-    let rows = workspace_tasks_repo::list_recent_tasks(pool, TASK_PAGE_SIZE).await?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|task| task.into_response(workspace_id, &agent_names))
-        .collect())
+        .collect()
 }
 
 // assign_workspace_agent_row: removed. Workspace agents are created directly
@@ -1427,8 +1422,8 @@ async fn workspace_details(
 
     let (assigned_agents, default_workspace_agent_id) =
         list_workspace_agent_responses(state, &descriptor.workspace_id)?;
-    let tasks =
-        list_workspace_task_responses(&workspace_pool, state, &descriptor.workspace_id).await?;
+    let recent = workspace_tasks_repo::list_recent_tasks(&workspace_pool, TASK_PAGE_SIZE).await?;
+    let tasks = task_responses(state, &descriptor.workspace_id, recent);
     let task_total = workspace_tasks_repo::count_tasks(&workspace_pool).await?;
 
     // Workspace-level schedule (no longer per-agent). The scheduled tick
@@ -2797,16 +2792,14 @@ pub async fn task_by_id(
         .map(|task| task.into_response(&workspace_id, &agent_names)))
 }
 
-/// The next page of the task list, from the oldest task the caller holds. That
-/// task comes back with it (see `list_tasks_before`), and a page shorter than
-/// the details' own means there is nothing older.
+/// The next page of the task list. It starts with the task the caller already
+/// holds (see `list_tasks_before`).
 pub async fn tasks_before(
     core: Core,
     request: WorkspaceTasksBeforeRequest,
 ) -> Result<Vec<WorkspaceTaskResponse>, String> {
     let workspace_id = resolve_workspace_id(&core.state, Some(request.workspace_id))?;
     let pool = core.state.workspace_db(&workspace_id).await?;
-    let agent_names = workspace_agent_display_names(&core.state, &workspace_id);
     let rows = workspace_tasks_repo::list_tasks_before(
         &pool,
         request.updated_at,
@@ -2814,10 +2807,7 @@ pub async fn tasks_before(
         TASK_PAGE_SIZE,
     )
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|task| task.into_response(&workspace_id, &agent_names))
-        .collect())
+    Ok(task_responses(&core.state, &workspace_id, rows))
 }
 
 /// Stop a task's current cycle. Returns the task as it now is: `stopping`

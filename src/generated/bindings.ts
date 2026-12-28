@@ -943,12 +943,7 @@ export type WorkspaceAgentUpdateRequest = { workspaceId: string, agentId: string
  */
 expectedUpdatedAt: number, };
 
-export type WorkspaceDetails = { workspaceId: string, kind: string, title: string, agentId: string | null, assignedAgents: Array<WorkspaceAgentResponse>, 
-/**
- * The most recently touched tasks, one page; older pages come from
- * `workspace_tasks_before`.
- */
-tasks: Array<WorkspaceTaskResponse>, 
+export type WorkspaceDetails = { workspaceId: string, kind: string, title: string, agentId: string | null, assignedAgents: Array<WorkspaceAgentResponse>, tasks: Array<WorkspaceTaskResponse>, 
 /**
  * Every task the workspace holds, not only the ones in `tasks`.
  */

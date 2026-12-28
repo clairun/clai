@@ -267,10 +267,7 @@ export async function getWorkspaceTask(
   });
 }
 
-/**
- * The next page of the task list, from the oldest task already loaded. That
- * task comes back with it; a page that brings nothing else is the end.
- */
+/** The next page of the task list, from the oldest task already loaded, which comes back with it. */
 export async function getWorkspaceTasksBefore(
   workspaceId: string,
   updatedAt: bigint,

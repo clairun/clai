@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { WorkspaceDetails, WorkspaceTaskResponse } from '../generated/bindings';
 import { getWorkspaceTasksBefore } from '../workspace/client';
 import { useTaskStore, useWorkspaceTasks } from '../workspace/taskStore';
@@ -7,9 +7,7 @@ type Floor = Pick<WorkspaceTaskResponse, 'updatedAt' | 'createdAt'>;
 
 /** The server's order: most recently touched first. */
 const newestFirst = (a: Floor, b: Floor): number =>
-  a.updatedAt !== b.updatedAt
-    ? a.updatedAt < b.updatedAt ? 1 : -1
-    : a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
+  Number(b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 
 /**
  * The Tasks drawer's list: the newest page the details poll carries, and the
@@ -29,36 +27,34 @@ export const useTaskList = (
   const [older, setOlder] = useState({ workspaceId, floor: null as Floor | null, loading: false });
   if (older.workspaceId !== workspaceId) setOlder({ workspaceId, floor: null, loading: false });
 
-  const floor = (older.workspaceId === workspaceId ? older.floor : null) ?? details?.tasks.at(-1);
-  const updatedAt = floor?.updatedAt;
-  const createdAt = floor?.createdAt;
-  const tasks = useMemo(() => {
-    if (updatedAt === undefined || createdAt === undefined) return [];
-    const end = { updatedAt, createdAt };
-    return Object.values(stored ?? {})
-      .filter((task) => newestFirst(task, end) <= 0)
-      .sort(newestFirst);
-  }, [stored, updatedAt, createdAt]);
+  const floor = older.floor ?? details?.tasks.at(-1);
+  const tasks = useMemo(
+    () =>
+      floor
+        ? Object.values(stored ?? {})
+            .filter((task) => newestFirst(task, floor) <= 0)
+            .sort(newestFirst)
+        : [],
+    [stored, floor]
+  );
 
-  const loadOlder = useCallback(() => {
-    if (updatedAt === undefined || createdAt === undefined) return;
-    const settle = (next: Floor | undefined) =>
-      setOlder((current) =>
-        current.workspaceId === workspaceId
-          ? { workspaceId, floor: next ?? current.floor, loading: false }
-          : current
-      );
+  const loadOlder = async () => {
+    if (!floor) return;
     setOlder((current) => ({ ...current, loading: true }));
-    getWorkspaceTasksBefore(workspaceId, updatedAt, createdAt)
-      .then((page) => {
-        useTaskStore.getState().seedTasks(workspaceId, page);
-        settle(page.at(-1));
-      })
-      .catch((err) => {
-        console.error('[Workspace] Failed to load older tasks:', err);
-        settle(undefined);
-      });
-  }, [workspaceId, updatedAt, createdAt]);
+    let next: Floor | undefined;
+    try {
+      const page = await getWorkspaceTasksBefore(workspaceId, floor.updatedAt, floor.createdAt);
+      useTaskStore.getState().seedTasks(workspaceId, page);
+      next = page.at(-1);
+    } catch (err) {
+      console.error('[Workspace] Failed to load older tasks:', err);
+    }
+    setOlder((current) =>
+      current.workspaceId === workspaceId
+        ? { workspaceId, floor: next ?? current.floor, loading: false }
+        : current
+    );
+  };
 
   return {
     tasks,

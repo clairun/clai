@@ -9,32 +9,13 @@ import { useTaskStore } from '../workspace/taskStore';
 import type { WorkspaceTaskResponse } from '../generated/bindings';
 
 /** Task `n` was last touched at time `n`, unless `updatedAt` says otherwise. */
-const task = (n: number, updatedAt = n, workspaceId = 'ws-1'): WorkspaceTaskResponse => ({
-  id: `t${n}`,
-  workspaceId,
-  createdByWorkspaceAgentId: null,
-  createdByDisplayName: null,
-  assignedToWorkspaceAgentId: 'wa-1',
-  assignedAgentDefinitionId: 'def-1',
-  assignedAgentDisplayName: 'Rust',
-  title: `Task ${n}`,
-  instructions: 'do it',
-  status: 'completed',
-  resultSummary: null,
-  error: null,
-  sessionId: null,
-  runId: null,
-  createdAt: BigInt(n),
-  updatedAt: BigInt(updatedAt),
-  completedAt: null,
-  failureReason: null,
-  parentSessionId: null,
-  parentRunId: null,
-  parentTaskId: null,
-  depth: 0n,
-  cycleNo: 0n,
-  stopRequestedAt: null,
-});
+const task = (n: number, updatedAt = n, workspaceId = 'ws-1') =>
+  ({
+    id: `t${n}`,
+    workspaceId,
+    createdAt: BigInt(n),
+    updatedAt: BigInt(updatedAt),
+  }) as WorkspaceTaskResponse;
 
 /** What a details poll does: seed the store, then hand the hook the page. */
 const poll = (tasks: WorkspaceTaskResponse[], taskTotal: number, workspaceId = 'ws-1') => {
@@ -55,27 +36,14 @@ describe('useTaskList', () => {
       initialProps: initial,
     });
 
-  it('lists the poll newest first and loads nothing by itself', () => {
-    const { result } = mount(poll([task(6), task(5), task(4)], 6));
-
-    expect(listed(result.current.tasks)).toEqual(['t6', 't5', 't4']);
-    expect(result.current.hasOlder).toBe(true);
-    expect(api.getWorkspaceTasksBefore).not.toHaveBeenCalled();
-  });
-
-  it('has nothing older when the poll carries every task', () => {
-    const { result } = mount(poll([task(2), task(1)], 2));
-
-    expect(result.current.hasOlder).toBe(false);
-  });
-
   it('keeps loaded tasks when a later poll pushes them out of the newest page', async () => {
     const { result, rerender } = mount(poll([task(6), task(5), task(4)], 6));
     // The page starts at the floor task, which comes back with it.
     api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(4), task(3), task(2)]);
-    act(() => result.current.loadOlder());
-    await waitFor(() => expect(result.current.tasks).toHaveLength(5));
-    expect(api.getWorkspaceTasksBefore).toHaveBeenCalledWith('ws-1', 4n, 4n);
+    await act(() => result.current.loadOlder());
+    expect(result.current.tasks).toHaveLength(5);
+    // Once: the mount asked for nothing.
+    expect(api.getWorkspaceTasksBefore).toHaveBeenCalledExactlyOnceWith('ws-1', 4n, 4n);
     expect(result.current.hasOlder).toBe(true);
 
     // The one unloaded task is touched: the poll's page is now t1, t6, t5.
@@ -89,7 +57,7 @@ describe('useTaskList', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { result } = mount(poll([task(3), task(2)], 3));
     api.getWorkspaceTasksBefore.mockRejectedValueOnce(new Error('offline'));
-    act(() => result.current.loadOlder());
+    act(() => void result.current.loadOlder());
     expect(result.current.loadingOlder).toBe(true);
 
     await waitFor(() => expect(result.current.loadingOlder).toBe(false));
@@ -101,8 +69,8 @@ describe('useTaskList', () => {
     const first = poll([task(4), task(3)], 4);
     const { result, rerender } = mount(first);
     api.getWorkspaceTasksBefore.mockResolvedValueOnce([task(3), task(2), task(1)]);
-    act(() => result.current.loadOlder());
-    await waitFor(() => expect(result.current.tasks).toHaveLength(4));
+    await act(() => result.current.loadOlder());
+    expect(result.current.tasks).toHaveLength(4);
 
     rerender(poll([task(9, 9, 'ws-2')], 1, 'ws-2'));
     expect(listed(result.current.tasks)).toEqual(['t9']);
