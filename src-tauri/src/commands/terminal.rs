@@ -16,16 +16,6 @@
 //!   reads, raw escape codes), so output is base64-encoded over the JSON
 //!   `Channel` and decoded to a `Uint8Array` on the JS side. Input from
 //!   xterm's `onData` is always a valid UTF-8 string, so it travels as-is.
-//! - **Flatpak.** The sandbox image ships almost no host binaries (no `git` —
-//!   see PR #60), so a shell run *inside* the sandbox is useless. We host-hop
-//!   via `flatpak-spawn --host` and pass the working directory as
-//!   `--directory=<dir>` (NOT `CommandBuilder::cwd`, which would only move the
-//!   flatpak-spawn wrapper, not the host shell — the exact lesson from PR #60).
-//!   The host shell is wrapped in `script` so the PTY is allocated host-side:
-//!   a merely-forwarded PTY is a real tty (vim/htop/colours work) but its
-//!   controlling-terminal session stays sandbox-side, so the host shell loses
-//!   job control ("cannot set terminal process group"). `script` makes the
-//!   host shell its own session leader, restoring job control.
 //! - **Lifecycle.** The child is reaped by the reader thread on EOF; an
 //!   explicit `terminal_close` kills the child (which unblocks the reader).
 
@@ -33,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -79,9 +69,6 @@ struct TerminalHandle {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// Set once the session is torn down, so the flusher thread can stop.
     closed: Arc<AtomicBool>,
-    /// Flatpak only: unique marker in the host `script`'s argv, used to nudge it
-    /// with SIGWINCH on resize (see `build_shell_command`). `None` natively.
-    winch_marker: Option<String>,
 }
 
 /// Registry of live terminal sessions, keyed by session id. Stored on
@@ -181,10 +168,8 @@ fn stop_terminal(handle: &TerminalHandle) {
     }
 }
 
-/// Resolve the shell to launch on the NATIVE path: `$SHELL` (fallback
-/// `/bin/bash`, then `/bin/sh`), or `%COMSPEC%`/`cmd.exe` on Windows. Under
-/// Flatpak the shell is resolved instead by `flatpak_host_shell()` (the host's
-/// login shell) and run via `script` host-side — see `build_shell_command`.
+/// Resolve the shell to launch: `$SHELL` (fallback `/bin/bash`, then
+/// `/bin/sh`), or `%COMSPEC%`/`cmd.exe` on Windows.
 fn native_shell() -> String {
     if cfg!(windows) {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
@@ -207,100 +192,14 @@ fn native_shell() -> String {
     }
 }
 
-/// The host login shell to launch under Flatpak, resolved once and cached.
-///
-/// The sandbox's `$SHELL` is the sandbox's, not the host's, and the
-/// `flatpak-spawn` portal environment may not carry `$SHELL` at all — so read
-/// the authoritative login shell from the host's `/etc/passwd` via
-/// `getent passwd <uid>` (field 7), exactly what a host login would use. We
-/// can't `Path::exists()`-check a host path from inside the sandbox, so we
-/// trust getent's output and only fall back (to `bash`, then `sh` via the
-/// `script` invocation) when the probe itself fails or returns nothing.
-fn flatpak_host_shell() -> String {
-    static HOST_SHELL: OnceLock<String> = OnceLock::new();
-    HOST_SHELL
-        .get_or_init(|| probe_flatpak_host_shell().unwrap_or_else(|| "bash".to_string()))
-        .clone()
-}
-
-/// Run `getent passwd <uid>` on the host and parse out the login shell.
-fn probe_flatpak_host_shell() -> Option<String> {
-    let output = std::process::Command::new("flatpak-spawn")
-        .args(["--host", "sh", "-c", "getent passwd \"$(id -u)\""])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_login_shell(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Extract field 7 (login shell) from a `getent passwd` line. The shell is the
-/// last colon-separated field, so `rsplit` is robust regardless of the other
-/// fields. Returns `None` for empty/garbage input.
-fn parse_login_shell(passwd_line: &str) -> Option<String> {
-    let line = passwd_line.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let shell = line.rsplit(':').next()?.trim();
-    if shell.is_empty() || !shell.contains('/') {
-        // A bare/missing shell field (no path) is not a usable shell.
-        return None;
-    }
-    Some(shell.to_string())
-}
-
-/// Build the `CommandBuilder` for the shell, host-hopping under Flatpak.
-///
-/// Separated from `spawn_pty` and parameterized on `in_flatpak` so the argv
-/// construction is unit-testable without a real sandbox (mirrors the approach
-/// taken for the git host-hop in PR #60).
-fn build_shell_command(
-    in_flatpak: bool,
-    dir: &Path,
-    shell: &str,
-    winch_marker: &str,
-) -> CommandBuilder {
-    if in_flatpak {
-        // Working dir MUST go through `--directory=`; `CommandBuilder::cwd`
-        // would only move the flatpak-spawn wrapper, not the host shell.
-        let mut cmd = CommandBuilder::new("flatpak-spawn");
-        cmd.arg("--host");
-        cmd.arg(format!("--directory={}", dir.display()));
-        cmd.arg("--env=TERM=xterm-256color");
-        cmd.arg("--env=COLORTERM=truecolor");
-        // Allocate the PTY on the HOST side via `script`, rather than letting
-        // the sandbox-side PTY be merely forwarded. The forwarded PTY is a real
-        // tty (isatty() holds, so vim/htop/colours work), but its controlling-
-        // terminal session lives with the sandbox-side `flatpak-spawn`, not the
-        // host shell — so the host bash's tcsetpgrp() fails ("cannot set
-        // terminal process group / no job control"). `script` creates a fresh
-        // PTY on the host and makes the host shell its session leader, which
-        // restores job control and silences that startup banner.
-        //
-        // Resize caveat: when the sandbox PTY is resized, the kernel sends
-        // SIGWINCH to *its* foreground group — the sandbox-side flatpak-spawn,
-        // in a different PID namespace — never to the host `script`. So `script`
-        // never re-copies the new winsize to the host PTY and full-screen TUIs
-        // (vim/htop) keep drawing at the stale size. We bridge that by tagging
-        // this `script` with a unique marker (an inert shell comment that lands
-        // in its argv) so `terminal_resize` can re-trigger it with
-        // `flatpak-spawn --host pkill -WINCH -f <marker>`. `exec` keeps the
-        // shell single-layered (the comment is dropped by exec, so only
-        // `script`'s own argv carries the marker).
-        cmd.arg("script");
-        cmd.arg("-qec");
-        cmd.arg(format!("exec {shell} # {winch_marker}"));
-        cmd.arg("/dev/null");
-        cmd
-    } else {
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.cwd(dir);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd
-    }
+/// Build the `CommandBuilder` for the shell. Separated from `terminal_open`
+/// so the argv construction is unit-testable.
+fn build_shell_command(dir: &Path, shell: &str) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.cwd(dir);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd
 }
 
 /// Decide the working directory: explicit `cwd` wins, else the workspace root,
@@ -430,12 +329,7 @@ pub async fn terminal_open(
     on_event: Channel<TerminalEvent>,
 ) -> Result<String, String> {
     let dir = resolve_cwd(&state, workspace_id.as_deref(), cwd.as_deref());
-    let in_flatpak = crate::providers::is_flatpak();
-    let shell = if in_flatpak {
-        flatpak_host_shell()
-    } else {
-        native_shell()
-    };
+    let shell = native_shell();
 
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -447,10 +341,7 @@ pub async fn terminal_open(
         })
         .map_err(|e| format!("Failed to open pty: {e}"))?;
 
-    // Unique per-session marker so `terminal_resize` can target this exact
-    // host `script` with SIGWINCH (Flatpak resize bridge; see build_shell_command).
-    let winch_marker = format!("clai-pty-{}", uuid::Uuid::new_v4());
-    let cmd = build_shell_command(in_flatpak, &dir, &shell, &winch_marker);
+    let cmd = build_shell_command(&dir, &shell);
     let child = pair
         .slave
         .spawn_command(cmd)
@@ -476,7 +367,6 @@ pub async fn terminal_open(
         writer: Mutex::new(writer),
         killer: Mutex::new(killer),
         closed: Arc::clone(&closed),
-        winch_marker: if in_flatpak { Some(winch_marker) } else { None },
     });
 
     spawn_io_threads(reader, child, on_event, closed);
@@ -531,25 +421,7 @@ pub async fn terminal_resize(
             pixel_height: 0,
         })
         .map_err(|e| format!("Failed to resize terminal: {e}"))?;
-    // Flatpak: the resize above never reaches the host `script` (SIGWINCH goes
-    // to the sandbox-side flatpak-spawn), so explicitly nudge it to re-copy the
-    // new winsize to the host PTY. Fire-and-forget; native sessions skip this.
-    if let Some(marker) = handle.winch_marker.as_deref() {
-        send_host_winch(marker);
-    }
     Ok(())
-}
-
-/// Flatpak-only: tell the host-side `script` to re-read the (just-resized) PTY
-/// winsize by sending it SIGWINCH via the host. Spawned on a detached thread
-/// that reaps the child so it can neither zombie nor block the resize call.
-fn send_host_winch(marker: &str) {
-    let marker = marker.to_string();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("flatpak-spawn")
-            .args(["--host", "pkill", "-WINCH", "-f", &marker])
-            .output();
-    });
 }
 
 /// Close a terminal session: kill the child (which unblocks the reader thread)
@@ -574,61 +446,9 @@ mod tests {
     }
 
     #[test]
-    fn flatpak_command_host_hops_with_directory_flag() {
-        let dir = Path::new("/home/u/.clai/workspaces/abc");
-        let cmd = build_shell_command(true, dir, "bash", "clai-pty-test");
-        let argv = argv(&cmd);
-        // Program + args; cwd goes via --directory=, not CommandBuilder::cwd.
-        assert_eq!(argv[0], "flatpak-spawn");
-        assert!(argv.contains(&"--host".to_string()));
-        assert!(argv.contains(&"--directory=/home/u/.clai/workspaces/abc".to_string()));
-        // Host shell is wrapped in `script` so the PTY is allocated host-side
-        // (restores job control across the flatpak-spawn portal hop).
-        assert!(argv.contains(&"script".to_string()));
-        assert!(argv.contains(&"-qec".to_string()));
-        // The shell is exec'd via script's -c arg, tagged with a unique marker
-        // (an inert comment) so terminal_resize can pkill -WINCH it.
-        assert!(argv
-            .iter()
-            .any(|a| a.contains("exec bash") && a.contains("clai-pty-test")));
-        assert_eq!(argv.last().unwrap(), "/dev/null");
-        // The --directory flag must precede `--host` + the host command
-        // before the host command).
-        let dir_idx = argv
-            .iter()
-            .position(|a| a.starts_with("--directory="))
-            .unwrap();
-        let host_idx = argv.iter().position(|a| a == "--host").unwrap();
-        let script_idx = argv.iter().position(|a| a == "script").unwrap();
-        assert!(dir_idx < script_idx && host_idx < script_idx);
-    }
-
-    #[test]
-    fn native_command_uses_a_real_shell_not_flatpak_spawn() {
-        let cmd = build_shell_command(false, Path::new("/tmp"), "/bin/zsh", "");
-        let argv = argv(&cmd);
-        assert_eq!(argv[0], "/bin/zsh");
-        assert_ne!(argv[0], "flatpak-spawn");
-        assert!(!argv.iter().any(|a| a.starts_with("--directory=")));
-    }
-
-    #[test]
-    fn parse_login_shell_extracts_field_7() {
-        // Standard getent line, with trailing newline.
-        assert_eq!(
-            parse_login_shell("juacker:x:1000:1000:Juan:/home/juacker:/usr/bin/zsh\n"),
-            Some("/usr/bin/zsh".to_string())
-        );
-        // gecos containing spaces/other content still resolves the last field.
-        assert_eq!(
-            parse_login_shell("root:x:0:0:root:/root:/bin/bash"),
-            Some("/bin/bash".to_string())
-        );
-        // Empty / garbage / no-path shell field -> None (caller falls back).
-        assert_eq!(parse_login_shell(""), None);
-        assert_eq!(parse_login_shell("   "), None);
-        assert_eq!(parse_login_shell("nopasswdline"), None);
-        assert_eq!(parse_login_shell("u:x:1:1::/home/u:"), None);
+    fn native_command_uses_a_real_shell() {
+        let cmd = build_shell_command(Path::new("/tmp"), "/bin/zsh");
+        assert_eq!(argv(&cmd), ["/bin/zsh"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -694,7 +514,6 @@ mod tests {
                 writer: Mutex::new(writer),
                 killer: Mutex::new(killer),
                 closed: Arc::clone(&closed),
-                winch_marker: None,
             });
             registry.insert(id.to_owned(), handle).unwrap();
             spawn_io_threads(reader, child, Channel::new(|_| Ok(())), Arc::clone(&closed));
@@ -738,7 +557,6 @@ mod tests {
             writer: Mutex::new(writer),
             killer: Mutex::new(child.clone_killer()),
             closed: Arc::clone(&closed),
-            winch_marker: None,
         });
 
         assert!(registry.insert("late".to_owned(), handle).is_err());

@@ -30,12 +30,9 @@ fn binary() -> Option<&'static Path> {
 }
 
 /// Why the bus cannot be filtered here, worded for the user; `None` when it
-/// can. Under Flatpak bwrap runs on the host, where the proxy would have to
-/// run too.
+/// can.
 pub(crate) fn unavailable_reason() -> Option<&'static str> {
-    if crate::providers::is_flatpak() {
-        Some("the Flatpak build cannot filter the session bus yet")
-    } else if binary().is_none() {
+    if binary().is_none() {
         Some("xdg-dbus-proxy is not installed")
     } else {
         None
@@ -46,7 +43,7 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 /// for. `Ok(None)` when there is no session bus to filter; an error, worded
 /// for the user, when there is one but it cannot be filtered here.
 pub(crate) fn plan(workspace_root: &Path) -> Result<Option<SessionBusProxy>, String> {
-    let Some(bus) = super::linux_bwrap::resolve_session_bus_socket(false) else {
+    let Some(bus) = super::linux_bwrap::resolve_session_bus_socket() else {
         return Ok(None);
     };
     if let Some(reason) = unavailable_reason() {

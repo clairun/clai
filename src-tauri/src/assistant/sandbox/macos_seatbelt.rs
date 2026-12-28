@@ -116,9 +116,7 @@ fn validate_profile_paths(command: &SandboxCommand) -> Result<(), String> {
 /// absent inside the sandbox" — the same ENOENT an unsandboxed shell would
 /// hit — instead of aborting EVERY sandboxed command for the agent. Pruning
 /// can only ever REMOVE access, never widen it. Mirrors
-/// `linux_bwrap::prune_missing_grants` (which additionally has to probe the
-/// host namespace under Flatpak; macOS has no such split, so a plain
-/// in-process probe is correct).
+/// `linux_bwrap::prune_missing_grants`.
 fn prune_missing_grants(command: &mut SandboxCommand) {
     command.profile.filesystem.path_grants.retain(|grant| {
         let exists = grant.host_path.exists();

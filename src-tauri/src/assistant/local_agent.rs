@@ -1622,9 +1622,7 @@ impl ClaudeTurnCommand<'_> {
         // Pin the subprocess cwd to the agent's workspace root. Without it, Claude
         // Code inherits CLAI's launch cwd (the repo on a dev box) and its
         // auto-memory loader pulls in unrelated projects's memory.
-        // Env for the Claude Code process — see `claude_code_host_env`. Injected
-        // via the host-command helper so it survives the `flatpak-spawn` hop (the
-        // host CLI runs in the host's environment).
+        // Env for the Claude Code process — see `claude_code_host_env`.
         let idle_ms = crate::assistant::tools::CLI_MCP_CLIENT_TIMEOUT
             .as_millis()
             .to_string();
@@ -2064,9 +2062,6 @@ async fn run_codex_turn(
         checked = codex_app_server::check_codex_cli(version_command) =>
             checked.map_err(LocalAgentRunError::failed)?,
     };
-    // Env (MCP token + timeout) goes through the helper so it survives the
-    // `flatpak-spawn --host` hop — under Flatpak the host CLI runs in the
-    // host's environment, not the sandbox's.
     let (mut command, binary) =
         cli_command(connection, &codex_host_env(mcp_token), Some(workspace_root))
             .map_err(LocalAgentRunError::failed)?;
@@ -3127,9 +3122,6 @@ async fn run_opencode_turn(
 
     let config_content = opencode_config_content(mcp_url, mcp_token)?;
 
-    // Env (incl. the MCP config blob) goes through the helper so it survives
-    // the `flatpak-spawn --host` hop — under Flatpak the host CLI runs in the
-    // host's environment, not the sandbox's.
     let (mut command, binary) = cli_command(
         connection,
         &opencode_host_env(&config_content),
