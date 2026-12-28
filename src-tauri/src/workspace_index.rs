@@ -250,16 +250,6 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    /// Whether `id`, absent from the index, may still exist: its folder, or a
-    /// folder that could hold it, was not readable at start.
-    pub fn may_be_unreadable(&self, id: &str) -> bool {
-        !self.scan_errors.is_empty()
-            || self
-                .load_failures
-                .iter()
-                .any(|failure| failure.path.ends_with(id))
-    }
-
     /// Insert an already-built locator, no `config.json` read involved.
     /// Used to undo a `remove_workspace` when the deletion it was part of
     /// failed and the workspace is still on disk.

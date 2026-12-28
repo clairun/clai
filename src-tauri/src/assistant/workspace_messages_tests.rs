@@ -911,12 +911,6 @@ async fn the_pass_at_start_does_not_deliver_a_result_dropped_meanwhile() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let index = &world.core.state.workspace_index;
         let locator = index.write().unwrap().remove_workspace(product).unwrap();
-        let reason =
-            crate::workspace_index::LoadFailureReason::InvalidConfig { line: 1, column: 1 };
-        index
-            .write()
-            .unwrap()
-            .record_failure(locator.root_path.clone(), reason);
         let sent =
             send_task_message(&world.reviewers, &second.id, "Go on", MessageOrigin::User).await;
         assert!(sent.unwrap().run.is_some());
@@ -1104,26 +1098,31 @@ async fn a_result_nobody_can_take_is_dropped_for_good() {
     assert_eq!(stored(&world.product.pool).await, (0, 0, 0));
 }
 
-/// A deleted asker is not a missing one: a folder that could not be read at
-/// this start may be back at the next.
+/// It is missing from the index while it is being deleted, after that, and
+/// when its folder could not be read at this start.
 #[tokio::test]
-async fn a_result_waits_for_an_unreadable_workspace_but_not_for_a_deleted_one() {
+async fn a_result_waits_for_a_missing_workspace_until_new_input_arrives() {
     let world = connected_world().await;
-    world.undelivered().await;
-    let id = &world.product.workspace_id;
+    let id = world.undelivered().await;
     let index = &world.core.state.workspace_index;
-    let reason = crate::workspace_index::LoadFailureReason::InvalidConfig { line: 1, column: 1 };
-    {
-        let mut index = index.write().unwrap();
-        index.remove_workspace(id);
-        index.record_failure(root(&world, id), reason);
-    }
-    deliver_undelivered(&world.reviewers).await;
+    let product = &world.product.workspace_id;
+    let locator = index.write().unwrap().remove_workspace(product).unwrap();
+    assert!(deliver_undelivered(&world.reviewers).await.is_empty());
     assert_eq!(world.owed().await, 1);
+    // The deletion failed.
+    index.write().unwrap().insert_locator(locator);
+    world.resume_reviewers().await;
+    world.quiet().await;
+    assert_eq!((world.owed().await, world.results().await.len()), (0, 1));
 
-    index.write().unwrap().load_failures.clear();
-    deliver_undelivered(&world.reviewers).await;
-    assert_eq!(world.owed().await, 0);
+    world.follow_up(&id, "And now?").await.unwrap();
+    index.write().unwrap().remove_workspace(product).unwrap();
+    until_quiet(&world.reviewers).await;
+    assert_eq!((world.owed().await, world.task(&id).await.cycle_no), (1, 2));
+    let sent = send_task_message(&world.reviewers, &id, "Go on", MessageOrigin::User).await;
+    assert!(sent.unwrap().run.is_some());
+    until_quiet(&world.reviewers).await;
+    assert_eq!(world.task(&id).await.cycle_no, 3);
 }
 
 /// The follow-up arrives while the task is at work and waits for the write

@@ -280,7 +280,7 @@ async fn deliver_without_waking(
     let written = match write_result(deps, task, asked_by).await {
         Ok(written) => written,
         Err(error) => {
-            tracing::error!(
+            tracing::warn!(
                 task_id = task.id,
                 asked_by = asked_by.workspace_id,
                 error,
@@ -354,8 +354,8 @@ pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) -> Vec<(AssistantD
 }
 
 /// Writes the result into the asker's database, at most once per cycle.
-/// `None` when nothing was written and nothing will be: the asker is gone or
-/// disconnected, or it already has this result.
+/// `None` when nothing was written and nothing will be: the conversation that
+/// asked is gone, the two are disconnected, or it already has this result.
 async fn write_result(
     deps: &AssistantDeps,
     task: &WorkspaceTaskRow,
@@ -369,14 +369,10 @@ async fn write_result(
             "Dropped a task result for another workspace"
         );
     };
-    let Some(asker) = locator(&deps.state, &asked_by.workspace_id)? else {
-        let index = deps.state.workspace_index.read();
-        if index.is_ok_and(|index| index.may_be_unreadable(&asked_by.workspace_id)) {
-            return Err("the workspace that asked could not be read".to_string());
-        }
-        dropped("the workspace that asked is gone");
-        return Ok(None);
-    };
+    // It may be back at the next start: its folder could not be read at this
+    // one, or its deletion fails.
+    let asker = locator(&deps.state, &asked_by.workspace_id)?
+        .ok_or("the workspace that asked is not in the list of workspaces")?;
     let origin = MessageOrigin::WorkspaceTask {
         workspace_id: deps.workspace_id.clone(),
         workspace_title: locator(&deps.state, &deps.workspace_id)?
