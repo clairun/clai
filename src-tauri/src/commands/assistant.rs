@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 use crate::assistant::compaction_budget::CompactionBudget;
@@ -25,7 +25,6 @@ use crate::db::DbPool;
 use crate::AppState;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +89,32 @@ pub struct OneToolCall {
 #[serde(rename_all = "camelCase")]
 pub struct OneConnection {
     connection_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneRun {
+    workspace_id: String,
+    run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessage {
+    workspace_id: String,
+    session_id: String,
+    message: String,
+    connection_id: String,
+    images: Option<Vec<ContentPart>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditQueuedMessage {
+    workspace_id: String,
+    session_id: String,
+    message_id: String,
+    text: String,
 }
 
 /// A session and the provider connection it would run on.
@@ -436,30 +461,31 @@ pub fn connection_supports_images(core: Core, params: OneConnection) -> Result<b
     ))
 }
 
-#[tauri::command]
-pub async fn assistant_send_message(
-    workspace_id: String,
-    session_id: String,
-    message: String,
-    connection_id: String,
-    images: Option<Vec<ContentPart>>,
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn send_message(
+    core: Core,
+    params: SendMessage,
 ) -> Result<AssistantSendMessageResult, String> {
+    let SendMessage {
+        workspace_id,
+        session_id,
+        message,
+        connection_id,
+        images,
+    } = params;
     // Only image parts may ride a user send; reject anything else so the
     // frontend can't smuggle tool/assistant content into a user message.
     let images = images.unwrap_or_default();
     validate_send_images(&images)?;
     let (target_pool, session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    provider_connection(state.inner(), &connection_id)?;
+        session_in_workspace(&core.state, &workspace_id, &session_id).await?;
+    provider_connection(&core.state, &connection_id)?;
     let mut content = vec![ContentPart::Text { text: message }];
     content.extend(images);
     let deps = AssistantDeps {
         workspace_id,
         pool: target_pool,
-        state: state.inner().clone(),
-        host: Arc::new(app),
+        state: core.state,
+        host: core.host,
     };
     let sent = dispatcher::send_message(&deps, &session, content, &connection_id).await?;
     Ok(AssistantSendMessageResult {
@@ -470,17 +496,18 @@ pub async fn assistant_send_message(
     })
 }
 
-#[tauri::command]
-pub async fn assistant_compact_session(
-    workspace_id: String,
-    session_id: String,
-    connection_id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn compact_session(
+    core: Core,
+    params: SessionConnection,
 ) -> Result<AssistantCompactionResult, String> {
+    let SessionConnection {
+        workspace_id,
+        session_id,
+        connection_id,
+    } = params;
     let (target_pool, mut session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
-    let connection = provider_connection(state.inner(), &connection_id)?;
+        session_in_workspace(&core.state, &workspace_id, &session_id).await?;
+    let connection = provider_connection(&core.state, &connection_id)?;
     if repository::active_run_id(&target_pool, &session.id)
         .await?
         .is_some()
@@ -488,24 +515,24 @@ pub async fn assistant_compact_session(
         return Err("Wait for the current assistant run to finish before compacting.".to_string());
     }
 
-    let summary_working_dir = state.workspace_root(&workspace_id);
+    let summary_working_dir = core.state.workspace_root(&workspace_id);
     // The attempt's deadline also covers loading its history.
     let deadline = crate::assistant::compaction::attempt_deadline();
     let emit = |session: &AssistantSession, event: AssistantUiEvent| {
-        let _ = emit_event(&app, &workspace_id, session, None, event);
+        let _ = emit_event(core.host.as_ref(), &workspace_id, session, None, event);
     };
     // The workspace session's connection as selected now: switching the
     // session to another connection supersedes this summary even while
     // this one stays configured.
     let current_connection = || {
         let selected = crate::commands::workspace::workspace_preferred_connection_id(
-            state.inner(),
+            &core.state,
             &workspace_id,
         )
         .ok()
         .flatten();
         if selected.as_deref() == Some(connection_id.as_str()) {
-            provider_connection(state.inner(), &connection_id).ok()
+            provider_connection(&core.state, &connection_id).ok()
         } else {
             None
         }
@@ -570,16 +597,14 @@ pub async fn compaction_pause(
 /// a run was active, not yet picked up). Atomic against delivery: if a run
 /// grabbed it in the meantime, this errors and the message stays. Emits
 /// `MessageDeleted` on success so every open view drops it.
-#[tauri::command]
-pub async fn assistant_delete_queued_message(
-    workspace_id: String,
-    session_id: String,
-    message_id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn delete_queued_message(core: Core, params: OneMessage) -> Result<(), String> {
+    let OneMessage {
+        workspace_id,
+        session_id,
+        message_id,
+    } = params;
     let (target_pool, session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
+        session_in_workspace(&core.state, &workspace_id, &session_id).await?;
     let deleted =
         signals::delete_pending_user_message(&target_pool, &session.id, &message_id).await?;
     if !deleted {
@@ -589,7 +614,7 @@ pub async fn assistant_delete_queued_message(
         );
     }
     emit_event(
-        &app,
+        core.host.as_ref(),
         &workspace_id,
         &session,
         None,
@@ -603,21 +628,19 @@ pub async fn assistant_delete_queued_message(
 /// delivery: if a run grabbed it in the meantime, this errors and the
 /// message stays as-is. Emits `AssistantMessageUpdated` on success so every
 /// open view swaps in the new text.
-#[tauri::command]
-pub async fn assistant_edit_queued_message(
-    workspace_id: String,
-    session_id: String,
-    message_id: String,
-    text: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn edit_queued_message(core: Core, params: EditQueuedMessage) -> Result<(), String> {
+    let EditQueuedMessage {
+        workspace_id,
+        session_id,
+        message_id,
+        text,
+    } = params;
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("A queued message can't be empty — delete it instead.".to_string());
     }
     let (target_pool, session) =
-        session_in_workspace(state.inner(), &workspace_id, &session_id).await?;
+        session_in_workspace(&core.state, &workspace_id, &session_id).await?;
     let updated =
         signals::edit_pending_user_message(&target_pool, &session.id, &message_id, text).await?;
     let Some(message) = updated else {
@@ -627,7 +650,7 @@ pub async fn assistant_edit_queued_message(
         );
     };
     emit_event(
-        &app,
+        core.host.as_ref(),
         &workspace_id,
         &session,
         None,
@@ -676,14 +699,12 @@ pub fn list_pending_asks(params: OneWorkspace) -> Vec<ask_user::PendingAsk> {
     ask_user::pending_for_workspace(&params.workspace_id)
 }
 
-#[tauri::command]
-pub async fn assistant_cancel_run(
-    workspace_id: String,
-    run_id: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AssistantRun, String> {
-    let (target_pool, run) = run_in_workspace(&state, &workspace_id, &run_id).await?;
+pub async fn cancel_run(core: Core, params: OneRun) -> Result<AssistantRun, String> {
+    let OneRun {
+        workspace_id,
+        run_id,
+    } = params;
+    let (target_pool, run) = run_in_workspace(&core.state, &workspace_id, &run_id).await?;
     let run = run_to_stop(&target_pool, run).await?;
     let run_id = run.id.clone();
 
@@ -698,8 +719,8 @@ pub async fn assistant_cancel_run(
         let deps = AssistantDeps {
             workspace_id,
             pool: target_pool.clone(),
-            state: state.inner().clone(),
-            host: Arc::new(app),
+            state: core.state,
+            host: core.host,
         };
         workspace_tasks::stop_task(&deps, &task.id).await?;
         return Ok(repository::get_run(&target_pool, &run_id)
@@ -719,7 +740,7 @@ pub async fn assistant_cancel_run(
         repository::update_run_status(&target_pool, &run_id, RunStatus::Cancelled, None).await?;
 
     emit_event(
-        &app,
+        core.host.as_ref(),
         &workspace_id,
         &session,
         Some(&run_id),
@@ -1008,6 +1029,241 @@ mod tests {
             call(&core, "assistant_compaction_pause", pause).await,
             Ok(json!(paused_until))
         );
+    }
+
+    /// The events the window received, without their envelopes.
+    fn events(host: &TestHost) -> Vec<Value> {
+        let envelopes = host.conversation().into_iter();
+        envelopes
+            .map(|envelope| envelope["event"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_during_a_run_waits_and_can_be_edited_or_deleted() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            host: host.clone(),
+            ..core_with_connection(&fixture)
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let run = start_run(&pool, &session.id).await;
+        let send = |images: Value| {
+            let params = json!({
+                "workspaceId": WORKSPACE_ID,
+                "sessionId": session.id,
+                "message": "and this",
+                "connectionId": "conn",
+                "images": images,
+            });
+            call(&core, "assistant_send_message", params)
+        };
+
+        let sent = send(json!([image()])).await.unwrap();
+        assert_eq!(sent["queued"], true);
+        assert_eq!(sent["run"]["id"], json!(run.id));
+        let mut content = text("and this");
+        content.push(image());
+        assert_eq!(sent["message"]["content"], json!(content));
+        let second = send(Value::Null).await.unwrap();
+        assert_eq!(second["message"]["content"], json!(text("and this")));
+
+        let edit = |message: &Value, new_text: &str| {
+            let params = json!({
+                "workspaceId": WORKSPACE_ID,
+                "sessionId": session.id,
+                "messageId": message["id"],
+                "text": new_text,
+            });
+            call(&core, "assistant_edit_queued_message", params)
+        };
+        let delete = |message: &Value| {
+            let params = json!({
+                "workspaceId": WORKSPACE_ID,
+                "sessionId": session.id,
+                "messageId": message["id"],
+            });
+            call(&core, "assistant_delete_queued_message", params)
+        };
+        let (first, second) = (&sent["message"], &second["message"]);
+        assert_eq!(edit(first, " better ").await, Ok(Value::Null));
+        assert_eq!(delete(second).await, Ok(Value::Null));
+        let saved = repository::list_messages(&pool, &session.id).await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(json!(saved[0].id), first["id"]);
+        assert_eq!(json!(saved[0].content), json!(text("better")));
+
+        let published = events(&host);
+        let kinds: Vec<_> = published.iter().map(|event| &event["type"]).collect();
+        assert_eq!(
+            kinds,
+            [
+                "message_created",
+                "message_created",
+                "assistant_message_updated",
+                "message_deleted"
+            ]
+        );
+        assert_eq!(published[2]["payload"]["message"], json!(saved[0]));
+        assert_eq!(published[3]["payload"]["message_id"], second["id"]);
+
+        assert_eq!(
+            edit(first, "  ").await,
+            Err(json!(
+                "A queued message can't be empty — delete it instead."
+            ))
+        );
+        assert_eq!(
+            edit(second, "late").await,
+            Err(json!(
+                "This message was already picked up by the agent and can no longer be edited."
+            ))
+        );
+        assert_eq!(
+            delete(second).await,
+            Err(json!(
+                "This message was already picked up by the agent and can no longer be removed."
+            ))
+        );
+        assert_eq!(events(&host).len(), 4, "a refusal publishes nothing");
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_saves_and_publishes_nothing() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            host: host.clone(),
+            ..core_with_connection(&fixture)
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let send = |workspace_id: &str, connection_id: &str, images: Vec<ContentPart>| {
+            let params = json!({
+                "workspaceId": workspace_id,
+                "sessionId": session.id,
+                "message": "go",
+                "connectionId": connection_id,
+                "images": images,
+            });
+            call(&core, "assistant_send_message", params)
+        };
+
+        let refused = send(WORKSPACE_ID, "conn", vec![image_with_path("/etc/passwd")]).await;
+        let error = refused.unwrap_err();
+        assert!(
+            error.as_str().unwrap().contains("image-store reference"),
+            "{error}"
+        );
+        assert_eq!(
+            send(OTHER_WORKSPACE_ID, "conn", vec![]).await,
+            Err(json!(format!(
+                "Assistant session not found: {}",
+                session.id
+            )))
+        );
+        assert_eq!(
+            send(WORKSPACE_ID, "gone", vec![]).await,
+            Err(json!("Provider connection not found: gone"))
+        );
+        assert_eq!(
+            repository::count_session_messages(&pool, &session.id).await,
+            Ok(0)
+        );
+        assert!(host.conversation().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_signals_a_live_run_and_ends_one_that_nothing_is_running() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            host: host.clone(),
+            ..core_with_connection(&fixture)
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        let run = start_run(&pool, &session.id).await;
+        let stop = |run_id: &str| {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "runId": run_id });
+            call(&core, "assistant_cancel_run", params)
+        };
+
+        let live =
+            runtime::register_run(runtime::LiveRunKey::new(WORKSPACE_ID, &session.id), &run.id);
+        assert_eq!(stop(&run.id).await, Ok(json!(run)));
+        assert!(live.token().is_cancelled());
+        assert!(
+            host.conversation().is_empty(),
+            "the run itself publishes its end"
+        );
+        drop(live);
+
+        let stopped = stop(&run.id).await.unwrap();
+        assert_eq!(stopped["status"], "cancelled");
+        let [event] = &host.conversation()[..] else {
+            panic!("one event: {:?}", host.conversation());
+        };
+        assert_eq!(event["runId"], json!(run.id));
+        assert_eq!(
+            event["event"],
+            json!({ "type": "run_cancelled", "payload": { "run": stopped } })
+        );
+
+        assert_eq!(stop(&run.id).await, Ok(stopped), "it already ended");
+        assert_eq!(
+            stop("gone").await,
+            Err(json!("Assistant run not found: gone"))
+        );
+        assert_eq!(host.conversation().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn compacting_waits_for_the_run_and_does_nothing_to_a_short_conversation() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            host: host.clone(),
+            ..core_with_connection(&fixture)
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session = repository::create_session(&pool, Default::default())
+            .await
+            .unwrap();
+        say(&pool, &session.id, text("short")).await;
+        let run = start_run(&pool, &session.id).await;
+        let compact = |connection_id: &str| {
+            let params = json!({
+                "workspaceId": WORKSPACE_ID,
+                "sessionId": session.id,
+                "connectionId": connection_id,
+            });
+            call(&core, "assistant_compact_session", params)
+        };
+
+        assert_eq!(
+            compact("gone").await,
+            Err(json!("Provider connection not found: gone"))
+        );
+        assert_eq!(
+            compact("conn").await,
+            Err(json!(
+                "Wait for the current assistant run to finish before compacting."
+            ))
+        );
+        repository::complete_run(&pool, &run.id, RunStatus::Completed, None, None)
+            .await
+            .unwrap();
+        assert_eq!(compact("conn").await, Ok(json!({})));
+        assert!(host.conversation().is_empty());
     }
 
     #[tokio::test]

@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use crate::assistant::sandbox::filesystem::{normalize_path, CLI_PROJECT_CONFIG_DIRS};
 use std::sync::RwLock;
@@ -1211,8 +1210,8 @@ fn resolve_workspace_provider_selection(
     })
 }
 
-/// The connection the workspace session uses now, as
-/// [`workspace_get_or_create_session`] reports it.
+/// The connection the workspace session uses now, as [`get_or_create_session`]
+/// reports it.
 pub(crate) fn workspace_preferred_connection_id(
     state: &AppState,
     workspace_id: &str,
@@ -1379,24 +1378,19 @@ fn details_files(
     Ok((memories, artifact_tree_stats(root_path)))
 }
 
-#[tauri::command]
-pub async fn workspace_get_details(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDetails {
     workspace_id: Option<String>,
     options: WorkspaceDetailsOptions,
-    state: State<'_, AppState>,
-) -> Result<WorkspaceDetails, String> {
-    workspace_details(state.inner(), workspace_id, options).await
 }
 
-/// The body of [`workspace_get_details`], taking a plain [`AppState`] so the
-/// tests can reach it: the `options` callsite below decides whether the
-/// payload carries the file walk, and driving [`details_files`] directly would
-/// leave this function free to ignore its own argument.
-async fn workspace_details(
-    state: &AppState,
-    workspace_id: Option<String>,
-    options: WorkspaceDetailsOptions,
-) -> Result<WorkspaceDetails, String> {
+pub async fn details(core: Core, params: GetDetails) -> Result<WorkspaceDetails, String> {
+    let GetDetails {
+        workspace_id,
+        options,
+    } = params;
+    let state = &core.state;
     let descriptor = resolve_workspace_descriptor(state, workspace_id)?;
     if let Some(root_path) = &descriptor.root_path {
         ensure_agent_workspace_root(root_path)?;
@@ -1675,24 +1669,30 @@ pub fn search_artifacts(
     Ok(matches)
 }
 
-#[tauri::command]
-pub async fn workspace_get_or_create_session(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetOrCreateSession {
     workspace_id: Option<String>,
-    state: State<'_, AppState>,
+}
+
+pub async fn get_or_create_session(
+    core: Core,
+    params: GetOrCreateSession,
 ) -> Result<WorkspaceSessionBinding, String> {
-    let descriptor = resolve_workspace_descriptor(state.inner(), workspace_id)?;
+    let state = &core.state;
+    let descriptor = resolve_workspace_descriptor(state, params.workspace_id)?;
     if let Some(root_path) = &descriptor.root_path {
         ensure_agent_workspace_root(root_path)?;
     }
 
     let workspace_pool = state.workspace_db(&descriptor.workspace_id).await?;
-    let provider_selection = resolve_workspace_provider_selection(state.inner(), &descriptor)?;
+    let provider_selection = resolve_workspace_provider_selection(state, &descriptor)?;
     let provider_connection_id = provider_selection.preferred_connection_id;
     // One manager session per (workspace, manager); user chats and scheduled
     // ticks share it. Task delegations get their own task sessions
     // (`tools::workspace_tasks`). Without a Main there is nothing to look up
     // by, so each call starts a fresh unowned session.
-    let session = match workspace_default_agent_id(state.inner(), &descriptor.workspace_id)? {
+    let session = match workspace_default_agent_id(state, &descriptor.workspace_id)? {
         Some(manager_id) => {
             repository::find_or_create_manager_session(&workspace_pool, &manager_id).await?
         }
@@ -2803,42 +2803,38 @@ pub async fn tasks_before(
 /// Stop a task's current cycle. Returns the task as it now is: `stopping`
 /// until its run winds down, `stopped` at once when no run was active, and
 /// unchanged — not an error — when it already ended.
-#[tauri::command]
-pub async fn workspace_stop_task(
+pub async fn stop_task(
+    core: Core,
     request: WorkspaceTaskActionRequest,
-    app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<WorkspaceTaskResponse, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(request.workspace_id))?;
-    let pool = state.workspace_db(&workspace_id).await?;
+    let workspace_id = resolve_workspace_id(&core.state, Some(request.workspace_id))?;
+    let pool = core.state.workspace_db(&workspace_id).await?;
     let deps = crate::assistant::engine::AssistantDeps {
         workspace_id: workspace_id.clone(),
         pool,
-        state: state.inner().clone(),
-        host: Arc::new(app),
+        state: core.state.clone(),
+        host: core.host,
     };
     let task = crate::assistant::tools::workspace_tasks::stop_task(&deps, &request.task_id)
         .await?
         .into_task();
-    let agent_names = workspace_agent_display_names(state.inner(), &workspace_id);
+    let agent_names = workspace_agent_display_names(&core.state, &workspace_id);
     Ok(task.into_response(&workspace_id, &agent_names))
 }
 
 /// Send the user's message to a task: queue for its current run or resume
 /// it as a new cycle.
-#[tauri::command]
-pub async fn workspace_send_task_message(
+pub async fn send_task_message(
+    core: Core,
     request: WorkspaceTaskMessageRequest,
-    app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<crate::assistant::workspace_tasks_repo::WorkspaceTaskSendResponse, String> {
-    let workspace_id = resolve_workspace_id(state.inner(), Some(request.workspace_id))?;
-    let pool = state.workspace_db(&workspace_id).await?;
+    let workspace_id = resolve_workspace_id(&core.state, Some(request.workspace_id))?;
+    let pool = core.state.workspace_db(&workspace_id).await?;
     let deps = crate::assistant::engine::AssistantDeps {
         workspace_id,
         pool,
-        state: state.inner().clone(),
-        host: Arc::new(app),
+        state: core.state,
+        host: core.host,
     };
     crate::assistant::tools::workspace_tasks::send_task_message(
         &deps,
@@ -3751,11 +3747,13 @@ async fn count_session_messages(pool: &DbPool, manager_id: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::dispatcher;
     use crate::assistant::host_tests::TestHost;
-    use crate::assistant::types::{RunStatus, RunTrigger};
+    use crate::assistant::tools::workspace_tasks;
+    use crate::assistant::types::{MessageOrigin, RunStatus, RunTrigger};
     use crate::assistant::workspace_agents::workspace_agent_rows_from;
     use crate::commands::path_grants::approval_destination_tests::{
-        Fixture, ASSIGNMENT_ID, MAIN_ID, OTHER_WORKSPACE_ID, WORKSPACE_ID,
+        Fixture, ASSIGNMENT_ID, DEFINITION_ID, MAIN_ID, OTHER_WORKSPACE_ID, WORKSPACE_ID,
     };
     use crate::config::global_agents::ResolvedAgent;
     use crate::config::workspace_config::ScheduleSurface;
@@ -4868,6 +4866,220 @@ mod tests {
         assert_eq!(times(preview(cron, Value::Null).await), 3);
         let interval = json!({ "type": "interval", "intervalMinutes": 5 });
         assert_eq!(times(preview(interval, json!(3)).await), 1);
+    }
+
+    /// A task assigned in the fixture's workspace; the id of its session.
+    async fn assign_task(pool: &DbPool, task_id: &str) -> String {
+        let task = workspace_tasks_repo::NewTask {
+            id: task_id,
+            created_by_workspace_agent_id: Some(MAIN_ID),
+            assigned_to_workspace_agent_id: ASSIGNMENT_ID,
+            assigned_agent_definition_id: DEFINITION_ID,
+            title: "Review",
+            instructions: "Review it",
+            lineage: Default::default(),
+        };
+        workspace_tasks::create_assignment(pool, &task, Ok("conn"), MessageOrigin::User)
+            .await
+            .unwrap()
+            .expect("the task's session")
+    }
+
+    /// Starts the task's run in the database only: no turn runs.
+    async fn open_cycle(pool: &DbPool, session_id: &str) -> AssistantRun {
+        let connection = |id: &str| {
+            let connection = json!({
+                "id": id, "name": id, "protocolId": "openai", "providerId": "openai",
+                "authMode": "developer_api_key", "secretRef": "unused", "modelId": "model",
+                "enabled": true, "createdAt": 1, "updatedAt": 1,
+            });
+            serde_json::from_value(connection).ok()
+        };
+        match dispatcher::claim(pool, WORKSPACE_ID, session_id, connection).await {
+            Ok(dispatcher::Kick::Started { run, .. }) => run,
+            other => panic!("the task did not start: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_working_task_waits_for_its_run() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        let session_id = assign_task(&pool, "task-1").await;
+        let run = open_cycle(&pool, &session_id).await;
+        let message = |task_id: &str, text: &str| {
+            let request = json!({
+                "workspaceId": WORKSPACE_ID, "taskId": task_id, "message": text,
+            });
+            send(&core, "workspace_send_task_message", request)
+        };
+
+        let sent = message("task-1", "also the tests").await.unwrap();
+        assert_eq!(sent["queued"], true);
+        assert_eq!(sent["run"]["id"], json!(run.id));
+        assert_eq!(sent["task"]["id"], "task-1");
+        assert_eq!(sent["message"]["origin"], json!({ "kind": "user" }));
+        assert_eq!(sent["message"]["content"][0]["text"], "also the tests");
+        let [event] = &host.conversation()[..] else {
+            panic!("one event: {:?}", host.conversation());
+        };
+        assert_eq!(event["sessionId"], json!(session_id));
+        assert_eq!(event["event"]["type"], "message_created");
+        assert_eq!(
+            event["event"]["payload"]["message"]["id"],
+            sent["message"]["id"]
+        );
+
+        assert_eq!(
+            message("task-1", " ").await,
+            Err(json!("invalid_input: message is required."))
+        );
+        assert_eq!(
+            message("gone", "hello").await,
+            Err(json!("not_found: workspace task gone does not exist."))
+        );
+        assert_eq!(host.conversation().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_task_or_its_run_stops_the_task() {
+        let fixture = Fixture::new();
+        let host = TestHost::without_user();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: host.clone(),
+        };
+        let pool = fixture.state.workspace_db(WORKSPACE_ID).await.unwrap();
+        assign_task(&pool, "waiting").await;
+        let working = assign_task(&pool, "working").await;
+        open_cycle(&pool, &working).await;
+        let stopped_by_run = assign_task(&pool, "stopped-by-run").await;
+        let run = open_cycle(&pool, &stopped_by_run).await;
+        let stop = |task_id: &str| {
+            let request = json!({ "workspaceId": WORKSPACE_ID, "taskId": task_id });
+            send(&core, "workspace_stop_task", request)
+        };
+
+        let waiting = stop("waiting").await.unwrap();
+        assert_eq!(waiting["status"], "stopped", "it had no run to wind down");
+        let working = stop("working").await.unwrap();
+        assert_eq!(working["status"], "stopping");
+        let params = json!({ "workspaceId": WORKSPACE_ID, "runId": run.id });
+        let stopped = call(&core, "assistant_cancel_run", params).await.unwrap();
+        assert_eq!(stopped["id"], json!(run.id));
+
+        let updates: Vec<_> = host
+            .conversation()
+            .into_iter()
+            .map(|envelope| envelope["event"].clone())
+            .collect();
+        let [first, second, third] = &updates[..] else {
+            panic!("one update for each task: {updates:?}");
+        };
+        for (update, task) in [(first, &waiting), (second, &working)] {
+            assert_eq!(update["type"], "task_updated");
+            assert_eq!(update["payload"]["task"], *task);
+        }
+        assert_eq!(third["payload"]["task"]["id"], "stopped-by-run");
+        assert_eq!(third["payload"]["task"]["status"], "stopping");
+
+        assert_eq!(stop("waiting").await, Ok(waiting), "it already ended");
+        assert_eq!(
+            stop("gone").await,
+            Err(json!("not_found: workspace task gone does not exist."))
+        );
+        assert_eq!(host.conversation().len(), 3);
+    }
+
+    /// The window can ask before it knows a workspace: `/settings` typed on
+    /// the index page sends `default`.
+    #[tokio::test]
+    async fn without_a_workspace_id_the_most_recently_changed_one_opens() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        fixture
+            .state
+            .update_workspace_config(OTHER_WORKSPACE_ID, |config| {
+                config.updated_at += 1;
+                Ok(())
+            })
+            .unwrap();
+        let opened = async |id: Option<Value>| {
+            let mut params = json!({ "options": { "includeFiles": false } });
+            if let Some(id) = id {
+                params["workspaceId"] = id;
+            }
+            let session = call(&core, "workspace_get_or_create_session", params.clone())
+                .await
+                .unwrap();
+            let details = call(&core, "workspace_get_details", params).await.unwrap();
+            assert_eq!(details["session"]["id"], session["session"]["id"]);
+            details["workspaceId"].clone()
+        };
+
+        assert_eq!(opened(Some(json!(WORKSPACE_ID))).await, WORKSPACE_ID);
+        for id in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("default")),
+        ] {
+            assert_eq!(opened(id.clone()).await, OTHER_WORKSPACE_ID, "{id:?}");
+        }
+
+        let unknown = json!({ "workspaceId": "gone", "options": { "includeFiles": false } });
+        for method in ["workspace_get_details", "workspace_get_or_create_session"] {
+            assert_eq!(
+                call(&core, method, unknown.clone()).await,
+                Err(json!("Workspace not found: gone"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_workspace_reuses_its_conversation_and_names_its_connection() {
+        let workspace = DetailsWorkspace::new().await;
+        let connection = json!({
+            "id": "conn", "name": "Local", "protocolId": "openai", "providerId": "openai",
+            "authMode": "developer_api_key", "secretRef": "unused", "modelId": "model",
+            "enabled": true, "createdAt": 1, "updatedAt": 1,
+        });
+        workspace
+            .state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_provider_connection(serde_json::from_value(connection).unwrap())
+            .unwrap();
+        let core = Core {
+            state: workspace.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let open = || {
+            let params = json!({ "workspaceId": DETAILS_WORKSPACE_ID });
+            call(&core, "workspace_get_or_create_session", params)
+        };
+        let details = |options: Value| {
+            let params = json!({ "workspaceId": DETAILS_WORKSPACE_ID, "options": options });
+            call(&core, "workspace_get_details", params)
+        };
+
+        let opened = open().await.unwrap();
+        assert_eq!(opened["providerConnectionId"], "conn");
+        assert_eq!(open().await, Ok(opened.clone()));
+
+        let with_files = details(json!({ "includeFiles": true })).await.unwrap();
+        assert_eq!(with_files["session"], opened["session"]);
+        assert_eq!(with_files["providerConnectionNames"], json!(["Local"]));
+        assert_ne!(with_files["artifactCount"], 0);
+        let header = details(json!({ "includeFiles": false })).await.unwrap();
+        assert_eq!(header["artifactCount"], 0);
+        assert!(details(json!({})).await.is_err(), "the flag has no default");
     }
 
     #[tokio::test]
@@ -6278,10 +6490,9 @@ mod tests {
     const DETAILS_OTHER_AGENT_ID: &str = "99999999-9999-4999-8999-999999999999";
 
     /// A workspace on disk (memories, artifacts, `config.json`) plus the
-    /// `AppState` and database that [`workspace_details`] resolves it
-    /// through, so the command body can be called the way the IPC layer calls
-    /// it. The helper-level tests above cannot see the command decide what to
-    /// pass; this can.
+    /// `AppState` and database that [`details`] resolves it through. The
+    /// helper-level tests above cannot see the method decide what to pass;
+    /// this can.
     struct DetailsWorkspace {
         _temp: tempfile::TempDir,
         state: AppState,
@@ -6343,13 +6554,15 @@ mod tests {
         }
 
         async fn details(&self, json: &str) -> WorkspaceDetails {
-            workspace_details(
-                &self.state,
-                Some(DETAILS_WORKSPACE_ID.to_string()),
-                options_from_ipc(json),
-            )
-            .await
-            .expect("details")
+            let core = Core {
+                state: self.state.clone(),
+                host: TestHost::without_user(),
+            };
+            let params = GetDetails {
+                workspace_id: Some(DETAILS_WORKSPACE_ID.to_string()),
+                options: options_from_ipc(json),
+            };
+            details(core, params).await.expect("details")
         }
     }
 
@@ -6465,10 +6678,10 @@ mod tests {
         assert!(scheduler.get_definition(DETAILS_MANAGER_ID).is_none());
     }
 
-    /// The command's own wiring: the file walk is opt-in, and the opting in
-    /// happens at [`workspace_details`]'s callsite, not inside
-    /// [`details_files`]. A callsite that ignores `options` and always asks
-    /// for the files passes every helper-level test above and fails here.
+    /// The method's own wiring: the file walk is opt-in, and the opting in
+    /// happens where [`details`] calls [`details_files`]. A call that ignores
+    /// `options` and always asks for the files passes every helper-level test
+    /// above and fails here.
     #[tokio::test]
     async fn the_details_command_walks_the_files_only_when_its_options_asked_for_them() {
         let workspace = DetailsWorkspace::new().await;

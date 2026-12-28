@@ -27,6 +27,7 @@ use crate::assistant::tools::{execute_tool, ToolExecutionContext};
 use crate::assistant::types::{AssistantSession, ContentPart, RunStatus};
 use crate::assistant::workspace_tasks_repo::{self, TaskStatus};
 use crate::config::FilesystemPathAccess;
+use crate::core::methods::{tests::call, Core};
 use crate::db::test_support::workspace_pool;
 use crate::db::DbPool;
 use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
@@ -41,8 +42,8 @@ pub(crate) struct TestHost {
     route: RequestRoute,
     routed: Mutex<Vec<Routed>>,
     published: Mutex<Vec<Published>>,
-    /// The ids of the messages published as created.
-    messages: Mutex<Vec<String>>,
+    /// Every conversation event, as the window receives it.
+    conversation: Mutex<Vec<serde_json::Value>>,
 }
 
 /// A request the host was asked to route.
@@ -87,7 +88,7 @@ impl TestHost {
             route,
             routed: Mutex::default(),
             published: Mutex::default(),
-            messages: Mutex::default(),
+            conversation: Mutex::default(),
         })
     }
 
@@ -101,6 +102,10 @@ impl TestHost {
 
     pub(crate) fn published(&self) -> Vec<Published> {
         self.published.lock().unwrap().clone()
+    }
+
+    pub(crate) fn conversation(&self) -> Vec<serde_json::Value> {
+        self.conversation.lock().unwrap().clone()
     }
 }
 
@@ -122,15 +127,14 @@ impl EngineHost for TestHost {
                 workspace_id.map(str::to_string),
                 pending,
             ),
-            EngineEvent::Conversation(envelope) => match &envelope.event {
-                AssistantUiEvent::AskUserRequested { .. } => Published::Asked,
-                AssistantUiEvent::AskUserResolved { .. } => Published::Answered,
-                AssistantUiEvent::MessageCreated { message } => {
-                    self.messages.lock().unwrap().push(message.id.clone());
-                    return Ok(());
+            EngineEvent::Conversation(envelope) => {
+                self.conversation.lock().unwrap().push(json!(envelope));
+                match &envelope.event {
+                    AssistantUiEvent::AskUserRequested { .. } => Published::Asked,
+                    AssistantUiEvent::AskUserResolved { .. } => Published::Answered,
+                    _ => return Ok(()),
                 }
-                _ => return Ok(()),
-            },
+            }
         };
         self.published.lock().unwrap().push(event);
         Ok(())
@@ -688,32 +692,129 @@ async fn run_statuses(pool: &DbPool, session_id: &str) -> Vec<RunStatus> {
     statuses
 }
 
-/// What the desktop's send button does: the message is saved and published,
-/// and a run starts.
+fn core(deps: &AssistantDeps) -> Core {
+    Core {
+        state: deps.state.clone(),
+        host: deps.host.clone(),
+    }
+}
+
+/// What the window's send button does: the message is saved and published,
+/// and a run starts and answers it.
 #[tokio::test]
 async fn a_send_saves_the_message_publishes_it_and_starts_a_run() {
+    const WS: &str = "ws-send";
     let url = provider(|_| async { done() }).await;
-    let (_workspace, deps, host, session) = workspace_with_main("ws-send", url).await;
+    let (_workspace, deps, host, session) = workspace_with_main(WS, url).await;
 
-    let sent = bounded(dispatcher::send_message(
-        &deps,
-        &session,
-        text("go"),
-        "conn",
-    ))
-    .await
-    .unwrap();
+    let params = json!({
+        "workspaceId": WS,
+        "sessionId": session.id,
+        "message": "go",
+        "connectionId": "conn",
+        "images": [],
+    });
+    let sent = bounded(call(&core(&deps), "assistant_send_message", params))
+        .await
+        .unwrap();
 
-    assert!(!sent.queued);
-    let run = sent.run.expect("the send starts a run");
-    assert!(run.status.is_active(), "{run:?}");
-    assert_eq!(host.messages.lock().unwrap()[0], sent.message.id);
+    assert_eq!(sent["session"]["id"], json!(session.id));
+    assert_eq!(sent["queued"], false);
+    let message_id = &sent["message"]["id"];
+    let run_id = sent["run"]["id"].as_str().expect("the send starts a run");
     let saved = repository::list_messages(&deps.pool, &session.id).await;
-    assert_eq!(saved.unwrap()[0].id, sent.message.id);
+    assert_eq!(json!(saved.unwrap()[0].id), *message_id);
 
     assert!(until_quiet(&deps).await.is_empty());
-    let run = repository::get_run(&deps.pool, &run.id).await.unwrap();
+    let run = repository::get_run(&deps.pool, run_id).await.unwrap();
     assert!(matches!(run.unwrap().status, RunStatus::Completed));
+    let events = host.conversation();
+    let kinds: Vec<_> = events.iter().map(|event| &event["event"]["type"]).collect();
+    assert_eq!(
+        kinds[..4],
+        [
+            "message_created",
+            "queued_messages_delivered",
+            "run_queued",
+            "run_started"
+        ]
+    );
+    assert_eq!(events[0]["event"]["payload"]["message"]["id"], *message_id);
+    assert_eq!(events[2]["runId"], run_id);
+}
+
+/// "Compact" summarizes the conversation on the connection the workspace
+/// uses, and is dropped when the workspace moved to another one.
+#[tokio::test]
+async fn compacting_stores_a_summary_unless_the_workspace_changed_connection() {
+    const WS: &str = "ws-compact";
+    let url = provider(|_| async { done() }).await;
+    let (_workspace, deps, host, session) = workspace_with_main(WS, url).await;
+    // The newest 20,000 tokens are kept, so only the first message is
+    // summarized.
+    for words in [15_000, 15_000, 30] {
+        let message = repository::CreateMessageParams {
+            session_id: session.id.clone(),
+            role: crate::assistant::types::MessageRole::User,
+            content: text(&"a ".repeat(words)),
+            provider_metadata: None,
+            run_id: None,
+        };
+        repository::create_message(&deps.pool, message)
+            .await
+            .unwrap();
+    }
+    let mut other = deps.provider_connection("conn").unwrap();
+    other.id = "other".to_string();
+    let added = deps
+        .state
+        .config_manager
+        .lock()
+        .unwrap()
+        .add_provider_connection(other);
+    added.unwrap();
+    let core = core(&deps);
+    let use_connection = |id: &str| {
+        let params = json!({ "workspaceId": WS, "providerConnectionId": id });
+        call(&core, "workspace_set_provider", params)
+    };
+    let compact = || {
+        let params = json!({
+            "workspaceId": WS, "sessionId": session.id, "connectionId": "conn",
+        });
+        bounded(call(&core, "assistant_compact_session", params))
+    };
+    let events = || -> Vec<_> {
+        let events = host.conversation().into_iter();
+        events.map(|envelope| envelope["event"].clone()).collect()
+    };
+
+    use_connection("other").await.unwrap();
+    assert_eq!(
+        compact().await,
+        Err(json!(
+            "Compaction was superseded by a newer change and was discarded."
+        ))
+    );
+    let [failed] = &events()[..] else {
+        panic!("one update: {:?}", events());
+    };
+    assert_eq!(failed["payload"]["update"]["phase"], "failed");
+    assert_eq!(failed["payload"]["update"]["failure"], "superseded");
+
+    use_connection("conn").await.unwrap();
+    let compacted = compact().await.unwrap();
+    assert_eq!(compacted["compaction"]["sessionId"], json!(session.id));
+    let [_, started, stored, completed] = &events()[..] else {
+        panic!("three more events: {:?}", events());
+    };
+    assert_eq!(started["payload"]["update"]["phase"], "started");
+    assert_eq!(stored["type"], "session_compacted");
+    assert_eq!(
+        stored["payload"]["summary_message"]["id"],
+        compacted["summaryMessage"]["id"]
+    );
+    assert_eq!(completed["payload"]["update"]["phase"], "completed");
 }
 
 /// The provider refuses every request with a picture, as it would a damaged
