@@ -842,7 +842,8 @@ export type SystemAppEntry = { id: string, name: string, };
 /**
  * User selection persisted in `~/.clai/config.json`. `editor`/`terminal`
  * hold a probe-table id, the sentinel `"custom"`, or None for the
- * default behavior (xdg-open / the terminal resolution chain).
+ * default behavior (the system's text editor for a file, xdg-open for a
+ * folder / the terminal resolution chain).
  */
 export type SystemAppsConfig = { editor: string | null, 
 /**
