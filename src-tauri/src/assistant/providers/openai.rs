@@ -226,6 +226,9 @@ fn chat_request(
 ) -> Result<reqwest::Request, ProviderError> {
     let url = endpoint_url(connection, "chat/completions");
     let mut body = build_request_body(request, brand == catalog::GEMINI_ID);
+    if let Some(level) = connection.thinking_level {
+        body["reasoning_effort"] = json!(level);
+    }
     if asks_for_usage(connection, brand, &url) {
         body["stream_options"] = json!({ "include_usage": true });
     }
@@ -946,7 +949,7 @@ fn parse_sse_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assistant::types::{ContentPart, MessageRole, ProviderInputMessage};
+    use crate::assistant::types::{ContentPart, MessageRole, ProviderInputMessage, ThinkingLevel};
     use futures::StreamExt;
 
     #[test]
@@ -1198,6 +1201,7 @@ mod tests {
             base_url: None,
             secret_ref: "provider-connection::t".into(),
             model_id: String::new(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -1273,6 +1277,32 @@ mod tests {
                 "{brand} at {base:?}"
             );
         }
+    }
+
+    #[test]
+    fn thinking_level_is_the_reasoning_effort_and_absent_by_default() {
+        let request = CompletionRequest {
+            run_id: "r".into(),
+            session_id: "s".into(),
+            model_id: "m".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            images: HashMap::new(),
+        };
+        let sent = |connection: &ProviderConnection| -> serde_json::Value {
+            let outbound =
+                chat_request(&Client::new(), connection, "openai", None, &request).unwrap();
+            let body = outbound.body().and_then(reqwest::Body::as_bytes).unwrap();
+            serde_json::from_slice(body).unwrap()
+        };
+        let mut connection = conn_with_brand("openai");
+        let body = sent(&connection);
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+        connection.thinking_level = Some(ThinkingLevel::XHigh);
+        assert_eq!(sent(&connection)["reasoning_effort"], "xhigh");
     }
 
     /// Token usage from the final Chat Completions chunk.

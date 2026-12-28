@@ -7,6 +7,7 @@ import type {
   ProviderCatalogEntry,
   ProviderConnection,
   ProviderDescriptor,
+  ThinkingLevel,
 } from '../../generated/bindings';
 import styles from './ProviderSettings.module.css';
 // The add/edit form opens in a portal modal over the settings modal —
@@ -32,6 +33,8 @@ interface ConnectionForm {
   apiKey: string;
   baseUrl: string;
   modelId: string;
+  /** Unset leaves the provider's own default. */
+  thinkingLevel?: ThinkingLevel;
   enabled: boolean;
   authMode: AuthMode | null;
   /** Env vars for a CLI connection's process; unused for API connections. */
@@ -81,6 +84,14 @@ const initialForm: ConnectionForm = {
   enabled: true,
   authMode: null,
   envRows: [],
+};
+
+const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
 };
 
 const CLI_BINARY_PLACEHOLDERS: Record<string, string> = {
@@ -274,6 +285,8 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     [adapters, form.protocolId],
   );
   const isCliAdapter = selectedAdapter?.isCliBacked === true;
+  // CLAI passes no level to OpenCode, whose level names differ per model.
+  const hasThinkingLevel = form.protocolId !== 'opencode';
   const requiresKey = selectedEntry ? selectedEntry.requiresApiKey : true;
   const baseUrlLocked = selectedEntry?.baseUrlLocked === true;
   // Without a URL a custom entry sends its key to the official API; legacy URL-less connections stay exempt.
@@ -416,6 +429,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
         apiKey: '',
         baseUrl: connection.baseUrl || '',
         modelId: connection.modelId,
+        thinkingLevel: connection.thinkingLevel,
         enabled: connection.enabled,
         authMode: connection.authMode || null,
         envRows: rowsFromEntries(connection.env),
@@ -516,6 +530,8 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     const brandId = form.providerId || form.protocolId;
     // Only CLI connections spawn a process; API connections have no env.
     const env = isCliAdapter ? rowsToEnvVars(form.envRows) : undefined;
+    // An update without a level clears the stored one.
+    const thinkingLevel = hasThinkingLevel ? form.thinkingLevel : undefined;
 
     try {
       if (editingId) {
@@ -528,6 +544,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
           authMode,
           baseUrl: form.baseUrl.trim() || null,
           modelId: form.modelId.trim(),
+          thinkingLevel,
           accountLabel: null,
           enabled: form.enabled,
           // The full list replaces the stored env, so removing every row
@@ -544,6 +561,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
           authMode,
           baseUrl: form.baseUrl.trim() || null,
           modelId: form.modelId.trim(),
+          thinkingLevel,
           accountLabel: null,
           env: env?.length ? env : undefined,
         });
@@ -561,7 +579,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
     } finally {
       setSaving(false);
     }
-  }, [editingId, form, isCliAdapter, requiresKey, baseUrlMissing, loadData]);
+  }, [editingId, form, isCliAdapter, hasThinkingLevel, requiresKey, baseUrlMissing, loadData]);
 
   const handleDelete = useCallback(async (connection: ProviderConnection) => {
     const confirmed = await askOnce(`Delete provider connection "${connection.name}"? This cannot be undone.`, {
@@ -765,7 +783,10 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                     )}
                   </div>
                   <span className={styles.providerCommand}>
-                    <code>{connection.modelId.trim() || 'default model'}</code> • <code>
+                    <code>{connection.modelId.trim() || 'default model'}</code>
+                    {connection.protocolId !== 'opencode' && connection.thinkingLevel && (
+                      <> • <code>{THINKING_LEVEL_LABELS[connection.thinkingLevel]}</code></>
+                    )} • <code>
                       {connection.authMode === 'subscription_login'
                         ? (connection.baseUrl || CLI_BINARY_PLACEHOLDERS[connection.protocolId] || connection.protocolId)
                         : (connection.baseUrl || defaultBaseUrlFor(catalogEntryForConnection(connection, catalog), connection.protocolId))}
@@ -1005,6 +1026,33 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                   </p>
                 )}
               </div>
+
+              {hasThinkingLevel && (
+                <div className={modalStyles.field}>
+                  <label className={modalStyles.label} htmlFor="provider-conn-thinking-level">Thinking level</label>
+                  <select
+                    id="provider-conn-thinking-level"
+                    className={modalStyles.select}
+                    value={form.thinkingLevel ?? ''}
+                    onChange={(e) => setForm((current) => ({
+                      ...current,
+                      thinkingLevel: (e.target.value || undefined) as ThinkingLevel | undefined,
+                    }))}
+                    aria-describedby="provider-conn-thinking-level-hint"
+                    disabled={saving}
+                  >
+                    <option value="">Provider default</option>
+                    {Object.entries(THINKING_LEVEL_LABELS).map(([level, label]) => (
+                      <option key={level} value={level}>{label}</option>
+                    ))}
+                  </select>
+                  <p id="provider-conn-thinking-level-hint" className={modalStyles.hint}>
+                    How much the model reasons before it answers. Not every model accepts every level; if the
+                    provider refuses it, the run fails with the provider's message. A change applies from the next
+                    message; in a running conversation the provider may then re-read the whole history at full price.
+                  </p>
+                </div>
+              )}
 
               {/* Endpoint: CLI binary path, editable base URL, or locked-with-override */}
               {isCliAdapter ? (

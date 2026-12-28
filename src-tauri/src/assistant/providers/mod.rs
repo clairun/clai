@@ -219,6 +219,7 @@ mod tests {
             base_url: None,
             secret_ref: "provider-connection::conn".to_string(),
             model_id: model_id.to_string(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

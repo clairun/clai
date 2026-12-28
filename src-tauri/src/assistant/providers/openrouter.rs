@@ -117,6 +117,7 @@ mod tests {
             base_url: None,
             secret_ref: "provider-connection::test".into(),
             model_id: "openrouter/auto".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
