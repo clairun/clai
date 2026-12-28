@@ -1030,6 +1030,7 @@ mod tests {
             base_url: None,
             secret_ref: format!("provider-connection::{id}"),
             model_id: String::new(),
+            thinking_level: None,
             account_label: None,
             enabled,
             created_at: 0,

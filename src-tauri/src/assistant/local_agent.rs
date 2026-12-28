@@ -1669,6 +1669,9 @@ impl ClaudeTurnCommand<'_> {
         if !model_id.is_empty() {
             command.arg("--model").arg(model_id);
         }
+        if let Some(level) = self.connection.thinking_level {
+            command.arg("--effort").arg(level.to_string());
+        }
 
         // Opt-in: when `CLAI_CC_DEBUG` is truthy, route Claude Code's own debug
         // logging (incl. its MCP client) to a dedicated file. `--debug-file`
@@ -2304,6 +2307,7 @@ async fn run_codex_turn_app_server(
         thread_id: existing_thread_id.as_deref(),
         cwd: Some(cwd.as_ref()),
         model,
+        thinking_level: connection.thinking_level,
         developer_instructions: &developer_instructions,
         mcp_url,
         mcp_token_env: MCP_TOKEN_ENV,
@@ -3417,6 +3421,11 @@ fn add_codex_common_args(
     let model = connection.model_id.trim();
     if !model.is_empty() && model != "default" {
         command.arg("--model").arg(model);
+    }
+    if let Some(level) = connection.thinking_level {
+        command
+            .arg("-c")
+            .arg(format!("model_reasoning_effort=\"{level}\""));
     }
 
     if include_new_session_flags {
@@ -5745,6 +5754,7 @@ mod cli_tool_call_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::types::ThinkingLevel;
 
     /// CLI stderr can echo the prompt or a credential: the log counts the
     /// lines without their text, and the run keeps them for its failure
@@ -5819,6 +5829,7 @@ mod tests {
             base_url: None,
             secret_ref: String::new(),
             model_id: String::new(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             env: Vec::new(),
@@ -5898,6 +5909,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn turn_commands_carry_the_thinking_level_only_when_set() {
+        let claude_command = |connection: &ProviderConnection, is_new_session| {
+            let (command, _) = ClaudeTurnCommand {
+                connection,
+                workspace_root: Path::new("/ws"),
+                cli_session_id: "00000000-0000-0000-0000-000000000000",
+                is_new_session,
+                mcp_url: "http://127.0.0.1:4000/mcp",
+                mcp_token: "secret-token",
+                system_prompt: "system",
+                midrun_input: false,
+            }
+            .build()
+            .unwrap();
+            command
+        };
+        let checked = codex_app_server::isolating_codex_cli("codex-cli 0.170.0").unwrap();
+        let codex_command = |connection: &ProviderConnection, is_new_session| {
+            let mut command = Command::new("codex");
+            add_codex_common_args(
+                &mut command,
+                &checked,
+                connection,
+                "http://127.0.0.1:4000/mcp",
+                "system",
+                is_new_session,
+                Path::new("/ws"),
+            );
+            command
+        };
+        let args = |command: Command| -> Vec<String> {
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let mut claude = cli_connection(CLAUDE_CODE_PROVIDER_ID, Vec::new());
+        let mut codex = cli_connection(CODEX_PROVIDER_ID, Vec::new());
+        for is_new_session in [true, false] {
+            claude.thinking_level = None;
+            codex.thinking_level = None;
+            let sent = args(claude_command(&claude, is_new_session));
+            assert!(!sent.iter().any(|arg| arg == "--effort"), "{sent:?}");
+            let sent = args(codex_command(&codex, is_new_session));
+            assert!(
+                !sent
+                    .iter()
+                    .any(|arg| arg.contains("model_reasoning_effort")),
+                "{sent:?}"
+            );
+
+            claude.thinking_level = Some(ThinkingLevel::XHigh);
+            codex.thinking_level = Some(ThinkingLevel::XHigh);
+            let sent = args(claude_command(&claude, is_new_session));
+            assert!(
+                sent.windows(2).any(|pair| pair == ["--effort", "xhigh"]),
+                "{sent:?}"
+            );
+            let sent = args(codex_command(&codex, is_new_session));
+            assert!(
+                sent.windows(2)
+                    .any(|pair| pair == ["-c", r#"model_reasoning_effort="xhigh""#]),
+                "{sent:?}"
+            );
+        }
+    }
+
     fn cli_connection(protocol_id: &str, env: Vec<crate::config::McpEnvVar>) -> ProviderConnection {
         ProviderConnection {
             id: "connection".to_string(),
@@ -5908,6 +5989,7 @@ mod tests {
             base_url: None,
             secret_ref: String::new(),
             model_id: "default".to_string(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

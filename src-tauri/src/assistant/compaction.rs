@@ -1194,6 +1194,7 @@ mod tests {
                 base_url: Some(base_url),
                 secret_ref: "fixture".into(),
                 model_id: "fixture".into(),
+                thinking_level: Some(crate::assistant::types::ThinkingLevel::Medium),
                 account_label: None,
                 enabled: true,
                 created_at: 0,
@@ -1240,6 +1241,8 @@ mod tests {
                 (2..=u32::try_from(bodies.len()).unwrap()).collect::<Vec<_>>()
             );
             assert!(bodies[0].contains("original transcript"));
+            // A summary thinks at the connection's level, like a turn.
+            assert!(bodies[0].contains(r#""reasoning_effort":"medium""#));
             assert!(bodies.iter().all(|body| body == &bodies[0]));
         }
     }

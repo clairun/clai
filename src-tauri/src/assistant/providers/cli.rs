@@ -248,6 +248,9 @@ fn claude_summary_command(
     if !model.is_empty() && model != "default" {
         command.arg("--model").arg(model);
     }
+    if let Some(level) = connection.thinking_level {
+        command.arg("--effort").arg(level.to_string());
+    }
     Ok(command)
 }
 
@@ -292,6 +295,11 @@ async fn codex_summary_command(
     let model = connection.model_id.trim();
     if !model.is_empty() && model != "default" {
         command.arg("--model").arg(model);
+    }
+    if let Some(level) = connection.thinking_level {
+        command
+            .arg("-c")
+            .arg(format!("model_reasoning_effort=\"{level}\""));
     }
     command.arg("-");
     Ok(command)
@@ -999,6 +1007,7 @@ pub fn models_for_provider(provider_id: &str) -> Option<Vec<ModelInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::types::ThinkingLevel;
 
     fn cli_connection(provider_id: &str) -> ProviderConnection {
         ProviderConnection {
@@ -1010,6 +1019,7 @@ mod tests {
             base_url: None,
             secret_ref: String::new(),
             model_id: "default".to_string(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,
@@ -1098,6 +1108,66 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn args(command: &tokio::process::Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn summary_commands_carry_the_thinking_level_only_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = Some(dir.path());
+        // Written by another process: a script this one holds open for
+        // writing can be busy (ETXTBSY) when it is run.
+        let codex_cli = dir.path().join("codex");
+        let written = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '#!/bin/sh\necho codex-cli 0.170.0\n' > "$0" && chmod +x "$0""#)
+            .arg(&codex_cli)
+            .status()
+            .unwrap();
+        assert!(written.success());
+
+        let mut claude = cli_connection(CLAUDE_CODE_PROVIDER_ID);
+        let mut codex = cli_connection(CODEX_PROVIDER_ID);
+        codex.base_url = Some(codex_cli.to_string_lossy().into_owned());
+        let mut opencode = cli_connection(OPENCODE_PROVIDER_ID);
+
+        let claude_default = args(&claude_summary_command(&claude, cwd, "system").unwrap());
+        let codex_default = args(&codex_summary_command(&codex, cwd, "system").await.unwrap());
+        let (command, _) = opencode_summary_command(&opencode, cwd, "system", "prompt").unwrap();
+        let opencode_default = args(&command);
+        assert!(!claude_default.iter().any(|arg| arg == "--effort"));
+        assert!(!codex_default
+            .iter()
+            .any(|arg| arg.contains("model_reasoning_effort")));
+
+        for connection in [&mut claude, &mut codex, &mut opencode] {
+            connection.thinking_level = Some(ThinkingLevel::XHigh);
+        }
+        let claude_args = args(&claude_summary_command(&claude, cwd, "system").unwrap());
+        assert!(
+            claude_args
+                .windows(2)
+                .any(|pair| pair == ["--effort", "xhigh"]),
+            "{claude_args:?}"
+        );
+        let codex_args = args(&codex_summary_command(&codex, cwd, "system").await.unwrap());
+        assert!(
+            codex_args
+                .windows(2)
+                .any(|pair| pair == ["-c", r#"model_reasoning_effort="xhigh""#]),
+            "{codex_args:?}"
+        );
+        // OpenCode is given no level.
+        let (command, _) = opencode_summary_command(&opencode, cwd, "system", "prompt").unwrap();
+        assert_eq!(args(&command), opencode_default);
     }
 
     fn summary_request() -> CompletionRequest {

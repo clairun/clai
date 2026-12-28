@@ -345,6 +345,7 @@ mod tests {
                 base_url: None,
                 secret_ref: format!("{prefix}::api-key"),
                 model_id: "m".into(),
+                thinking_level: None,
                 account_label: None,
                 enabled: true,
                 created_at: 0,
