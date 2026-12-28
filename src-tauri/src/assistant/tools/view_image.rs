@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use super::local::filesystem_policy;
-use super::{registry, ToolExecutionContext};
+use super::ToolExecutionContext;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::types::ContentPart;
 use crate::assistant::{display, image_store, providers, repository};
+use crate::config::ShellAccessMode;
 use crate::providers::{get_host_command, is_flatpak};
 
 pub const VIEW_IMAGE: &str = "view_image";
@@ -40,6 +41,13 @@ pub async fn execute(
     context: &ToolExecutionContext,
     params: ViewImageParams,
 ) -> Result<Value, String> {
+    if matches!(
+        context.run_context.execution.shell.mode,
+        ShellAccessMode::Off
+    ) {
+        return Err("Shell access is disabled for this agent".to_string());
+    }
+
     let run = repository::get_run(&deps.pool, &context.run_id).await?;
     let connection = run.and_then(|run| deps.provider_connection(&run.connection_id));
     if !connection.is_some_and(|connection| providers::connection_supports_images(&connection)) {
@@ -50,11 +58,7 @@ pub async fn execute(
     let file = filesystem_policy(context)?
         .authorize_read(&path)
         .map_err(|error| {
-            if registry::offers_path_grants(&context.run_context) {
-                format!("{error}. To ask the user for access, call `fs_request_grant`.")
-            } else {
-                error
-            }
+            format!("{error}. To ask the user for access, call `fs_request_grant`.")
         })?;
     let bytes = read_picture_file(&file)
         .await
@@ -255,7 +259,7 @@ pub(crate) mod tests {
     use crate::assistant::repository::CreateRunParams;
     use crate::assistant::run_context::RunContext;
     use crate::assistant::types::{ProviderConnection, RunStatus, RunTrigger};
-    use crate::config::{FilesystemPathAccess, FilesystemPathGrant, ShellAccessMode};
+    use crate::config::{FilesystemPathAccess, FilesystemPathGrant};
     use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
     use std::sync::Arc;
 
@@ -374,6 +378,11 @@ pub(crate) mod tests {
                 ..AppConfig::default()
             };
             let config = ConfigManager::new_for_tests(config, Default::default());
+            let mut run_context = RunContext {
+                workspace_root: workspace.path().to_path_buf(),
+                ..RunContext::default()
+            };
+            run_context.execution.shell.mode = ShellAccessMode::Restricted;
             Self {
                 deps: AssistantDeps {
                     workspace_id: "ws".into(),
@@ -386,10 +395,7 @@ pub(crate) mod tests {
                     run_id: run.id,
                     tool_call_id: None,
                     cancel_token: Default::default(),
-                    run_context: Arc::new(RunContext {
-                        workspace_root: workspace.path().to_path_buf(),
-                        ..RunContext::default()
-                    }),
+                    run_context: Arc::new(run_context),
                     had_warnings: Default::default(),
                     session_grants: Default::default(),
                     run_removed_ask_first: Default::default(),
@@ -494,28 +500,31 @@ pub(crate) mod tests {
         assert_eq!(fixture.refusal("shot.png").await, MODEL_CANNOT_SEE);
     }
 
+    #[tokio::test]
+    async fn an_agent_without_a_shell_is_refused() {
+        let mut fixture = Fixture::new("anthropic").await;
+        fixture.write("shot.png", &png(640, 480));
+        fixture.context.run_context = Arc::new(RunContext {
+            workspace_root: fixture.workspace.path().to_path_buf(),
+            ..RunContext::default()
+        });
+        let error = fixture.refusal("shot.png").await;
+        assert_eq!(error, "Shell access is disabled for this agent");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_link_out_of_the_workspace_needs_a_grant_on_its_target() {
-        let mut fixture = Fixture::new("anthropic").await;
+        let fixture = Fixture::new("anthropic").await;
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("secret.png");
         std::fs::write(&target, png(640, 480)).unwrap();
         let link = fixture.workspace.path().join("link.png");
         std::os::unix::fs::symlink(&target, link).unwrap();
 
-        // Only an agent with the shell is offered the tool that asks for one.
-        for (mode, hinted) in [
-            (ShellAccessMode::Off, false),
-            (ShellAccessMode::Restricted, true),
-        ] {
-            let mut run_context = (*fixture.context.run_context).clone();
-            run_context.execution.shell.mode = mode;
-            fixture.context.run_context = Arc::new(run_context);
-            let error = fixture.refusal("link.png").await;
-            assert!(error.contains("outside the agent's allowed filesystem grants"));
-            assert_eq!(error.contains("`fs_request_grant`"), hinted, "{error}");
-        }
+        let error = fixture.refusal("link.png").await;
+        assert!(error.contains("outside the agent's allowed filesystem grants"));
+        assert!(error.contains("`fs_request_grant`"), "{error}");
 
         let granted = |path: &Path| FilesystemPathGrant {
             path: path.display().to_string(),

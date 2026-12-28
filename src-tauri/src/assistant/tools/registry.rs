@@ -34,12 +34,13 @@ pub fn available_tools(
 
     tools.push(history_query_def());
     tools.push(create_vega_chart_def());
-    tools.push(view_image_def());
 
-    if offers_path_grants(context) {
-        tools.push(fs_request_grant_def());
-    }
+    // Only `bash_exec` and `view_image` use a path grant, so with the shell off
+    // there is nothing for `fs_request_grant` to unlock: offering it would only
+    // invite the agent to ask the user for access it still cannot use.
     if !matches!(context.execution.shell.mode, ShellAccessMode::Off) {
+        tools.push(view_image_def());
+        tools.push(fs_request_grant_def());
         tools.push(bash_exec_def());
     }
 
@@ -56,13 +57,6 @@ pub fn available_tools(
     tools.extend(external_tools.iter().cloned());
 
     tools
-}
-
-/// Whether an agent is offered `fs_request_grant`. A path grant is for
-/// `bash_exec`: with the shell off, `view_image` keeps to the workspace and
-/// the grants the agent already has.
-pub(super) fn offers_path_grants(context: &RunContext) -> bool {
-    !matches!(context.execution.shell.mode, ShellAccessMode::Off)
 }
 
 /// Why `net_request_access` is not offered to an agent, or `None` when it
@@ -420,7 +414,7 @@ mod tests {
 
         let shell_off = names(&context);
         assert!(!shell_off.contains(&"bash_exec".to_string()));
-        // A path grant is for `bash_exec`.
+        // Nothing left to an agent without a shell uses a path grant.
         assert!(!shell_off.contains(&"fs_request_grant".to_string()));
         for retired in ["fs_list", "fs_glob", "fs_read", "fs_write"] {
             assert!(!shell_off.contains(&retired.to_string()));
@@ -428,11 +422,12 @@ mod tests {
         // Tools that carry their own filesystem access survive shell-off.
         assert!(shell_off.contains(&"create_vega_chart".to_string()));
         assert!(shell_off.contains(&"history_query".to_string()));
-        assert!(shell_off.contains(&"view_image".to_string()));
+        assert!(!shell_off.contains(&"view_image".to_string()));
 
         context.execution.shell.mode = ShellAccessMode::Restricted;
         let shell_on = names(&context);
         assert!(shell_on.contains(&"bash_exec".to_string()));
+        assert!(shell_on.contains(&"view_image".to_string()));
         assert!(shell_on.contains(&"fs_request_grant".to_string()));
     }
 
