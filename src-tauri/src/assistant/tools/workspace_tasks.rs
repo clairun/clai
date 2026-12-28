@@ -138,9 +138,10 @@ pub async fn execute(
             answer["run"] = serde_json::json!(sent.run);
             Ok(answer)
         }
-        "workspace_sendMessage" => {
+        "workspace_listTeams" => workspace_messages::list_teams(deps),
+        "workspace_sendRequest" => {
             let params = serde_json::from_value(params)
-                .map_err(|e| format!("Invalid workspace_sendMessage params: {}", e))?;
+                .map_err(|e| format!("Invalid workspace_sendRequest params: {}", e))?;
             workspace_messages::send(deps, context, &roster, params).await
         }
         _ => Err(format!("Unknown workspace task tool: {}", tool_name)),

@@ -103,7 +103,7 @@ fn compact_result(tool_name: &str, result: &Value) -> Option<Value> {
         "workspace_assignTask"
         | "workspace_getTaskResult"
         | "workspace_stopTask"
-        | "workspace_sendMessage"
+        | "workspace_sendRequest"
         | "workspace_sendTaskMessage" => {
             if object.get("ok") != Some(&Value::Bool(true)) {
                 return None;

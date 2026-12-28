@@ -51,11 +51,11 @@ const REFUSALS: [&str; 6] = [
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SendWorkspaceMessageParams {
-    /// The connected workspace's id, exactly as shown in your instructions.
+pub struct SendWorkspaceRequestParams {
+    /// The team's `workspaceId`, exactly as `workspace_listTeams` shows it.
     pub workspace_id: String,
     pub message: String,
-    /// Only for a follow-up: the id of the task you gave that workspace.
+    /// Only for a follow-up: the id of the task you gave that team.
     #[serde(default)]
     pub task_id: Option<String>,
 }
@@ -73,12 +73,33 @@ pub(crate) struct WorkspaceMessage<'a> {
     pub(crate) task_id: Option<&'a str>,
 }
 
-/// The sender's half of `workspace_sendMessage`.
+/// The workspaces connected to the caller's, which agents know as teams. Read
+/// from the index at each call, so a change of the user shows within a run.
+pub(super) fn list_teams(deps: &AssistantDeps) -> Result<serde_json::Value, String> {
+    let index = deps
+        .state
+        .workspace_index
+        .read()
+        .map_err(|e| format!("Workspace index lock error: {e}"))?;
+    let connected = index.connected(&deps.workspace_id).into_iter();
+    let teams: Vec<_> = connected
+        .map(|other| {
+            let mut team = serde_json::json!({ "workspaceId": other.id, "name": other.title });
+            if !other.service_description.is_empty() {
+                team["description"] = other.service_description.into();
+            }
+            team
+        })
+        .collect();
+    Ok(serde_json::json!({ "ok": true, "teams": teams }))
+}
+
+/// The sender's half of `workspace_sendRequest`.
 pub(super) async fn send(
     deps: &AssistantDeps,
     context: &ToolExecutionContext,
     roster: &[WorkspaceAgentRow],
-    params: SendWorkspaceMessageParams,
+    params: SendWorkspaceRequestParams,
 ) -> Result<serde_json::Value, String> {
     if !deps.host.serves_connected_workspaces() {
         return Err("not_allowed: this run cannot message other workspaces.".to_string());

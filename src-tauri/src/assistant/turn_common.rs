@@ -92,7 +92,7 @@ pub(crate) fn render_origin_header(origin: &MessageOrigin) -> Option<String> {
                 enum_text(status).unwrap_or_default()
             ),
             Some(format!(
-                "workspace_sendMessage(workspaceId: {workspace_id}, taskId: {task_id})"
+                "workspace_sendRequest(workspaceId: {workspace_id}, taskId: {task_id})"
             )),
         ),
     };

@@ -65,8 +65,7 @@ pub struct SetServiceDescription {
 }
 
 /// Saves what the agents of connected workspaces are told this one does, on
-/// one line because it becomes part of a line of their prompt. Blank text
-/// clears it.
+/// one line. Blank text clears it.
 pub fn set_service_description(core: Core, params: SetServiceDescription) -> Result<(), String> {
     let words: Vec<&str> = params.description.split_whitespace().collect();
     let description = words.join(" ");
