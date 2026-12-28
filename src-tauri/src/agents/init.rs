@@ -55,8 +55,8 @@ pub async fn populate_scheduler_from_workspace_agents(
 /// progress and a pending "Run now" survive the edit; it is removed when the
 /// schedule or the agent is disabled. Idempotent — callable from startup
 /// (via `populate_scheduler_from_workspace_agents`) and from the
-/// `workspace_set_schedule` / `workspace_set_schedule_paused` Tauri
-/// commands so live state always tracks the file.
+/// `workspace_set_schedule` / `workspace_set_schedule_paused` methods so
+/// live state always tracks the file.
 pub fn apply_workspace_schedule(
     sched: &mut crate::agents::scheduler::Scheduler,
     config: &crate::config::WorkspaceConfig,

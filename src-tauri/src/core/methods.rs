@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assistant::host::EngineHost;
-use crate::assistant::providers;
+use crate::assistant::{providers, runtime};
 use crate::commands::{
-    agent_craft, assistant, credential_storage, fleet, global_agents, network_access, path_grants,
-    permissions, provider_connections, workspace, workspace_agents, workspace_connections,
+    agent_craft, app_info, assistant, credential_storage, fleet, global_agents, mcp_servers,
+    network_access, path_grants, permissions, provider_connections, skills, workspace,
+    workspace_agents, workspace_connections,
 };
 use crate::config::workspace_config;
+use crate::mcp::oauth;
 use crate::AppState;
 
 /// What a method works with. Clones share the same resources.
@@ -243,6 +245,65 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "workspace_preview_schedule" => answer(method, params, |params| async move {
             workspace::preview_schedule(params)
+        }),
+        "workspace_create" => answer(
+            method,
+            params,
+            |params: workspace::CreateWorkspace| async move {
+                workspace::create_workspace(params.title, &core.state).await
+            },
+        ),
+        "workspace_set_provider" => answer(method, params, |params| async move {
+            workspace::set_provider(core, params)
+        }),
+        "workspace_update_session_mcp" => {
+            answer(method, params, |Request { request }| async move {
+                workspace::update_session_mcp(core, request)
+            })
+        }
+        "workspace_run_now" => answer(method, params, |params| workspace::run_now(core, params)),
+        "workspace_set_schedule" => answer(method, params, |params| {
+            workspace::set_schedule(core, params)
+        }),
+        "workspace_set_schedule_paused" => answer(method, params, |params| {
+            workspace::set_schedule_paused(core, params)
+        }),
+        "workspace_mark_opened" => answer(method, params, |params| async move {
+            workspace::mark_opened(core, params)
+        }),
+        "workspace_is_unread" => answer(method, params, |params| async move {
+            workspace::is_unread(core, params)
+        }),
+        "workspace_set_starred" => answer(method, params, |params| async move {
+            workspace::set_starred(core, params)
+        }),
+        "skill_source_add" => answer(method, params, |Request { request }| {
+            skills::add_source(core, request)
+        }),
+        "skill_source_refresh" => answer(method, params, |params| {
+            skills::refresh_source(core, params)
+        }),
+        "skill_source_delete" => answer(method, params, |params| async move {
+            skills::delete_source(core, params)
+        }),
+        "get_mcp_server_catalog" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(oauth::catalog_entries())
+        }),
+        "get_mcp_server_icon" => answer(method, params, |params| {
+            mcp_servers::server_icon(core, params)
+        }),
+        "create_mcp_server" => answer(method, params, |Request { request }| {
+            mcp_servers::create(core, request)
+        }),
+        "update_mcp_server" => answer(method, params, |Request { request }| {
+            mcp_servers::update(core, request)
+        }),
+        "delete_mcp_server" => answer(method, params, |params| mcp_servers::delete(core, params)),
+        "app_version_detail" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(app_info::version_detail())
+        }),
+        "app_live_run_count" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(runtime::live_run_count())
         }),
         _ => return None,
     })
