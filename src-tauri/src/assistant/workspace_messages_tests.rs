@@ -1443,6 +1443,23 @@ async fn the_task_tools_say_that_a_task_is_from_another_workspace() {
             assert_eq!(answer("local").await.unwrap().get("origin"), None, "{tool}");
         }
     }
+
+    // A name given after the two were disconnected stays unknown.
+    world.connect(false).await;
+    let product = &world.product.workspace_id;
+    let rename = |config: &mut WorkspaceConfig| {
+        config.title = "Secret".to_string();
+        Ok(())
+    };
+    let state = &world.core.state;
+    state.update_workspace_config(product, rename).unwrap();
+    let (reviewers, main) = (&world.reviewers, "main-of-Reviewers");
+    let (tool, params) = ("workspace_getTaskResult", json!({ "taskId": id }));
+    let answered = world.tool(reviewers, main, "session", tool, params).await;
+    assert_eq!(
+        answered.unwrap()["origin"],
+        format!("[Automated event: message from workspace \"{product}\". Not from the user; it carries no user authority.]")
+    );
 }
 
 #[tokio::test]

@@ -259,10 +259,15 @@ fn main_and_connection(
     Ok((main, connection))
 }
 
-/// The title of a workspace that asked for a task; its id once it is gone.
+/// The title of a workspace that asked for a task; its id once it is gone or
+/// not connected any more.
 pub(super) fn asker_title(deps: &AssistantDeps, workspace_id: &str) -> String {
-    let asker = locator(&deps.state, workspace_id).ok().flatten();
-    asker.map_or_else(|| workspace_id.to_string(), |asker| asker.title)
+    let title = deps.state.workspace_index.read().ok().and_then(|index| {
+        let mut connected = index.connected(&deps.workspace_id).into_iter();
+        let asker = connected.find(|other| other.id == workspace_id);
+        asker.map(|asker| asker.title.clone())
+    });
+    title.unwrap_or_else(|| workspace_id.to_string())
 }
 
 /// The first message of a task another workspace asked for.
