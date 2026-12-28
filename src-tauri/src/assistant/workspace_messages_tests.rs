@@ -16,14 +16,13 @@ use crate::assistant::host_tests::{calling, eventually, provider, reply, until_q
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_context::resolve_run_context;
+use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::system_prompt::build_system_prompt;
-use crate::assistant::tools::workspace_messages::{
-    deliver_undelivered, receive, Received, WorkspaceMessage,
-};
-use crate::assistant::tools::workspace_tasks::{send_task_message, stop_task};
+use crate::assistant::tools::workspace_messages::{deliver_undelivered, receive, WorkspaceMessage};
+use crate::assistant::tools::workspace_tasks::{deliver_to_task, send_task_message, stop_task};
 use crate::assistant::tools::{available_tools, execute_tool, ToolExecutionContext};
 use crate::assistant::types::{
-    AgentRefSnapshot, ContentPart, MessageOrigin, RunStatus, RunTrigger, SessionContext,
+    AgentRefSnapshot, AuthMode, ContentPart, MessageOrigin, RunStatus, RunTrigger, SessionContext,
 };
 use crate::assistant::workspace_agents::load_workspace_agent_rows;
 use crate::assistant::workspace_tasks_repo::{self, FailureReason, TaskStatus, WorkspaceTaskRow};
@@ -35,7 +34,8 @@ use crate::db::DbPool;
 use crate::{AppConfig, AppState, ConfigManager, WorkspaceIndex};
 
 const NOT_CONNECTED: &str = "not_allowed: that workspace is not connected to this one. The user connects workspaces in Settings → General.";
-const REJECTION: &str = "Rejected: workspace \"Reviewers\" has work from other workspaces turned off. Do not retry. Its user can still start this request by writing in the task; the result will then arrive.";
+const REJECTION: &str = "Rejected: workspace \"Reviewers\" is not accepting work from other workspaces right now. Do not retry. Its user can still start this request by writing in the task; the result will then arrive.";
+const NOT_ACCEPTING: &str = "not_accepting: workspace \"Reviewers\" is not accepting work from other workspaces right now; nothing was stored. Do not retry; tell your user.";
 
 /// What the model of each workspace is asked and answers.
 #[derive(Clone)]
@@ -234,7 +234,7 @@ impl World {
     }
 
     /// Reviewers' receiving function, called without the sender's checks.
-    async fn receive(&self, task_id: Option<&str>) -> Result<Received, String> {
+    async fn receive(&self, task_id: Option<&str>) -> Result<Value, String> {
         let message = WorkspaceMessage {
             to_workspace_id: &self.reviewers.workspace_id,
             from_workspace_id: &self.product.workspace_id,
@@ -270,7 +270,10 @@ impl World {
     /// A task Reviewers finished while Product's database took no writes.
     async fn undelivered(&self) -> String {
         let lock = hold_write_lock(&root(self, &self.product.workspace_id)).await;
-        let task_id = self.receive(None).await.unwrap().task_id;
+        let task_id = self.receive(None).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         until_quiet(&self.reviewers).await;
         assert_eq!(self.task(&task_id).await.status, TaskStatus::Completed);
         lock.release().await;
@@ -573,7 +576,7 @@ async fn a_receiver_without_a_working_model_stores_nothing() {
     world.core.state.update_workspace_config(id, edit).unwrap();
 
     let error = world.send("Review it").await.unwrap_err();
-    assert_eq!(error, "unavailable: that workspace's main agent is disabled or has no working model; nothing was stored. Its user can fix this in its settings.");
+    assert_eq!(error, "unavailable: the main agent of the receiving workspace is disabled or has no working model; nothing was stored. Its user can fix this in its settings.");
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
@@ -594,7 +597,10 @@ async fn an_internal_error_of_the_receiver_does_not_reach_the_sender() {
 #[tokio::test]
 async fn a_follow_up_reaches_only_a_task_its_sender_asked_for() {
     let world = connected_world().await;
-    let id = world.receive(None).await.unwrap().task_id;
+    let id = world.receive(None).await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     world.quiet().await;
     let pool = &world.reviewers.pool;
     sqlx::query("UPDATE workspace_tasks SET asked_by_workspace_id = 'another' WHERE id = ?")
@@ -785,9 +791,24 @@ async fn a_result_waits_for_an_unreadable_workspace_but_not_for_a_deleted_one() 
     assert_eq!(world.owed().await, 0);
 }
 
-#[tokio::test]
-async fn a_rejected_request_starts_only_when_the_user_writes() {
-    let mut world = connected_world().await;
+fn colleague() -> MessageOrigin {
+    MessageOrigin::Agent {
+        agent: Box::new(AgentRefSnapshot {
+            workspace_agent_id: "colleague".to_string(),
+            agent_definition_id: None,
+            display_name: "Colleague".to_string(),
+            is_default: false,
+            avatar: None,
+        }),
+        session_id: None,
+        run_id: None,
+        reply_address: None,
+    }
+}
+
+/// A request Reviewers rejected; its switch is still off.
+async fn world_with_a_rejected_task() -> (World, String) {
+    let world = connected_world().await;
     world.refuse_work(&world.reviewers, true).await;
     let sent = world.send("Review the branch").await.unwrap();
     let id = task_id(&sent);
@@ -795,57 +816,205 @@ async fn a_rejected_request_starts_only_when_the_user_writes() {
         sent["task"],
         json!({ "id": id, "status": "failed", "failureReason": "rejected", "error": REJECTION })
     );
+    (world, id)
+}
+
+#[tokio::test]
+async fn a_rejected_request_is_a_task_with_nothing_to_start() {
+    let (mut world, id) = world_with_a_rejected_task().await;
     let rejected = world.task(&id).await;
     assert_eq!(rejected.status, TaskStatus::Failed);
     assert_eq!(rejected.failure_reason, Some(FailureReason::Rejected));
     assert_eq!(rejected.error.as_deref(), Some(REJECTION));
-    let session = rejected.session_id.clone().unwrap();
+    assert_eq!(rejected.instructions, "Review the branch");
+    assert!(rejected.session_id.is_some());
+    // The task, with no message and no signal.
+    assert_eq!(stored(&world.reviewers.pool).await, (1, 0, 0));
+    assert_eq!(world.owed().await, 0);
 
-    // Not a restart, with the switch off or on again.
+    assert_eq!(world.follow_up(&id, "Go").await.unwrap_err(), NOT_ACCEPTING);
     for refuses in [true, false] {
         world.refuse_work(&world.reviewers, refuses).await;
         world.restart_reviewers().await;
         world.resume_reviewers().await;
         world.quiet().await;
     }
-    // Nor a message from an agent there, or a follow-up.
-    for refuses in [false, true] {
-        world.refuse_work(&world.reviewers, refuses).await;
-        let agent = MessageOrigin::Agent {
-            agent: Box::new(AgentRefSnapshot {
-                workspace_agent_id: "colleague".to_string(),
-                agent_definition_id: None,
-                display_name: "Colleague".to_string(),
-                is_default: false,
-                avatar: None,
-            }),
-            session_id: None,
-            run_id: None,
-            reply_address: None,
-        };
-        let sent = send_task_message(&world.reviewers, &id, "Start", agent).await;
-        assert!(sent.unwrap().run.is_none());
-        let sent = world.follow_up(&id, "Please").await.unwrap();
-        assert_eq!(sent["task"]["error"], REJECTION);
-        world.quiet().await;
-    }
     assert_eq!(world.task(&id).await, rejected);
-    assert_eq!(runs(&world.reviewers.pool, &session).await, 0);
+    assert_eq!(stored(&world.reviewers.pool).await, (1, 0, 0));
     assert_eq!(world.results().await, Vec::<String>::new());
-    assert_eq!(world.owed().await, 0);
+}
 
-    // The switch is still off.
-    let sent = send_task_message(&world.reviewers, &id, "Go ahead", MessageOrigin::User).await;
-    assert!(sent.unwrap().run.is_some());
+/// Whoever writes first, the run gets the request, once, before what they
+/// wrote, and Product gets the result.
+#[tokio::test]
+async fn a_message_starts_a_rejected_request() {
+    for by in ["the user", "an agent there", "a follow-up"] {
+        let (world, id) = world_with_a_rejected_task().await;
+        if by == "a follow-up" {
+            world.refuse_work(&world.reviewers, false).await;
+            world.follow_up(&id, "Go ahead").await.unwrap();
+        } else {
+            let origin = if by == "the user" {
+                MessageOrigin::User
+            } else {
+                colleague()
+            };
+            let sent = send_task_message(&world.reviewers, &id, "Go ahead", origin).await;
+            assert!(sent.unwrap().run.is_some(), "{by}");
+        }
+        world.quiet().await;
+
+        let asked = world.model.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{by}");
+        let request = asked[0].find("Workspace \\\"Product\\\" sent this workspace a message");
+        assert!(
+            request.unwrap() < asked[0].find("Go ahead").unwrap(),
+            "{by}"
+        );
+        assert_eq!(asked[0].matches("Review the branch").count(), 1, "{by}");
+        let header = "message from workspace \\\"Product\\\". Not from the user";
+        assert!(asked[0].contains(header), "{by}");
+        let task = world.task(&id).await;
+        assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 1));
+        let results = world.results().await;
+        assert_eq!(results.len(), 1, "{by}");
+        assert!(results[0].contains("cycle 1") && results[0].ends_with("\nLooks good."));
+    }
+}
+
+#[tokio::test]
+async fn two_messages_before_the_first_run_bring_the_request_once() {
+    let (world, id) = world_with_a_rejected_task().await;
+    for text in ["Go ahead", "Hurry"] {
+        deliver_to_task(&world.reviewers, &id, text, MessageOrigin::User)
+            .await
+            .unwrap();
+    }
+    let session = world.task(&id).await.session_id.unwrap();
+    dispatcher::kick(&world.reviewers, &session).await.unwrap();
     world.quiet().await;
+
     let asked = world.model.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
-    assert!(asked[0].contains("Review the branch") && asked[0].contains("Go ahead"));
-    let task = world.task(&id).await;
-    assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 1));
+    assert_eq!(asked[0].matches("Review the branch").count(), 1);
+    assert!(asked[0].contains("Go ahead") && asked[0].contains("Hurry"));
+    assert_eq!(world.results().await.len(), 1);
+}
+
+/// A stand-in Claude Code keeps what it is sent.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cli_run_gets_the_rejected_request_too() {
+    let (world, id) = world_with_a_rejected_task().await;
+    let input = world.dir.path().join("input");
+    let source = world.dir.path().join("claude.sh");
+    let script = format!(
+        "#!/bin/sh\nwhile read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  \
+         case $line in *'Go ahead'*) exit 1;; esac\ndone\n",
+        input.display()
+    );
+    std::fs::write(&source, script).unwrap();
+    // Another process writes the executable, so no fork here can hold it open.
+    let claude = world.dir.path().join("claude");
+    let installed = std::process::Command::new("install")
+        .args(["-m", "755"])
+        .args([&source, &claude])
+        .status();
+    assert!(installed.unwrap().success());
+    {
+        let manager = world.core.state.config_manager.lock().unwrap();
+        let mut connection = manager.get_provider_connection("conn").unwrap();
+        connection.protocol_id = "claude-code".to_string();
+        connection.provider_id = "claude-code".to_string();
+        connection.auth_mode = AuthMode::SubscriptionLogin;
+        connection.base_url = Some(claude.display().to_string());
+        manager.update_provider_connection(connection).unwrap();
+    }
+    send_task_message(&world.reviewers, &id, "Go ahead", MessageOrigin::User)
+        .await
+        .unwrap();
+    until_quiet(&world.reviewers).await;
+
+    let input = std::fs::read_to_string(input).unwrap();
+    let request = input.find("Review the branch").expect("the request");
+    assert!(request < input.rfind("Go ahead").unwrap(), "{input}");
+}
+
+/// The follow-up arrives while the task is at work and waits for the write
+/// lock; by the time it has it, the task has ended.
+#[tokio::test]
+async fn a_follow_up_is_judged_on_the_task_as_it_is_when_written() {
+    let world = connected_world().await;
+    let id = task_id(&world.send("Review it").await.unwrap());
+    world.quiet().await;
+    let pool = &world.reviewers.pool;
+    let set = async |conn: &mut sqlx::SqliteConnection, status: &str| {
+        sqlx::query("UPDATE workspace_tasks SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(&id)
+            .execute(conn)
+            .await
+            .unwrap();
+    };
+    set(&mut pool.acquire().await.unwrap(), "running").await;
+    world.refuse_work(&world.reviewers, true).await;
+    let before = stored(pool).await;
+
+    let mut ending = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    set(&mut ending, "completed").await;
+    let end = async {
+        // Time for the follow-up to reach the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ending.commit().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(world.follow_up(&id, "And now?"), end);
+    assert_eq!(sent.unwrap_err(), NOT_ACCEPTING);
+    assert_eq!(stored(pool).await, before);
+}
+
+/// Product follows up while the switch is off, then the result the task
+/// waits for arrives.
+#[tokio::test]
+async fn a_follow_up_while_off_never_blocks_a_result_the_task_awaits() {
+    // Its own subtask is at work, so the task is too.
+    let (world, id, release) = world_with_a_waiting_task().await;
+    world.refuse_work(&world.reviewers, true).await;
+    world.follow_up(&id, "And the tests").await.unwrap();
+    release.add_permits(1);
+    world.quiet().await;
     let results = world.results().await;
-    assert_eq!(results.len(), 1);
-    assert!(results[0].contains("cycle 1") && results[0].ends_with("\nLooks good."));
+    assert!(results.last().unwrap().ends_with("\nAll parts done."));
+
+    // The task has ended and awaits an answer from elsewhere.
+    let world = connected_world().await;
+    let id = task_id(&world.send("Review it").await.unwrap());
+    world.quiet().await;
+    world.refuse_work(&world.reviewers, true).await;
+    let refused = world.follow_up(&id, "And the tests").await;
+    assert_eq!(refused.unwrap_err(), NOT_ACCEPTING);
+    let session = world.task(&id).await.session_id.unwrap();
+    let answer = NewEvent {
+        session_id: &session,
+        kind: SignalKind::TaskResult,
+        text: "The answer".to_string(),
+        origin: MessageOrigin::WorkspaceTask {
+            workspace_id: "elsewhere".to_string(),
+            workspace_title: "Elsewhere".to_string(),
+            task_id: "asked".to_string(),
+            title: "Asked".to_string(),
+            cycle_no: 1,
+            status: TaskStatus::Completed,
+        },
+        delivery_key: None,
+        connection_id: None,
+    };
+    let mut conn = world.reviewers.pool.acquire().await.unwrap();
+    signals::insert_event(&mut conn, answer).await.unwrap();
+    drop(conn);
+    dispatcher::kick(&world.reviewers, &session).await.unwrap();
+    world.quiet().await;
+    assert_eq!(world.task(&id).await.cycle_no, 2);
+    assert_eq!(world.results().await.len(), 2);
 }
 
 #[tokio::test]
@@ -868,15 +1037,13 @@ async fn refusing_work_leaves_accepted_work_alone() {
     assert_eq!(before.0.status, TaskStatus::Completed);
     assert!(!before.1.is_empty());
 
-    // It has ended now: a follow-up is kept there and starts nothing.
-    let sent = world.follow_up(&id, "One more").await.unwrap();
-    assert_eq!(sent["task"]["error"], REJECTION);
-    world.resume_reviewers().await;
+    // It has ended now.
+    let kept = stored(&world.reviewers.pool).await;
+    let refused = world.follow_up(&id, "One more").await;
+    assert_eq!(refused.unwrap_err(), NOT_ACCEPTING);
     world.quiet().await;
+    assert_eq!(stored(&world.reviewers.pool).await, kept);
     assert_eq!((world.task(&id).await, world.results().await), before);
-    let session = before.0.session_id.unwrap();
-    let kept = seen(&world.reviewers.pool, &session).await;
-    assert!(kept.last().unwrap().ends_with("\nOne more"));
 
     world.refuse_work(&world.reviewers, false).await;
     let sent = world.send("Another branch").await.unwrap();

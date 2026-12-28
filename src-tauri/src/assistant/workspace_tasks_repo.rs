@@ -375,8 +375,10 @@ pub(crate) struct NewTask<'a> {
 /// Tasks nest at most this deep: a root task has depth 0.
 pub(crate) const MAX_TASK_DEPTH: i64 = 4;
 
-/// Inserts a `queued` task, or with `error` one that failed for want of a
-/// provider connection, unless it would break a delegation limit.
+/// Inserts a `queued` task, or with `error` one that ended at birth, unless
+/// it would break a delegation limit. Another workspace's request ends so
+/// only when it is rejected, which leaves no result to deliver; an own task,
+/// for want of a provider connection.
 pub(crate) async fn create_task_row(
     conn: &mut SqliteConnection,
     task: &NewTask<'_>,
@@ -386,15 +388,16 @@ pub(crate) async fn create_task_row(
     let now = now_ms();
     let failed = error.is_some();
     let asked_by = task.lineage.asked_by.as_ref();
+    let reason = asked_by.map_or("connection_unavailable", |_| "rejected");
     sqlx::query(
         r#"
         INSERT INTO workspace_tasks (
             id, created_by_workspace_agent_id, assigned_to_workspace_agent_id,
             assigned_agent_definition_id, title, instructions, status, failure_reason, error,
             parent_session_id, parent_run_id, parent_task_id, asked_by_workspace_id,
-            reply_address, depth, created_at, updated_at, completed_at
+            reply_address, delivered_cycle, depth, created_at, updated_at, completed_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(task.id)
@@ -404,13 +407,14 @@ pub(crate) async fn create_task_row(
     .bind(task.title)
     .bind(task.instructions)
     .bind(if failed { "failed" } else { "queued" })
-    .bind(failed.then_some("connection_unavailable"))
+    .bind(failed.then_some(reason))
     .bind(error)
     .bind(&task.lineage.parent_session_id)
     .bind(&task.lineage.parent_run_id)
     .bind(&task.lineage.parent_task_id)
     .bind(asked_by.map(|asked_by| &asked_by.workspace_id))
     .bind(asked_by.map(|asked_by| &asked_by.reply_address))
+    .bind(asked_by.filter(|_| failed).map(|_| 0))
     .bind(task.lineage.depth)
     .bind(now)
     .bind(now)
@@ -418,25 +422,6 @@ pub(crate) async fn create_task_row(
     .execute(conn)
     .await
     .map_err(|e| format!("Failed to create workspace task: {}", e))?;
-    Ok(())
-}
-
-/// Ends a task just created as `rejected`: no cycle ran, so there is no
-/// result to deliver either.
-pub(crate) async fn reject_new_task(
-    conn: &mut SqliteConnection,
-    task_id: &str,
-    error: &str,
-) -> Result<(), String> {
-    sqlx::query(
-        "UPDATE workspace_tasks SET status = 'failed', failure_reason = 'rejected', error = ?, \
-         completed_at = created_at, delivered_cycle = cycle_no WHERE id = ?",
-    )
-    .bind(error)
-    .bind(task_id)
-    .execute(conn)
-    .await
-    .map_err(|e| format!("Failed to reject workspace task: {}", e))?;
     Ok(())
 }
 
@@ -480,35 +465,9 @@ pub(crate) async fn lineage_for_caller(
 const RESUMES_STOPPED_TASK: &str = "s.kind IN ('user_message', 'agent_message') \
      AND s.created_at > COALESCE(workspace_tasks.stop_requested_at, workspace_tasks.updated_at)";
 
-/// Whether the signals `h` in `scope` may start a run: a rejected request
-/// among them waits for a message of the user.
-fn may_start(scope: &str) -> String {
-    format!(
-        "(SELECT TOTAL(json_extract(h.origin_json, '$.rejected')) = 0 \
-                 OR TOTAL(h.kind = 'user_message') > 0 \
-          FROM session_signals h WHERE {scope})"
-    )
-}
-
-const PENDING_IN_SESSION: &str =
-    "h.target_session_id = s.target_session_id AND h.status = 'pending'";
-
-/// Whether the task session holds a rejected request the user has not
-/// started.
-pub(crate) async fn holds_rejected(pool: &DbPool, session_id: &str) -> Result<bool, String> {
-    sqlx::query_scalar(&format!(
-        "SELECT NOT {} FROM (SELECT ? AS target_session_id) s",
-        may_start(PENDING_IN_SESSION)
-    ))
-    .bind(session_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("Failed to read rejected requests: {}", e))
-}
-
 /// Sessions with input no run has taken, except input left on a stopped
-/// task that does not resume it, or beside a rejected request: that waits
-/// there until a later message does.
+/// task that does not resume it: that waits there until a later message
+/// does.
 pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<String>, String> {
     sqlx::query_scalar(&format!(
         "SELECT DISTINCT s.target_session_id FROM session_signals s \
@@ -516,9 +475,7 @@ pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<S
          WHERE s.status = 'pending' \
            AND (workspace_tasks.status IS NULL OR workspace_tasks.status != 'stopped' \
                 OR ({RESUMES_STOPPED_TASK})) \
-           AND {} \
-         ORDER BY s.target_session_id",
-        may_start(PENDING_IN_SESSION)
+         ORDER BY s.target_session_id"
     ))
     .fetch_all(pool)
     .await
@@ -531,10 +488,9 @@ pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<S
 /// claimed a message for that was sent after the stop. A task parked by
 /// [`park_for_subtasks`] continues its cycle instead. A task another
 /// workspace asked for opens none until the result of its last cycle was
-/// delivered or dropped, because opening clears that result, and none for a
-/// request that was rejected until the user writes. `None` when the session is not a task
-/// session or no cycle can open. Call inside the claim transaction, after the
-/// claim.
+/// delivered or dropped, because opening clears that result. `None` when the
+/// session is not a task session or no cycle can open. Call inside the claim
+/// transaction, after the claim.
 pub(crate) async fn open_cycle(
     conn: &mut SqliteConnection,
     session_id: &str,
@@ -551,20 +507,17 @@ pub(crate) async fn open_cycle(
         WHERE session_id = ?
           AND (asked_by_workspace_id IS NULL OR status IN ('queued', 'running')
                OR delivered_cycle IS cycle_no)
-          AND {}
           AND (status IN ('completed', 'failed')
                OR (status IN ('queued', 'running') AND run_id IS NULL)
                OR (status = 'stopped' AND EXISTS (
                    SELECT 1 FROM session_signals s
                    WHERE s.claimed_run_id = ? AND {RESUMES_STOPPED_TASK})))
         RETURNING {TASK_COLUMNS}
-        "#,
-        may_start("h.claimed_run_id = ?")
+        "#
     ))
     .bind(run_id)
     .bind(now_ms())
     .bind(session_id)
-    .bind(run_id)
     .bind(run_id)
     .fetch_optional(conn)
     .await

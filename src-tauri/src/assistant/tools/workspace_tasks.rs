@@ -370,16 +370,15 @@ pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCy
 
 /// Shows an automated event in its session and wakes the session.
 pub(super) async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
-    if let Ok(Some(parent)) = repository::get_session(&deps.pool, &message.session_id).await {
-        let _ = deps.emit(
-            &parent,
-            None,
-            AssistantUiEvent::MessageCreated {
-                message: message.clone(),
-            },
-        );
-    }
+    emit_created(deps, &message).await;
     dispatcher::kick_logged(deps, &message.session_id).await;
+}
+
+async fn emit_created(deps: &AssistantDeps, message: &AssistantMessage) {
+    if let Ok(Some(session)) = repository::get_session(&deps.pool, &message.session_id).await {
+        let message = message.clone();
+        let _ = deps.emit(&session, None, AssistantUiEvent::MessageCreated { message });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -645,17 +644,8 @@ async fn dispatch_message(
     deps: &AssistantDeps,
     message: &AssistantMessage,
 ) -> Result<(bool, Option<AssistantRun>), String> {
-    let session_id = &message.session_id;
-    if let Ok(Some(session)) = repository::get_session(&deps.pool, session_id).await {
-        let _ = deps.emit(
-            &session,
-            None,
-            AssistantUiEvent::MessageCreated {
-                message: message.clone(),
-            },
-        );
-    }
-    let (run_id, queued) = match dispatcher::kick(deps, session_id).await? {
+    emit_created(deps, message).await;
+    let (run_id, queued) = match dispatcher::kick(deps, &message.session_id).await? {
         Kick::Started { run, .. } => (Some(run.id), false),
         Kick::Busy { run_id } => (Some(run_id), true),
         Kick::Idle | Kick::Deferred => (None, true),
@@ -675,7 +665,7 @@ pub(crate) async fn send_task_message(
     text: &str,
     origin: MessageOrigin,
 ) -> Result<WorkspaceTaskSendResponse, String> {
-    let message = deliver_message(&deps.pool, None, task_id, text, origin).await?;
+    let message = deliver_to_task(deps, task_id, text, origin).await?;
     let (queued, run) = dispatch_message(deps, &message).await?;
     let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
         .await?
@@ -689,9 +679,49 @@ pub(crate) async fn send_task_message(
     })
 }
 
+/// [`deliver_message`] to a task that another workspace may have asked for.
+pub(crate) async fn deliver_to_task(
+    deps: &AssistantDeps,
+    task_id: &str,
+    text: &str,
+    origin: MessageOrigin,
+) -> Result<AssistantMessage, String> {
+    let failed = |e: sqlx::Error| format!("Failed to write task message: {e}");
+    let mut tx = deps
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(failed)?;
+    let request = workspace_messages::before_message(deps, &mut tx, task_id, &origin).await?;
+    let message = write_message(&mut tx, None, task_id, text, origin).await?;
+    tx.commit().await.map_err(failed)?;
+    if let Some(request) = request {
+        emit_created(deps, &request).await;
+    }
+    Ok(message)
+}
+
 /// Writes one message and its signal in the same transaction.
 pub(crate) async fn deliver_message(
     pool: &DbPool,
+    roster: Option<&[WorkspaceAgentRow]>,
+    task_id: &str,
+    text: &str,
+    origin: MessageOrigin,
+) -> Result<AssistantMessage, String> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| format!("Failed to start task message transaction: {}", e))?;
+    let message = write_message(&mut tx, roster, task_id, text, origin).await?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit task message transaction: {}", e))?;
+    Ok(message)
+}
+
+async fn write_message(
+    conn: &mut SqliteConnection,
     roster: Option<&[WorkspaceAgentRow]>,
     task_id: &str,
     text: &str,
@@ -702,20 +732,16 @@ pub(crate) async fn deliver_message(
         MessageOrigin::User => SignalKind::UserMessage,
         _ => SignalKind::AgentMessage,
     };
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| format!("Failed to start task message transaction: {}", e))?;
     let session_id = if task_id == "workspace" {
         let manager = roster
             .and_then(|rows| rows.iter().find(|row| row.role == "manager"))
             .ok_or_else(|| "not_found: workspace manager does not exist.".to_string())?;
-        repository::find_manager_session_on_connection(&mut tx, &manager.id)
+        repository::find_manager_session_on_connection(conn, &manager.id)
             .await?
             .ok_or_else(|| "not_found: workspace manager session does not exist.".to_string())?
             .id
     } else {
-        let task = workspace_tasks_repo::load_task(&mut *tx, task_id)
+        let task = workspace_tasks_repo::load_task(&mut *conn, task_id)
             .await?
             .ok_or_else(|| not_found(task_id))?;
         task.session_id.ok_or_else(|| {
@@ -728,10 +754,10 @@ pub(crate) async fn deliver_message(
         _ => None,
     };
     if let Some(sender) = sender {
-        signals::ensure_sender_budget(&mut tx, sender).await?;
+        signals::ensure_sender_budget(conn, sender).await?;
     }
-    let message = signals::insert_event(
-        &mut tx,
+    signals::insert_event(
+        conn,
         NewEvent {
             session_id: &session_id,
             kind,
@@ -742,11 +768,7 @@ pub(crate) async fn deliver_message(
         },
     )
     .await?
-    .ok_or_else(|| format!("not_found: destination {task_id} has no session any more."))?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit task message transaction: {}", e))?;
-    Ok(message)
+    .ok_or_else(|| format!("not_found: destination {task_id} has no session any more."))
 }
 
 /// Requests a stop of the task's current cycle and, unless the task had

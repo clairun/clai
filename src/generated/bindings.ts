@@ -462,12 +462,7 @@ export type McpServerTransportResponse = { "type": "stdio", command: string, arg
  * Who wrote a message. Everything a person typed, and every row a run
  * writes, is `User`; agent and task origins mark automated events.
  */
-export type MessageOrigin = { "kind": "user" } | { "kind": "agent", agent: AgentRefSnapshot, sessionId?: string | null, runId?: string | null, replyAddress?: string | null, } | { "kind": "task", taskId: string, agent: AgentRefSnapshot, title: string, cycleNo: bigint, status: TaskStatus, } | { "kind": "workspace", workspaceId: string, title: string, 
-/**
- * It arrived while this workspace took no such work: only the user
- * can start it, by writing in its task.
- */
-rejected?: boolean, } | { "kind": "workspace_task", workspaceId: string, workspaceTitle: string, taskId: string, title: string, cycleNo: bigint, status: TaskStatus, };
+export type MessageOrigin = { "kind": "user" } | { "kind": "agent", agent: AgentRefSnapshot, sessionId?: string | null, runId?: string | null, replyAddress?: string | null, } | { "kind": "task", taskId: string, agent: AgentRefSnapshot, title: string, cycleNo: bigint, status: TaskStatus, } | { "kind": "workspace", workspaceId: string, title: string, } | { "kind": "workspace_task", workspaceId: string, workspaceTitle: string, taskId: string, title: string, cycleNo: bigint, status: TaskStatus, };
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 

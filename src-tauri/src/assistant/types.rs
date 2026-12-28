@@ -268,14 +268,7 @@ pub enum MessageOrigin {
         status: TaskStatus,
     },
     /// Sent by the main agent of a connected workspace.
-    Workspace {
-        workspace_id: String,
-        title: String,
-        /// It arrived while this workspace took no such work: only the user
-        /// can start it, by writing in its task.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        rejected: bool,
-    },
+    Workspace { workspace_id: String, title: String },
     /// The outcome of one cycle of a task this session gave to a connected
     /// workspace.
     WorkspaceTask {
