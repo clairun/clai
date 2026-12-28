@@ -4,9 +4,10 @@
  * log to open carries a full-bleed button that opens it.
  */
 .tasks {
-  /* The drawer uses the composer height. Stop it inheriting into every task
-     row when typing adds or removes a line. */
+  /* The list uses neither composer height. Stop them inheriting into every
+     task row, which a change would restyle. */
   --terminal-height: initial;
+  --terminal-rest-height: initial;
   display: flex;
   flex-direction: column;
   gap: 8px;
