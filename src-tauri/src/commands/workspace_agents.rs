@@ -1,4 +1,4 @@
-//! Workspace-scoped agent commands.
+//! Core methods for the agents of one workspace.
 //!
 //! A workspace owns exactly one agent outright: its Main, stored in
 //! `<workspace>/.clai/config.json` and editable here. Teammates are app-level
@@ -8,12 +8,12 @@
 //! instead of writing a copy of shared behavior into the workspace file.
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
 use ts_rs::TS;
 
 use crate::config::{
     workspace_config, AppConfig, ExecutionCapabilityConfig, WorkspaceAgent, WorkspaceConfig,
 };
+use crate::core::methods::Core;
 use crate::AppState;
 
 fn now_millis() -> i64 {
@@ -118,14 +118,12 @@ fn default_true() -> bool {
     true
 }
 
-/// Returns the default execution-capability shape that a brand-new agent
-/// ships with (host `$HOME` read-only by default). The UI calls this when
-/// opening the "Add agent" form so the user can see the granted defaults
-/// — and, importantly, remove them before saving — instead of having the
-/// backend silently inject them on create.
-#[tauri::command]
-pub async fn workspace_agent_default_execution() -> Result<ExecutionCapabilityConfig, String> {
-    Ok(workspace_config::default_agent_execution())
+/// The agent to read or delete.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneAgent {
+    workspace_id: String,
+    agent_id: String,
 }
 
 /// The agent as *stored*, for the settings form — deliberately not the resolved
@@ -135,13 +133,8 @@ pub async fn workspace_agent_default_execution() -> Result<ExecutionCapabilityCo
 /// instructions. Handing that to the editor would save it back as the agent's
 /// own instructions, and the next resolution would append the same context
 /// again, growing the prompt on every save.
-#[tauri::command]
-pub async fn workspace_get_agent(
-    workspace_id: String,
-    agent_id: String,
-    state: State<'_, AppState>,
-) -> Result<Option<WorkspaceAgentDetail>, String> {
-    stored_agent_detail(state.inner(), &workspace_id, &agent_id)
+pub fn get(core: Core, params: OneAgent) -> Result<Option<WorkspaceAgentDetail>, String> {
+    stored_agent_detail(&core.state, &params.workspace_id, &params.agent_id)
 }
 
 fn stored_agent_detail(
@@ -176,15 +169,7 @@ fn stored_agent_detail(
         }))
 }
 
-#[tauri::command]
-pub async fn workspace_create_agent(
-    request: WorkspaceAgentCreateRequest,
-    state: State<'_, AppState>,
-) -> Result<WorkspaceAgentDetail, String> {
-    create_main_agent(state.inner(), request)
-}
-
-fn create_main_agent(
+pub fn create_main_agent(
     state: &AppState,
     request: WorkspaceAgentCreateRequest,
 ) -> Result<WorkspaceAgentDetail, String> {
@@ -241,15 +226,7 @@ fn create_main_agent(
     Ok(detail_from_agent(&app_config, &config, saved))
 }
 
-#[tauri::command]
-pub async fn workspace_update_agent(
-    request: WorkspaceAgentUpdateRequest,
-    state: State<'_, AppState>,
-) -> Result<WorkspaceAgentDetail, WorkspaceAgentUpdateError> {
-    update_main_agent(state.inner(), request)
-}
-
-fn update_main_agent(
+pub fn update_main_agent(
     state: &AppState,
     mut request: WorkspaceAgentUpdateRequest,
 ) -> Result<WorkspaceAgentDetail, WorkspaceAgentUpdateError> {
@@ -311,12 +288,14 @@ fn update_main_agent(
     Ok(detail_from_agent(&app_config, &config, saved))
 }
 
-#[tauri::command]
-pub async fn workspace_delete_agent(
-    workspace_id: String,
-    agent_id: String,
-    state: State<'_, AppState>,
+pub fn delete(
+    core: Core,
+    OneAgent {
+        workspace_id,
+        agent_id,
+    }: OneAgent,
 ) -> Result<(), String> {
+    let state = &core.state;
     state.update_workspace_config(&workspace_id, |config| {
         if config.main_agent_id() == agent_id {
             return Err(
@@ -345,11 +324,11 @@ pub async fn workspace_delete_agent(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn workspace_set_agent_enabled(
+pub fn set_enabled(
+    core: Core,
     request: WorkspaceAgentEnabledRequest,
-    state: State<'_, AppState>,
 ) -> Result<WorkspaceAgentDetail, String> {
+    let state = &core.state;
     let now = now_millis();
     let workspace_id = request.workspace_id.clone();
     let agent_id = request.agent_id.clone();
@@ -380,7 +359,7 @@ pub async fn workspace_set_agent_enabled(
         Ok(())
     })?;
 
-    stored_agent_detail(state.inner(), &workspace_id, &agent_id)?
+    stored_agent_detail(state, &workspace_id, &agent_id)?
         .ok_or_else(|| format!("Workspace agent not found after toggle: {}", agent_id))
 }
 
@@ -419,8 +398,12 @@ mod stored_agent_tests {
     //! resolved agent is how prompts grow a duplicated copy of the workspace
     //! context on every save.
 
+    use serde_json::{json, Value};
+
     use super::*;
+    use crate::assistant::host_tests::TestHost;
     use crate::commands::path_grants::approval_destination_tests::*;
+    use crate::core::methods::tests::call;
 
     #[test]
     fn the_form_never_sees_context_that_resolution_adds() {
@@ -673,6 +656,70 @@ mod stored_agent_tests {
             main.execution.sandbox.network_access.deny_domains,
             ["xn--bcher-kva.example"]
         );
+    }
+
+    #[tokio::test]
+    async fn the_window_manages_a_workspaces_agents_by_method_name() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let get = |agent_id: &str| {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "agentId": agent_id });
+            call(&core, "workspace_get_agent", params)
+        };
+
+        assert_eq!(
+            call(&core, "workspace_agent_default_execution", json!({})).await,
+            Ok(json!(workspace_config::default_agent_execution()))
+        );
+
+        // The form sends back what it loaded, with its edits.
+        let mut form = get(MAIN_ID).await.expect("the Main");
+        form["agentId"] = json!(MAIN_ID);
+        form["expectedUpdatedAt"] = form["updatedAt"].clone();
+        form["description"] = json!("edited");
+        let update = |form: &Value| {
+            let params = json!({ "request": form });
+            call(&core, "workspace_update_agent", params)
+        };
+        let saved = update(&form).await.expect("saved");
+        assert_eq!(saved["description"], "edited");
+        assert_eq!(
+            update(&form).await,
+            Err(json!({ "kind": "stale", "message": STALE_AGENT })),
+            "the first save made the form stale"
+        );
+        form["agentId"] = json!("nobody");
+        assert_eq!(
+            update(&form).await,
+            Err(json!({ "kind": "failed", "message": "Workspace agent not found: nobody" }))
+        );
+
+        let create = json!({ "request": { "workspaceId": WORKSPACE_ID, "name": "Second" } });
+        assert_eq!(
+            call(&core, "workspace_create_agent", create).await,
+            Err(json!(format!(
+                "This workspace already has a Main agent ({MAIN_ID}). Add agents from the library instead."
+            )))
+        );
+
+        let disable = json!({ "request": {
+            "workspaceId": WORKSPACE_ID, "agentId": ASSIGNMENT_ID, "enabled": false,
+        } });
+        let disabled = call(&core, "workspace_set_agent_enabled", disable)
+            .await
+            .expect("disabled");
+        assert_eq!(disabled["id"], ASSIGNMENT_ID);
+        assert_eq!(disabled["enabled"], false);
+
+        let delete = json!({ "workspaceId": WORKSPACE_ID, "agentId": ASSIGNMENT_ID });
+        assert_eq!(
+            call(&core, "workspace_delete_agent", delete).await,
+            Ok(Value::Null)
+        );
+        assert_eq!(get(ASSIGNMENT_ID).await, Ok(Value::Null));
     }
 
     #[test]
