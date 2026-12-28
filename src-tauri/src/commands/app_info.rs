@@ -9,20 +9,12 @@
 /// Falls back to the crate version when no git info was baked in, or when no
 /// release tag was reachable (e.g. a shallow CI clone, where `git describe`
 /// emits a bare commit hash rather than a version-relative string).
-#[tauri::command]
-pub fn app_version_detail() -> String {
+pub fn version_detail() -> String {
     resolve_version_detail(option_env!("CLAI_GIT_DESCRIBE"), env!("CARGO_PKG_VERSION"))
 }
 
-/// Number of agent runs in progress in this process, which quitting or
-/// restarting the app interrupts.
-#[tauri::command]
-pub fn app_live_run_count() -> usize {
-    crate::assistant::runtime::live_run_count()
-}
-
 /// Pick the display version from the baked `git describe` value, falling back
-/// to the crate version. Split out from [`app_version_detail`] so the fallback
+/// to the crate version. Split out from [`version_detail`] so the fallback
 /// rules are testable without recompiling to change the baked env var.
 fn resolve_version_detail(git_describe: Option<&str>, pkg_version: &str) -> String {
     git_describe
@@ -36,11 +28,37 @@ fn resolve_version_detail(git_describe: Option<&str>, pkg_version: &str) -> Stri
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::assistant::host_tests::TestHost;
+    use crate::assistant::runtime::{register_run, LiveRunKey};
+    use crate::commands::path_grants::approval_destination_tests::{Fixture, WORKSPACE_ID};
+    use crate::core::methods::tests::call;
+    use crate::core::methods::Core;
+
+    #[tokio::test]
+    async fn the_window_reads_the_app_by_method_name() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let read = |method: &'static str| call(&core, method, json!({}));
+
+        assert_eq!(
+            read("app_version_detail").await,
+            Ok(json!(version_detail()))
+        );
+        // Tests that run at the same time have live runs of their own.
+        let _run = register_run(LiveRunKey::new(WORKSPACE_ID, "session"), "run");
+        let live = read("app_live_run_count").await.unwrap();
+        assert!(live.as_u64().unwrap() >= 1, "{live}");
+    }
 
     #[test]
-    fn app_version_detail_is_version_like_without_leading_v() {
-        let version = app_version_detail();
+    fn version_detail_is_version_like_without_leading_v() {
+        let version = version_detail();
         assert!(!version.is_empty());
         assert!(
             !version.starts_with('v'),
