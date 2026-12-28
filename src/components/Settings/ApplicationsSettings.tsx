@@ -10,9 +10,10 @@ import styles from './ApplicationsSettings.module.css';
  *
  * Dropdowns are populated by probing the host for a curated list of
  * known apps (each entry carries its own command-line incantation, so
- * users never write templates). "System default" goes through
- * xdg-open / xdg-terminal-exec — the OS owns those associations — and
- * "Custom…" exposes a free-text template as the escape hatch.
+ * users never write templates). "System default" is the system's text
+ * editor for a file, and xdg-open / xdg-terminal-exec otherwise — the OS
+ * owns those associations — and "Custom…" exposes a free-text template as
+ * the escape hatch.
  */
 const ApplicationsSettings = () => {
   const [status, setStatus] = useState<SystemAppsStatus | null>(null);
