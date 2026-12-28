@@ -131,8 +131,9 @@ export async function openPdf(
  * The page's text as transparent spans, to lay over the drawn page. Rejects
  * for a page with more than MAX_TEXT_ITEMS pieces of text.
  * The strings are untrusted: pdf.js sets them as text, and takes only position,
- * size, font family and direction from the document. To measure text it adds a
- * hidden canvas to the app's page, which it removes with the document.
+ * size, font family, direction and language from the document. To measure text
+ * it adds a hidden canvas, with that language, to the app's page, and removes it
+ * with the document.
  *
  * Abort `signal` when the text is no longer wanted: pdf.js holds an unfinished
  * layer for as long as the app runs, even if the document's worker is gone.
@@ -147,6 +148,8 @@ export async function renderPdfText(page: PDFPageProxy, signal: AbortSignal): Pr
     transform(chunk, controller) {
       items += chunk.items.length;
       if (items > MAX_TEXT_ITEMS) throw new Error('Too much text for a text layer');
+      // Copying ends at a NUL, which some fonts map a glyph to.
+      for (const item of chunk.items) item.str = item.str?.replaceAll('\0', '');
       controller.enqueue(chunk);
     },
   }));

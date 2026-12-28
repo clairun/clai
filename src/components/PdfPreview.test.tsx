@@ -437,9 +437,10 @@ describe('PDF preview', () => {
       }));
       Object.assign(page, {
         streamTextContent,
+        userUnit: 2,
         getViewport: ({ scale }: { scale: number }) => ({
           width: 200 * scale, height: 300 * scale, scale, rotation: 0,
-          rawDims: { pageWidth: 200, pageHeight: 300, pageX: 0, pageY: 0 },
+          rawDims: { pageWidth: 100, pageHeight: 150, pageX: 0, pageY: 0 },
         }),
       });
       const sendPart = (...chunks: unknown[][]) => act(async () => {
@@ -478,10 +479,10 @@ describe('PDF preview', () => {
     it('puts the document’s strings on the page as text, never as HTML', async () => {
       const { send } = await showNearPage();
       const hostile = '<img src=x onerror=alert(1)><a href="https://evil.test">click</a>';
-      await send(itemsOf(hostile, 'plain'));
+      await send(itemsOf(hostile, 'e\0ective'));
 
       const [layer] = layers();
-      expect(layer).toHaveTextContent(`${hostile}plain`);
+      expect(layer).toHaveTextContent(`${hostile}eective`);
       expect(new Set([...(layer?.querySelectorAll('*') ?? [])].map(({ tagName }) => tagName))).toEqual(new Set(['SPAN']));
       // The Quote button names the file by this.
       expect(layer?.closest('[data-quote-source]')).toHaveAttribute('data-quote-source', 'out/report.pdf');
@@ -549,10 +550,10 @@ describe('PDF preview', () => {
       await send(itemsOf('words'));
       const [layer] = layers();
       const scaleOf = () => layer?.closest<HTMLElement>('[style*="--total-scale-factor"]')?.style.getPropertyValue('--total-scale-factor');
-      expect(scaleOf()).toBe('2');
+      expect(scaleOf()).toBe('4');
       await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
       expect(layers()).toEqual([layer]);
-      expect(scaleOf()).toBe('2.5');
+      expect(scaleOf()).toBe('5');
       expect(streamTextContent).toHaveBeenCalledTimes(1);
     });
 

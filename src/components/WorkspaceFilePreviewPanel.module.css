@@ -397,6 +397,8 @@
   inset: 0;
   overflow: clip;
   line-height: 1;
+  /* High contrast mode would paint the transparent text over the page. */
+  forced-color-adjust: none;
   transform-origin: 0 0;
   pointer-events: none;
 }
@@ -431,9 +433,7 @@
   transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(calc(1 / var(--min-font-size)));
 }
 
-/* The page behind is always white. */
 .pdfText ::selection {
-  background: rgba(0, 0, 255, 0.25);
   color: transparent;
 }
 
