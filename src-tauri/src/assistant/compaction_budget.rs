@@ -516,6 +516,7 @@ mod tests {
             base_url: base.map(str::to_string),
             secret_ref: "s".into(),
             model_id: model.into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

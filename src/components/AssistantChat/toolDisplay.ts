@@ -427,5 +427,5 @@ export const guessLang = (path: string | undefined): string => {
   const dot = clean.lastIndexOf('.');
   if (dot < 0 || dot === clean.length - 1) return '';
   const ext = clean.slice(dot + 1).toLowerCase();
-  return EXT_LANG[ext] ?? '';
+  return Object.hasOwn(EXT_LANG, ext) ? EXT_LANG[ext]! : '';
 };

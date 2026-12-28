@@ -18,6 +18,12 @@ describe('appendQuote', () => {
     expect(appendQuote('', { text: 'a\nb', source: 'reports/r.md' })).toBe('From reports/r.md:\n> a\n> b\n\n');
   });
 
+  it('keeps a file name with line breaks on the header line, where it cannot open a fence', () => {
+    const quote = { text: 'a', source: 'x\r\n```vega-lite .rs' };
+    expect(appendQuote('', quote)).toBe('From x ```vega-lite .rs:\n> a\n\n');
+    expect(appendQuote('', { ...quote, isCode: true })).toBe('From x ```vega-lite .rs:\n```rust\na\n```\n\n');
+  });
+
   it('drops the blank lines around the passage and Windows line ends', () => {
     expect(appendQuote('', { text: '\n \n  a\r\nb\r\n\n' })).toBe('>   a\n> b\n\n');
   });
@@ -33,8 +39,12 @@ describe('appendQuote', () => {
 
   it('fences code, keeps its indentation and names its lines', () => {
     expect(code('    let x = 1;\n    let y = 2;', 42)).toBe(
-      'From main.rs, lines 42-43:\n```\n    let x = 1;\n    let y = 2;\n```\n\n'
+      'From main.rs, lines 42-43:\n```rust\n    let x = 1;\n    let y = 2;\n```\n\n'
     );
+  });
+
+  it('leaves the fence plain when the extension is unknown', () => {
+    expect(appendQuote('', { text: 'a', source: 'notes.xyz', isCode: true })).toBe('From notes.xyz:\n```\na\n```\n\n');
   });
 
   it.each([
@@ -48,16 +58,16 @@ describe('appendQuote', () => {
   });
 
   it('leaves the lines out when they are not known', () => {
-    expect(code('{')).toBe('From main.rs:\n```\n{\n```\n\n');
+    expect(code('{')).toBe('From main.rs:\n```rust\n{\n```\n\n');
   });
 
   it('uses a fence longer than any run of backticks inside', () => {
-    expect(code('````md\n```\n````')).toContain(':\n`````\n````md\n```\n````\n`````\n');
+    expect(code('````md\n```\n````')).toContain(':\n`````rust\n````md\n```\n````\n`````\n');
   });
 
   it('marks a cut inside the fence and still names every selected line', () => {
     expect(code(`${'x'.repeat(10_000)}\nend`, 1)).toBe(
-      `From main.rs, lines 1-2:\n\`\`\`\n${'x'.repeat(10_000)}\n[…]\n\`\`\`\n\n`
+      `From main.rs, lines 1-2:\n\`\`\`rust\n${'x'.repeat(10_000)}\n[…]\n\`\`\`\n\n`
     );
   });
 });

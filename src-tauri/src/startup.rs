@@ -81,6 +81,7 @@ pub fn register_detected_providers(config_manager: &ConfigManager) {
                 auth_mode: crate::assistant::types::AuthMode::SubscriptionLogin,
                 base_url: None,
                 model_id: String::new(),
+                thinking_level: None,
                 account_label: None,
                 enabled: true,
                 created_at: now,

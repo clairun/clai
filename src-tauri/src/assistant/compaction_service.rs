@@ -928,6 +928,7 @@ mod tests {
             base_url: Some(base_url.to_string()),
             secret_ref: "fixture".into(),
             model_id: "model".into(),
+            thinking_level: None,
             account_label: None,
             enabled: true,
             created_at: 0,

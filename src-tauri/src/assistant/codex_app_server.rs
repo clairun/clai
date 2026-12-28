@@ -33,6 +33,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+use crate::assistant::types::ThinkingLevel;
+
 /// Bound on `codex --version` and on each app-server handshake request.
 /// Generous: covers a cold `codex` start on a slow disk, but converts a wedged
 /// Codex into a clear fast-fail.
@@ -343,6 +345,7 @@ pub(crate) struct ThreadOptions<'a> {
     /// of this cwd's project config.
     pub(crate) cwd: Option<&'a str>,
     pub(crate) model: Option<&'a str>,
+    pub(crate) thinking_level: Option<ThinkingLevel>,
     pub(crate) developer_instructions: &'a str,
     /// CLAI's MCP server (see [`thread_config`]).
     pub(crate) mcp_url: &'a str,
@@ -510,6 +513,9 @@ fn thread_config(options: &ThreadOptions, config_read_result: &Value) -> Result<
         // `config/read` did not report. Untrusted, it loads no project config
         // from the cwd itself.
         config["projects"] = json!({ cwd: { "trust_level": "untrusted" } });
+    }
+    if let Some(level) = options.thinking_level {
+        config["model_reasoning_effort"] = json!(level);
     }
     Ok(config)
 }
@@ -771,6 +777,7 @@ mod tests {
             thread_id,
             cwd: Some("/ws"),
             model: Some("gpt-5.5"),
+            thinking_level: None,
             developer_instructions: "Follow CLAI instructions",
             mcp_url: "http://127.0.0.1:9/mcp",
             mcp_token_env: "CLAI_MCP_TOKEN",
@@ -1088,6 +1095,19 @@ mod tests {
                 "{}",
                 req["method"]
             );
+        }
+    }
+
+    #[test]
+    fn thread_requests_carry_the_thinking_level_only_when_set() {
+        for thread_id in [None, Some("thread-1")] {
+            let mut options = options(thread_id);
+            let req = request_with(&options, json!({})).unwrap();
+            assert!(!req.to_string().contains("model_reasoning_effort"), "{req}");
+
+            options.thinking_level = Some(ThinkingLevel::XHigh);
+            let req = request_with(&options, json!({})).unwrap();
+            assert_eq!(req["params"]["config"]["model_reasoning_effort"], "xhigh");
         }
     }
 

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Choose how hard a model thinks.** A provider connection has a *Thinking
+  level*: Low, Medium, High, Extra high, Max, or the provider's default. CLAI
+  sends it with every request of that connection, to API providers, Claude Code
+  and Codex; OpenCode connections do not have it yet. Not every model accepts
+  every level: if the provider refuses one, the run fails with the provider's
+  message. A Codex conversation that ran with a level can keep it after the
+  connection goes back to the provider's default; new conversations do not.
+  MiniMax M4 is now in MiniMax's model list.
 - **Quote what you are answering.** Selecting text with the mouse in the chat, a
   task log, a previewed text file or an HTML page shows a *Quote* button. It
   adds the passage to the message box as a Markdown quote, with the cursor below
