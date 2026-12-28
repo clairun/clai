@@ -1091,6 +1091,11 @@
   margin-top: 6px;
 }
 
+/* Under a tool line, aligned with its expanded view (.toolContent). */
+.toolRowBlock > .imageAttachments {
+  margin: 2px 0 8px 22px;
+}
+
 .imageAttachmentButton {
   display: block;
   padding: 0;

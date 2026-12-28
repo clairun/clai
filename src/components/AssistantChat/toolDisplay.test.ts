@@ -247,6 +247,12 @@ describe('cleanToolName', () => {
 });
 
 describe('summarizeToolCall via mcp__ prefix', () => {
+  it.each(['view_image', 'mcp__clai__view_image'])('labels %s with the picture it opened', (name) => {
+    expect(summarizeToolCall(name, { path: 'reports/shot.png' })).toEqual({
+      verb: 'View image',
+      arg: 'reports/shot.png',
+    });
+  });
   it('maps an mcp-bridged bash_exec to the Bash verb + command', () => {
     expect(summarizeToolCall('mcp__clai__bash_exec', { command: 'go test ./...' })).toEqual({
       verb: 'Bash',

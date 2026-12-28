@@ -163,7 +163,7 @@ async fn execute_bash_exec(
     }
 
     let filesystem = filesystem_policy(context)?;
-    let cwd = filesystem.authorize_cwd(params.cwd.as_deref().unwrap_or("."))?;
+    let cwd = filesystem.authorize_read(params.cwd.as_deref().unwrap_or("."))?;
     let workspace_root = ensure_workspace_root(context)?;
     // Before any ask-first card: a profile the sandbox cannot enforce fails
     // here, so the user is never asked about a command that cannot run.
@@ -687,7 +687,9 @@ fn augment_timeout_error(error: String, timeout_ms: u64, explicit_timeout: bool)
     }
 }
 
-fn filesystem_policy(context: &ToolExecutionContext) -> Result<EffectiveFilesystemPolicy, String> {
+pub(super) fn filesystem_policy(
+    context: &ToolExecutionContext,
+) -> Result<EffectiveFilesystemPolicy, String> {
     let workspace = ensure_workspace_root(context)?;
     #[cfg(unix)]
     crate::assistant::sandbox::filesystem::ensure_credentials_dir(&crate::paths::clai_home());
