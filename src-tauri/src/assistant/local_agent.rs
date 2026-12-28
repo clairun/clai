@@ -3299,8 +3299,9 @@ async fn resolve_cli_user_images(
 
 /// Read the image parts on a message's content into `(media_type, base64)`
 /// pairs. Non-store paths and unreadable files are skipped so the surrounding
-/// text still sends. Shared by the initial-turn and mid-run delivery paths.
-async fn resolve_cli_image_parts(
+/// text still sends. Shared by the initial-turn and mid-run delivery paths and
+/// the local MCP server.
+pub(super) async fn resolve_cli_image_parts(
     root: &std::path::Path,
     content: &[ContentPart],
 ) -> Vec<(String, String)> {

@@ -1489,6 +1489,17 @@ mod tests {
         );
 
         assert!(message_tokens(&fat) >= 1000);
+        let image = ContentPart::Image {
+            id: "i".to_string(),
+            path: "p".to_string(),
+            media_type: "image/png".to_string(),
+            filename: None,
+            width: None,
+            height: None,
+        };
+        let mut viewed = fat.clone();
+        viewed.content.push(image);
+        assert!(message_tokens(&viewed) >= message_tokens(&fat) + 1000);
         assert!(tool_tokens(&[tool]) > 0);
     }
 

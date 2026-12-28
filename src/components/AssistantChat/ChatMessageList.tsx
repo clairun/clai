@@ -5,7 +5,7 @@
  * Handles markdown rendering, tool call display, and auto-scrolling.
  */
 
-import React, { useState, useCallback, useEffect, useMemo, useRef, memo } from 'react';
+import React, { createContext, useState, useCallback, useContext, useEffect, useMemo, useRef, memo } from 'react';
 import MarkdownMessage from '../Chat/MarkdownMessage';
 import StreamingMarkdown from '../Chat/StreamingMarkdown';
 import { WorkspaceFileContext, useDocumentLocation, type ActivateFile } from '../Chat/WorkspaceFileContext';
@@ -93,6 +93,9 @@ type RenderItem =
       toolUses: ToolUsePart[];
     };
 
+/** The picture each `view_image` call showed the agent, by tool call id. */
+const ViewedPicturesContext = createContext<ReadonlyMap<string, ImagePart>>(new Map());
+
 const EMPTY_STREAMING: Record<string, string> = {};
 const EMPTY_TOOL_CALLS: ToolInvocation[] = [];
 const EMPTY_ROSTER: readonly WorkspaceAgentResponse[] = [];
@@ -119,6 +122,18 @@ const getToolUses = (message: AssistantMessage): ToolUsePart[] => {
 const getImageContent = (message: AssistantMessage): ImagePart[] => {
   if (!message.content || !Array.isArray(message.content)) return [];
   return imageParts(message.content);
+};
+
+/** A viewed picture is stored beside its call's result, in the same tool message. */
+const viewedPicturesByCall = (messages: AssistantMessage[]): Map<string, ImagePart> => {
+  const pictures = new Map<string, ImagePart>();
+  for (const message of messages) {
+    if (message.role !== 'tool') continue;
+    const [picture] = getImageContent(message);
+    const result = message.content.find((part) => part.type === 'tool_result');
+    if (picture && result) pictures.set(result.tool_call_id, picture);
+  }
+  return pictures;
 };
 
 /**
@@ -597,6 +612,8 @@ const ChatMessageList = ({
     return map;
   }, [toolCalls]);
 
+  const viewedPictures = useMemo(() => viewedPicturesByCall(messages), [messages]);
+
   // Lets markdown in messages resolve workspace-relative references (a
   // `.vl.json` chart link, a spec's `data.url`, an image, a file link)
   // against the workspace root.
@@ -779,32 +796,34 @@ const ChatMessageList = ({
   return (
     <WorkspaceFileContext.Provider value={fileLocation}>
       <TaskCardContext.Provider value={taskCardSurface}>
-        <VirtualizedList
-          ref={listRef}
-          items={grouped}
-          itemKey={itemKey}
-          renderItem={renderItem}
-          className={styles.activityList}
-          data-quote-source=""
-          // Most turns are now one-line tool rows (~30px). A large estimate
-          // over-allocates each not-yet-measured row, so during an active run the
-          // footer/last row sits well below the real content and stick-to-bottom
-          // scrolls into that empty slot — the "jumps off the bottom on every new
-          // tool" gap. Estimating near the common row height keeps the transient
-          // gap negligible; taller text blocks correct on measure (overscan keeps
-          // them rendered/measured).
-          estimateSize={48}
-          overscan={1400}
-          gap={22}
-          footer={footer}
-          footerEstimateSize={56}
-          initialScrollToBottom
-          scrollToBottomSignal={messages.length + scrollNudge * 1_000_000}
-          scrollToBottomBehavior="auto"
-          forceScrollToBottomKey={lastUserMessageId}
-          throttledMeasureKeys={throttledMeasureKeys}
-          onApproachTop={handleApproachTop}
-        />
+        <ViewedPicturesContext.Provider value={viewedPictures}>
+          <VirtualizedList
+            ref={listRef}
+            items={grouped}
+            itemKey={itemKey}
+            renderItem={renderItem}
+            className={styles.activityList}
+            data-quote-source=""
+            // Most turns are now one-line tool rows (~30px). A large estimate
+            // over-allocates each not-yet-measured row, so during an active run the
+            // footer/last row sits well below the real content and stick-to-bottom
+            // scrolls into that empty slot — the "jumps off the bottom on every new
+            // tool" gap. Estimating near the common row height keeps the transient
+            // gap negligible; taller text blocks correct on measure (overscan keeps
+            // them rendered/measured).
+            estimateSize={48}
+            overscan={1400}
+            gap={22}
+            footer={footer}
+            footerEstimateSize={56}
+            initialScrollToBottom
+            scrollToBottomSignal={messages.length + scrollNudge * 1_000_000}
+            scrollToBottomBehavior="auto"
+            forceScrollToBottomKey={lastUserMessageId}
+            throttledMeasureKeys={throttledMeasureKeys}
+            onApproachTop={handleApproachTop}
+          />
+        </ViewedPicturesContext.Provider>
         {/* Here rather than beside the list, so it shows in the same commit as
             the message that brings it and the list pins to its new height. */}
         {typedKeys.length > 0 && (
@@ -1458,7 +1477,8 @@ const CollapsibleToolRows = memo(({ workspaceId, items }: { workspaceId: string;
 /**
  * ToolRow — a single tool call as one scannable line:
  *   <status> <verb> <primary arg> ............... <result summary> <chevron>
- * Click to expand the full, well-formatted Output/Input view.
+ * Click to expand the full, well-formatted Output/Input view. The picture a
+ * `view_image` call showed the agent stays under the line.
  */
 interface ToolRowProps {
   workspaceId: string;
@@ -1472,6 +1492,8 @@ interface ToolRowProps {
 const ToolRow = memo(({ workspaceId, toolName, params, status, error, call }: ToolRowProps) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<'output' | 'input'>('output');
+  const viewedPictures = useContext(ViewedPicturesContext);
+  const picture = call && viewedPictures.get(call.id);
 
   const handleToggle = useCallback(() => setIsExpanded((prev) => !prev), []);
 
@@ -1543,6 +1565,12 @@ const ToolRow = memo(({ workspaceId, toolName, params, status, error, call }: To
           <span className={`${styles.toolRowChevron} ${isExpanded ? styles.expanded : ''}`}>▾</span>
         </span>
       </button>
+
+      {picture && (
+        <div className={styles.imageAttachments}>
+          <ImageAttachment workspaceId={workspaceId} part={picture} />
+        </div>
+      )}
 
       {isExpanded && (
         <div className={styles.toolContent}>

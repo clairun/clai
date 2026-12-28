@@ -398,10 +398,19 @@ fn build_message(
                     ..
                 } = part
                 {
+                    // The picture of a `view_image` call, or the line that
+                    // replaced it, goes inside the result it belongs to.
+                    let attached = user_content_parts(&msg.content, images);
+                    let result = if attached.is_empty() {
+                        json!(payload.to_string())
+                    } else {
+                        let text = json!({ "type": "text", "text": payload.to_string() });
+                        json!([vec![text], attached].concat())
+                    };
                     content.push(json!({
                         "type": "tool_result",
                         "tool_use_id": wire_call_id(tool_call_id, provider_call_id.as_deref()),
-                        "content": payload.to_string(),
+                        "content": result,
                     }));
                 }
             }
@@ -414,7 +423,7 @@ fn build_message(
     }
 }
 
-/// User-message content blocks: text plus any resolved image blocks. An image
+/// User-message and tool-result content blocks: text plus any resolved image blocks. An image
 /// whose bytes were not resolved (missing file) is silently skipped — the
 /// surrounding text is still sent.
 fn user_content_parts(
