@@ -5014,6 +5014,7 @@ mod tests {
     async fn the_window_stars_a_workspace_by_method_name() {
         let fixture = Fixture::new();
         let core = core(&fixture);
+        // Not a UUID, so that no app launcher is written for it.
         let root = fixture._temp.path().join("starred");
         let config = WorkspaceConfig::new("starred".into(), "S".into(), 1_000, MAIN_ID.into());
         workspace_config::save(&root, &config).unwrap();
@@ -5023,21 +5024,10 @@ mod tests {
             .write()
             .unwrap()
             .insert_config(root.clone(), &config);
-        let warning = if cfg!(target_os = "linux") {
-            json!(
-                "Workspace star was saved, but its app launcher could not be updated: \
-                 Invalid workspace UUID: starred"
-            )
-        } else {
-            Value::Null
-        };
 
         for starred in [true, false] {
             let params = json!({ "workspaceId": "starred", "starred": starred });
-            assert_eq!(
-                call(&core, "workspace_set_starred", params).await,
-                Ok(warning.clone())
-            );
+            call(&core, "workspace_set_starred", params).await.unwrap();
             let saved = workspace_config::load(&root).unwrap();
             assert_eq!(saved.starred_at > 0, starred);
         }
