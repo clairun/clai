@@ -706,9 +706,9 @@ export default function WorkspaceFilePreviewPanel({
           <span className={styles.kindPill}>{kindLabel}</span>
         </div>
         <div className={styles.headerActions}>
-          {/* Not offered for a PDF: an editor has nothing to show for one,
-              and the checked default-app action is beside it. */}
-          {!pdfPath && (
+          {/* Not offered for a PDF or an image: an editor has nothing to
+              show for one. */}
+          {!readsOwnBytes && (
             <button
               type="button"
               className={styles.iconButton}
