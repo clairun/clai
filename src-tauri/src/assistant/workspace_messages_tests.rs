@@ -15,7 +15,7 @@ use crate::assistant::host::EngineHost;
 use crate::assistant::host_tests::{calling, eventually, provider, reply, until_quiet, TestHost};
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
-use crate::assistant::run_context::resolve_run_context;
+use crate::assistant::run_context::{resolve_run_context, RunContext};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::system_prompt::build_system_prompt;
 use crate::assistant::tools::workspace_messages::{deliver_undelivered, receive, WorkspaceMessage};
@@ -25,6 +25,8 @@ use crate::assistant::types::{ContentPart, MessageOrigin, RunStatus, RunTrigger,
 use crate::assistant::workspace_agents::load_workspace_agent_rows;
 use crate::assistant::workspace_tasks_repo::{self, TaskStatus, WorkspaceTaskRow};
 use crate::commands::workspace::{fork_workspace, WorkspaceForkRequest};
+use crate::config::global_agents::AgentDefinition;
+use crate::config::workspace_config::{WorkspaceAgent, WorkspaceAssignment};
 use crate::config::{workspace_config, NetworkMode, SandboxSessionBusConfig, WorkspaceConfig};
 use crate::core::methods::{self, Core};
 use crate::db::test_support::{hold_write_lock, insert_task, restart};
@@ -111,11 +113,7 @@ async fn world_with(model: Model, url: String) -> World {
     for (id, title) in ids.iter().zip(["Product", "Reviewers"]) {
         let mut config =
             WorkspaceConfig::new(id.clone(), title.to_string(), 1, format!("main-of-{title}"));
-        let main = config.main_agent.as_mut().unwrap();
-        main.provider_connection_ids = vec!["conn".to_string()];
-        // The unit test binary has no sandbox helper beside it.
-        main.execution.sandbox.network_access.mode = NetworkMode::HostNetwork;
-        main.execution.sandbox.session_bus = SandboxSessionBusConfig::Deny;
+        can_run(config.main_agent.as_mut().unwrap());
         let root = workspaces.join(id);
         workspace_config::save(&root, &config).unwrap();
         index.insert_config(root, &config);
@@ -145,6 +143,13 @@ async fn world_with(model: Model, url: String) -> World {
         asking,
         model,
     }
+}
+
+fn can_run(agent: &mut WorkspaceAgent) {
+    agent.provider_connection_ids = vec!["conn".to_string()];
+    // The unit test binary has no sandbox helper beside it.
+    agent.execution.sandbox.network_access.mode = NetworkMode::HostNetwork;
+    agent.execution.sandbox.session_bus = SandboxSessionBusConfig::Deny;
 }
 
 /// Gives the session a past run, whose connection its next one takes.
@@ -196,6 +201,41 @@ impl World {
             .unwrap();
     }
 
+    /// Adds the agent `member` to Product.
+    fn add_member(&self, enabled: bool) {
+        let mut behavior = WorkspaceAgent::new_manager("definition".to_string(), 1);
+        behavior.name = "Member".to_string();
+        can_run(&mut behavior);
+        let definition = AgentDefinition {
+            id: "definition".to_string(),
+            revision: 1,
+            archived: false,
+            behavior,
+        };
+        let manager = self.core.state.config_manager.lock().unwrap();
+        manager
+            .update(|config| config.agent_definitions.push(definition))
+            .unwrap();
+        drop(manager);
+        let assignment = WorkspaceAssignment {
+            id: "member".to_string(),
+            agent_definition_id: "definition".to_string(),
+            enabled,
+            context: String::new(),
+            filesystem_grants: Vec::new(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        let edit = |config: &mut WorkspaceConfig| {
+            config.assignments.push(assignment);
+            Ok(())
+        };
+        let state = &self.core.state;
+        state
+            .update_workspace_config(&self.product.workspace_id, edit)
+            .unwrap();
+    }
+
     async fn refuse_work(&self, workspace: &AssistantDeps, refuses: bool) {
         let params = json!({ "workspaceId": workspace.workspace_id, "refuses": refuses });
         self.call("workspace_set_refuses_work", params).await;
@@ -216,8 +256,13 @@ impl World {
         name: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let run_context =
-            resolve_run_context(&self.core.state, &workspace.workspace_id, Some(agent)).unwrap();
+        let state = &self.core.state;
+        // An agent that left the workspace while it ran has none any more.
+        let run_context = resolve_run_context(state, &workspace.workspace_id, Some(agent))
+            .unwrap_or_else(|_| RunContext {
+                automation_id: Some(agent.to_string()),
+                ..RunContext::default()
+            });
         let context = ToolExecutionContext {
             session_id: session_id.to_string(),
             run_id: "run".to_string(),
@@ -259,6 +304,16 @@ impl World {
 
     async fn task(&self, task_id: &str) -> WorkspaceTaskRow {
         task(&self.reviewers.pool, task_id).await
+    }
+
+    /// The session of a running task in Product.
+    async fn running_task(&self) -> String {
+        let pool = &self.product.pool;
+        insert_task(pool, "asking-task", "running", None, None).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let session =
+            repository::create_session_and_link_task(&mut conn, Default::default(), "asking-task");
+        session.await.unwrap().id
     }
 
     /// Both workspaces have finished everything they can do.
@@ -421,20 +476,127 @@ async fn a_stopped_task_wakes_the_sender() {
 async fn the_answer_returns_to_the_task_that_asked() {
     let world = connected_world().await;
     let pool = &world.product.pool;
-    insert_task(pool, "asking-task", "running", None, None).await;
-    let session = repository::create_session_and_link_task(
-        &mut pool.acquire().await.unwrap(),
-        Default::default(),
-        "asking-task",
-    )
-    .await
-    .unwrap();
+    let session = world.running_task().await;
     let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
-    world.send_from(&session.id, params).await.unwrap();
+    world.send_from(&session, params).await.unwrap();
     until_quiet(&world.reviewers).await;
 
-    assert_eq!(results(pool, &session.id).await.len(), 1);
+    assert_eq!(results(pool, &session).await.len(), 1);
     assert_eq!(world.results().await, Vec::<String>::new());
+}
+
+/// A teammate asks from its task and ends its turn. The answer reopens that
+/// task, whose creator then gets a second result.
+#[tokio::test]
+async fn the_answer_returns_to_the_member_that_asked_from_its_task() {
+    let release = Arc::new(Semaphore::new(0));
+    let message = Arc::new(Mutex::new(Value::Null));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let url = provider({
+        let (release, message, prompts) = (release.clone(), message.clone(), prompts.clone());
+        move |body: String| {
+            let (release, message, prompts) = (release.clone(), message.clone(), prompts.clone());
+            async move {
+                let say = |text| reply(json!({ "role": "assistant", "content": text }), "stop");
+                if body.contains("sent this workspace a message") {
+                    release.acquire().await.unwrap().forget();
+                    return say("Looks good.");
+                }
+                if !body.contains("You have been assigned") {
+                    return say("Noted.");
+                }
+                let answer = if body.contains("Looks good.") {
+                    say("The review is in.")
+                } else if body.contains(r#""role":"tool""#) {
+                    say("Waiting for Reviewers.")
+                } else {
+                    calling("workspace_sendMessage", &[message.lock().unwrap().clone()])
+                };
+                prompts.lock().unwrap().push(body);
+                answer
+            }
+        }
+    })
+    .await;
+    let model = Model {
+        asked: Arc::default(),
+        verdict: Arc::default(),
+        held: Arc::default(),
+        release: release.clone(),
+    };
+    let world = world_with(model, url).await;
+    world.connect(true).await;
+    world.add_member(true);
+    *message.lock().unwrap() =
+        json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
+    let assign = json!({
+        "workspaceAgentId": "member", "title": "Part", "instructions": "Get a review",
+    });
+    let (product, tool) = (&world.product, "workspace_assignTask");
+    let assigned = world.tool(product, "main-of-Product", &world.asking, tool, assign);
+    let id = task_id(&assigned.await.unwrap());
+    let ended = eventually(async || {
+        let task = task(&product.pool, &id).await;
+        task.status.is_terminal().then_some(task)
+    });
+    let ended = ended.await;
+    assert_eq!((ended.status, ended.cycle_no), (TaskStatus::Completed, 1));
+    assert!(prompts.lock().unwrap()[0].contains("Connected workspaces: Reviewers"));
+
+    release.add_permits(1);
+    world.quiet().await;
+    let asked: Vec<String> =
+        sqlx::query_scalar("SELECT assigned_to_workspace_agent_id FROM workspace_tasks")
+            .fetch_all(&world.reviewers.pool)
+            .await
+            .unwrap();
+    assert_eq!(asked, ["main-of-Reviewers"]);
+    let answers = results(&product.pool, &ended.session_id.unwrap()).await;
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].ends_with("\nLooks good."));
+    let ended = task(&product.pool, &id).await;
+    assert_eq!((ended.status, ended.cycle_no), (TaskStatus::Completed, 2));
+    let reports = world.results().await;
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].ends_with("\nWaiting for Reviewers."));
+    assert!(reports[1].ends_with("\nThe review is in."));
+}
+
+/// The task belongs to the workspace: a teammate that has its id may follow
+/// up, and the result still goes to the conversation that asked first.
+#[tokio::test]
+async fn a_member_follows_up_on_a_task_the_main_agent_gave() {
+    let world = connected_world().await;
+    world.add_member(true);
+    let id = task_id(&world.send("Review it").await.unwrap());
+    world.quiet().await;
+    let session = world.running_task().await;
+    let params = json!({
+        "workspaceId": world.reviewers.workspace_id, "message": "And now?", "taskId": id,
+    });
+    let (product, tool) = (&world.product, "workspace_sendMessage");
+    let sent = world.tool(product, "member", &session, tool, params).await;
+    assert_eq!(task_id(&sent.unwrap()), id);
+    until_quiet(&world.reviewers).await;
+
+    assert_eq!(world.task(&id).await.cycle_no, 2);
+    assert_eq!(world.results().await.len(), 2);
+    assert_eq!(results(&product.pool, &session).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn only_an_enabled_agent_of_the_workspace_can_send() {
+    let world = connected_world().await;
+    world.add_member(false);
+    let session = world.running_task().await;
+    for (agent, refusal) in [("member", "agent_disabled: "), ("gone", "not_member: ")] {
+        let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
+        let (product, tool) = (&world.product, "workspace_sendMessage");
+        let sent = world.tool(product, agent, &session, tool, params).await;
+        let error = sent.unwrap_err();
+        assert!(error.starts_with(refusal), "{error}");
+    }
+    assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
 /// A task whose first turn is over and which waits, with no run, for a
@@ -1012,7 +1174,8 @@ async fn a_message_sent_while_a_stop_delivers_starts_the_task() {
     let message = async {
         eventually(async || (world.task(&id).await.status == TaskStatus::Stopped).then_some(()))
             .await;
-        // Written without the kick, which would have started nothing.
+        // Written without the kick, which usually starts the task: here it
+        // does not.
         deliver_message(pool, None, &id, "Go on", MessageOrigin::User)
             .await
             .unwrap();
@@ -1062,14 +1225,20 @@ impl World {
 #[tokio::test]
 async fn a_run_without_a_user_cannot_message_another_workspace() {
     let world = connected_world().await;
-    let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
-    let (exec, tool) = (world.exec(&world.product), "workspace_sendMessage");
-    let sent = world.tool(&exec, "main-of-Product", &world.asking, tool, params);
-    let error = sent.await.unwrap_err();
-    assert_eq!(
-        error,
-        "not_allowed: this run cannot message other workspaces."
-    );
+    world.add_member(true);
+    let member_session = world.running_task().await;
+    for (agent, session) in [
+        ("main-of-Product", &world.asking),
+        ("member", &member_session),
+    ] {
+        let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
+        let (exec, tool) = (world.exec(&world.product), "workspace_sendMessage");
+        let sent = world.tool(&exec, agent, session, tool, params).await;
+        assert_eq!(
+            sent.unwrap_err(),
+            "not_allowed: this run cannot message other workspaces."
+        );
+    }
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
@@ -1228,15 +1397,27 @@ async fn a_fork_starts_without_connections_and_takes_work() {
 }
 
 /// The tools and the system prompt change by one tool and one line, and only
-/// for the main agent of a workspace with a connection.
+/// for the agents of a workspace with a connection.
 #[tokio::test]
-async fn only_a_connection_changes_what_the_main_agent_is_given() {
+async fn only_a_connection_changes_what_an_agent_is_given() {
+    for (agent, trigger) in [
+        ("main-of-Product", RunTrigger::UserMessage),
+        ("main-of-Product", RunTrigger::WorkspaceTask),
+        ("member", RunTrigger::Scheduled),
+        ("member", RunTrigger::WorkspaceTask),
+    ] {
+        a_connection_adds_one_tool_and_one_line(agent, trigger).await;
+    }
+}
+
+async fn a_connection_adds_one_tool_and_one_line(agent: &str, trigger: RunTrigger) {
     let world = world().await;
+    world.add_member(true);
     let given = || {
         let id = &world.product.workspace_id;
-        let run = resolve_run_context(&world.core.state, id, Some("main-of-Product")).unwrap();
-        let tools = available_tools(&run, &[], false);
-        let prompt = build_system_prompt(&run, id, &[], &RunTrigger::UserMessage);
+        let run = resolve_run_context(&world.core.state, id, Some(agent)).unwrap();
+        let tools = available_tools(&run, &[], trigger == RunTrigger::WorkspaceTask);
+        let prompt = build_system_prompt(&run, id, &[], &trigger);
         let [ContentPart::Text { text }] = &prompt.content[..] else {
             panic!("one text: {prompt:?}");
         };

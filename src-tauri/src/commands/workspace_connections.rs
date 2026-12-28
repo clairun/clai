@@ -1,5 +1,5 @@
-//! Core methods for the settings UI to connect workspaces, whose main agents
-//! may then give each other work.
+//! Core methods for the settings UI to connect workspaces, whose agents may
+//! then give work to each other's main agent.
 
 use serde::Deserialize;
 

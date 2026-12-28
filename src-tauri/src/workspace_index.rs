@@ -46,7 +46,7 @@ impl WorkspaceLocator {
     }
 }
 
-/// A connected workspace, as the main agent is told about it.
+/// A connected workspace, as the agents are told about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectedWorkspace {
     pub id: String,

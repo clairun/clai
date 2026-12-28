@@ -24,7 +24,7 @@ pub struct RunContext {
     pub mcp_server_ids: Vec<String>,
     pub execution: ExecutionCapabilityConfig,
     pub workspace_agents: Vec<WorkspaceAgentSummary>,
-    /// Workspaces the agent may message: only an enabled Main has any.
+    /// Workspaces the agent may message: none while it is disabled.
     pub connected_workspaces: Vec<ConnectedWorkspace>,
     /// The run's workspace directory, resolved with the rest of the config.
     pub workspace_root: PathBuf,
@@ -93,7 +93,7 @@ pub fn resolve_run_context(
         .definition_id()
         .map(|id| crate::agent_craft::craft_dir(&crate::paths::clai_agents_root(), id))
         .transpose()?;
-    let connected_workspaces = if matches!(resolved.source, AgentSource::Main) && agent.enabled {
+    let connected_workspaces = if agent.enabled {
         state
             .workspace_index
             .read()

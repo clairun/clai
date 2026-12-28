@@ -74,15 +74,8 @@ pub(super) async fn send(
     deps: &AssistantDeps,
     context: &ToolExecutionContext,
     roster: &[WorkspaceAgentRow],
-    caller: &str,
     params: SendWorkspaceMessageParams,
 ) -> Result<serde_json::Value, String> {
-    if !roster
-        .iter()
-        .any(|row| row.id == caller && row.role == "manager")
-    {
-        return Err("not_allowed: only the main agent can message other workspaces.".to_string());
-    }
     if !deps.host.serves_connected_workspaces() {
         return Err("not_allowed: this run cannot message other workspaces.".to_string());
     }
@@ -91,7 +84,7 @@ pub(super) async fn send(
         .ok_or(NOT_CONNECTED)?;
     let reply_address = reply_address(&deps.pool, roster, &context.session_id)
         .await?
-        .ok_or("not_allowed: this is not the workspace's main conversation, so the answer could not return here.")?;
+        .ok_or("not_allowed: the answer could not return to this conversation; send from a task or from the workspace's main conversation.")?;
     let task = receive(
         &deps.state,
         &deps.host,

@@ -241,8 +241,8 @@ pub struct WorkspaceConfig {
     /// accumulated from in-run approvals.
     #[serde(default)]
     pub filesystem_grants: Vec<FilesystemPathGrant>,
-    /// Workspaces whose main agent may exchange work with this one's. Two
-    /// workspaces are connected only while each lists the other.
+    /// Workspaces this one may exchange work with. Two workspaces are
+    /// connected only while each lists the other.
     #[serde(default)]
     pub connected_workspace_ids: Vec<String>,
     /// The user paused work from connected workspaces. The connections stay.

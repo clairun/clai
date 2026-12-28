@@ -141,7 +141,7 @@ pub async fn execute(
         "workspace_sendMessage" => {
             let params = serde_json::from_value(params)
                 .map_err(|e| format!("Invalid workspace_sendMessage params: {}", e))?;
-            workspace_messages::send(deps, context, &roster, caller, params).await
+            workspace_messages::send(deps, context, &roster, params).await
         }
         _ => Err(format!("Unknown workspace task tool: {}", tool_name)),
     }
@@ -761,7 +761,7 @@ pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<Sto
     if let StopOutcome::Stopped(finished) = &outcome {
         let task = &finished.task;
         workspace_messages::deliver_result(deps, task).await;
-        // Input that came during the delivery could not start the task.
+        // Input that came during the delivery may not have started the task.
         if let (Some(_), Some(session_id)) = (&task.asked_by, &task.session_id) {
             dispatcher::kick_logged(deps, session_id).await;
         }
