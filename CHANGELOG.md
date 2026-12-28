@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it for your reply, so one message can answer several passages. Nothing is
   sent. A quote from a document names it (`From reports/report.md:`), and one
   from a source file also names its lines (`From src/main.rs, lines 42-58:`).
+- **Agents can look at images.** An agent with the shell on can open a PNG,
+  JPEG, GIF or WebP file it has access to, such as a screenshot or a chart it
+  made, and check how it really looks. The picture appears in the chat under
+  that step. Files can be up to 3.5 MB and 8,000 pixels per side. The agent
+  needs a model that can see images; OpenCode connections cannot use it yet.
 - **PDFs open inside CLAI.** A PDF from the artifacts panel or a chat link opens
   in the file preview, with scrolling and zoom, instead of in another app. Its
   scripts never run, and there is no text selection, search, links or printing.
