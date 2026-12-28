@@ -417,4 +417,170 @@ describe('PDF preview', () => {
     unmount();
     expect(signal?.aborted).toBe(true);
   });
+
+  describe('text over the pages', () => {
+    const itemsOf = (...strings: string[]) => strings.map((str) => ({
+      str, dir: 'ltr', width: 50, height: 10, transform: [10, 0, 0, 10, 20, 200], fontName: 'f1', hasEOL: false,
+    }));
+    const chunkOf = (items: unknown[]) => ({ items, styles: { f1: { fontFamily: 'sans-serif' } }, lang: null });
+
+    // A page whose text arrives when the test sends it. It has no
+    // getTextContent: layers made from that are never freed in WebKit.
+    const textPage = (draw?: () => Promise<void>) => {
+      const { page } = pageOf(200, 300, draw);
+      const readers: ReadableStreamDefaultController[] = [];
+      // Like a worker that was killed, it never confirms.
+      const cancelled = vi.fn(() => new Promise<void>(() => {}));
+      const streamTextContent = vi.fn(() => new ReadableStream({
+        start: (controller) => { readers.push(controller); },
+        cancel: cancelled,
+      }));
+      Object.assign(page, {
+        streamTextContent,
+        userUnit: 2,
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 200 * scale, height: 300 * scale, scale, rotation: 0,
+          rawDims: { pageWidth: 100, pageHeight: 150, pageX: 0, pageY: 0 },
+        }),
+      });
+      const sendPart = (...chunks: unknown[][]) => act(async () => {
+        for (const items of chunks) readers.at(-1)?.enqueue(chunkOf(items));
+        // The library loads on first use, and streams take several turns.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      const send = async (...chunks: unknown[][]) => {
+        const sent = sendPart(...chunks);
+        readers.at(-1)?.close();
+        await sent;
+      };
+      return { page, streamTextContent, cancelled, send, sendPart };
+    };
+    const layers = () => [...(screen.getByRole('region', { name: 'PDF pages' })
+      .querySelectorAll<HTMLElement>('[data-main-rotation]'))];
+    const showNearPage = async () => {
+      const text = textPage();
+      openPdf.mockResolvedValue({ pageCount: 1, pages: [text.page] });
+      render(<Page />);
+      await screen.findByText('1 page');
+      await setNear('Page 1 of 1', true);
+      await waitFor(() => expect(text.streamTextContent).toHaveBeenCalled());
+      return text;
+    };
+
+    beforeEach(() => {
+      URL.createObjectURL = vi.fn(() => 'blob:worker');
+      // pdf.js measures the text with it; jsdom has none.
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+        return { canvas: this, measureText: () => ({ width: 40, fontBoundingBoxAscent: 8, fontBoundingBoxDescent: 2 }) } as never;
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('puts the document’s strings on the page as text, never as HTML', async () => {
+      const { send } = await showNearPage();
+      const hostile = '<img src=x onerror=alert(1)><a href="https://evil.test">click</a>';
+      await send(itemsOf(hostile, 'e\0ective'));
+
+      const [layer] = layers();
+      expect(layer).toHaveTextContent(`${hostile}eective`);
+      expect([...(layer?.querySelectorAll('*') ?? [])].map(({ tagName }) => tagName)).toEqual(['SPAN', 'SPAN', 'BR']);
+      // The Quote button names the file by this.
+      expect(layer?.closest('[data-quote-source]')).toHaveAttribute('data-quote-source', 'out/report.pdf');
+      expect(screen.getByText('1 page').closest('[data-quote-source]')).toBeNull();
+    });
+
+    it('has text only while the page is near, and one layer after it returns', async () => {
+      const { send } = await showNearPage();
+      await send(itemsOf('first'));
+      expect(layers()).toHaveLength(1);
+
+      await setNear('Page 1 of 1', false);
+      expect(layers()).toEqual([]);
+
+      await setNear('Page 1 of 1', true);
+      await waitFor(() => expect(canvasIn('Page 1 of 1')).not.toBeNull());
+      await send(itemsOf('second'));
+      expect(layers().map(({ textContent }) => textContent)).toEqual(['second']);
+    });
+
+    it.each([
+      { when: 'the page is scrolled away', leave: () => setNear('Page 1 of 1', false) },
+      { when: 'the preview closes', leave: async () => cleanup() },
+    ])('stops reading the text and lets go of it when $when', async ({ leave }) => {
+      const { TextLayer } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const { sendPart, cancelled } = await showNearPage();
+      await sendPart(itemsOf('part'));
+      const measuringCanvas = () => document.querySelector('body > canvas');
+      expect(measuringCanvas()).not.toBeNull();
+
+      await leave();
+      await waitFor(() => expect(cancelled).toHaveBeenCalled());
+      expect(document.querySelector('[data-main-rotation]')).toBeNull();
+      // pdf.js removes this canvas only when it holds no unfinished layer.
+      TextLayer.cleanup();
+      expect(measuringCanvas()).toBeNull();
+    });
+
+    it('reads no text for a page scrolled away while it was drawn', async () => {
+      let finish = () => {};
+      const { page, streamTextContent, sendPart } = textPage(() => new Promise((resolve) => { finish = resolve; }));
+      openPdf.mockResolvedValue({ pageCount: 1, pages: [page] });
+      render(<Page />);
+      await screen.findByText('1 page');
+      await setNear('Page 1 of 1', true);
+      await setNear('Page 1 of 1', false);
+      finish();
+      await sendPart();
+      expect(streamTextContent).not.toHaveBeenCalled();
+    });
+
+    it('draws the next page while the text of this one is still being read', async () => {
+      const [first, second] = [textPage(), pageOf()];
+      openPdf.mockResolvedValue({ pageCount: 2, pages: [first.page, second.page] });
+      render(<Page />);
+      await screen.findByText('2 pages');
+      await setNear('Page 1 of 2', true);
+      await waitFor(() => expect(first.streamTextContent).toHaveBeenCalled());
+      await setNear('Page 2 of 2', true);
+      expect(canvasIn('Page 2 of 2')).not.toBeNull();
+    });
+
+    it('keeps the text, scaled with the page, when the width changes', async () => {
+      const { send, streamTextContent } = await showNearPage();
+      await send(itemsOf('words'));
+      const [layer] = layers();
+      const scaleOf = () => layer?.closest<HTMLElement>('[style*="--total-scale-factor"]')?.style.getPropertyValue('--total-scale-factor');
+      expect(scaleOf()).toBe('4');
+      await userEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+      expect(layers()).toEqual([layer]);
+      expect(scaleOf()).toBe('5');
+      expect(streamTextContent).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { extra: 0, shown: 1 },
+      { extra: 1, shown: 0 },
+    ])('with $extra items over the limit, shows the page and $shown text layers', async ({ extra, shown }) => {
+      const { send } = await showNearPage();
+      const half = pdfDocument.MAX_TEXT_ITEMS / 2;
+      await send(itemsOf(...Array<string>(half).fill('a')), itemsOf(...Array<string>(half + extra).fill('b')));
+      await waitFor(() => expect(layers()).toHaveLength(shown));
+      expect(canvasIn('Page 1 of 1')).not.toBeNull();
+      expect(screen.queryByText(/can’t be shown/)).not.toBeInTheDocument();
+    });
+
+    it('clears the selection when a blank part is pressed, but not on text or with another button', async () => {
+      const { send } = await showNearPage();
+      await send(itemsOf('words'));
+      const words = screen.getByText('words');
+      const blank = screen.getByRole('img', { name: 'Page 1 of 1' });
+      document.getSelection()?.selectAllChildren(words);
+
+      fireEvent.mouseDown(words);
+      fireEvent.mouseDown(blank, { button: 2 });
+      expect(document.getSelection()?.toString()).toBe('words');
+      fireEvent.mouseDown(blank);
+      expect(document.getSelection()?.toString()).toBe('');
+    });
+  });
 });

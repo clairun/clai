@@ -362,6 +362,10 @@
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);
   background: var(--color-bg-tertiary);
+  /* Only the text is selectable: a drag over a blank part would otherwise jump
+     to the start of the page. */
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .pdfPages {
@@ -383,6 +387,54 @@
   display: block;
   width: 100%;
   height: 100%;
+}
+
+/* What pdf.js's text layer needs, as in its own pdf_viewer.css. */
+.pdfText > div {
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  /* High contrast mode would paint the transparent text over the page. */
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+.pdfText > [data-main-rotation='90'] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.pdfText > [data-main-rotation='180'] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.pdfText > [data-main-rotation='270'] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+.pdfText :is(span, br) {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0 0;
+  pointer-events: auto;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.pdfText span {
+  /* A drag released just past the end of a line takes the whole line. */
+  padding-right: 2em;
+  font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height));
+  transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(calc(1 / var(--min-font-size)));
+}
+
+.pdfText ::selection {
+  color: transparent;
 }
 
 .pdfPageError {
