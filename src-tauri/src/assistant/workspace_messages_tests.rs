@@ -16,6 +16,7 @@ use crate::assistant::host_tests::{calling, eventually, provider, reply, until_q
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_context::resolve_run_context;
+use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::system_prompt::build_system_prompt;
 use crate::assistant::tools::workspace_messages::{deliver_undelivered, receive, WorkspaceMessage};
@@ -467,7 +468,10 @@ async fn world_with_a_waiting_task() -> (World, String, Arc<Semaphore>) {
 
     eventually(async || {
         let task = world.task(&id).await;
-        (task.status == TaskStatus::Running && task.run_id.is_none()).then_some(())
+        // Parked, and the run that parked it has left the registry.
+        let session = LiveRunKey::new(&world.reviewers.workspace_id, &task.session_id?);
+        let parked = task.status == TaskStatus::Running && task.run_id.is_none();
+        (parked && !runtime::notify_midrun(&session)).then_some(())
     })
     .await;
     (world, id, release)
