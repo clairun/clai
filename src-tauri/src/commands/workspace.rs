@@ -3341,9 +3341,9 @@ pub async fn set_scheduler_paused(
 /// Whether the agent scheduler is globally paused (the "pause all" overlay).
 /// Reads the persisted user intent so the UI can render the paused banner on
 /// load.
-pub fn scheduler_paused(core: Core) -> Result<bool, String> {
-    let config_manager = core
-        .state
+#[tauri::command]
+pub fn get_scheduler_paused(state: State<'_, AppState>) -> Result<bool, String> {
+    let config_manager = state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?;
@@ -4946,22 +4946,6 @@ mod tests {
             run_now().await,
             Err(json!("Manager agent is disabled. Enable it first."))
         );
-    }
-
-    #[tokio::test]
-    async fn the_window_reads_the_pause_of_every_schedule_by_method_name() {
-        let fixture = Fixture::new();
-        let core = core(&fixture);
-        let paused = || call(&core, "get_scheduler_paused", json!({}));
-        assert_eq!(paused().await, Ok(json!(false)));
-        fixture
-            .state
-            .config_manager
-            .lock()
-            .unwrap()
-            .update(|config| config.scheduler_paused = true)
-            .unwrap();
-        assert_eq!(paused().await, Ok(json!(true)));
     }
 
     #[tokio::test]

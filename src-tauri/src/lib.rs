@@ -523,12 +523,15 @@ pub fn run() {
             commands::assistant::assistant_edit_queued_message,
             commands::assistant::assistant_cancel_run,
             // MCP server commands
+            commands::mcp_servers::get_mcp_servers,
             commands::mcp_servers::start_mcp_oauth_login,
             commands::mcp_servers::finish_mcp_oauth_login,
             commands::mcp_servers::cancel_mcp_oauth_login,
             commands::mcp_servers::disconnect_mcp_oauth,
             // Skill catalog commands
+            commands::skills::skills_list,
             commands::skills::skills_catalog,
+            commands::skills::skill_source_set_enabled,
             // Integrated terminal
             commands::terminal::terminal_open,
             commands::terminal::terminal_write,
@@ -549,8 +552,10 @@ pub fn run() {
             commands::workspace::workspace_fork,
             commands::workspace::workspace_list,
             commands::workspace::set_scheduler_paused,
+            commands::workspace::get_scheduler_paused,
             commands::workspace::workspace_delete,
             commands::workspace::workspace_set_title,
+            commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

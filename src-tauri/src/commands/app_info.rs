@@ -58,10 +58,6 @@ mod tests {
             read("workspace_host_timezone").await,
             Ok(json!(crate::agents::schedule::host_timezone()))
         );
-        assert_eq!(
-            read("get_sandbox_status").await,
-            Ok(json!(crate::assistant::sandbox::status()))
-        );
     }
 
     #[test]

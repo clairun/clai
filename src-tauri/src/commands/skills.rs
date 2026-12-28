@@ -165,10 +165,10 @@ pub struct OneSource {
     id: String,
 }
 
-pub fn list(core: Core) -> Result<Vec<SkillDefinition>, String> {
+#[tauri::command]
+pub fn skills_list(state: State<'_, AppState>) -> Result<Vec<SkillDefinition>, String> {
     let config = {
-        let config_manager = core
-            .state
+        let config_manager = state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -306,13 +306,13 @@ pub async fn refresh_source(core: Core, params: OneSource) -> Result<SkillSource
     Ok(source)
 }
 
-pub fn set_source_enabled(
-    core: Core,
+#[tauri::command]
+pub fn skill_source_set_enabled(
     request: SetSkillSourceEnabledRequest,
+    state: State<'_, AppState>,
 ) -> Result<SkillSourceConfig, String> {
     let mut updated = None;
-    let config_manager = core
-        .state
+    let config_manager = state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {}", e))?;
@@ -753,8 +753,6 @@ mod tests {
         let fixture = Fixture::new();
         let core = core(&fixture);
         let folder = fixture._temp.path().join("skills");
-        fs::create_dir_all(folder.join("writer")).unwrap();
-        fs::write(folder.join("writer/SKILL.md"), "# Writer\n").unwrap();
 
         let request = json!({ "kind": "local", "name": " Mine ", "path": folder });
         let added = call(&core, "skill_source_add", json!({ "request": request }))
@@ -763,24 +761,6 @@ mod tests {
         assert_eq!(added["name"], "Mine");
         assert_eq!(added["source"], json!({ "kind": "local", "path": folder }));
         let id = &added["id"];
-
-        let skills = call(&core, "skills_list", json!({})).await.unwrap();
-        assert_eq!(skills.as_array().unwrap().len(), 1);
-        assert_eq!(skills[0]["name"], "Writer");
-        assert_eq!(skills[0]["sourceId"], *id);
-
-        let set_enabled = |enabled: bool| {
-            let request = json!({ "id": id, "enabled": enabled });
-            call(
-                &core,
-                "skill_source_set_enabled",
-                json!({ "request": request }),
-            )
-        };
-        assert_eq!(set_enabled(false).await.unwrap()["enabled"], false);
-        assert_eq!(call(&core, "skills_list", json!({})).await, Ok(json!([])));
-        assert_eq!(set_enabled(true).await.unwrap()["enabled"], true);
-        assert_eq!(call(&core, "skills_list", json!({})).await, Ok(skills));
 
         let stored = || {
             fixture
@@ -880,13 +860,6 @@ mod tests {
             ),
             (
                 ("skill_source_refresh", json!({ "id": "gone" })),
-                "Skill source not found: gone",
-            ),
-            (
-                (
-                    "skill_source_set_enabled",
-                    json!({ "request": { "id": "gone", "enabled": true } }),
-                ),
                 "Skill source not found: gone",
             ),
             (

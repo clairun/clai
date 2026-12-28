@@ -379,14 +379,14 @@ pub struct OneServer {
     id: String,
 }
 
-pub fn list(core: Core) -> Result<Vec<McpServerResponse>, String> {
-    let servers = core
-        .state
+#[tauri::command]
+pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerResponse>, String> {
+    let servers = state
         .config_manager
         .lock()
         .map_err(|e| format!("Lock error: {e}"))?
         .get_mcp_servers();
-    let statuses = core.state.mcp_discovery.borrow().clone();
+    let statuses = state.mcp_discovery.borrow().clone();
     Ok(servers
         .into_iter()
         .map(|server| {
@@ -1222,6 +1222,13 @@ mod tests {
         }
     }
 
+    /// The saved servers, as the window is told about them.
+    fn saved(core: &Core) -> Value {
+        let servers = core.state.config_manager.lock().unwrap().get_mcp_servers();
+        let response = |server| McpServerResponse::from_config(server, None);
+        json!(servers.into_iter().map(response).collect::<Vec<_>>())
+    }
+
     /// The token the next connection to this server would use.
     async fn live_token(core: &Core, id: &str) -> Option<String> {
         let manager = core.state.mcp_client_manager.lock().await;
@@ -1242,7 +1249,6 @@ mod tests {
     async fn the_window_manages_mcp_servers_by_method_name() {
         let fixture = Fixture::new();
         let core = core(&fixture);
-        let list = || call(&core, "get_mcp_servers", json!({}));
 
         let request = json!({
             "name": "Docs",
@@ -1266,7 +1272,7 @@ mod tests {
             created["auth"],
             json!({ "type": "bearer_token", "has_secret": true })
         );
-        assert_eq!(list().await, Ok(json!([created])));
+        assert_eq!(saved(&core), json!([created]));
         let id = created["id"].as_str().unwrap();
         assert_eq!(live_token(&core, id).await.as_deref(), Some("token-1"));
 
@@ -1285,7 +1291,7 @@ mod tests {
         assert_eq!(updated["name"], "Local docs");
         assert_eq!(updated["enabled"], false);
         assert_eq!(updated["auth"], json!({ "type": "none" }));
-        assert_eq!(list().await, Ok(json!([updated])));
+        assert_eq!(saved(&core), json!([updated]));
         assert!(!still_uses_a_token(&core, id).await);
 
         // A local program has no site to take an icon from.
@@ -1335,10 +1341,7 @@ mod tests {
         let deleted = call(&core, "delete_mcp_server", json!({ "id": id })).await;
 
         assert_eq!(deleted, Ok(Value::Null));
-        assert_eq!(
-            call(&core, "get_mcp_servers", json!({})).await,
-            Ok(json!([]))
-        );
+        assert_eq!(saved(&core), json!([]));
         let main = fixture.config().main_agent.unwrap();
         assert!(main.selected_mcp_servers.is_empty());
         assert_eq!(McpSecretStorage::get_secret(&secret_ref).unwrap(), None);
@@ -1385,9 +1388,6 @@ mod tests {
                 "{method}"
             );
         }
-        assert_eq!(
-            call(&core, "get_mcp_servers", json!({})).await,
-            Ok(json!([]))
-        );
+        assert_eq!(saved(&core), json!([]));
     }
 }

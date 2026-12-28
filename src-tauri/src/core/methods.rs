@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::agents::schedule;
 use crate::assistant::host::EngineHost;
-use crate::assistant::{providers, runtime, sandbox};
+use crate::assistant::{providers, runtime};
 use crate::commands::{
     agent_craft, app_info, assistant, credential_storage, fleet, global_agents, mcp_servers,
     network_access, path_grants, permissions, provider_connections, skills, workspace,
@@ -260,9 +260,6 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "workspace_host_timezone" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(schedule::host_timezone())
         }),
-        "get_scheduler_paused" => answer(method, params, |_: IgnoredAny| async move {
-            workspace::scheduler_paused(core)
-        }),
         "workspace_mark_opened" => answer(method, params, |params| async move {
             workspace::mark_opened(core, params)
         }),
@@ -272,25 +269,14 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "workspace_set_starred" => answer(method, params, |params| async move {
             workspace::set_starred(core, params)
         }),
-        "skills_list" => answer(
-            method,
-            params,
-            |_: IgnoredAny| async move { skills::list(core) },
-        ),
         "skill_source_add" => answer(method, params, |Request { request }| {
             skills::add_source(core, request)
         }),
         "skill_source_refresh" => answer(method, params, |params| {
             skills::refresh_source(core, params)
         }),
-        "skill_source_set_enabled" => answer(method, params, |Request { request }| async move {
-            skills::set_source_enabled(core, request)
-        }),
         "skill_source_delete" => answer(method, params, |params| async move {
             skills::delete_source(core, params)
-        }),
-        "get_mcp_servers" => answer(method, params, |_: IgnoredAny| async move {
-            mcp_servers::list(core)
         }),
         "get_mcp_server_catalog" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(oauth::catalog_entries())
@@ -310,9 +296,6 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "app_live_run_count" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(runtime::live_run_count())
-        }),
-        "get_sandbox_status" => answer(method, params, |_: IgnoredAny| async {
-            Ok::<_, String>(sandbox::status())
         }),
         _ => return None,
     })
