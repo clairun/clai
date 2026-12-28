@@ -1719,13 +1719,6 @@ const Workspace = () => {
     [workspaceId]
   );
 
-  const openTaskTranscript = useCallback(
-    (task: WorkspaceTaskResponse) => {
-      patchWorkspaceUi({ previewEntry: null, viewingTask: task, previousTasks: EMPTY_TASKS });
-    },
-    [patchWorkspaceUi]
-  );
-
   const closePreview = useCallback(
     () => patchWorkspaceUi({ previewEntry: null }),
     [patchWorkspaceUi]
@@ -2324,6 +2317,19 @@ const Workspace = () => {
   }, [loadDetails, details, setError, workspaceId]);
 
   const { tasks, hasOlder, loadingOlder, loadOlder } = useTaskList(workspaceId, details);
+  // The open log and its breadcrumb read the task store, which the list's older
+  // pages stay out of: hand it the task and its listed ancestors.
+  const openTaskTranscript = (task: WorkspaceTaskResponse) => {
+    const lineage: WorkspaceTaskResponse[] = [];
+    let next: WorkspaceTaskResponse | undefined = task;
+    while (next && !lineage.includes(next)) {
+      lineage.push(next);
+      const parentId: string | null = next.parentTaskId;
+      next = tasks.find((entry) => entry.id === parentId);
+    }
+    useTaskStore.getState().seedTasks(workspaceId, lineage);
+    patchWorkspaceUi({ previewEntry: null, viewingTask: task, previousTasks: EMPTY_TASKS });
+  };
 
   // The chat's delegated-task cards are frozen at the moment of their tool
   // call — the tasks drawer owns what is happening now. So the chat gets no
@@ -2838,7 +2844,8 @@ const Workspace = () => {
                 <CrewList
                   workspaceId={workspaceId}
                   agents={details.assignedAgents}
-                  tasks={tasks}
+                  // The poll's tasks only, as in the header.
+                  tasks={tasks.filter((task) => details.tasks.some(({ id }) => id === task.id))}
                   manageable={crewManageable}
                   busy={agentBusy}
                   error={agentError}
