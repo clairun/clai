@@ -1007,6 +1007,7 @@ pub fn models_for_provider(provider_id: &str) -> Option<Vec<ModelInfo>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::assistant::types::ThinkingLevel;
 
     fn cli_connection(provider_id: &str) -> ProviderConnection {
@@ -1110,6 +1111,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn args(command: &tokio::process::Command) -> Vec<String> {
         command
             .as_std()
