@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
 use crate::config::bundled;
 use crate::config::{
@@ -177,10 +178,10 @@ pub fn list(core: Core) -> Result<Vec<SkillDefinition>, String> {
     Ok(discover_skills(&config))
 }
 
-pub fn catalog(core: Core) -> Result<SkillCatalogResponse, String> {
+#[tauri::command]
+pub fn skills_catalog(state: State<'_, AppState>) -> Result<SkillCatalogResponse, String> {
     let config = {
-        let config_manager = core
-            .state
+        let config_manager = state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -767,12 +768,6 @@ mod tests {
         assert_eq!(skills.as_array().unwrap().len(), 1);
         assert_eq!(skills[0]["name"], "Writer");
         assert_eq!(skills[0]["sourceId"], *id);
-
-        let catalog = call(&core, "skills_catalog", json!({})).await.unwrap();
-        assert_eq!(catalog["skills"], skills);
-        assert_eq!(catalog["sources"][0]["id"], *id);
-        assert_eq!(catalog["sources"][0]["managedKind"], Value::Null);
-        assert_eq!(catalog["diagnostics"][0]["skillCount"], 1);
 
         let set_enabled = |enabled: bool| {
             let request = json!({ "id": id, "enabled": enabled });

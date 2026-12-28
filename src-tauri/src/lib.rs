@@ -527,6 +527,8 @@ pub fn run() {
             commands::mcp_servers::finish_mcp_oauth_login,
             commands::mcp_servers::cancel_mcp_oauth_login,
             commands::mcp_servers::disconnect_mcp_oauth,
+            // Skill catalog commands
+            commands::skills::skills_catalog,
             // Integrated terminal
             commands::terminal::terminal_open,
             commands::terminal::terminal_write,

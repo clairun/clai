@@ -277,9 +277,6 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
             params,
             |_: IgnoredAny| async move { skills::list(core) },
         ),
-        "skills_catalog" => answer(method, params, |_: IgnoredAny| async move {
-            skills::catalog(core)
-        }),
         "skill_source_add" => answer(method, params, |Request { request }| {
             skills::add_source(core, request)
         }),
