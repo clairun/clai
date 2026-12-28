@@ -774,10 +774,12 @@ describe('provider connection form', () => {
       expect(client.updateProviderConnection.mock.calls[0]![0].thinkingLevel).toBeUndefined();
     });
 
-    it('has no field for OpenCode and sends no level', async () => {
+    it('shows no level or field for OpenCode and sends no level', async () => {
       const user = userEvent.setup();
       openSettings();
-      await user.click(await screen.findByText('My OpenCode'));
+      const row = await screen.findByText('My OpenCode');
+      expect(screen.queryByText('High')).toBeNull();
+      await user.click(row);
 
       expect(screen.queryByLabelText(LEVEL)).toBeNull();
       await user.click(screen.getByRole('button', { name: 'Save Connection' }));

@@ -784,7 +784,7 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                   </div>
                   <span className={styles.providerCommand}>
                     <code>{connection.modelId.trim() || 'default model'}</code>
-                    {connection.thinkingLevel && (
+                    {connection.protocolId !== 'opencode' && connection.thinkingLevel && (
                       <> • <code>{THINKING_LEVEL_LABELS[connection.thinkingLevel]}</code></>
                     )} • <code>
                       {connection.authMode === 'subscription_login'
@@ -1048,8 +1048,8 @@ const AssistantProviderSettings = ({ initialAction = null }: AssistantProviderSe
                   </select>
                   <p id="provider-conn-thinking-level-hint" className={modalStyles.hint}>
                     How much the model reasons before it answers. Not every model accepts every level; if the
-                    provider refuses it, the run fails with the provider's message. Changing it makes the next
-                    request of a running conversation re-read the whole history at full price on providers that cache.
+                    provider refuses it, the run fails with the provider's message. A change applies from the next
+                    message; in a running conversation the provider may then re-read the whole history at full price.
                   </p>
                 </div>
               )}
