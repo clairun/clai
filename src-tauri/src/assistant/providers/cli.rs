@@ -361,8 +361,8 @@ pub(crate) fn connection_env_secrets(connection_id: &str) -> EnvSecrets {
 /// spawn goes through here, so a connection's env (e.g. the config dir that
 /// selects its account) applies to chat turns, summaries and the connection
 /// test alike. Fails for a non-CLI connection, and rather than start the CLI
-/// without part of its env, when a secret cannot be read or the env cannot be
-/// handed over. Returns the resolved binary too, for error messages.
+/// without part of its env, when a secret cannot be read. Returns the resolved
+/// binary too, for error messages.
 pub(crate) fn cli_command(
     connection: &ProviderConnection,
     clai_env: &[(&str, &str)],

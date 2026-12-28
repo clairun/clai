@@ -151,7 +151,9 @@ from R2 first: their embedded signatures were made with the old key, so
 `gpgcheck=1` clients could no longer install them — the re-run
 re-populates the pool with the latest release, freshly signed. Already-enrolled apt machines keep working once they upgrade
 to a `.deb` carrying the new keyring (install it manually from the
-Releases page if `apt update` already fails).
+Releases page if `apt update` already fails). Rotation does not cover
+existing remotes of the retired Flatpak repo: they keep trusting the old
+key until their users remove the remote.
 
 **If the key is lost**, the same rotation applies — this is why the
 maintainer keeps an offline backup of the private key.

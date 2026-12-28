@@ -88,8 +88,8 @@ pub(crate) fn get_host_command(cmd: &str) -> Command {
 }
 
 /// Common user-local binary paths to search when command isn't in PATH.
-/// These are relative to the user's home directory. Only used by the
-/// non-Windows `command_exists` fallback (Windows relies on `where`).
+/// These are relative to the user's home directory. Not used on Windows,
+/// which relies on `where`.
 #[cfg(not(target_os = "windows"))]
 const USER_BIN_PATHS: &[&str] = &[
     ".local/bin",      // Standard XDG user binaries
@@ -101,8 +101,7 @@ const USER_BIN_PATHS: &[&str] = &[
     ".deno/bin",       // Deno
 ];
 
-/// The user's home directory, from `$HOME`. Only used by the non-Windows
-/// `command_exists` fallback.
+/// The user's home directory, from `$HOME`.
 #[cfg(not(target_os = "windows"))]
 pub fn get_home_dir() -> Option<String> {
     std::env::var("HOME").ok()
