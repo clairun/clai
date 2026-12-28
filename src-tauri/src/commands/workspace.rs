@@ -195,6 +195,8 @@ pub struct WorkspaceDetails {
     pub assigned_agents: Vec<WorkspaceAgentResponse>,
     #[serde(default)]
     pub tasks: Vec<WorkspaceTaskResponse>,
+    /// Every task the workspace holds, not only the ones in `tasks`.
+    pub task_total: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_workspace_agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,6 +379,16 @@ pub struct WorkspaceDownloadRequest {
 pub struct WorkspaceTaskActionRequest {
     pub workspace_id: String,
     pub task_id: String,
+}
+
+/// The last task the caller lists, with the timestamps it holds for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTasksBeforeRequest {
+    pub workspace_id: String,
+    pub task_id: String,
+    pub updated_at: i64,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1270,17 +1282,17 @@ fn list_workspace_agent_responses(
     Ok((responses, default_workspace_agent_id))
 }
 
-async fn list_workspace_task_responses(
-    pool: &DbPool,
+const TASK_PAGE_SIZE: i64 = 50;
+
+fn task_responses(
     state: &AppState,
     workspace_id: &str,
-) -> Result<Vec<WorkspaceTaskResponse>, String> {
+    rows: Vec<workspace_tasks_repo::WorkspaceTaskRow>,
+) -> Vec<WorkspaceTaskResponse> {
     let agent_names = workspace_agent_display_names(state, workspace_id);
-    Ok(workspace_tasks_repo::list_recent_tasks(pool, 50)
-        .await?
-        .into_iter()
+    rows.into_iter()
         .map(|task| task.into_response(workspace_id, &agent_names))
-        .collect())
+        .collect()
 }
 
 // assign_workspace_agent_row: removed. Workspace agents are created directly
@@ -1411,8 +1423,9 @@ async fn workspace_details(
 
     let (assigned_agents, default_workspace_agent_id) =
         list_workspace_agent_responses(state, &descriptor.workspace_id)?;
-    let tasks =
-        list_workspace_task_responses(&workspace_pool, state, &descriptor.workspace_id).await?;
+    let recent = workspace_tasks_repo::list_recent_tasks(&workspace_pool, TASK_PAGE_SIZE).await?;
+    let tasks = task_responses(state, &descriptor.workspace_id, recent);
+    let task_total = workspace_tasks_repo::count_tasks(&workspace_pool).await?;
 
     // Workspace-level schedule (no longer per-agent). The scheduled tick
     // invokes the default agent.
@@ -1440,6 +1453,7 @@ async fn workspace_details(
         agent_id: descriptor.agent_id,
         assigned_agents,
         tasks,
+        task_total,
         default_workspace_agent_id,
         root_path: descriptor.root_path.map(|path| path.display().to_string()),
         provider_connection_ids: provider_selection.ids,
@@ -2777,6 +2791,24 @@ pub async fn task_by_id(
     Ok(workspace_tasks_repo::load_task(&pool, &request.task_id)
         .await?
         .map(|task| task.into_response(&workspace_id, &agent_names)))
+}
+
+/// The page of the task list that follows the given task; empty at the end.
+pub async fn tasks_before(
+    core: Core,
+    request: WorkspaceTasksBeforeRequest,
+) -> Result<Vec<WorkspaceTaskResponse>, String> {
+    let workspace_id = resolve_workspace_id(&core.state, Some(request.workspace_id))?;
+    let pool = core.state.workspace_db(&workspace_id).await?;
+    let rows = workspace_tasks_repo::list_tasks_before(
+        &pool,
+        request.updated_at,
+        request.created_at,
+        &request.task_id,
+        TASK_PAGE_SIZE,
+    )
+    .await?;
+    Ok(task_responses(&core.state, &workspace_id, rows))
 }
 
 /// Stop a task's current cycle. Returns the task as it now is: `stopping`
@@ -4856,6 +4888,16 @@ mod tests {
         };
         assert_eq!(task("task-1").await.unwrap()["id"], "task-1");
         assert_eq!(task("gone").await, Ok(Value::Null));
+
+        // `insert_task` stamps every task (1, 1).
+        let before = |at: i64| {
+            let request = json!({
+                "workspaceId": WORKSPACE_ID, "taskId": "task-1", "updatedAt": at, "createdAt": at
+            });
+            send(&core, "workspace_tasks_before", request)
+        };
+        assert_eq!(before(2).await.unwrap()[0]["id"], "task-1");
+        assert_eq!(before(1).await, Ok(json!([])));
 
         let preview = |kind: Value, count: Value| {
             let params = json!({ "kind": kind, "count": count });

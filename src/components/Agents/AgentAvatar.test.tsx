@@ -102,11 +102,20 @@ describe('AgentAvatar', () => {
     expect(style.getPropertyValue('--agent-ring-color')).toMatch(/^#[0-9a-f]{6}$/);
   });
 
-  it('a fresh identity object with the same fields renders identically', () => {
-    const { container, rerender } = render(<AgentAvatar identity={reviewer()} activity="idle" />);
-    const first = container.innerHTML;
-    rerender(<AgentAvatar identity={reviewer()} activity="idle" />);
-    expect(container.innerHTML).toBe(first);
+  it('redraws for a new identity or size, not for a fresh object with the same fields', () => {
+    const { container, rerender } = render(<AgentAvatar identity={reviewer()} />);
+    const face = () => container.querySelector('svg');
+    const first = face();
+    rerender(<AgentAvatar identity={reviewer()} />);
+    // The same node: a rewrite costs a long list a stutter on every poll.
+    expect(face()).toBe(first);
+
+    rerender(<AgentAvatar identity={mainIdentity()} />);
+    const main = face();
+    expect(main!.outerHTML).not.toBe(first!.outerHTML);
+    rerender(<AgentAvatar identity={mainIdentity()} size={20} />);
+    expect(face()).not.toBe(main);
+    expect(face()).toHaveAttribute('width', '20');
   });
 
   it("draws each workspace's Main from its own seed, in purple, with the accessory the seed picks", () => {

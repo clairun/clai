@@ -297,7 +297,7 @@ pub(crate) async fn load_task_for_session(
 pub(super) fn list_recent_tasks_sql() -> String {
     format!(
         "SELECT {TASK_COLUMNS} FROM workspace_tasks \
-         ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+         ORDER BY updated_at DESC, created_at DESC, rowid ASC LIMIT ?"
     )
 }
 
@@ -312,6 +312,43 @@ pub(crate) async fn list_recent_tasks(
         .await
         .map_err(|e| format!("Failed to load workspace tasks: {}", e))?;
     rows.iter().map(WorkspaceTaskRow::from_sql).collect()
+}
+
+/// The page of `list_recent_tasks` that follows `task_id`. The timestamps are
+/// the ones the caller holds: the task may have been touched since, which would
+/// move the boundary. Tasks tied with an unknown id are left out.
+pub(crate) async fn list_tasks_before(
+    pool: &DbPool,
+    updated_at: i64,
+    created_at: i64,
+    task_id: &str,
+    limit: i64,
+) -> Result<Vec<WorkspaceTaskRow>, String> {
+    let rows = sqlx::query(&list_tasks_before_sql())
+        .bind(updated_at)
+        .bind(created_at)
+        .bind(task_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("Failed to load older workspace tasks: {}", e))?;
+    rows.iter().map(WorkspaceTaskRow::from_sql).collect()
+}
+
+pub(super) fn list_tasks_before_sql() -> String {
+    format!(
+        "SELECT {TASK_COLUMNS} FROM workspace_tasks \
+         WHERE (updated_at, created_at, -rowid) \
+             < (?, ?, -(SELECT rowid FROM workspace_tasks WHERE id = ?)) \
+         ORDER BY updated_at DESC, created_at DESC, rowid ASC LIMIT ?"
+    )
+}
+
+pub(crate) async fn count_tasks(pool: &DbPool) -> Result<i64, String> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM workspace_tasks")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("Failed to count workspace tasks: {}", e))
 }
 
 /// Unfinished tasks in this workspace database.
@@ -905,6 +942,35 @@ mod tests {
             .collect();
 
         assert_eq!(ids, ["new", "mid"]);
+    }
+
+    #[tokio::test]
+    async fn older_pages_walk_every_task_once_through_tied_timestamps() {
+        let (_tmp, pool) = workspace_pool().await;
+        // Nine tied tasks, more than two full pages of them, then three older.
+        for n in 0..12 {
+            insert_task(&pool, &format!("task-{n}"), "completed", None, None).await;
+        }
+        sqlx::query("UPDATE workspace_tasks SET updated_at = 0 WHERE rowid > 9")
+            .execute(&pool)
+            .await
+            .expect("touch");
+        assert_eq!(count_tasks(&pool).await.expect("count"), 12);
+
+        let mut pages = vec![list_recent_tasks(&pool, 4).await.expect("list")];
+        for _ in 0..3 {
+            let last = pages.last().and_then(|page| page.last()).expect("a task");
+            let page = list_tasks_before(&pool, last.updated_at, last.created_at, &last.id, 4)
+                .await
+                .expect("page");
+            pages.push(page);
+        }
+
+        let sizes: Vec<_> = pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [4, 4, 4, 0]);
+        let walked: Vec<_> = pages.iter().flatten().map(|row| row.id.clone()).collect();
+        let expected: Vec<_> = (0..12).map(|n| format!("task-{n}")).collect();
+        assert_eq!(walked, expected);
     }
 
     #[tokio::test]

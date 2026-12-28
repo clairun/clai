@@ -1804,6 +1804,7 @@ mod tests {
         let message_index = "idx_assistant_messages_session_order_read";
         let last_completed = last_completed_assistant_text_sql();
         let recent_tasks = crate::assistant::workspace_tasks_repo::list_recent_tasks_sql();
+        let older_tasks = crate::assistant::workspace_tasks_repo::list_tasks_before_sql();
         let queries: &[(&str, &[&str])] = &[
             (SESSION_MESSAGE_SQL, &["SEARCH assistant_messages USING INDEX sqlite_autoindex_assistant_messages_1"]),
             (ISSUER_ORDER_SQL, &["SEARCH assistant_messages USING INDEX idx_assistant_messages_session_order_read"]),
@@ -1819,6 +1820,7 @@ mod tests {
                 ],
             ),
             (&recent_tasks, &["idx_workspace_tasks_updated"]),
+            (&older_tasks, &["idx_workspace_tasks_updated"]),
         ];
         for &(sql, indexes) in queries {
             let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))

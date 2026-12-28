@@ -4,6 +4,10 @@
  * log to open carries a full-bleed button that opens it.
  */
 .tasks {
+  /* The list uses neither composer height. Stop them inheriting into every
+     task row, which a change would restyle. */
+  --terminal-height: initial;
+  --terminal-rest-height: initial;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -68,6 +72,22 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+}
+
+/* Looks like the chat's "Load earlier". */
+.older {
+  margin: 0;
+  padding: 2px 0 8px;
+  text-align: center;
+}
+
+.older button {
+  border: 1px solid var(--color-border-light);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+  font-size: 12px;
 }
 
 .task {

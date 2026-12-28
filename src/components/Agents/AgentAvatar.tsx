@@ -50,8 +50,9 @@ const AgentAvatar = ({
   const mood = moodFor(activity);
   const { seed, hue, generatorVersion, main } = identity;
 
-  const svg = useMemo(
-    () => renderIdentity({ seed, hue, generatorVersion, main }, { size, theme, mood }),
+  // The object, not the string: React rewrites innerHTML whenever the object is new.
+  const html = useMemo(
+    () => ({ __html: renderIdentity({ seed, hue, generatorVersion, main }, { size, theme, mood }) }),
     [seed, hue, generatorVersion, main, size, theme, mood]
   );
   const ringColor = useMemo(
@@ -85,7 +86,7 @@ const AgentAvatar = ({
       {...a11y}
       // Safe: the generator emits only numbers and constant markup; the seed
       // is hashed, never echoed (see avatarGenerator.ts).
-      dangerouslySetInnerHTML={{ __html: svg }}
+      dangerouslySetInnerHTML={html}
     />
   );
 };

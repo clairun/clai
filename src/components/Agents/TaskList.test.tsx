@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 const api = vi.hoisted(() => ({ stopWorkspaceTask: vi.fn() }));
@@ -300,6 +300,53 @@ describe('task tree', () => {
     await userEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(titles()).toEqual(['Parent']);
+  });
+});
+
+describe('older tasks', () => {
+  /** jsdom lays nothing out, so the list's scroll geometry is given. */
+  const scrollTo = (list: HTMLElement, scrollTop: number) => {
+    Object.defineProperties(list, {
+      scrollHeight: { value: 2000, configurable: true },
+      clientHeight: { value: 500, configurable: true },
+      scrollTop: { value: scrollTop, configurable: true },
+    });
+    fireEvent.scroll(list);
+  };
+
+  it('offers them only while there are some, and asks on a click', async () => {
+    const onLoadOlder = vi.fn();
+    const { rerender } = render(
+      <TaskList roster={ROSTER} tasks={[REVIEW_TASK]} onLoadOlder={onLoadOlder} />
+    );
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Load older tasks' }));
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+
+    rerender(<TaskList roster={ROSTER} tasks={[REVIEW_TASK]} />);
+    expect(screen.queryByRole('button', { name: 'Load older tasks' })).toBeNull();
+  });
+
+  it('asks when a scroll nears the end of the list, not before', () => {
+    const onLoadOlder = vi.fn();
+    render(<TaskList roster={ROSTER} tasks={[REVIEW_TASK]} onLoadOlder={onLoadOlder} />);
+    const list = screen.getByRole('list');
+
+    scrollTo(list, 1000);
+    expect(onLoadOlder).not.toHaveBeenCalled();
+    scrollTo(list, 1300);
+    expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not ask again while a page is loading', () => {
+    const onLoadOlder = vi.fn();
+    render(
+      <TaskList roster={ROSTER} tasks={[REVIEW_TASK]} onLoadOlder={onLoadOlder} loadingOlder />
+    );
+
+    scrollTo(screen.getByRole('list'), 1500);
+    expect(screen.getByRole('button', { name: 'Loading…' })).toBeDisabled();
+    expect(onLoadOlder).not.toHaveBeenCalled();
   });
 });
 
