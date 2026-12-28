@@ -28,7 +28,8 @@ const formatQuote = ({ text, source, isCode = false, firstLine }: Quote): string
       const last = first + countNewlines(body);
       lines = first === last ? `, line ${first}` : `, lines ${first}-${last}`;
     }
-    from = `From ${source}${lines}:\n`;
+    // A file name may hold line breaks: a second line could open a fence of its own.
+    from = `From ${source.replace(/[\r\n]+/g, ' ')}${lines}:\n`;
   }
 
   // The cut must not leave half of a surrogate pair: such a message fails to send.

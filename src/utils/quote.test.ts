@@ -18,6 +18,12 @@ describe('appendQuote', () => {
     expect(appendQuote('', { text: 'a\nb', source: 'reports/r.md' })).toBe('From reports/r.md:\n> a\n> b\n\n');
   });
 
+  it('keeps a file name with line breaks on the header line, where it cannot open a fence', () => {
+    const quote = { text: 'a', source: 'x\r\n```vega-lite .rs' };
+    expect(appendQuote('', quote)).toBe('From x ```vega-lite .rs:\n> a\n\n');
+    expect(appendQuote('', { ...quote, isCode: true })).toBe('From x ```vega-lite .rs:\n```rust\na\n```\n\n');
+  });
+
   it('drops the blank lines around the passage and Windows line ends', () => {
     expect(appendQuote('', { text: '\n \n  a\r\nb\r\n\n' })).toBe('>   a\n> b\n\n');
   });
