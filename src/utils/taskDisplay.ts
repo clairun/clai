@@ -38,7 +38,6 @@ export const taskStatusLabel = (status: string): string => TASK_STATUS_LABEL[sta
 const FAILED_LABEL: Record<string, string> = {
   restart: 'Failed · interrupted',
   connection_unavailable: 'Failed · no connection',
-  rejected: 'Rejected',
 };
 
 /**

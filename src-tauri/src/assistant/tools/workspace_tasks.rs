@@ -259,41 +259,21 @@ pub(crate) async fn create_assignment(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to start task assignment transaction: {}", e))?;
-    let session_id = write_assignment(&mut tx, task, connection, origin).await?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit task assignment transaction: {}", e))?;
-    Ok(session_id)
-}
-
-/// [`create_assignment`] inside the caller's transaction, which must hold the
-/// write lock.
-pub(super) async fn write_assignment(
-    conn: &mut SqliteConnection,
-    task: &NewTask<'_>,
-    connection: Result<&str, &str>,
-    origin: MessageOrigin,
-) -> Result<Option<String>, String> {
-    create_task_row(conn, task, connection.err()).await?;
-    Ok(match connection {
+    create_task_row(&mut tx, task, connection.err()).await?;
+    let session_id = match connection {
         Ok(connection_id) => {
             let session = repository::create_session_and_link_task(
-                conn,
+                &mut tx,
                 task_session_context(task.assigned_to_workspace_agent_id),
                 task.id,
             )
             .await?;
             signals::insert_event(
-                conn,
+                &mut tx,
                 NewEvent {
                     session_id: &session.id,
                     kind: SignalKind::AgentMessage,
-                    text: match &origin {
-                        MessageOrigin::Workspace { title, .. } => {
-                            workspace_messages::request_text(title, task.id, task.instructions)
-                        }
-                        _ => assignment_text(task.id, task.title, task.instructions),
-                    },
+                    text: assignment_text(task.id, task.title, task.instructions),
                     origin,
                     delivery_key: None,
                     connection_id: Some(connection_id),
@@ -303,7 +283,11 @@ pub(super) async fn write_assignment(
             Some(session.id)
         }
         Err(_) => None,
-    })
+    };
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit task assignment transaction: {}", e))?;
+    Ok(session_id)
 }
 
 fn assignment_text(task_id: &str, title: &str, instructions: &str) -> String {
@@ -680,7 +664,7 @@ pub(crate) async fn send_task_message(
     text: &str,
     origin: MessageOrigin,
 ) -> Result<WorkspaceTaskSendResponse, String> {
-    let message = deliver_to_task(deps, task_id, text, origin).await?;
+    let message = deliver_message(&deps.pool, None, task_id, text, origin).await?;
     let (queued, run) = dispatch_message(deps, &message).await?;
     let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
         .await?
@@ -694,49 +678,9 @@ pub(crate) async fn send_task_message(
     })
 }
 
-/// [`deliver_message`] to a task that another workspace may have asked for.
-pub(crate) async fn deliver_to_task(
-    deps: &AssistantDeps,
-    task_id: &str,
-    text: &str,
-    origin: MessageOrigin,
-) -> Result<AssistantMessage, String> {
-    let failed = |e: sqlx::Error| format!("Failed to write task message: {e}");
-    let mut tx = deps
-        .pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(failed)?;
-    let request = workspace_messages::before_message(deps, &mut tx, task_id, &origin).await?;
-    let message = write_message(&mut tx, None, task_id, text, origin).await?;
-    tx.commit().await.map_err(failed)?;
-    if let Some(request) = request {
-        emit_created(deps, &request).await;
-    }
-    Ok(message)
-}
-
 /// Writes one message and its signal in the same transaction.
 pub(crate) async fn deliver_message(
     pool: &DbPool,
-    roster: Option<&[WorkspaceAgentRow]>,
-    task_id: &str,
-    text: &str,
-    origin: MessageOrigin,
-) -> Result<AssistantMessage, String> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| format!("Failed to start task message transaction: {}", e))?;
-    let message = write_message(&mut tx, roster, task_id, text, origin).await?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit task message transaction: {}", e))?;
-    Ok(message)
-}
-
-async fn write_message(
-    conn: &mut SqliteConnection,
     roster: Option<&[WorkspaceAgentRow]>,
     task_id: &str,
     text: &str,
@@ -747,32 +691,31 @@ async fn write_message(
         MessageOrigin::User => SignalKind::UserMessage,
         _ => SignalKind::AgentMessage,
     };
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| format!("Failed to start task message transaction: {}", e))?;
     let session_id = if task_id == "workspace" {
         let manager = roster
             .and_then(|rows| rows.iter().find(|row| row.role == "manager"))
             .ok_or_else(|| "not_found: workspace manager does not exist.".to_string())?;
-        repository::find_manager_session_on_connection(conn, &manager.id)
+        repository::find_manager_session_on_connection(&mut tx, &manager.id)
             .await?
             .ok_or_else(|| "not_found: workspace manager session does not exist.".to_string())?
             .id
     } else {
-        let task = workspace_tasks_repo::load_task(&mut *conn, task_id)
+        let task = workspace_tasks_repo::load_task(&mut *tx, task_id)
             .await?
             .ok_or_else(|| not_found(task_id))?;
         task.session_id.ok_or_else(|| {
             format!("invalid_input: task {task_id} never started, so it cannot take messages.")
         })?
     };
-    let sender = match &origin {
-        MessageOrigin::Agent { agent, .. } => Some(&agent.workspace_agent_id),
-        MessageOrigin::Workspace { workspace_id, .. } => Some(workspace_id),
-        _ => None,
-    };
-    if let Some(sender) = sender {
-        signals::ensure_sender_budget(conn, sender).await?;
+    if let MessageOrigin::Agent { agent, .. } = &origin {
+        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id).await?;
     }
-    signals::insert_event(
-        conn,
+    let message = signals::insert_event(
+        &mut tx,
         NewEvent {
             session_id: &session_id,
             kind,
@@ -783,7 +726,11 @@ async fn write_message(
         },
     )
     .await?
-    .ok_or_else(|| format!("not_found: destination {task_id} has no session any more."))
+    .ok_or_else(|| format!("not_found: destination {task_id} has no session any more."))?;
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit task message transaction: {}", e))?;
+    Ok(message)
 }
 
 /// Requests a stop of the task's current cycle and, unless the task had

@@ -76,8 +76,6 @@ pub enum FailureReason {
     Error,
     Restart,
     ConnectionUnavailable,
-    /// Another workspace asked while this one took no such work. Nothing ran.
-    Rejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -375,10 +373,8 @@ pub(crate) struct NewTask<'a> {
 /// Tasks nest at most this deep: a root task has depth 0.
 pub(crate) const MAX_TASK_DEPTH: i64 = 4;
 
-/// Inserts a `queued` task, or with `error` one that ended at birth, unless
-/// it would break a delegation limit. Another workspace's request ends so
-/// only when it is rejected, which leaves no result to deliver; an own task,
-/// for want of a provider connection.
+/// Inserts a `queued` task, or with `error` one that failed for want of a
+/// provider connection, unless it would break a delegation limit.
 pub(crate) async fn create_task_row(
     conn: &mut SqliteConnection,
     task: &NewTask<'_>,
@@ -388,16 +384,15 @@ pub(crate) async fn create_task_row(
     let now = now_ms();
     let failed = error.is_some();
     let asked_by = task.lineage.asked_by.as_ref();
-    let reason = asked_by.map_or("connection_unavailable", |_| "rejected");
     sqlx::query(
         r#"
         INSERT INTO workspace_tasks (
             id, created_by_workspace_agent_id, assigned_to_workspace_agent_id,
             assigned_agent_definition_id, title, instructions, status, failure_reason, error,
             parent_session_id, parent_run_id, parent_task_id, asked_by_workspace_id,
-            reply_address, delivered_cycle, depth, created_at, updated_at, completed_at
+            reply_address, depth, created_at, updated_at, completed_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(task.id)
@@ -407,14 +402,13 @@ pub(crate) async fn create_task_row(
     .bind(task.title)
     .bind(task.instructions)
     .bind(if failed { "failed" } else { "queued" })
-    .bind(failed.then_some(reason))
+    .bind(failed.then_some("connection_unavailable"))
     .bind(error)
     .bind(&task.lineage.parent_session_id)
     .bind(&task.lineage.parent_run_id)
     .bind(&task.lineage.parent_task_id)
     .bind(asked_by.map(|asked_by| &asked_by.workspace_id))
     .bind(asked_by.map(|asked_by| &asked_by.reply_address))
-    .bind(asked_by.filter(|_| failed).map(|_| 0))
     .bind(task.lineage.depth)
     .bind(now)
     .bind(now)
@@ -434,12 +428,8 @@ async fn ensure_within_limits(
             "depth_exceeded: tasks nest at most {MAX_TASK_DEPTH} levels deep; do this work yourself."
         ));
     }
-    let asked_by = task.lineage.asked_by.as_ref();
-    let sender = task
-        .created_by_workspace_agent_id
-        .or(asked_by.map(|asked_by| asked_by.workspace_id.as_str()));
-    if let Some(sender) = sender {
-        signals::ensure_sender_budget(conn, sender).await?;
+    if let Some(creator) = task.created_by_workspace_agent_id {
+        signals::ensure_sender_budget(conn, creator).await?;
     }
     Ok(())
 }

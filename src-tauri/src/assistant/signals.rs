@@ -184,24 +184,18 @@ pub(crate) const AGENT_SENDS_PER_HOUR: i64 = 60;
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// Fails with `budget_exceeded` when `sender_id` already sent
-/// [`AGENT_SENDS_PER_HOUR`] agent messages in the last hour, the requests of
-/// rejected tasks included, which have no signal until someone starts them.
-/// Call inside the transaction that would write the next one.
+/// [`AGENT_SENDS_PER_HOUR`] agent messages in the last hour. Call inside the
+/// transaction that would write the next one.
 pub(crate) async fn ensure_sender_budget(
     conn: &mut SqliteConnection,
     sender_id: &str,
 ) -> Result<(), String> {
     let sent: i64 = sqlx::query_scalar(
         r#"
-        SELECT (SELECT COUNT(*) FROM session_signals
-                WHERE created_at > ?1 AND kind = 'agent_message'
-                  AND COALESCE(json_extract(origin_json, '$.agent.workspaceAgentId'),
-                               json_extract(origin_json, '$.workspaceId')) = ?2)
-             + (SELECT COUNT(*) FROM workspace_tasks
-                WHERE created_at > ?1 AND failure_reason = 'rejected'
-                  AND asked_by_workspace_id = ?2
-                  AND NOT EXISTS (SELECT 1 FROM session_signals
-                                  WHERE delivery_key = 'request:' || workspace_tasks.id))
+        SELECT COUNT(*) FROM session_signals
+        WHERE created_at > ? AND kind = 'agent_message'
+          AND COALESCE(json_extract(origin_json, '$.agent.workspaceAgentId'),
+                       json_extract(origin_json, '$.workspaceId')) = ?
         "#,
     )
     .bind(now_ms() - HOUR_MS)

@@ -6,16 +6,14 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqliteConnection;
 
-use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::host::EngineHost;
 use crate::assistant::repository;
 use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::tools::workspace_tasks::{
-    announce_event, deliver_to_task, not_found, reply_address, resolve_first_connection,
-    result_event, task_session_context, validated_message, write_assignment,
+    announce_event, not_found, reply_address, resolve_first_connection, result_event,
+    task_session_context, validated_message,
 };
 use crate::assistant::tools::ToolExecutionContext;
 use crate::assistant::types::{AssistantMessage, MessageOrigin, ProviderConnection};
@@ -23,7 +21,7 @@ use crate::assistant::workspace_agents::{
     concise_agent_description, load_workspace_agent_rows, WorkspaceAgentRow,
 };
 use crate::assistant::workspace_tasks_repo::{
-    self, AskedBy, FailureReason, NewTask, TaskLineage, TaskStatus, WorkspaceTaskRow,
+    self, AskedBy, NewTask, TaskLineage, TaskStatus, WorkspaceTaskRow,
 };
 use crate::db::retry::{retry_busy, TxError};
 use crate::workspace_index::WorkspaceLocator;
@@ -84,6 +82,9 @@ pub(super) async fn send(
     {
         return Err("not_allowed: only the main agent can message other workspaces.".to_string());
     }
+    if !deps.host.serves_connected_workspaces() {
+        return Err("not_allowed: this run cannot message other workspaces.".to_string());
+    }
     let own = locator(&deps.state, &deps.workspace_id)?
         .filter(|own| own.lists(&params.workspace_id))
         .ok_or(NOT_CONNECTED)?;
@@ -108,11 +109,10 @@ pub(super) async fn send(
 
 /// Takes a message from another workspace, as a new task for the main agent
 /// or as input for the task it follows up on. While the workspace takes no
-/// such work, a new task is stored as already rejected, with no message, and
-/// only a task still at work takes a follow-up. Decides from the receiving
-/// workspace's configuration and database only, and keeps its internal
-/// errors, which may name its paths and agents, from the sender. Returns the
-/// task as the sender is told of it.
+/// such work, only a task still at work takes a message. Decides from the
+/// receiving workspace's configuration and database only, and keeps its
+/// internal errors, which may name its paths and agents, from the sender.
+/// Returns the task as the sender is told of it.
 pub(crate) async fn receive(
     state: &AppState,
     host: &Arc<dyn EngineHost>,
@@ -143,35 +143,7 @@ async fn store(
             .ok_or_else(|| NOT_CONNECTED.to_string())
     };
     let deps = workspace_deps(state, host, receiver()?.id).await?;
-    let origin = MessageOrigin::Workspace {
-        workspace_id: message.from_workspace_id.to_string(),
-        title: message.from_title.to_string(),
-    };
-
-    if let Some(task_id) = message.task_id {
-        let sent = deliver_to_task(&deps, task_id, message.text, origin).await?;
-        announce_event(&deps, sent).await;
-        return Ok(serde_json::json!({ "id": task_id }));
-    }
-
     let text = validated_message(message.text)?;
-    let (main, connection) = main_and_connection(&deps)?;
-    let task_id = uuid::Uuid::new_v4().to_string();
-    let task = NewTask {
-        id: &task_id,
-        created_by_workspace_agent_id: None,
-        assigned_to_workspace_agent_id: &main.id,
-        assigned_agent_definition_id: &main.agent_definition_id,
-        title: &concise_agent_description(Some(text.to_string())).unwrap_or_default(),
-        instructions: text,
-        lineage: TaskLineage {
-            asked_by: Some(AskedBy {
-                workspace_id: message.from_workspace_id.to_string(),
-                reply_address: message.reply_address,
-            }),
-            ..TaskLineage::default()
-        },
-    };
     let failed = |e: sqlx::Error| format!("Failed to store the message: {e}");
     let mut tx = deps
         .pool
@@ -180,28 +152,82 @@ async fn store(
         .map_err(failed)?;
     // Read again: the user may have changed both while this waited to write.
     let receiver = receiver()?;
-    let rejection = receiver.refuses_workspace_work.then(|| format!(
-        "Rejected: workspace \"{}\" is not accepting work from other workspaces right now. Do not retry. Its user can still start this request by writing in the task; the result will then arrive.",
-        receiver.title
-    ));
-    let started = rejection.as_deref().map_or(Ok(&*connection.id), Err);
-    let session_id = write_assignment(&mut tx, &task, started, origin).await?;
-    if rejection.is_some() {
-        // For whoever writes in the task to start it.
-        let context = task_session_context(&main.id);
-        repository::create_session_and_link_task(&mut tx, context, &task_id).await?;
+    let task = match message.task_id {
+        Some(task_id) => Some(
+            workspace_tasks_repo::load_task(&mut *tx, task_id)
+                .await?
+                .filter(|task| {
+                    let asked_by = task.asked_by.as_ref();
+                    asked_by.is_some_and(|by| by.workspace_id == message.from_workspace_id)
+                })
+                .ok_or_else(|| not_found(task_id))?,
+        ),
+        None => None,
+    };
+    let at_work = task
+        .as_ref()
+        .is_some_and(|task| matches!(task.status, TaskStatus::Queued | TaskStatus::Running));
+    if receiver.refuses_workspace_work && !at_work {
+        return Err(format!(
+            "not_accepting: workspace \"{}\" is not accepting work from other workspaces right now; nothing was stored. Do not retry; tell your user.",
+            receiver.title
+        ));
     }
+    signals::ensure_sender_budget(&mut tx, message.from_workspace_id).await?;
+    let (task_id, session_id, connection, text) = match task {
+        Some(task) => {
+            let session_id = task.session_id.ok_or_else(|| not_found(&task.id))?;
+            // A task at work goes on with the connection of its run.
+            let connection = if at_work {
+                None
+            } else {
+                Some(main_and_connection(&deps)?.1)
+            };
+            (task.id, session_id, connection, text.to_string())
+        }
+        None => {
+            let (main, connection) = main_and_connection(&deps)?;
+            let task_id = uuid::Uuid::new_v4().to_string();
+            let task = NewTask {
+                id: &task_id,
+                created_by_workspace_agent_id: None,
+                assigned_to_workspace_agent_id: &main.id,
+                assigned_agent_definition_id: &main.agent_definition_id,
+                title: &concise_agent_description(Some(text.to_string())).unwrap_or_default(),
+                instructions: text,
+                lineage: TaskLineage {
+                    asked_by: Some(AskedBy {
+                        workspace_id: message.from_workspace_id.to_string(),
+                        reply_address: message.reply_address,
+                    }),
+                    ..TaskLineage::default()
+                },
+            };
+            workspace_tasks_repo::create_task_row(&mut tx, &task, None).await?;
+            let context = task_session_context(&main.id);
+            let session =
+                repository::create_session_and_link_task(&mut tx, context, &task_id).await?;
+            let text = request_text(message.from_title, &task_id, text);
+            (task_id, session.id, Some(connection), text)
+        }
+    };
+    let event = NewEvent {
+        session_id: &session_id,
+        kind: SignalKind::AgentMessage,
+        text,
+        origin: MessageOrigin::Workspace {
+            workspace_id: message.from_workspace_id.to_string(),
+            title: message.from_title.to_string(),
+        },
+        delivery_key: None,
+        connection_id: connection.as_ref().map(|connection| connection.id.as_str()),
+    };
+    let written = signals::insert_event(&mut tx, event)
+        .await?
+        .ok_or_else(|| not_found(&task_id))?;
     tx.commit().await.map_err(failed)?;
-    if let Some(session_id) = session_id {
-        dispatcher::kick_logged(&deps, &session_id).await;
-    }
-    Ok(match rejection {
-        None => serde_json::json!({ "id": task_id }),
-        Some(error) => serde_json::json!({
-            "id": task_id, "status": TaskStatus::Failed,
-            "failureReason": FailureReason::Rejected, "error": error,
-        }),
-    })
+    announce_event(&deps, written).await;
+    Ok(serde_json::json!({ "id": task_id }))
 }
 
 /// The agent that takes work from other workspaces, and what it runs on.
@@ -219,61 +245,6 @@ fn main_and_connection(
     Ok((main, connection))
 }
 
-/// What a message from `origin` to a task needs first, in the transaction
-/// that writes it. Refuses another workspace's message unless it is still
-/// connected, asked for the task, and its work is accepted or already under
-/// way; and any message to a task whose result this program will not deliver.
-/// A rejected task nobody started has no message yet: its request goes in,
-/// once, and is returned.
-pub(super) async fn before_message(
-    deps: &AssistantDeps,
-    conn: &mut SqliteConnection,
-    task_id: &str,
-    origin: &MessageOrigin,
-) -> Result<Option<AssistantMessage>, String> {
-    let task = workspace_tasks_repo::load_task(&mut *conn, task_id)
-        .await?
-        .ok_or_else(|| not_found(task_id))?;
-    let asked_by = task.asked_by.as_ref();
-    if asked_by.is_some() && !deps.host.serves_connected_workspaces() {
-        return Err("not_allowed: another workspace asked for this task, and this run cannot send it the answer; nothing was stored.".to_string());
-    }
-    if let MessageOrigin::Workspace { workspace_id, .. } = origin {
-        if asked_by.is_none_or(|asked_by| &asked_by.workspace_id != workspace_id) {
-            return Err(not_found(task_id));
-        }
-        let own = locator(&deps.state, &deps.workspace_id)?
-            .filter(|own| own.lists(workspace_id))
-            .ok_or(NOT_CONNECTED)?;
-        let at_work = matches!(task.status, TaskStatus::Queued | TaskStatus::Running);
-        if own.refuses_workspace_work && !at_work {
-            return Err(format!(
-                "not_accepting: workspace \"{}\" is not accepting work from other workspaces right now; nothing was stored. Do not retry; tell your user.",
-                own.title
-            ));
-        }
-    }
-    let (Some(FailureReason::Rejected), Some(asked_by), Some(session_id)) =
-        (task.failure_reason, asked_by, &task.session_id)
-    else {
-        return Ok(None);
-    };
-    let title = asker_title(deps, &asked_by.workspace_id);
-    let (_, connection) = main_and_connection(deps)?;
-    let request = NewEvent {
-        session_id,
-        kind: SignalKind::AgentMessage,
-        text: request_text(&title, task_id, &task.instructions),
-        origin: MessageOrigin::Workspace {
-            workspace_id: asked_by.workspace_id.clone(),
-            title,
-        },
-        delivery_key: Some(format!("request:{task_id}")),
-        connection_id: Some(&connection.id),
-    };
-    signals::insert_event(conn, request).await
-}
-
 /// The title of a workspace that asked for a task; its id once it is gone.
 pub(super) fn asker_title(deps: &AssistantDeps, workspace_id: &str) -> String {
     let asker = locator(&deps.state, workspace_id).ok().flatten();
@@ -281,7 +252,7 @@ pub(super) fn asker_title(deps: &AssistantDeps, workspace_id: &str) -> String {
 }
 
 /// The first message of a task another workspace asked for.
-pub(super) fn request_text(from_title: &str, task_id: &str, text: &str) -> String {
+fn request_text(from_title: &str, task_id: &str, text: &str) -> String {
     format!(
         "Workspace \"{from_title}\" sent this workspace a message. Task ID: {task_id}\n\n\
          {text}\n\n\
@@ -294,11 +265,14 @@ pub(super) fn request_text(from_title: &str, task_id: &str, text: &str) -> Strin
 /// conversation that asked. A result that could not be written stays
 /// undelivered for [`make_way`] or [`deliver_undelivered`], and is the only
 /// one this returns `false` for; one that was refused, or whose conversation
-/// is gone, is dropped.
+/// is gone, is dropped. A host that takes no part leaves the result owed.
 pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow) -> bool {
     let Some(asked_by) = task.asked_by.as_ref().filter(|_| task.status.is_terminal()) else {
         return true;
     };
+    if !deps.host.serves_connected_workspaces() {
+        return false;
+    }
     let written = match write_result(deps, task, asked_by).await {
         Ok(written) => written,
         Err(error) => {
@@ -324,8 +298,11 @@ pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow
 
 /// Lets input that waits behind the task's undelivered result start: tries
 /// the delivery once more, then drops the result. Whether there was such a
-/// result.
+/// result. Where nothing can be delivered nothing is dropped: the input waits.
 pub(crate) async fn make_way(deps: &AssistantDeps, session_id: &str) -> Result<bool, String> {
+    if !deps.host.serves_connected_workspaces() {
+        return Ok(false);
+    }
     let (pool, session) = (&deps.pool, Some(session_id));
     let undelivered = workspace_tasks_repo::undelivered_tasks(pool, session).await?;
     let Some(task) = undelivered.first() else {

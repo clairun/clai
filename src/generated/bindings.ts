@@ -250,7 +250,7 @@ export type FailureKind = "auth" | "usage_limit" | "billing" | "model_unavailabl
 /**
  * Why a `failed` task failed; set exactly when the status is `failed`.
  */
-export type FailureReason = "blocked" | "error" | "restart" | "connection_unavailable" | "rejected";
+export type FailureReason = "blocked" | "error" | "restart" | "connection_unavailable";
 
 export type FilesystemCapabilityConfig = { 
 /**
