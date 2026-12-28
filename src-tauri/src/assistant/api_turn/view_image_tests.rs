@@ -16,8 +16,8 @@ fn encoded(bytes: &[u8]) -> String {
 }
 
 /// The messages of `provider`'s next request after a user message with an
-/// attachment, one response that calls `view_image` on each of `files`, and a
-/// second user message. Each file is overwritten once it has been viewed.
+/// attachment and one response that calls `view_image` on each of `files`.
+/// Each file is overwritten once it has been viewed.
 async fn messages_after_viewing(provider: &str, files: &[&str]) -> Vec<Value> {
     let fixture = Fixture::new(provider).await;
     let deps = &fixture.deps;
@@ -97,12 +97,6 @@ async fn messages_after_viewing(provider: &str, files: &[&str]) -> Vec<Value> {
         .unwrap();
         std::fs::write(&file, b"overwritten").unwrap();
     }
-    state
-        .conversation
-        .create_message(&deps.pool, message(MessageRole::User, vec![text("next")]))
-        .await
-        .unwrap();
-
     next_request_messages(deps, &session, &connection(provider), &run_id, &mut state).await
 }
 
@@ -144,7 +138,7 @@ async fn anthropic_gets_the_three_newest_pictures_inside_their_results() {
     assert_eq!(messages[0]["content"][1], image(b"attachment"));
 
     let results = messages[2]["content"].as_array().unwrap();
-    assert_eq!(results.len(), 5, "four results, then the user's text");
+    assert_eq!(results.len(), 4);
     for (index, file) in FOUR.iter().enumerate() {
         let result = &results[index];
         assert_eq!(result["tool_use_id"], format!("call-{file}"));
@@ -157,7 +151,6 @@ async fn anthropic_gets_the_three_newest_pictures_inside_their_results() {
         };
         assert_eq!(result["content"][1], expected);
     }
-    assert_eq!(results[4], json!({ "type": "text", "text": "next" }));
 }
 
 #[tokio::test]
@@ -182,7 +175,6 @@ async fn openai_gets_the_three_newest_pictures_in_one_message_after_the_results(
             "tool",
             "tool",
             "tool",
-            "user",
             "user"
         ]
     );
@@ -204,5 +196,4 @@ async fn openai_gets_the_three_newest_pictures_in_one_message_after_the_results(
         })
         .collect();
     assert_eq!(messages[7]["content"], json!(pictures));
-    assert_eq!(messages[8]["content"], "next");
 }

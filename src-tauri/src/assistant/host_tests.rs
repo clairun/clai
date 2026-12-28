@@ -629,7 +629,7 @@ fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
 async fn provider<F, Fut>(answer: F) -> String
 where
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = String> + Send,
+    Fut: Future<Output: axum::response::IntoResponse> + Send,
 {
     let handler = move |body: String| {
         let answer = answer(body);
@@ -714,6 +714,49 @@ async fn a_send_saves_the_message_publishes_it_and_starts_a_run() {
     assert!(until_quiet(&deps).await.is_empty());
     let run = repository::get_run(&deps.pool, &run.id).await.unwrap();
     assert!(matches!(run.unwrap().status, RunStatus::Completed));
+}
+
+/// The provider refuses every request with a picture, as it would a damaged
+/// one: the turn that viewed it fails and the next message is answered.
+#[tokio::test]
+async fn a_refused_viewed_picture_fails_only_its_own_turn() {
+    use axum::http::StatusCode;
+
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    let url = provider(move |body: String| {
+        let answer = if body.contains("data:image/png") {
+            (StatusCode::BAD_REQUEST, "invalid image".to_string())
+        } else if body.contains("hello") {
+            (StatusCode::OK, done())
+        } else {
+            let arguments = [json!({ "path": "shot.png" })];
+            (StatusCode::OK, calling("view_image", &arguments))
+        };
+        seen.lock().unwrap().push(body);
+        async move { answer }
+    })
+    .await;
+    let (workspace, deps, _host, session) = workspace_with_main("ws-refused-picture", url).await;
+    let picture = crate::assistant::tools::view_image::tests::png(640, 480);
+    std::fs::write(workspace.path().join("shot.png"), picture).unwrap();
+
+    for message in ["look", "hello"] {
+        dispatcher::send_message(&deps, &session, text(message), "conn")
+            .await
+            .unwrap();
+        assert!(until_quiet(&deps).await.is_empty());
+    }
+
+    let statuses = run_statuses(&deps.pool, &session.id).await;
+    assert!(
+        matches!(statuses[..], [RunStatus::Failed, RunStatus::Completed]),
+        "{statuses:?}"
+    );
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].contains("data:image/png"));
+    assert!(bodies[2].contains("[picture shot.png no longer attached; view it again if needed]"));
 }
 
 /// A run starts its session's next input before it stops being live, so

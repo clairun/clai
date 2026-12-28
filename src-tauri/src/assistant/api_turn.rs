@@ -3247,26 +3247,39 @@ async fn resolve_request_images(
 /// bounds its size however often an agent looks.
 const VIEWED_PICTURES_SENT: usize = 3;
 
-/// Replace all but the newest viewed pictures, the image parts of Tool
-/// messages, with a line that says so. User attachments are not counted.
+/// Replace viewed pictures, the image parts of Tool messages, with a line
+/// that says so, except the newest of the current turn. A picture the
+/// provider refuses then fails that turn only. User attachments stay.
+///
+/// This edits history already sent. A provider that checks signed thinking
+/// against what came before it would refuse that, if CLAI ever replayed such
+/// blocks from after the edit; today it does not.
 fn drop_older_viewed_pictures(
     mut messages: Vec<ProviderInputMessage>,
 ) -> Vec<ProviderInputMessage> {
-    messages
-        .iter_mut()
-        .rev()
-        .filter(|message| message.role == MessageRole::Tool)
-        .flat_map(|message| message.content.iter_mut().rev())
-        .filter_map(|part| match part {
-            ContentPart::Image { id, filename, .. } => {
-                let file = filename.as_deref().unwrap_or(id);
-                let text = format!("[picture {file} no longer attached; view it again if needed]");
-                Some((part, text))
+    let mut room = VIEWED_PICTURES_SENT;
+    for message in messages.iter_mut().rev() {
+        match message.role {
+            // What precedes it belongs to earlier turns.
+            MessageRole::User => room = 0,
+            MessageRole::Tool => {
+                for part in message.content.iter_mut().rev() {
+                    let ContentPart::Image { id, filename, .. } = part else {
+                        continue;
+                    };
+                    if room > 0 {
+                        room -= 1;
+                        continue;
+                    }
+                    let file = filename.as_deref().unwrap_or(id);
+                    let text =
+                        format!("[picture {file} no longer attached; view it again if needed]");
+                    *part = ContentPart::Text { text };
+                }
             }
-            _ => None,
-        })
-        .skip(VIEWED_PICTURES_SENT)
-        .for_each(|(part, text)| *part = ContentPart::Text { text });
+            _ => {}
+        }
+    }
     messages
 }
 
