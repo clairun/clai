@@ -24,6 +24,12 @@ describe('appendQuote', () => {
     expect(appendQuote('', { ...quote, isCode: true })).toBe('From x ```vega-lite .rs:\n```rust\na\n```\n\n');
   });
 
+  it('keeps image markup in a file name as text, and its language', () => {
+    expect(appendQuote('', { text: 'a', source: '![a](b.png).rs', isCode: true })).toBe(
+      'From !\\[a](b.png).rs:\n```rust\na\n```\n\n'
+    );
+  });
+
   it('drops the blank lines around the passage and Windows line ends', () => {
     expect(appendQuote('', { text: '\n \n  a\r\nb\r\n\n' })).toBe('>   a\n> b\n\n');
   });
