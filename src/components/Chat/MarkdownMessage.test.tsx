@@ -88,10 +88,10 @@ describe('MarkdownMessage — Vega-Lite embedding', () => {
     );
   });
 
-  it('leaves an external .vl.json image as a plain <img>', () => {
+  it('shows an external .vl.json image as a link, not a chart', () => {
     render(<MarkdownMessage content="![remote](https://example.com/chart.vl.json)" />);
     expect(screen.queryByTestId('vega-chart-mock')).not.toBeInTheDocument();
-    expect(screen.getByAltText('remote')).toHaveAttribute('src', 'https://example.com/chart.vl.json');
+    expect(screen.getByRole('link', { name: 'remote' })).toHaveAttribute('href', 'https://example.com/chart.vl.json');
   });
 });
 
@@ -128,13 +128,38 @@ describe('MarkdownMessage — workspace images', () => {
     expect(readWorkspaceFileBase64Mock).toHaveBeenCalledWith('ws-1', 'shots/2.webp');
   });
 
-  it('leaves http(s) and data: images untouched', () => {
-    renderIn(CHAT, '![remote](https://example.com/a.png) ![inline](data:image/gif;base64,R0lG)');
+  it.each([
+    ['its alt text', '![x](https://example.com/a.png)', 'x'],
+    ['its address when it has no alt text', '![](https://example.com/a.png)', 'https://example.com/a.png'],
+    ['its address when its alt text is blank', '![   ](https://example.com/a.png)', 'https://example.com/a.png'],
+  ])('shows an external image as a link named by %s, without loading it', (_case, content, name) => {
+    const { container } = renderIn(CHAT, content);
 
-    expect(screen.getByAltText('remote')).toHaveAttribute('src', 'https://example.com/a.png');
-    // react-markdown's URL sanitizer drops `data:` before it reaches us.
-    expect(screen.getByAltText('inline')).not.toHaveAttribute('src');
-    expect(readWorkspaceFileBase64Mock).not.toHaveBeenCalled();
+    const link = screen.getByRole('link', { name });
+    expect(link).toHaveAttribute('href', 'https://example.com/a.png');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it.each([
+    ['an external link', 'https://example.com/ci'],
+    ['a workspace link', 'reports/ci.md'],
+  ])('shows an external image inside %s as the text of that link', (_case, target) => {
+    const { container } = renderIn({ ...CHAT, openFile: vi.fn() }, `[![badge](https://example.com/a.png)](${target})`);
+
+    const links = container.querySelectorAll('a');
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute('href', target);
+    expect(links[0]).toHaveTextContent('badge');
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('shows only the alt text of an image whose address the sanitizer drops', () => {
+    const { container } = renderIn(CHAT, '![inline](data:image/gif;base64,R0lG)');
+
+    expect(container).toHaveTextContent('inline');
+    expect(container.querySelector('img, a')).toBeNull();
   });
 
   it('shows the read error instead of a broken image', async () => {

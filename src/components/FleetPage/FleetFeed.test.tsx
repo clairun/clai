@@ -274,6 +274,17 @@ describe("Main's bubble", () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
+  it('shows an external image as a link in its bubble and its zoom, without loading it', () => {
+    render(<Feed state={saying('First, the leaks: ![graph](https://example.com/a.png)')} />);
+    const shown = (where: HTMLElement) => {
+      expect(within(where).getByRole('link', { name: 'graph' })).toHaveAttribute('href', 'https://example.com/a.png');
+      expect(where.querySelector('img')).toBeNull();
+    };
+    shown(words());
+    fireEvent.click(mainBubble());
+    shown(screen.getByRole('dialog'));
+  });
+
   it('leaves Enter and Space on a chip or link in it to that chip or link', () => {
     render(<Feed state={saying('First, the leaks: ![Leaks by day](charts/leaks.vl.json), see [the issue](https://example.com/1)')} />);
     const chip = within(mainBubble()).getByRole('button', { name: /Leaks by day/ });
