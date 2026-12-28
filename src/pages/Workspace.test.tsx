@@ -70,6 +70,7 @@ vi.mock('../workspace/client', async (importOriginal) => ({
   setWorkspaceSchedulePaused: vi.fn(async () => {}),
   importWorkspaceFiles: vi.fn(async () => []),
   getWorkspaceTask: vi.fn(async () => null),
+  getWorkspaceTasksBefore: vi.fn(async () => []),
   openWorkspaceArtifact: vi.fn(),
   openWorkspacePath: vi.fn(async () => {}),
   deleteWorkspacePath: vi.fn(async () => {}),
@@ -206,6 +207,7 @@ const detailsFor = (
   agentId: null,
   assignedAgents: [],
   tasks: [],
+  taskTotal: BigInt(overrides.tasks?.length ?? 0),
   defaultWorkspaceAgentId: null,
   rootPath: '/tmp/a',
   providerConnectionIds: [],
@@ -965,7 +967,7 @@ describe('Workspace switch chrome', () => {
       { ...FAILED_TASK, id: 'task-b-1', workspaceId: 'b' },
       { ...FAILED_TASK, id: 'task-b-2', workspaceId: 'b' },
     ];
-    const releaseBeta = holdBetaDetails({ ...beta, tasks: betaTasks });
+    const releaseBeta = holdBetaDetails({ ...beta, tasks: betaTasks, taskTotal: 2n });
     await userEvent.click(screen.getByRole('button', { name: 'go to beta' }));
     await screen.findByText('Loading conversation…');
 
@@ -1078,7 +1080,13 @@ const ACTIVE_RUN = {
 describe('Workspace header', () => {
   it('keeps every panel counter a named toggle whose label the compact layout can hide', async () => {
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
-      detailsFor(options, { artifactCount: 21725n, artifactCountCapped: true, tasks: [FAILED_TASK] })
+      // The tasks counter is the workspace's total, not the page the details carry.
+      detailsFor(options, {
+        artifactCount: 21725n,
+        artifactCountCapped: true,
+        tasks: [FAILED_TASK],
+        taskTotal: 130n,
+      })
     );
     renderWorkspace();
     const artifacts = await screen.findByRole('button', { name: /artifacts/ });
@@ -1086,7 +1094,7 @@ describe('Workspace header', () => {
     // (Chromium screenshots cover that); this pins the structure it relies on.
     for (const [name, count] of [
       ['agents', '0'],
-      ['tasks', '1'],
+      ['tasks', '130'],
       ['memories', '1'],
       ['artifacts', `${(21725).toLocaleString()}+`],
     ] as const) {
@@ -2820,6 +2828,70 @@ describe('Workspace nested task logs', () => {
   });
 
 
+});
+
+describe('Workspace older tasks', () => {
+  const NEWEST: WorkspaceTaskResponse = { ...FAILED_TASK, updatedAt: 5n };
+  const PARENT: WorkspaceTaskResponse = {
+    ...FAILED_TASK,
+    id: 'task-parent',
+    title: 'Review PR',
+    status: 'completed',
+    error: null,
+    sessionId: 'sess-parent',
+    updatedAt: 3n,
+  };
+  const CHILD: WorkspaceTaskResponse = {
+    ...PARENT,
+    id: 'task-child',
+    title: 'Fix parse',
+    sessionId: 'sess-child',
+    parentTaskId: PARENT.id,
+    depth: 1n,
+    updatedAt: 4n,
+  };
+
+  const loadOlder = async (older: WorkspaceTaskResponse[]) => {
+    getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
+      detailsFor(options, {
+        tasks: [NEWEST],
+        taskTotal: 3n,
+        assignedAgents: [
+          { id: 'wa-1', agentDefinitionId: 'agent-1', displayName: 'Helper', workspaceId: 'a', enabled: true, isDefault: false, agentName: null, agentDescription: null, avatar: null } as WorkspaceAgentResponse,
+        ],
+      })
+    );
+    vi.mocked(workspaceClient.getWorkspaceTasksBefore).mockResolvedValueOnce(older);
+    renderWorkspace();
+    await userEvent.click(await screen.findByRole('button', { name: /3 tasks/ }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Load older tasks' }));
+    return screen.findByRole('button', { name: 'Open the log of "Fix parse"' });
+  };
+
+  it('lists the older tasks the button loads, and leaves them out of the crew', async () => {
+    await loadOlder([{ ...CHILD, status: 'running' }, PARENT]);
+
+    await userEvent.click(screen.getByRole('button', { name: /1 agents/ }));
+    const drawer = await screen.findByRole('complementary', { name: 'agents drawer' });
+    expect(within(drawer).getByText('Helper')).toBeInTheDocument();
+    expect(within(drawer).queryByText('1 task running')).toBeNull();
+  });
+
+  it('opens an older task as listed, not as an earlier visit left it', async () => {
+    useTaskStore.getState().upsertTask({ ...CHILD, status: 'running', updatedAt: 2n });
+    await userEvent.click(await loadOlder([CHILD, PARENT]));
+
+    const log = await screen.findByRole('region', { name: 'Transcript for Fix parse' });
+    expect(log).toHaveTextContent('Completed');
+    expect(within(log).queryByRole('button', { name: 'Stop task Fix parse' })).toBeNull();
+  });
+
+  it("opens an older subtask under its parent's link", async () => {
+    await userEvent.click(await loadOlder([CHILD, PARENT]));
+
+    const trail = await screen.findByRole('navigation', { name: 'Task ancestry' });
+    expect(within(trail).getByRole('button', { name: 'Review PR' })).toBeInTheDocument();
+  });
 });
 
 describe('Ctrl/Cmd+Shift+A', () => {

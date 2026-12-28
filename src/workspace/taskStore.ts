@@ -19,8 +19,8 @@ interface TaskStoreState {
 const isOlder = (task: WorkspaceTaskResponse, current: WorkspaceTaskResponse | undefined) =>
   !!current && task.updatedAt < current.updatedAt;
 
-/** `current` itself when nothing in `tasks` differs, so an idle poll re-renders nothing. */
-const merge = (current: TaskMap | undefined, tasks: readonly WorkspaceTaskResponse[]): TaskMap => {
+/** Each task at its newest copy. `current` itself when nothing in `tasks` differs, so an idle poll re-renders nothing. */
+export const mergeTasks = (current: TaskMap | undefined, tasks: readonly WorkspaceTaskResponse[]): TaskMap => {
   let next: TaskMap | null = null;
   for (const task of tasks) {
     const existing = current?.[task.id];
@@ -36,7 +36,7 @@ export const useTaskStore = create<TaskStoreState>()((set) => ({
   seeded: {},
   seedTasks: (workspaceId, tasks) =>
     set((state) => {
-      const merged = merge(state.tasks[workspaceId], tasks);
+      const merged = mergeTasks(state.tasks[workspaceId], tasks);
       return {
         tasks:
           merged === state.tasks[workspaceId]
