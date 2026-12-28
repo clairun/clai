@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A schedule edited during its run takes effect when the run ends.** The end
+  of the run put back the next time of the old schedule: a weekly schedule
+  changed to every 15 seconds waited until the next week, even after a restart.
+- **"Run now" is no longer lost when the schedule changes before it starts.** It
+  survives an edit, a pause and a resume. Turning the schedule off cancels it.
 - **Text-only models no longer accept attached images.** DeepSeek's
   `deepseek-v4-pro` and Z.ai's `glm-5.3`, `glm-5.2`, `glm-5.1`, `glm-5` and
   `glm-4.6` cannot see images, so the attach button is now off for them and

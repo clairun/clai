@@ -51,11 +51,12 @@ pub async fn populate_scheduler_from_workspace_agents(
 }
 
 /// Reconcile the scheduler's view of a single workspace with its current
-/// `WorkspaceConfig`. Removes any prior instance for the workspace's
-/// default agent, then re-registers if `schedule.enabled`. Idempotent —
-/// callable from startup (via `populate_scheduler_from_workspace_agents`)
-/// and from the `workspace_set_schedule` / `workspace_set_schedule_paused`
-/// Tauri commands so live state always tracks the file.
+/// `WorkspaceConfig`. An existing instance is updated in place, so a run in
+/// progress and a pending "Run now" survive the edit; it is removed when the
+/// schedule or the agent is disabled. Idempotent — callable from startup
+/// (via `populate_scheduler_from_workspace_agents`) and from the
+/// `workspace_set_schedule` / `workspace_set_schedule_paused` Tauri
+/// commands so live state always tracks the file.
 pub fn apply_workspace_schedule(
     sched: &mut crate::agents::scheduler::Scheduler,
     config: &crate::config::WorkspaceConfig,
@@ -67,11 +68,8 @@ pub fn apply_workspace_schedule(
         return;
     };
 
-    // Always start clean: drop any prior instance(s) for this agent. Cheap
-    // when there is none; safe when there is one of either polarity.
-    sched.remove_instances_for_agent(&agent.id);
-
-    if !config.schedule.enabled {
+    if !config.schedule.enabled || !agent.enabled {
+        sched.remove_instances_for_agent(&agent.id);
         return;
     }
 
@@ -88,22 +86,23 @@ pub fn apply_workspace_schedule(
         .with_tools(tools);
     sched.register_definition(definition);
 
-    if agent.enabled {
-        let instance_id = sched.create_instance(&agent.id);
-        // Paused workspaces still get an instance (so pause/resume can flip
-        // it without re-registering), but the instance starts disabled so
-        // the runner skips it until resumed.
-        if let Some(instance_id) = instance_id {
-            // Seed the in-memory `next_run_at` from the persisted
-            // wall-clock value. Without this, every scheduled workspace
-            // would fire immediately on app start regardless of when it
-            // was actually due.
-            let now = chrono::Utc::now().timestamp_millis();
-            sched.set_instance_next_run_at(&instance_id, seeded_next_run_at(&config.schedule, now));
-            if config.schedule.paused {
-                sched.set_instance_enabled(&instance_id, false);
-            }
-        }
+    let Some(instance_id) = sched.create_instance(&agent.id) else {
+        return;
+    };
+    // Paused workspaces still get an instance (so "Run now" works on them),
+    // but it is disabled so the runner skips it until resumed.
+    sched.set_instance_enabled(&instance_id, !config.schedule.paused);
+
+    // A pending "Run now" stays due now; its completion sets the next time.
+    let manual_run_pending = sched
+        .get_instance(&instance_id)
+        .is_some_and(|instance| instance.manual_run_pending);
+    if !manual_run_pending {
+        // Seed the in-memory `next_run_at` from the persisted wall-clock
+        // value. Without this, every scheduled workspace would fire
+        // immediately on app start regardless of when it was actually due.
+        let now = chrono::Utc::now().timestamp_millis();
+        sched.set_instance_next_run_at(&instance_id, seeded_next_run_at(&config.schedule, now));
     }
 }
 
