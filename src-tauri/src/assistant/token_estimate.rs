@@ -1,4 +1,4 @@
-use crate::assistant::types::{AssistantMessage, ContentPart, MessageRole, ToolDefinition};
+use crate::assistant::types::{AssistantMessage, ContentPart, ToolDefinition};
 
 pub(crate) const MESSAGE_FRAMING_TOKENS: usize = 4;
 const IMAGE_TOKENS: usize = 1_600;
@@ -33,11 +33,6 @@ pub(crate) fn message_tokens(message: &AssistantMessage) -> usize {
                 ..
             } => text_tokens(tool_name) + text_tokens(&json_string(arguments)),
             ContentPart::ToolResult { payload, .. } => text_tokens(&json_string(payload)),
-            // On an API connection a viewed picture is sent only during its
-            // turn, at most three at a time: too few to matter here, unlike
-            // all those in history. Claude Code and Codex keep every one in
-            // their own session, so for them this estimate runs low.
-            ContentPart::Image { .. } if message.role == MessageRole::Tool => 0,
             ContentPart::Image { .. } => IMAGE_TOKENS,
         })
         .sum::<usize>()

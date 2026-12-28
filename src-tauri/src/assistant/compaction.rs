@@ -1495,9 +1495,8 @@ mod tests {
             height: None,
         };
         let mut viewed = fat.clone();
-        viewed.content.push(image.clone());
-        assert_eq!(message_tokens(&viewed), message_tokens(&fat));
-        assert!(message_tokens(&msg("sent", MessageRole::User, vec![image])) >= 1000);
+        viewed.content.push(image);
+        assert!(message_tokens(&viewed) >= message_tokens(&fat) + 1000);
         assert!(tool_tokens(&[tool]) > 0);
     }
 
