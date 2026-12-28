@@ -100,8 +100,9 @@ pub async fn send_message(
 /// Restart: delivers the results other workspaces are still owed, then kicks
 /// the conversations that asked and every session restart recovery left with
 /// pending signals.
-/// Each run started here holds a [`STARTUP_RESUME_BUDGET`] permit until it
-/// ends; the rest wait for one.
+/// A run this starts holds a [`STARTUP_RESUME_BUDGET`] permit until its turn
+/// ends; the rest wait for one. Two wake-ups at start take none: a result
+/// that `make_way` delivers, and the kick of a resumed run that ends.
 pub async fn resume_workspace(deps: AssistantDeps) {
     for (asker, session_id) in workspace_messages::deliver_undelivered(&deps).await {
         resume_within_budget(&asker, vec![session_id]).await;

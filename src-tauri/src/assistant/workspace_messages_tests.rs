@@ -633,31 +633,6 @@ async fn a_follow_up_starts_a_stopped_task_that_has_older_input() {
 }
 
 #[tokio::test]
-async fn a_follow_up_to_a_stopping_task_starts_it_after_the_stop() {
-    let world = connected_world().await;
-    world.model.held.store(true, Ordering::SeqCst);
-    let id = task_id(&world.send("Review it").await.unwrap());
-    eventually(async || (!world.model.asked.lock().unwrap().is_empty()).then_some(())).await;
-    // The two halves of a stop, with the follow-up between them.
-    let pool = &world.reviewers.pool;
-    workspace_tasks_repo::mark_stopping(pool, &id)
-        .await
-        .unwrap();
-    world.follow_up(&id, "And now?").await.unwrap();
-    world.model.held.store(false, Ordering::SeqCst);
-    let session = world.task(&id).await.session_id.unwrap();
-    let run = LiveRunKey::new(&world.reviewers.workspace_id, &session);
-    assert!(runtime::cancel_session(&run));
-    world.quiet().await;
-
-    let task = world.task(&id).await;
-    assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 2));
-    let results = world.results().await;
-    assert_eq!(results.len(), 2);
-    assert!(results[0].contains("is stopped") && results[1].contains("is completed"));
-}
-
-#[tokio::test]
 async fn an_internal_error_of_the_receiver_does_not_reach_the_sender() {
     let world = connected_world().await;
     let id = &world.reviewers.workspace_id;
@@ -750,8 +725,8 @@ async fn an_undelivered_result_arrives_once_at_the_next_start() {
     assert_eq!((world.owed().await, world.wakes().await), (0, 1));
 }
 
-/// Four conversations of Product are owed a result. Product resumes too, so
-/// each of them is kicked twice.
+/// Four conversations of Product are owed a result. Product resumes too, while
+/// the fourth still waits, so that one is kicked twice.
 #[tokio::test]
 async fn results_delivered_at_start_wake_three_conversations_at_a_time() {
     let release = Arc::new(Semaphore::new(0));

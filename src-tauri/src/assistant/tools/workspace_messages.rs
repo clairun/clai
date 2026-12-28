@@ -151,7 +151,8 @@ async fn store(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(failed)?;
-    // Read again: the user may have changed both while this waited to write.
+    // Read this workspace's own list and switch again: the user may have
+    // changed them while this waited to write.
     let receiver = receiver()?;
     let task = match message.task_id {
         Some(task_id) => Some(
@@ -309,7 +310,7 @@ async fn deliver_without_waking(
 
 /// Lets input that waits behind the task's undelivered result start: tries
 /// the delivery once more, then drops the result. Whether there was such a
-/// result. Where nothing can be delivered nothing is dropped: the input waits.
+/// result. A host that takes no part drops nothing: the input waits.
 pub(crate) async fn make_way(deps: &AssistantDeps, session_id: &str) -> Result<bool, String> {
     if !deps.host.serves_connected_workspaces() {
         return Ok(false);
@@ -334,9 +335,9 @@ pub(crate) async fn make_way(deps: &AssistantDeps, session_id: &str) -> Result<b
     Ok(true)
 }
 
-/// Restart: delivers every result the previous process still owed another
-/// workspace, those of the tasks the restart stopped included. Returns the
-/// conversations that asked, for the caller to wake.
+/// Restart: tries to deliver every result the previous process still owed
+/// another workspace, those of the tasks the restart stopped included.
+/// Returns the conversations that got one, for the caller to wake.
 pub(crate) async fn deliver_undelivered(deps: &AssistantDeps) -> Vec<(AssistantDeps, String)> {
     let mut askers = Vec::new();
     match workspace_tasks_repo::undelivered_tasks(&deps.pool, None).await {
