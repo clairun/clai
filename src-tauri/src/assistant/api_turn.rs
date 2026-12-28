@@ -1030,6 +1030,7 @@ fn answerless_truncation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::events::CompactionFailureKind;
     use crate::assistant::turn_common::message_contains_image;
     use crate::assistant::types::ContentPart;
     use crate::assistant::types::SessionContext;
@@ -1434,13 +1435,24 @@ mod tests {
             .unwrap()
     }
 
+    fn compaction_failures(host: &TestHost) -> Vec<CompactionFailureKind> {
+        host.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AssistantUiEvent::CompactionUpdate { update } => update.failure,
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A tool loop on the unknown route whose connection is edited while
     /// the first iteration's summary is generated: that summary is
     /// discarded, and the later iterations, still on the run's original
     /// connection and conversation, send no summary request at all.
     #[tokio::test]
     async fn a_run_pays_for_at_most_one_summary_on_a_stale_route() {
-        use crate::assistant::events::CompactionFailureKind;
         use std::sync::atomic::Ordering;
 
         let (_tmp, pool) = crate::db::test_support::workspace_pool().await;
@@ -1472,17 +1484,10 @@ mod tests {
         }
         server.abort();
 
-        let failures: Vec<_> = host
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|event| match event {
-                AssistantUiEvent::CompactionUpdate { update } => update.failure,
-                _ => None,
-            })
-            .collect();
-        assert_eq!(failures, vec![CompactionFailureKind::Superseded]);
+        assert_eq!(
+            compaction_failures(&host),
+            vec![CompactionFailureKind::Superseded]
+        );
         assert_eq!(compaction_count(&pool, &session.id).await, 0);
     }
 
@@ -1546,6 +1551,7 @@ mod tests {
                 "due={due}"
             );
             assert_eq!(delivered, vec![queued[0].id.clone()]);
+            assert_eq!(compaction_failures(&host), vec![], "due={due}");
             assert_eq!(compaction_count(&pool, &session.id).await, i64::from(due));
         }
     }
@@ -1583,6 +1589,7 @@ mod tests {
         .unwrap();
         server.abort();
 
+        assert_eq!(compaction_failures(&host), vec![]);
         assert_eq!(compaction_count(&pool, &session.id).await, 1);
         let stored = repository::get_session(&pool, &session.id)
             .await
