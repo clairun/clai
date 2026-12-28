@@ -4993,12 +4993,11 @@ mod tests {
 
     /// On Linux a star also adds the workspace to the user's app menu. This
     /// workspace's id cannot name a menu entry, so the test leaves the real
-    /// menu alone and gets the warning that a saved star comes with.
+    /// menu alone.
     #[tokio::test]
     async fn the_window_stars_a_workspace_by_method_name() {
         let fixture = Fixture::new();
         let core = core(&fixture);
-        // Not a UUID, so that no app launcher is written for it.
         let root = fixture._temp.path().join("starred");
         let config = WorkspaceConfig::new("starred".into(), "S".into(), 1_000, MAIN_ID.into());
         workspace_config::save(&root, &config).unwrap();
