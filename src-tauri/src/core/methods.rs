@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use crate::assistant::host::EngineHost;
 use crate::assistant::providers;
 use crate::commands::{
-    agent_craft, credential_storage, fleet, global_agents, network_access, path_grants,
-    permissions, provider_connections, workspace_agents, workspace_connections,
+    agent_craft, assistant, credential_storage, fleet, global_agents, network_access, path_grants,
+    permissions, provider_connections, workspace, workspace_agents, workspace_connections,
 };
 use crate::config::workspace_config;
 use crate::AppState;
@@ -165,6 +165,78 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "workspace_set_refuses_work" => answer(method, params, |params| async move {
             workspace_connections::set_refuses_work(core, params)
+        }),
+        "assistant_get_session" => answer(method, params, |params| {
+            assistant::get_session(core, params)
+        }),
+        "assistant_delete_session" => answer(method, params, |params| {
+            assistant::delete_session(core, params)
+        }),
+        "assistant_count_session_messages" => answer(method, params, |params| {
+            assistant::count_session_messages(core, params)
+        }),
+        "assistant_load_session_messages_page" => answer(method, params, |Request { request }| {
+            assistant::load_session_messages_page(core, request)
+        }),
+        "assistant_get_message" => answer(method, params, |params| {
+            assistant::get_message(core, params)
+        }),
+        "assistant_list_runs" => {
+            answer(method, params, |params| assistant::list_runs(core, params))
+        }
+        "assistant_get_tool_call_input" => answer(method, params, |params| {
+            assistant::tool_call_input(core, params)
+        }),
+        "assistant_get_tool_call_result" => answer(method, params, |params| {
+            assistant::tool_call_result(core, params)
+        }),
+        "assistant_connection_supports_images" => answer(method, params, |params| async move {
+            assistant::connection_supports_images(core, params)
+        }),
+        "assistant_compaction_pause" => answer(method, params, |params| {
+            assistant::compaction_pause(core, params)
+        }),
+        "assistant_submit_user_input" => answer(method, params, |Request { request }| async move {
+            assistant::submit_user_input(request)
+        }),
+        "assistant_list_pending_asks" => answer(method, params, |params| async move {
+            Ok::<_, String>(assistant::list_pending_asks(params))
+        }),
+        "workspace_list_dir" => answer(method, params, |Request { request }| async move {
+            workspace::list_dir(core, request)
+        }),
+        "workspace_search_artifacts" => answer(method, params, |Request { request }| async move {
+            workspace::search_artifacts(core, request)
+        }),
+        "workspace_read_file" => answer(method, params, |Request { request }| async move {
+            workspace::read_file(core, request)
+        }),
+        "workspace_read_file_base64" => answer(method, params, |Request { request }| async move {
+            workspace::read_file_base64(core, request)
+        }),
+        "workspace_download_file" => answer(method, params, |Request { request }| async move {
+            workspace::download_file(core, request)
+        }),
+        "workspace_delete_path" => answer(method, params, |Request { request }| async move {
+            workspace::delete_path(core, request)
+        }),
+        "workspace_copy_path" => answer(method, params, |Request { request }| {
+            workspace::copy_path(core, request)
+        }),
+        "workspace_move_path" => answer(method, params, |Request { request }| {
+            workspace::move_path(core, request)
+        }),
+        "workspace_store_image" => answer(method, params, |Request { request }| async move {
+            workspace::store_image(core, request)
+        }),
+        "workspace_list_agents" => answer(method, params, |params| async move {
+            workspace::list_agents(core, params)
+        }),
+        "workspace_task_by_id" => answer(method, params, |Request { request }| {
+            workspace::task_by_id(core, request)
+        }),
+        "workspace_preview_schedule" => answer(method, params, |params| async move {
+            workspace::preview_schedule(params)
         }),
         _ => return None,
     })
