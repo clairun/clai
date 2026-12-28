@@ -185,8 +185,8 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// Fails with `budget_exceeded` when `sender_id` already sent
 /// [`AGENT_SENDS_PER_HOUR`] agent messages in the last hour, the requests of
-/// rejected tasks included, which have no signal. Call inside the
-/// transaction that would write the next one.
+/// rejected tasks included, which have no signal until someone starts them.
+/// Call inside the transaction that would write the next one.
 pub(crate) async fn ensure_sender_budget(
     conn: &mut SqliteConnection,
     sender_id: &str,
@@ -199,7 +199,9 @@ pub(crate) async fn ensure_sender_budget(
                                json_extract(origin_json, '$.workspaceId')) = ?2)
              + (SELECT COUNT(*) FROM workspace_tasks
                 WHERE created_at > ?1 AND failure_reason = 'rejected'
-                  AND asked_by_workspace_id = ?2)
+                  AND asked_by_workspace_id = ?2
+                  AND NOT EXISTS (SELECT 1 FROM session_signals
+                                  WHERE delivery_key = 'request:' || workspace_tasks.id))
         "#,
     )
     .bind(now_ms() - HOUR_MS)

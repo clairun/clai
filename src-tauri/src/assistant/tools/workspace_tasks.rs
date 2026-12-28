@@ -5,6 +5,7 @@ use crate::assistant::repository;
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals::{self, NewEvent, SignalKind};
 use crate::assistant::tools::{workspace_messages, ToolExecutionContext};
+use crate::assistant::turn_common::render_origin_header;
 use crate::assistant::types::{
     AgentRefSnapshot, AssistantMessage, AssistantRun, ContentPart, MessageOrigin, MessageRole,
     ProviderConnection, RunStatus, SessionContext,
@@ -14,8 +15,8 @@ use crate::assistant::workspace_agents::{
     workspace_agent_display_names, WorkspaceAgentRow,
 };
 use crate::assistant::workspace_tasks_repo::{
-    self, create_task_row, CycleOutcome, FailureReason, NewTask, TaskStatus, WorkspaceTaskRow,
-    WorkspaceTaskSendResponse,
+    self, create_task_row, CycleOutcome, FailureReason, NewTask, TaskStatus, WorkspaceTaskResponse,
+    WorkspaceTaskRow, WorkspaceTaskSendResponse,
 };
 use crate::config::first_enabled_connection;
 use crate::db::retry::{retry_busy_with, Patience, TxError};
@@ -108,10 +109,10 @@ pub async fn execute(
                 outcome => outcome.into_task(),
             };
             let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
-            Ok(serde_json::json!({
-                "ok": true,
-                "task": task.into_response(&deps.workspace_id, &agent_names),
-            }))
+            Ok(task_answer(
+                deps,
+                task.into_response(&deps.workspace_id, &agent_names),
+            ))
         }
         "workspace_sendTaskMessage" => {
             let params: SendWorkspaceTaskMessageParams = serde_json::from_value(params)
@@ -132,12 +133,10 @@ pub async fn execute(
                 );
             }
             let sent = send_task_message(deps, &params.task_id, &params.message, origin).await?;
-            Ok(serde_json::json!({
-                "ok": true,
-                "task": sent.task,
-                "queued": sent.queued,
-                "run": sent.run,
-            }))
+            let mut answer = task_answer(deps, sent.task);
+            answer["queued"] = sent.queued.into();
+            answer["run"] = serde_json::json!(sent.run);
+            Ok(answer)
         }
         "workspace_sendMessage" => {
             let params = serde_json::from_value(params)
@@ -335,10 +334,26 @@ async fn task_result(
     let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
         .await?
         .ok_or_else(|| not_found(task_id))?;
-    Ok(serde_json::json!({
-        "ok": true,
-        "task": task.into_response(&deps.workspace_id, agent_names),
-    }))
+    Ok(task_answer(
+        deps,
+        task.into_response(&deps.workspace_id, agent_names),
+    ))
+}
+
+/// A tool's answer about `task`, whose text the model reads: it says so when
+/// that text is another workspace's.
+fn task_answer(deps: &AssistantDeps, task: WorkspaceTaskResponse) -> serde_json::Value {
+    let asked_by = task.asked_by_workspace_id.clone();
+    let mut answer = serde_json::json!({ "ok": true, "task": task });
+    if let Some(workspace_id) = asked_by {
+        let title = workspace_messages::asker_title(deps, &workspace_id);
+        let origin = MessageOrigin::Workspace {
+            workspace_id,
+            title,
+        };
+        answer["origin"] = render_origin_header(&origin).into();
+    }
+    answer
 }
 
 /// Emits `task_updated` for `task` on its own session.
@@ -797,7 +812,12 @@ pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<Sto
     }
     // Last: it may wait on the other workspace's database.
     if let StopOutcome::Stopped(finished) = &outcome {
-        workspace_messages::deliver_result(deps, &finished.task).await;
+        let task = &finished.task;
+        workspace_messages::deliver_result(deps, task).await;
+        // Input that came during the delivery could not start the task.
+        if let (Some(_), Some(session_id)) = (&task.asked_by, &task.session_id) {
+            dispatcher::kick_logged(deps, session_id).await;
+        }
     }
     Ok(outcome)
 }

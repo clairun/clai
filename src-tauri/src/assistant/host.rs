@@ -17,8 +17,8 @@ pub trait EngineHost: Send + Sync {
     /// from the user or from the agent's saved settings.
     fn route_request(&self, request: UserRequest<'_>) -> RequestRoute;
 
-    /// Whether runs here may give work to connected workspaces: the program
-    /// must stay open for the work and its answer.
+    /// Whether runs here may exchange work with connected workspaces: the
+    /// program must stay open for the work and its answer.
     fn serves_connected_workspaces(&self) -> bool {
         true
     }

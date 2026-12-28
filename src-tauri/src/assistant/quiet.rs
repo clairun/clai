@@ -34,7 +34,7 @@ pub async fn pending_work(pool: &DbPool) -> Result<PendingWork, String> {
     Ok(PendingWork {
         run_ids: repository::workspace_active_run_ids(pool).await?,
         task_ids: workspace_tasks_repo::open_task_ids(pool).await?,
-        session_ids: workspace_tasks_repo::sessions_with_startable_input(pool).await?,
+        session_ids: workspace_tasks_repo::sessions_with_startable_input(pool, None).await?,
     })
 }
 

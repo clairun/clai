@@ -467,16 +467,20 @@ const RESUMES_STOPPED_TASK: &str = "s.kind IN ('user_message', 'agent_message') 
 
 /// Sessions with input no run has taken, except input left on a stopped
 /// task that does not resume it: that waits there until a later message
-/// does.
-pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<String>, String> {
+/// does. Only `session_id`, if given.
+pub(crate) async fn sessions_with_startable_input(
+    pool: &DbPool,
+    session_id: Option<&str>,
+) -> Result<Vec<String>, String> {
     sqlx::query_scalar(&format!(
         "SELECT DISTINCT s.target_session_id FROM session_signals s \
          LEFT JOIN workspace_tasks ON workspace_tasks.session_id = s.target_session_id \
-         WHERE s.status = 'pending' \
+         WHERE s.status = 'pending' AND (?1 IS NULL OR s.target_session_id = ?1) \
            AND (workspace_tasks.status IS NULL OR workspace_tasks.status != 'stopped' \
                 OR ({RESUMES_STOPPED_TASK})) \
          ORDER BY s.target_session_id"
     ))
+    .bind(session_id)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to list sessions with input to run: {}", e))
@@ -634,14 +638,19 @@ pub(crate) async fn finish_cycle(
 }
 
 /// Ended tasks another workspace asked for whose last result it has not been
-/// given.
-pub(crate) async fn undelivered_tasks(pool: &DbPool) -> Result<Vec<WorkspaceTaskRow>, String> {
+/// given; only the task of `session_id`, if given.
+pub(crate) async fn undelivered_tasks(
+    pool: &DbPool,
+    session_id: Option<&str>,
+) -> Result<Vec<WorkspaceTaskRow>, String> {
     let rows = sqlx::query(&format!(
         "SELECT {TASK_COLUMNS} FROM workspace_tasks \
          WHERE asked_by_workspace_id IS NOT NULL AND delivered_cycle IS NOT cycle_no \
            AND status IN ('completed', 'failed', 'stopped') \
+           AND (?1 IS NULL OR session_id = ?1) \
          ORDER BY updated_at"
     ))
+    .bind(session_id)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to list undelivered task results: {}", e))?;

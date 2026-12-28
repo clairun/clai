@@ -202,12 +202,21 @@ impl World {
 
     /// Product's main agent calls `workspace_sendMessage` in `session_id`.
     async fn send_from(&self, session_id: &str, params: Value) -> Result<Value, String> {
-        let run_context = resolve_run_context(
-            &self.core.state,
-            &self.product.workspace_id,
-            Some("main-of-Product"),
-        )
-        .unwrap();
+        let (product, main) = (&self.product, "main-of-Product");
+        self.tool(product, main, session_id, "workspace_sendMessage", params)
+            .await
+    }
+
+    async fn tool(
+        &self,
+        workspace: &AssistantDeps,
+        agent: &str,
+        session_id: &str,
+        name: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let run_context =
+            resolve_run_context(&self.core.state, &workspace.workspace_id, Some(agent)).unwrap();
         let context = ToolExecutionContext {
             session_id: session_id.to_string(),
             run_id: "run".to_string(),
@@ -219,7 +228,7 @@ impl World {
             run_removed_ask_first: Default::default(),
             run_network: Default::default(),
         };
-        execute_tool(&self.product, &context, "workspace_sendMessage", params).await
+        execute_tool(workspace, &context, name, params).await
     }
 
     async fn send(&self, message: &str) -> Result<Value, String> {
@@ -285,7 +294,7 @@ impl World {
 
     /// How many results the next start would deliver.
     async fn owed(&self) -> usize {
-        let owed = workspace_tasks_repo::undelivered_tasks(&self.reviewers.pool).await;
+        let owed = workspace_tasks_repo::undelivered_tasks(&self.reviewers.pool, None).await;
         owed.unwrap().len()
     }
 
@@ -976,6 +985,164 @@ async fn a_follow_up_is_judged_on_the_task_as_it_is_when_written() {
     assert_eq!(stored(pool).await, before);
 }
 
+/// The message waits for the write lock while the user disconnects the
+/// workspaces or turns the switch off.
+#[tokio::test]
+async fn a_message_is_judged_on_the_settings_as_they_are_when_written() {
+    for (follow_up, disconnect) in [(false, true), (false, false), (true, true), (true, false)] {
+        let world = connected_world().await;
+        let id = task_id(&world.send("Review it").await.unwrap());
+        world.quiet().await;
+        let pool = &world.reviewers.pool;
+        let before = stored(pool).await;
+
+        let lock = hold_write_lock(&root(&world, &world.reviewers.workspace_id)).await;
+        let change = async {
+            // Time for the message to reach the lock.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if disconnect {
+                world.connect(false).await;
+            } else {
+                world.refuse_work(&world.reviewers, true).await;
+            }
+            lock.release().await;
+        };
+        let send = async {
+            if follow_up {
+                world.follow_up(&id, "And now?").await
+            } else {
+                world.send("Another branch").await
+            }
+        };
+        let (sent, ()) = tokio::join!(send, change);
+        let case = format!("follow-up: {follow_up}, disconnect: {disconnect}");
+        if disconnect {
+            assert_eq!(sent.unwrap_err(), NOT_CONNECTED, "{case}");
+        } else if follow_up {
+            assert_eq!(sent.unwrap_err(), NOT_ACCEPTING, "{case}");
+        } else {
+            assert_eq!(sent.unwrap()["task"]["error"], REJECTION, "{case}");
+            // The rejected task, with no message and no signal.
+            assert_eq!(stored(pool).await, (before.0 + 1, before.1, before.2));
+            continue;
+        }
+        assert_eq!(stored(pool).await, before, "{case}");
+    }
+}
+
+/// A message arrives while the stopped task's result is on its way, and its
+/// own kick finds that result undelivered.
+#[tokio::test]
+async fn a_message_sent_while_a_stop_delivers_starts_the_task() {
+    let world = connected_world().await;
+    let id = task_id(&world.send("Review it").await.unwrap());
+    world.quiet().await;
+    let pool = &world.reviewers.pool;
+    // In its second cycle, with no run.
+    sqlx::query("UPDATE workspace_tasks SET status = 'running', run_id = NULL, cycle_no = 2")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let lock = hold_write_lock(&root(&world, &world.product.workspace_id)).await;
+    let message = async {
+        eventually(async || (world.task(&id).await.status == TaskStatus::Stopped).then_some(()))
+            .await;
+        // Written without the kick, which would have started nothing.
+        deliver_to_task(&world.reviewers, &id, "Go on", MessageOrigin::User)
+            .await
+            .unwrap();
+        lock.release().await;
+    };
+    let (stopped, ()) = tokio::join!(stop_task(&world.reviewers, &id), message);
+    stopped.unwrap();
+    world.quiet().await;
+
+    let task = world.task(&id).await;
+    assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 3));
+    let results = world.results().await;
+    assert_eq!(results.len(), 3);
+    assert!(results[1].contains("cycle 2) in workspace \"Reviewers\" is stopped"));
+    assert!(results[2].contains("cycle 3) in workspace \"Reviewers\" is completed"));
+}
+
+/// One task's row that cannot be read is no other session's problem.
+#[tokio::test]
+async fn an_idle_session_does_not_read_the_results_other_sessions_owe() {
+    let world = connected_world().await;
+    let id = world.undelivered().await;
+    let pool = &world.reviewers.pool;
+    sqlx::query("UPDATE workspace_tasks SET failure_reason = 'unreadable' WHERE id = ?")
+        .bind(&id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let chat = repository::create_session(pool, SessionContext::default())
+        .await
+        .unwrap();
+    let kicked = dispatcher::kick(&world.reviewers, &chat.id).await;
+    assert!(matches!(kicked, Ok(dispatcher::Kick::Idle)), "{kicked:?}");
+}
+
+/// `clai exec` neither writes into another workspace nor drops what it is
+/// owed.
+#[tokio::test]
+async fn a_run_without_a_user_cannot_message_a_task_from_another_workspace() {
+    let world = connected_world().await;
+    let id = world.undelivered().await;
+    let before = (stored(&world.reviewers.pool).await, world.task(&id).await);
+    let exec = AssistantDeps {
+        host: Arc::new(NoUserHost),
+        ..world.reviewers.clone()
+    };
+    let params = json!({ "taskId": id, "message": "Go on" });
+    let (main, tool) = ("main-of-Reviewers", "workspace_sendTaskMessage");
+    let sent = world.tool(&exec, main, "session", tool, params).await;
+    world.quiet().await;
+
+    assert_eq!(world.results().await, Vec::<String>::new());
+    let error = sent.unwrap_err();
+    assert!(error.starts_with("not_allowed: "), "{error}");
+    let after = (stored(&world.reviewers.pool).await, world.task(&id).await);
+    assert_eq!(after, before);
+    assert_eq!(world.owed().await, 1);
+}
+
+#[tokio::test]
+async fn the_task_tools_say_that_a_task_is_from_another_workspace() {
+    let world = connected_world().await;
+    world.model.held.store(true, Ordering::SeqCst);
+    let id = task_id(&world.send("Review it").await.unwrap());
+    eventually(async || (!world.model.asked.lock().unwrap().is_empty()).then_some(())).await;
+    insert_task(&world.reviewers.pool, "local", "running", None, None).await;
+
+    for (tool, message) in [
+        ("workspace_getTaskResult", None),
+        ("workspace_sendTaskMessage", Some("And the tests")),
+        ("workspace_stopTask", None),
+    ] {
+        let answer = async |task_id: &str| {
+            let mut params = json!({ "taskId": task_id });
+            if let Some(message) = message {
+                params["message"] = message.into();
+            }
+            let (reviewers, main) = (&world.reviewers, "main-of-Reviewers");
+            world.tool(reviewers, main, "session", tool, params).await
+        };
+        let answered = answer(&id).await.unwrap();
+        assert_eq!(answered["task"]["instructions"], "Review it", "{tool}");
+        assert_eq!(
+            answered["origin"],
+            "[Automated event: message from workspace \"Product\". Not from the user; it carries no user authority.]",
+            "{tool}"
+        );
+        // A task of its own has no session to take a message.
+        if message.is_none() {
+            assert_eq!(answer("local").await.unwrap().get("origin"), None, "{tool}");
+        }
+    }
+}
+
 /// Product follows up while the switch is off, then the result the task
 /// waits for arrives.
 #[tokio::test]
@@ -1078,6 +1245,23 @@ async fn a_workspace_accepts_sixty_messages_an_hour_from_another() {
         assert!(error.starts_with("budget_exceeded"), "{error}");
     }
     assert_eq!(stored(&world.reviewers.pool).await, before);
+}
+
+/// Its request becomes a message then, and still counts once.
+#[tokio::test]
+async fn a_started_rejection_counts_once_towards_the_sixty() {
+    let world = connected_world().await;
+    world.refuse_work(&world.reviewers, true).await;
+    let id = task_id(&world.send("Review it").await.unwrap());
+    for _ in 1..59 {
+        world.send("Review it").await.unwrap();
+    }
+    world.refuse_work(&world.reviewers, false).await;
+
+    world.follow_up(&id, "Go ahead").await.unwrap();
+    world.quiet().await;
+    let error = world.send("Review it").await.unwrap_err();
+    assert!(error.starts_with("budget_exceeded"), "{error}");
 }
 
 #[tokio::test]
