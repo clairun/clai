@@ -531,8 +531,8 @@ pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<S
 /// claimed a message for that was sent after the stop. A task parked by
 /// [`park_for_subtasks`] continues its cycle instead. A task another
 /// workspace asked for opens none until the result of its last cycle was
-/// delivered, because opening clears that result, and none for a request that
-/// was rejected until the user writes. `None` when the session is not a task
+/// delivered or dropped, because opening clears that result, and none for a
+/// request that was rejected until the user writes. `None` when the session is not a task
 /// session or no cycle can open. Call inside the claim transaction, after the
 /// claim.
 pub(crate) async fn open_cycle(

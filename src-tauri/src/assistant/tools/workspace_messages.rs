@@ -31,6 +31,18 @@ use crate::AppState;
 /// Also the answer for a workspace that does not exist: a refusal does not
 /// say which.
 const NOT_CONNECTED: &str = "not_allowed: that workspace is not connected to this one. The user connects workspaces in Settings → General.";
+const NO_MODEL: &str = "unavailable: that workspace's main agent is disabled or has no working model; nothing was stored. Its user can fix this in its settings.";
+/// All that an error inside the receiving workspace tells the sender.
+const INTERNAL: &str =
+    "internal_error: that workspace could not take the message. Tell the user; CLAI's log has the details.";
+/// The errors written for the sender; [`receive`] hides any other.
+const REFUSALS: [&str; 5] = [
+    "not_allowed:",
+    "not_found:",
+    "budget_exceeded:",
+    "invalid_input:",
+    "unavailable:",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -109,8 +121,28 @@ pub(crate) struct Received {
 /// or as input for the task it follows up on. While the workspace takes no
 /// such work, the message is stored but starts nothing, unless its task is
 /// still at work. Decides from the receiving workspace's configuration and
-/// database only.
+/// database only, and keeps its internal errors, which may name its paths
+/// and agents, from the sender.
 pub(crate) async fn receive(
+    state: &AppState,
+    host: &Arc<dyn EngineHost>,
+    message: WorkspaceMessage<'_>,
+) -> Result<Received, String> {
+    let workspace_id = message.to_workspace_id;
+    store(state, host, message).await.map_err(|error| {
+        if REFUSALS.iter().any(|refusal| error.starts_with(refusal)) {
+            return error;
+        }
+        tracing::error!(
+            workspace_id,
+            error,
+            "Failed to take a message from another workspace"
+        );
+        INTERNAL.to_string()
+    })
+}
+
+async fn store(
     state: &AppState,
     host: &Arc<dyn EngineHost>,
     message: WorkspaceMessage<'_>,
@@ -163,8 +195,11 @@ pub(crate) async fn receive(
     let main = roster
         .iter()
         .find(|row| row.role == "manager" && row.enabled)
-        .ok_or("agent_disabled: that workspace has no enabled main agent.")?;
-    let connection = resolve_first_connection(&deps, main)?;
+        .ok_or(NO_MODEL)?;
+    let connection = resolve_first_connection(&deps, main).map_err(|error| {
+        tracing::warn!(workspace_id = deps.workspace_id, error);
+        NO_MODEL
+    })?;
     let task_id = uuid::Uuid::new_v4().to_string();
     let task = NewTask {
         id: &task_id,
@@ -213,11 +248,12 @@ pub(super) fn request_text(from_title: &str, task_id: &str, text: &str) -> Strin
 /// Gives the workspace that asked for `task` the result of the cycle that
 /// just ended, `task` being the row as the cycle left it, and wakes the
 /// conversation that asked. A result that could not be written stays
-/// undelivered for [`deliver_undelivered`]; one that was refused, or whose
-/// conversation is gone, is dropped.
-pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow) {
+/// undelivered for [`make_way`] or [`deliver_undelivered`], and is the only
+/// one this returns `false` for; one that was refused, or whose conversation
+/// is gone, is dropped.
+pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow) -> bool {
     let Some(asked_by) = task.asked_by.as_ref().filter(|_| task.status.is_terminal()) else {
-        return;
+        return true;
     };
     let written = match write_result(deps, task, asked_by).await {
         Ok(written) => written,
@@ -226,9 +262,9 @@ pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow
                 task_id = task.id,
                 asked_by = asked_by.workspace_id,
                 error,
-                "Failed to deliver a task result to another workspace; the next start tries again"
+                "Failed to deliver a task result to another workspace; the task's next input or the next start tries again"
             );
-            return;
+            return false;
         }
     };
     if let Err(error) =
@@ -239,6 +275,33 @@ pub(crate) async fn deliver_result(deps: &AssistantDeps, task: &WorkspaceTaskRow
     if let Some((asker, message)) = written {
         announce_event(&asker, message).await;
     }
+    true
+}
+
+/// Lets input that waits behind the task's undelivered result start: tries
+/// the delivery once more, then drops the result. Whether there was such a
+/// result.
+pub(crate) async fn make_way(deps: &AssistantDeps, session_id: &str) -> Result<bool, String> {
+    let undelivered = workspace_tasks_repo::undelivered_tasks(&deps.pool).await?;
+    let Some(task) = undelivered
+        .into_iter()
+        .find(|task| task.session_id.as_deref() == Some(session_id))
+    else {
+        return Ok(false);
+    };
+    let startable = workspace_tasks_repo::sessions_with_startable_input(&deps.pool).await?;
+    if !startable.iter().any(|id| id == session_id) {
+        return Ok(false);
+    }
+    if !deliver_result(deps, &task).await {
+        tracing::warn!(
+            task_id = task.id,
+            cycle_no = task.cycle_no,
+            "Dropped a task result for another workspace: new input starts the task again"
+        );
+        workspace_tasks_repo::mark_delivered(&deps.pool, &task.id, task.cycle_no).await?;
+    }
+    Ok(true)
 }
 
 /// Restart: delivers every result the previous process still owed another
@@ -278,10 +341,6 @@ async fn write_result(
         dropped("the workspace that asked is gone");
         return Ok(None);
     };
-    if !asker.lists(&deps.workspace_id) {
-        dropped("the workspace that asked is not connected any more");
-        return Ok(None);
-    }
     let origin = MessageOrigin::WorkspaceTask {
         workspace_id: deps.workspace_id.clone(),
         workspace_title: locator(&deps.state, &deps.workspace_id)?
@@ -299,6 +358,10 @@ async fn write_result(
     let dropped = &dropped;
     let message = retry_busy(move || async move {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !connected(&deps.state, &deps.workspace_id, &asked_by.workspace_id)? {
+            dropped("the two workspaces are not connected any more");
+            return Ok(None);
+        }
         let session_id = if asked_by.reply_address == "workspace" {
             repository::find_manager_session_on_connection(&mut tx, main_id)
                 .await?
@@ -331,6 +394,15 @@ fn locator(state: &AppState, workspace_id: &str) -> Result<Option<WorkspaceLocat
         .read()
         .map_err(|e| format!("Workspace index lock error: {e}"))?;
     Ok(index.locator(workspace_id))
+}
+
+/// Whether each of the two workspaces lists the other.
+fn connected(state: &AppState, one: &str, other: &str) -> Result<bool, String> {
+    let index = state
+        .workspace_index
+        .read()
+        .map_err(|e| format!("Workspace index lock error: {e}"))?;
+    Ok(index.connected(one).iter().any(|peer| peer.id == other))
 }
 
 /// What another workspace's sessions run with.

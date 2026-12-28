@@ -360,19 +360,11 @@ pub(crate) async fn emit_task_updated(deps: &AssistantDeps, task: WorkspaceTaskR
     );
 }
 
-/// Emits a finished cycle and wakes whoever asked for the task with its
-/// result: the parent here, or the workspace it came from.
+/// Emits a finished cycle and wakes the parent with its result.
 pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCycle) {
-    emit_task_updated(deps, finished.task.clone()).await;
+    emit_task_updated(deps, finished.task).await;
     if let Some(message) = finished.result {
         announce_event(deps, message).await;
-    }
-    if finished.task.asked_by.is_some() {
-        workspace_messages::deliver_result(deps, &finished.task).await;
-        // Input that arrived before the delivery could not open a cycle.
-        if let Some(session_id) = &finished.task.session_id {
-            dispatcher::kick_logged(deps, session_id).await;
-        }
     }
 }
 
@@ -780,6 +772,10 @@ pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<Sto
             Ok(sub) => announce_stop(deps, &sub).await,
             Err(error) => tracing::error!(task_id = %id, error, "Failed to stop subtask"),
         }
+    }
+    // Last: it may wait on the other workspace's database.
+    if let StopOutcome::Stopped(finished) = &outcome {
+        workspace_messages::deliver_result(deps, &finished.task).await;
     }
     Ok(outcome)
 }

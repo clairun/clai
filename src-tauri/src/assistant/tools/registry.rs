@@ -199,7 +199,7 @@ fn workspace_send_message_def() -> ToolDefinition {
     tool::<SendWorkspaceMessageParams>(
         "workspace_sendMessage",
         &format!(
-            "Give the main agent of a connected workspace a task by sending it a message, or, with `taskId`, follow up on a task you gave it. Returns the task's id. Do not poll: the answer arrives later as an automated event in this session and wakes you, so you can end your turn. It sees neither this conversation nor this workspace's files: put everything it needs in the message, as text or as references it can reach (repository URL, branch, commit). Messages are at most {MAX_TASK_MESSAGE_CHARS} characters; a workspace accepts {AGENT_SENDS_PER_HOUR} per hour from this one.",
+            "Give the main agent of a connected workspace a task by sending it a message, or, with `taskId`, follow up on a task you gave it. Returns the task's id. Do not poll: the answer arrives later as an automated event and wakes the conversation that first asked for the task, also when another one follows up, so you can end your turn. It sees neither this conversation nor this workspace's files: put everything it needs in the message, as text or as references it can reach (repository URL, branch, commit). Messages are at most {MAX_TASK_MESSAGE_CHARS} characters; a workspace accepts {AGENT_SENDS_PER_HOUR} per hour from this one.",
         ),
     )
 }

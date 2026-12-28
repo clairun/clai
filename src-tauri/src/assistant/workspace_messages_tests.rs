@@ -23,6 +23,7 @@ use crate::assistant::tools::{available_tools, execute_tool, ToolExecutionContex
 use crate::assistant::types::{
     AgentRefSnapshot, ContentPart, MessageOrigin, RunStatus, RunTrigger,
 };
+use crate::assistant::workspace_agents::load_workspace_agent_rows;
 use crate::assistant::workspace_tasks_repo::{self, FailureReason, TaskStatus, WorkspaceTaskRow};
 use crate::commands::workspace::{fork_workspace, WorkspaceForkRequest};
 use crate::config::{workspace_config, NetworkMode, SandboxSessionBusConfig, WorkspaceConfig};
@@ -177,6 +178,18 @@ impl World {
             "connected": connected,
         });
         self.call("workspace_set_connected", params).await;
+    }
+
+    /// Makes `other` the only workspace that `own` lists.
+    fn list(&self, own: &AssistantDeps, other: &AssistantDeps) {
+        let edit = |config: &mut WorkspaceConfig| {
+            config.connected_workspace_ids = vec![other.workspace_id.clone()];
+            Ok(())
+        };
+        let state = &self.core.state;
+        state
+            .update_workspace_config(&own.workspace_id, edit)
+            .unwrap();
     }
 
     async fn refuse_work(&self, workspace: &AssistantDeps, refuses: bool) {
@@ -408,8 +421,9 @@ async fn the_answer_returns_to_the_task_that_asked() {
     assert_eq!(world.results().await, Vec::<String>::new());
 }
 
-#[tokio::test]
-async fn the_result_waits_for_the_subtasks() {
+/// A task whose first turn is over and which waits, with no run, for a
+/// subtask that ends at a permit.
+async fn world_with_a_waiting_task() -> (World, String, Arc<Semaphore>) {
     let release = Arc::new(Semaphore::new(0));
     let assign = json!({
         "workspaceAgentId": "main-of-Reviewers", "title": "Part", "instructions": "Do a part",
@@ -446,12 +460,17 @@ async fn the_result_waits_for_the_subtasks() {
     world.connect(true).await;
     let id = task_id(&world.send("Review it").await.unwrap());
 
-    // Its first turn is over: the task waits with no run.
     eventually(async || {
         let task = world.task(&id).await;
         (task.status == TaskStatus::Running && task.run_id.is_none()).then_some(())
     })
     .await;
+    (world, id, release)
+}
+
+#[tokio::test]
+async fn the_result_waits_for_the_subtasks() {
+    let (world, _, release) = world_with_a_waiting_task().await;
     assert_eq!(world.results().await, Vec::<String>::new());
     release.add_permits(1);
     world.quiet().await;
@@ -459,6 +478,35 @@ async fn the_result_waits_for_the_subtasks() {
     let results = world.results().await;
     assert_eq!(results.len(), 1);
     assert!(results[0].ends_with("\nAll parts done."), "{results:?}");
+}
+
+/// A delivery attempted before the subtasks stop would have given up by the
+/// time the lock is released.
+#[tokio::test]
+async fn stopping_a_task_stops_its_subtasks_before_it_delivers() {
+    let (world, id, _release) = world_with_a_waiting_task().await;
+    let pool = &world.reviewers.pool;
+    let lock = hold_write_lock(&root(&world, &world.product.workspace_id)).await;
+    let subtask_stops = async {
+        let [subtask] = &workspace_tasks_repo::descendant_ids(pool, &id)
+            .await
+            .unwrap()[..]
+        else {
+            panic!("one subtask");
+        };
+        eventually(async || {
+            let status = task(pool, subtask).await.status;
+            matches!(status, TaskStatus::Stopping | TaskStatus::Stopped).then_some(())
+        })
+        .await;
+        lock.release().await;
+    };
+    let (stopped, ()) = tokio::join!(stop_task(&world.reviewers, &id), subtask_stops);
+    stopped.unwrap();
+
+    let results = world.results().await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("is stopped"), "{results:?}");
 }
 
 #[tokio::test]
@@ -482,17 +530,6 @@ async fn a_follow_up_opens_the_next_cycle_and_returns_its_result() {
 async fn nothing_is_stored_for_a_workspace_that_is_not_connected() {
     let world = world().await;
     let (product, reviewers) = (&world.product, &world.reviewers);
-    let list = |own: &AssistantDeps, other: &AssistantDeps| {
-        let other = other.workspace_id.clone();
-        let listed = world
-            .core
-            .state
-            .update_workspace_config(&own.workspace_id, |config| {
-                config.connected_workspace_ids = vec![other];
-                Ok(())
-            });
-        listed.unwrap();
-    };
     let refused = async || {
         // While refusing work too, an outsider learns nothing more.
         for refuses in [true, false] {
@@ -505,12 +542,12 @@ async fn nothing_is_stored_for_a_workspace_that_is_not_connected() {
     refused().await;
     assert_eq!(world.receive(None).await.err().unwrap(), NOT_CONNECTED);
     // Only the sender lists the other.
-    list(product, reviewers);
+    world.list(product, reviewers);
     refused().await;
     assert_eq!(world.receive(None).await.err().unwrap(), NOT_CONNECTED);
     // Only the receiver does.
     world.connect(false).await;
-    list(reviewers, product);
+    world.list(reviewers, product);
     refused().await;
 
     world.connect(true).await;
@@ -534,7 +571,21 @@ async fn a_receiver_without_a_working_model_stores_nothing() {
     world.core.state.update_workspace_config(id, edit).unwrap();
 
     let error = world.send("Review it").await.unwrap_err();
-    assert!(error.contains("no active provider connection"), "{error}");
+    assert_eq!(error, "unavailable: that workspace's main agent is disabled or has no working model; nothing was stored. Its user can fix this in its settings.");
+    assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_internal_error_of_the_receiver_does_not_reach_the_sender() {
+    let world = connected_world().await;
+    let id = &world.reviewers.workspace_id;
+    let config = workspace_config::config_path(&root(&world, id));
+    std::fs::write(&config, "{").unwrap();
+    let internal = load_workspace_agent_rows(&world.core.state, id).unwrap_err();
+    assert!(internal.contains(config.to_str().unwrap()), "{internal}");
+
+    let error = world.send("Review it").await.unwrap_err();
+    assert_eq!(error, "internal_error: that workspace could not take the message. Tell the user; CLAI's log has the details.");
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
@@ -632,22 +683,41 @@ async fn a_task_interrupted_by_a_restart_reports_stopped() {
     assert_eq!(world.wakes().await, 1);
 }
 
-/// The follow-up's cycle would clear the first result, so it waits for the
-/// delivery.
+/// The follow-up's cycle clears the first result, so that is delivered
+/// first.
 #[tokio::test]
-async fn a_follow_up_does_not_replace_an_undelivered_result() {
+async fn a_follow_up_brings_an_undelivered_result_first() {
     let world = connected_world().await;
     let id = world.undelivered().await;
     *world.model.verdict.lock().unwrap() = "Second.".to_string();
     world.follow_up(&id, "And now?").await.unwrap();
-    assert_eq!(world.task(&id).await.cycle_no, 1);
-
-    world.resume_reviewers().await;
     world.quiet().await;
+
     let results = world.results().await;
     assert_eq!(results.len(), 2);
     assert!(results[0].contains("cycle 1") && results[0].ends_with("\nLooks good."));
     assert!(results[1].contains("cycle 2") && results[1].ends_with("\nSecond."));
+}
+
+#[tokio::test]
+async fn new_input_starts_a_task_whose_result_cannot_be_delivered() {
+    let world = connected_world().await;
+    let id = world.undelivered().await;
+    *world.model.verdict.lock().unwrap() = "Second.".to_string();
+    let lock = hold_write_lock(&root(&world, &world.product.workspace_id)).await;
+    let sent = send_task_message(&world.reviewers, &id, "Go on", MessageOrigin::User).await;
+    assert!(sent.unwrap().run.is_some());
+    until_quiet(&world.reviewers).await;
+    let task = world.task(&id).await;
+    assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 2));
+    lock.release().await;
+
+    // The first result was given up; the second waits for the next start.
+    world.resume_reviewers().await;
+    world.quiet().await;
+    let results = world.results().await;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("cycle 2") && results[0].ends_with("\nSecond."));
 }
 
 #[tokio::test]
@@ -663,6 +733,23 @@ async fn a_result_nobody_can_take_is_dropped_for_good() {
     world.connect(true).await;
     world.resume_reviewers().await;
     assert_eq!(world.results().await, Vec::<String>::new());
+
+    // Only one of them still lists the other.
+    for only_the_asker in [true, false] {
+        let world = connected_world().await;
+        world.undelivered().await;
+        world.connect(false).await;
+        if only_the_asker {
+            world.list(&world.product, &world.reviewers);
+        } else {
+            world.list(&world.reviewers, &world.product);
+        }
+        world.resume_reviewers().await;
+        assert_eq!(world.owed().await, 0);
+        world.connect(true).await;
+        world.resume_reviewers().await;
+        assert_eq!(world.results().await, Vec::<String>::new());
+    }
 
     // The conversation that asked was deleted.
     let world = connected_world().await;
