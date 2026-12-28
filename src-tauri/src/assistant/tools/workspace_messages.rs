@@ -177,13 +177,7 @@ async fn store(
     let (task_id, session_id, connection, text) = match task {
         Some(task) => {
             let session_id = task.session_id.ok_or_else(|| not_found(&task.id))?;
-            // A task at work goes on with the connection of its run.
-            let connection = if at_work {
-                None
-            } else {
-                Some(main_and_connection(&deps)?.1)
-            };
-            (task.id, session_id, connection, text.to_string())
+            (task.id, session_id, None, text.to_string())
         }
         None => {
             let (main, connection) = main_and_connection(&deps)?;

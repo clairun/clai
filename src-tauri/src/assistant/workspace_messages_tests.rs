@@ -589,41 +589,67 @@ async fn a_receiver_without_a_working_model_stores_nothing() {
     assert_eq!(stored(&world.reviewers.pool).await, (0, 0, 0));
 }
 
-/// The connection of the task's last run was deleted.
+/// Older input that the stop left unread, here on either connection, does
+/// not keep the follow-up from starting the task.
 #[tokio::test]
-async fn a_follow_up_to_an_ended_task_needs_a_working_model() {
-    let world = connected_world().await;
-    let id = task_id(&world.send("Review it").await.unwrap());
-    world.quiet().await;
-    let mut other = {
-        let manager = world.core.state.config_manager.lock().unwrap();
-        let connection = manager.get_provider_connection("conn").unwrap();
-        manager.remove_provider_connection("conn").unwrap();
-        connection
-    };
-    let before = stored(&world.reviewers.pool).await;
-    let error = world.follow_up(&id, "And now?").await.unwrap_err();
-    assert!(error.starts_with("unavailable: "), "{error}");
-    assert_eq!(stored(&world.reviewers.pool).await, before);
+async fn a_follow_up_starts_a_stopped_task_that_has_older_input() {
+    for connection in ["conn", "other"] {
+        let world = connected_world().await;
+        {
+            let manager = world.core.state.config_manager.lock().unwrap();
+            let mut other = manager.get_provider_connection("conn").unwrap();
+            other.id = "other".to_string();
+            manager.add_provider_connection(other).unwrap();
+        }
+        world.model.held.store(true, Ordering::SeqCst);
+        let id = task_id(&world.send("Review it").await.unwrap());
+        eventually(async || (!world.model.asked.lock().unwrap().is_empty()).then_some(())).await;
+        world.follow_up(&id, "Older").await.unwrap();
+        stop_task(&world.reviewers, &id).await.unwrap();
+        world.quiet().await;
+        assert_eq!(world.task(&id).await.status, TaskStatus::Stopped);
+        let older = "UPDATE session_signals SET connection_id = ? WHERE status = 'pending'";
+        let older = sqlx::query(older).bind(connection);
+        let older = older.execute(&world.reviewers.pool).await.unwrap();
+        assert_eq!(older.rows_affected(), 1);
 
-    // The main agent has another one now.
-    other.id = "other".to_string();
-    {
-        let manager = world.core.state.config_manager.lock().unwrap();
-        manager.add_provider_connection(other).unwrap();
+        world.model.held.store(false, Ordering::SeqCst);
+        world.follow_up(&id, "Newer").await.unwrap();
+        world.quiet().await;
+        let task = world.task(&id).await;
+        assert_eq!(
+            (task.status, task.cycle_no),
+            (TaskStatus::Completed, 2),
+            "{connection}"
+        );
+        let asked = world.model.asked.lock().unwrap().last().unwrap().clone();
+        assert!(asked.contains("Older") && asked.contains("Newer"));
     }
-    let edit = |config: &mut WorkspaceConfig| {
-        let main = config.main_agent.as_mut().unwrap();
-        main.provider_connection_ids = vec!["other".to_string()];
-        Ok(())
-    };
-    let reviewers = &world.reviewers.workspace_id;
-    let state = &world.core.state;
-    state.update_workspace_config(reviewers, edit).unwrap();
+}
+
+#[tokio::test]
+async fn a_follow_up_to_a_stopping_task_starts_it_after_the_stop() {
+    let world = connected_world().await;
+    world.model.held.store(true, Ordering::SeqCst);
+    let id = task_id(&world.send("Review it").await.unwrap());
+    eventually(async || (!world.model.asked.lock().unwrap().is_empty()).then_some(())).await;
+    // The two halves of a stop, with the follow-up between them.
+    let pool = &world.reviewers.pool;
+    workspace_tasks_repo::mark_stopping(pool, &id)
+        .await
+        .unwrap();
     world.follow_up(&id, "And now?").await.unwrap();
-    assert!(until_quiet(&world.reviewers).await.is_empty());
+    world.model.held.store(false, Ordering::SeqCst);
+    let session = world.task(&id).await.session_id.unwrap();
+    let run = LiveRunKey::new(&world.reviewers.workspace_id, &session);
+    assert!(runtime::cancel_session(&run));
+    world.quiet().await;
+
     let task = world.task(&id).await;
     assert_eq!((task.status, task.cycle_no), (TaskStatus::Completed, 2));
+    let results = world.results().await;
+    assert_eq!(results.len(), 2);
+    assert!(results[0].contains("is stopped") && results[1].contains("is completed"));
 }
 
 #[tokio::test]
