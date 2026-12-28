@@ -584,6 +584,59 @@ async fn a_member_follows_up_on_a_task_the_main_agent_gave() {
     assert_eq!(results(&product.pool, &session).await, Vec::<String>::new());
 }
 
+/// A teammate's own conversation, where its scheduled runs happen, is found
+/// again as the main one is.
+#[tokio::test]
+async fn the_answer_returns_to_the_members_own_conversation() {
+    for change in ["none", "cleared", "removed"] {
+        let world = connected_world().await;
+        world.add_member(true);
+        let pool = &world.product.pool;
+        let own = async || {
+            let session = repository::find_or_create_manager_session(pool, "member");
+            session.await.unwrap().id
+        };
+        let mut session = own().await;
+        ended_run(pool, &session).await;
+        world.model.held.store(true, Ordering::SeqCst);
+        let params = json!({ "workspaceId": world.reviewers.workspace_id, "message": "Review it" });
+        let (product, tool) = (&world.product, "workspace_sendMessage");
+        let sent = world.tool(product, "member", &session, tool, params.clone());
+        sent.await.unwrap();
+        match change {
+            "cleared" => {
+                repository::delete_session(pool, &session).await.unwrap();
+                session = own().await;
+                ended_run(pool, &session).await;
+            }
+            "removed" => {
+                let edit = |config: &mut WorkspaceConfig| {
+                    config.assignments.clear();
+                    Ok(())
+                };
+                let state = &world.core.state;
+                state
+                    .update_workspace_config(&product.workspace_id, edit)
+                    .unwrap();
+            }
+            _ => {
+                // From no other conversation.
+                let sent = world.tool(product, "member", "another", tool, params);
+                let error = sent.await.unwrap_err();
+                assert!(error.starts_with("not_allowed: the answer"), "{error}");
+            }
+        }
+        world.model.release.add_permits(1);
+        world.quiet().await;
+
+        let arrived = usize::from(change != "removed");
+        assert_eq!(results(pool, &session).await.len(), arrived, "{change}");
+        assert_eq!(runs(pool, &session).await, 1 + arrived as i64, "{change}");
+        assert_eq!(world.results().await, Vec::<String>::new());
+        assert_eq!(world.owed().await, 0);
+    }
+}
+
 #[tokio::test]
 async fn only_an_enabled_agent_of_the_workspace_can_send() {
     let world = connected_world().await;
