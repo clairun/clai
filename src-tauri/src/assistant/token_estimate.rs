@@ -33,8 +33,10 @@ pub(crate) fn message_tokens(message: &AssistantMessage) -> usize {
                 ..
             } => text_tokens(tool_name) + text_tokens(&json_string(arguments)),
             ContentPart::ToolResult { payload, .. } => text_tokens(&json_string(payload)),
-            // A viewed picture is sent only during its turn, at most three at
-            // a time: too few to matter here, unlike all those in history.
+            // On an API connection a viewed picture is sent only during its
+            // turn, at most three at a time: too few to matter here, unlike
+            // all those in history. Claude Code and Codex keep every one in
+            // their own session, so for them this estimate runs low.
             ContentPart::Image { .. } if message.role == MessageRole::Tool => 0,
             ContentPart::Image { .. } => IMAGE_TOKENS,
         })

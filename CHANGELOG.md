@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Text-only models no longer accept attached images.** DeepSeek's
+  `deepseek-v4-pro` and Z.ai's `glm-5.3`, `glm-5.2`, `glm-5.1`, `glm-5` and
+  `glm-4.6` cannot see images, so the attach button is now off for them and
+  images already in the conversation are left out of what they receive.
 - **Copying from a file's source view leaves out the line numbers.** On Linux,
   text selected in the preview's source view was copied with them.
 - **A delegated task no longer inherits the caller's MCP servers.** Task setup
