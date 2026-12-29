@@ -107,6 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A profile has one workspace directory.** CLAI does not start when
+  `workspaceDirs` in `config.json` lists none or several, and says so. The file
+  and the workspaces are left as they were. Several used to load, but no
+  workspace could be created. One directory, the default or your own, works as
+  before.
 - **External Markdown images are links in messages.** An external image written
   in Markdown (`![alt](https://…)`) in a message is shown as a link instead of
   being loaded. Workspace images are still drawn, and the preview of a Markdown

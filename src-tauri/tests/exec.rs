@@ -666,6 +666,30 @@ fn a_workspace_outside_the_profile_is_refused_unopened() {
     assert!(!workspace_config::data_path(&root).exists());
 }
 
+/// The profile was never saved by the app, so a load that accepted it would
+/// rewrite `config.json`.
+#[test]
+fn a_profile_without_exactly_one_workspace_directory_is_refused_untouched() {
+    let server = provider(|_| says("done"));
+    let profile = Profile::new(&server.url);
+    let files = || {
+        let mut find = Command::new("find");
+        find.arg(profile.dir.path()).args(["-printf", "%p %T@\n"]);
+        String::from_utf8(find.output().unwrap().stdout).unwrap()
+    };
+    let (used, absent) = (profile.home().join("w"), profile.home().join("absent"));
+    for dirs in [json!([]), json!([used, absent])] {
+        profile.edit_config(|config| config["workspaceDirs"] = dirs);
+        let config_before = std::fs::read(profile.config_path()).unwrap();
+        let files_before = files();
+
+        refused(profile.exec(), "go", "profile_unusable");
+
+        assert_eq!(std::fs::read(profile.config_path()).unwrap(), config_before);
+        assert_eq!(files(), files_before);
+    }
+}
+
 /// Each `exec` on a profile counts its own tokens. Work an earlier process
 /// left behind is not this instruction's: `exec` starts nothing on top of it.
 #[tokio::test]
