@@ -324,7 +324,6 @@ pub fn run() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch_request = {
-        let config = state.config_manager.lock().expect("config lock").get();
         let index = state.workspace_index.read().expect("workspace index lock");
         cli::argv_request(&args, &index)
     }
