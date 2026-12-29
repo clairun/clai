@@ -198,6 +198,21 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         "assistant_connection_supports_images" => answer(method, params, |params| async move {
             assistant::connection_supports_images(core, params)
         }),
+        "assistant_send_message" => answer(method, params, |params| {
+            assistant::send_message(core, params)
+        }),
+        "assistant_cancel_run" => {
+            answer(method, params, |params| assistant::cancel_run(core, params))
+        }
+        "assistant_delete_queued_message" => answer(method, params, |params| {
+            assistant::delete_queued_message(core, params)
+        }),
+        "assistant_edit_queued_message" => answer(method, params, |params| {
+            assistant::edit_queued_message(core, params)
+        }),
+        "assistant_compact_session" => answer(method, params, |params| {
+            assistant::compact_session(core, params)
+        }),
         "assistant_compaction_pause" => answer(method, params, |params| {
             assistant::compaction_pause(core, params)
         }),
@@ -206,6 +221,12 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "assistant_list_pending_asks" => answer(method, params, |params| async move {
             Ok::<_, String>(assistant::list_pending_asks(params))
+        }),
+        "workspace_get_details" => {
+            answer(method, params, |params| workspace::details(core, params))
+        }
+        "workspace_get_or_create_session" => answer(method, params, |params| {
+            workspace::get_or_create_session(core, params)
         }),
         "workspace_list_dir" => answer(method, params, |Request { request }| async move {
             workspace::list_dir(core, request)
@@ -242,6 +263,12 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "workspace_tasks_before" => answer(method, params, |Request { request }| {
             workspace::tasks_before(core, request)
+        }),
+        "workspace_stop_task" => answer(method, params, |Request { request }| {
+            workspace::stop_task(core, request)
+        }),
+        "workspace_send_task_message" => answer(method, params, |Request { request }| {
+            workspace::send_task_message(core, request)
         }),
         "workspace_preview_schedule" => answer(method, params, |params| async move {
             workspace::preview_schedule(params)
