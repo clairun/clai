@@ -126,9 +126,12 @@ impl EffectiveFilesystemPolicy {
             .transpose()?;
         let workspace_root = resolve(workspace)?;
         let home = home.map(resolve).transpose()?;
+        // An error, not an absent app directory: the policy would not know
+        // what to protect.
         let app = clai_home
             .filter(|path| path.is_absolute())
-            .and_then(|path| resolve(path).ok());
+            .map(resolve)
+            .transpose()?;
         let agents = app.as_deref().and_then(|app| target(app.join(AGENTS_DIR)));
         // Also known while missing, so a grant on it is dropped before the
         // app creates it.
@@ -1296,6 +1299,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No policy is compiled while the app directory cannot be resolved; one
+    /// that does not exist yet is no error.
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_app_directory_is_an_error_but_a_missing_one_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let workspace = base.join("ws");
+        let parent = base.join("parent");
+        let app = parent.join(".clai");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let compile =
+            || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(app.as_path()));
+
+        compile().expect("missing");
+        fs::create_dir(&app).unwrap();
+        compile().expect("existing");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = compile();
+        // Before asserting, so the temporary directory can be removed.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = locked.unwrap_err();
+        assert!(error.contains(app.to_str().unwrap()), "{error}");
     }
 
     /// When the agents directory is a symlink, its target is what is hidden,
