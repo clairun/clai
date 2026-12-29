@@ -1555,10 +1555,10 @@ async fn agents_learn_of_connected_teams_only() {
     world.add_member(true);
     let (product, reviewers) = (&world.product, &world.reviewers);
     let edit = |config: &mut WorkspaceConfig| {
-        config.context = "private context".to_string();
+        config.context = "Reviewers only: context".to_string();
         let main = config.main_agent.as_mut().unwrap();
-        main.name = "private name".to_string();
-        main.description = "private instructions".to_string();
+        main.name = "Reviewers only: name".to_string();
+        main.description = "Reviewers only: instructions".to_string();
         Ok(())
     };
     let state = &world.core.state;
@@ -1575,7 +1575,7 @@ async fn agents_learn_of_connected_teams_only() {
             let shown = lines.find(|line| line.starts_with("Connected teams: "));
             assert_eq!(shown.map(String::as_str), line);
             let prompt = prompt.join("\n");
-            for hidden in ["private", "Code reviews", id.as_str()] {
+            for hidden in ["Reviewers only", "Code reviews", id.as_str()] {
                 assert!(!prompt.contains(hidden), "{hidden}");
             }
             let answer = world.tool(product, agent, "another", "workspace_listTeams", json!({}));
