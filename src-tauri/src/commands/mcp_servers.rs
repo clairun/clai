@@ -1432,9 +1432,20 @@ mod tests {
         let asked: HashMap<String, String> = page.query_pairs().into_owned().collect();
         let answer = [("code", "code-1"), ("state", asked["state"].as_str())];
         let back = Url::parse_with_params(&asked["redirect_uri"], answer).unwrap();
-        let shown = reqwest::get(back).await.unwrap();
+        let shown = tokio::time::timeout(Duration::from_secs(10), reqwest::get(back))
+            .await
+            .expect("CLAI answers the browser")
+            .unwrap();
         assert!(shown.status().is_success());
         asked
+    }
+
+    /// Finishes a login whose browser part is over, so it has nothing to wait for.
+    async fn finish_login(core: &Core, login: Value) -> Result<Value, Value> {
+        let finish = call(core, "finish_mcp_oauth_login", login);
+        tokio::time::timeout(Duration::from_secs(10), finish)
+            .await
+            .expect("no wait for the browser")
     }
 
     /// What connecting to this server comes to: null when connections do not
@@ -1458,7 +1469,6 @@ mod tests {
         let request = json!({
             "serverId": null,
             "name": " Docs ",
-            "enabled": true,
             "url": url,
             "scopes": ["read", " "],
             "clientId": "client-1",
@@ -1480,9 +1490,7 @@ mod tests {
         assert_eq!(asked["scope"], "read");
 
         let login = json!({ "loginId": started["loginId"] });
-        let connected = call(&core, "finish_mcp_oauth_login", login.clone())
-            .await
-            .unwrap();
+        let connected = finish_login(&core, login.clone()).await.unwrap();
         assert_eq!(connected["id"], started["serverId"]);
         assert_eq!(connected["name"], "Docs");
         assert_eq!(connected["enabled"], true);
@@ -1498,7 +1506,7 @@ mod tests {
         assert_eq!(connection_status(&core, id).await, "disconnected");
         // A login is finished once.
         assert_eq!(
-            call(&core, "finish_mcp_oauth_login", login).await,
+            finish_login(&core, login).await,
             Err(json!(format!(
                 "OAuth login session not found: {}",
                 started["loginId"].as_str().unwrap()
@@ -1519,8 +1527,8 @@ mod tests {
         // Connections no longer ask for the login that was removed.
         assert_eq!(connection_status(&core, id).await, "disconnected");
 
-        // Logging in again, with only what a login needs, updates the server.
-        let request = json!({ "serverId": id, "name": "Docs 2", "url": url });
+        // Logging in again updates the server.
+        let request = json!({ "serverId": id, "name": "Docs 2", "enabled": false, "url": url });
         let started = call(
             &core,
             "start_mcp_oauth_login",
@@ -1532,10 +1540,10 @@ mod tests {
         let asked = agree_in_browser(&started).await;
         assert_eq!(asked["client_id"], oauth::CLAI_CLIENT_METADATA_URL);
         let login = json!({ "loginId": started["loginId"] });
-        let again = call(&core, "finish_mcp_oauth_login", login).await.unwrap();
+        let again = finish_login(&core, login).await.unwrap();
         assert_eq!(again["id"], id);
         assert_eq!(again["name"], "Docs 2");
-        assert_eq!(again["enabled"], true);
+        assert_eq!(again["enabled"], false);
         assert_eq!(again["auth"]["connected"], true);
         assert_eq!(again["auth"]["client_secret_configured"], false);
         assert_eq!(saved(&core), json!([again]));
@@ -1561,12 +1569,8 @@ mod tests {
             assert_eq!(cancelled, Ok(Value::Null));
         }
 
-        let finish = call(&core, "finish_mcp_oauth_login", login);
-        let finished = tokio::time::timeout(Duration::from_secs(10), finish)
-            .await
-            .expect("no wait for the browser");
         assert_eq!(
-            finished,
+            finish_login(&core, login).await,
             Err(json!(format!(
                 "OAuth login session not found: {}",
                 started["loginId"].as_str().unwrap()
