@@ -1110,6 +1110,10 @@ mod tests {
         );
         assert_eq!(published[2]["payload"]["message"], json!(saved[0]));
         assert_eq!(published[3]["payload"]["message_id"], second["id"]);
+        for envelope in host.conversation() {
+            assert_eq!(envelope["workspaceId"], WORKSPACE_ID);
+            assert_eq!(envelope["sessionId"], json!(session.id));
+        }
 
         assert_eq!(
             edit(first, "  ").await,
@@ -1212,6 +1216,8 @@ mod tests {
         let [event] = &host.conversation()[..] else {
             panic!("one event: {:?}", host.conversation());
         };
+        assert_eq!(event["workspaceId"], WORKSPACE_ID);
+        assert_eq!(event["sessionId"], json!(session.id));
         assert_eq!(event["runId"], json!(run.id));
         assert_eq!(
             event["event"],

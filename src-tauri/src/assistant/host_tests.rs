@@ -722,6 +722,7 @@ async fn a_send_saves_the_message_publishes_it_and_starts_a_run() {
     assert_eq!(sent["queued"], false);
     let message_id = &sent["message"]["id"];
     let run_id = sent["run"]["id"].as_str().expect("the send starts a run");
+    assert_eq!(sent["run"]["status"], "queued");
     let saved = repository::list_messages(&deps.pool, &session.id).await;
     assert_eq!(json!(saved.unwrap()[0].id), *message_id);
 
@@ -815,6 +816,10 @@ async fn compacting_stores_a_summary_unless_the_workspace_changed_connection() {
         compacted["summaryMessage"]["id"]
     );
     assert_eq!(completed["payload"]["update"]["phase"], "completed");
+    for envelope in host.conversation() {
+        assert_eq!(envelope["workspaceId"], WS);
+        assert_eq!(envelope["sessionId"], json!(session.id));
+    }
 }
 
 /// The provider refuses every request with a picture, as it would a damaged
