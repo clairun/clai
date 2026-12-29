@@ -775,7 +775,7 @@ async fn test_cli_provider_connection(
         cli::CODEX_PROVIDER_ID => &["login", "status"],
         _ => &["--version"],
     };
-    // The same command builder the runs use (binary resolution, host hop,
+    // The same command builder the runs use (binary resolution,
     // the connection's env), so a passing test reflects the account and
     // binary a run will use.
     let (mut command, binary) = match cli::cli_command(connection, &[], None) {
@@ -1622,7 +1622,7 @@ mod tests {
             vec![env_var("DIR", "a\0B=1", false)],
             &[],
         )
-        .expect_err("NUL would split the Flatpak env block");
+        .expect_err("an environment variable cannot hold a NUL");
         assert!(error.contains("NUL"), "{error}");
     }
 

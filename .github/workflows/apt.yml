@@ -28,11 +28,11 @@ jobs:
     if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.workflow_run.conclusion == 'success' }}
 
     steps:
-      # The whole job is secret-gated like the Flatpak repo publishing:
-      # without the signing key + R2 credentials it exits as a no-op, so a
-      # missing secret can never break the release train. A secret that is
-      # set but malformed fails the job loudly instead (import/signing
-      # errors must never silently ship an unsigned repo).
+      # The whole job is secret-gated: without the signing key + R2
+      # credentials it exits as a no-op, so a missing secret can never
+      # break the release train. A secret that is set but malformed fails the
+      # job loudly instead (import/signing errors must never silently ship an
+      # unsigned repo).
       - name: Check publishing secrets
         id: cfg
         env:

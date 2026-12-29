@@ -3,9 +3,8 @@
 CLAI publishes GPG-signed **apt** and **rpm repositories** to R2, served
 at `https://download.clai.run/apt` and `https://download.clai.run/rpm`.
 They are built by `.github/workflows/apt.yml` and
-`.github/workflows/rpm.yml` after each Release (same trigger model as the
-Flatpak repo: `workflow_run` on Release + manual `workflow_dispatch`
-backfill from `main`).
+`.github/workflows/rpm.yml` after each Release (`workflow_run` on
+Release + manual `workflow_dispatch` backfill from `main`).
 
 ## User-facing behavior
 
@@ -110,8 +109,8 @@ isolated rpmdb before publishing anything.
 
 ## The shared signing key (maintainer)
 
-One key signs all CLAI Linux repos — the apt repo and the Flatpak OSTree
-repo (`flatpak/README.md`), and the rpm repo:
+One key signs all CLAI Linux repos, apt and rpm. The retired Flatpak repo,
+still online but no longer updated, was signed with it too.
 
 - **uid:** `CLAI Package Repo <packages@clai.run>`
 - **fingerprint:** `CDA8 29F9 CE92 F153 43B5 CC77 9850 A80F 5EA6 7D26`
@@ -146,19 +145,20 @@ break `apt update` on every enrolled machine.
 **If the key leaks**, an attacker who can also write to the R2 bucket
 can serve malicious packages: rotate by generating a new key, replacing
 the secret AND the two committed public files, shipping a release whose
-`.deb` carries the new keyring, and re-running the apt + rpm + Flatpak
+`.deb` carries the new keyring, and re-running the apt and rpm
 workflows. For rpm, also delete the retained `rpm/packages/*` objects
 from R2 first: their embedded signatures were made with the old key, so
 `gpgcheck=1` clients could no longer install them — the re-run
 re-populates the pool with the latest release, freshly signed. Already-enrolled apt machines keep working once they upgrade
 to a `.deb` carrying the new keyring (install it manually from the
-Releases page if `apt update` already fails); Flatpak remotes must be
-re-added from the fresh `.flatpakrepo`.
+Releases page if `apt update` already fails). Rotation does not cover
+existing remotes of the retired Flatpak repo: they keep trusting the old
+key until their users remove the remote.
 
 **If the key is lost**, the same rotation applies — this is why the
 maintainer keeps an offline backup of the private key.
 
-**Tradeoff (deliberate):** sharing one key across apt/Flatpak/rpm means
-one compromise affects all Linux channels, in exchange for a single
+**Tradeoff (deliberate):** sharing one key across apt and rpm means
+one compromise affects both channels, in exchange for a single
 secret and one rotation story. Acceptable at CLAI's scale; revisit if
 the project grows dedicated infra.

@@ -20,8 +20,7 @@
 //!   opens a CONNECT tunnel through the proxy and pipes stdin and stdout
 //!   through it.
 //!
-//! Standard library and libc only, without `clai_lib`: under Flatpak it runs
-//! on the host, where the app's runtime libraries are not installed.
+//! Standard library and libc only, without `clai_lib`.
 
 #[cfg(target_os = "linux")]
 fn main() {

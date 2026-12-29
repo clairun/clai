@@ -46,8 +46,8 @@ const notifyOnlyStatus = {
     canCheck: true,
     platform: 'linux',
     bundleType: 'deb',
-    channel: 'flatpak',
-    reason: 'This Flatpak build cannot update itself; download new releases from GitHub.',
+    channel: 'linux_pkg',
+    reason: 'This Linux install should be updated by its package manager.',
   },
   lastCheck: { checkedAt: '2026-07-24T00:00:00Z', update: null, error: null },
 };
@@ -79,25 +79,6 @@ const linuxPkgStatus = {
       installable: false,
       downloaded: false,
     },
-  },
-};
-
-/** Flatpak is a Linux build too — also notify-only because updates flow
- *  through `flatpak update`, which IS CLAI's package manager here. The
- *  same body copy applies; only the `channel` and the support `reason`
- *  differ. */
-const linuxFlatpakStatus = {
-  support: {
-    supported: false,
-    canCheck: true,
-    platform: 'linux',
-    arch: 'x86_64',
-    bundleType: 'flatpak',
-    channel: 'flatpak',
-    reason: 'Flatpak updates are managed outside CLAI.',
-  },
-  lastCheck: {
-    ...linuxPkgStatus.lastCheck,
   },
 };
 
@@ -210,23 +191,6 @@ describe('AboutSettings updates panel', () => {
     // the label drops the misleading "View release" wording.
     expect(screen.getByRole('button', { name: /open release notes/i })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^view release$/i })).toBeNull();
-  });
-
-  it('uses the same package-manager copy on Flatpak (flatpak is the package manager)', async () => {
-    respond(linuxFlatpakStatus);
-    render(<AboutSettings />);
-    await waitFor(() => expect(screen.getByText('Notify only')).toBeTruthy());
-
-    // Same body copy as deb/rpm — Flatpak users invoke
-    // `flatpak update` (or the store) just as apt users invoke
-    // `apt upgrade`. Both are "package manager" updates from the
-    // user's perspective.
-    expect(
-      screen.getByText(
-        'CLAI v26.8.1 is available. Use your package manager to install it.'
-      )
-    ).toBeTruthy();
-    expect(screen.getByRole('button', { name: /open release notes/i })).toBeTruthy();
   });
 });
 

@@ -7,7 +7,6 @@
 
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,7 +18,6 @@ use crate::assistant::engine::AssistantDeps;
 use crate::assistant::types::ContentPart;
 use crate::assistant::{display, image_store, providers, repository};
 use crate::config::ShellAccessMode;
-use crate::providers::{get_host_command, is_flatpak};
 
 pub const VIEW_IMAGE: &str = "view_image";
 
@@ -98,14 +96,9 @@ pub async fn execute(
 /// The bytes of a regular file within [`MAX_BYTES`]. Errors read after the
 /// file's name.
 async fn read_picture_file(file: &Path) -> Result<Vec<u8>, String> {
-    // Read where `authorize_read` resolved the path: under Flatpak that is the
-    // host, where the same path can name another file than in the app.
-    let read = if is_flatpak() {
-        read_on_host(file).await
-    } else {
-        read_in_app(file).await
-    };
-    let (size, bytes) = read.map_err(|error| format!("could not be read: {error}"))?;
+    let (size, bytes) = read_in_app(file)
+        .await
+        .map_err(|error| format!("could not be read: {error}"))?;
     if size > MAX_BYTES {
         return Err(format!(
             "is {size} bytes; the limit is {MAX_BYTES} bytes. Scale it down with the shell first."
@@ -128,33 +121,6 @@ async fn read_in_app(file: &Path) -> io::Result<(u64, Vec<u8>)> {
         .read_to_end(&mut bytes)
         .await?;
     Ok((metadata.len(), bytes))
-}
-
-/// [`read_in_app`] for a file of the host, from inside Flatpak.
-async fn read_on_host(file: &Path) -> io::Result<(u64, Vec<u8>)> {
-    // Prints the size on a line of its own, then the bytes.
-    const SCRIPT: &str = r#"[ -f "$1" ] || { echo "not a regular file" >&2; exit 1; }
-stat -c %s "$1" && head -c "$2" "$1""#;
-    let output = tokio::process::Command::from(get_host_command("sh"))
-        .args(["-c", SCRIPT, "sh"])
-        .arg(file)
-        .arg(MAX_BYTES.to_string())
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(reason.trim().to_string()));
-    }
-    let mut answer = output.stdout.splitn(2, |byte| *byte == b'\n');
-    let size = answer
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok()?.parse().ok());
-    match (size, answer.next()) {
-        (Some(size), Some(bytes)) => Ok((size, bytes.to_vec())),
-        _ => Err(io::Error::other("invalid answer from the host")),
-    }
 }
 
 /// The media type, width and height a picture file declares, or `None` when
@@ -470,10 +436,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outside Flatpak the host is this system, so both ways must agree.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_file_reads_the_same_through_the_host() {
+    async fn a_file_reads_up_to_the_limit_and_only_when_regular() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a \"b\" $c.png");
         let limit = usize::try_from(MAX_BYTES).unwrap();
@@ -481,13 +446,12 @@ pub(crate) mod tests {
         for len in [0, 1, limit, limit + 1] {
             let content: Vec<u8> = b"\n\xff\0".iter().copied().cycle().take(len).collect();
             std::fs::write(&file, &content).unwrap();
-            let (size, bytes) = read_on_host(&file).await.unwrap();
+            let (size, bytes) = read_in_app(&file).await.unwrap();
             assert_eq!(size, len as u64);
             assert!(bytes == content[..len.min(limit)], "{len} bytes");
-            assert!(read_in_app(&file).await.unwrap() == (size, bytes));
         }
         for unreadable in [dir.path(), Path::new("/dev/zero")] {
-            let error = read_on_host(unreadable).await.unwrap_err().to_string();
+            let error = read_in_app(unreadable).await.unwrap_err().to_string();
             assert_eq!(error, "not a regular file");
         }
     }

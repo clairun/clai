@@ -1,6 +1,4 @@
-use crate::assistant::sandbox::filesystem::{
-    agent_path_string, resolve_existing, EffectiveFilesystemPolicy,
-};
+use crate::assistant::sandbox::filesystem::{agent_path_string, EffectiveFilesystemPolicy};
 use futures::StreamExt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -1376,10 +1374,9 @@ fn is_socket(_path: &Path) -> bool {
 }
 
 /// Turn the agent's requested path into the identity the compiled policy
-/// reasons about. `~` expands to the host home (not the process `HOME`, which
-/// differs under Flatpak) and resolution goes through
-/// [`resolve_existing`], the same resolver `EffectiveFilesystemPolicy::compile`
-/// uses, so coverage checks and the persisted grant agree with enforcement.
+/// reasons about: `~` is expanded and symlinks are resolved, as
+/// `EffectiveFilesystemPolicy::compile` does, so coverage checks and the
+/// persisted grant agree with enforcement. The path must exist.
 fn canonicalize_requested_path(input: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1400,7 +1397,7 @@ fn canonicalize_requested_path(input: &str, home: Option<&Path>) -> Result<PathB
             input
         ));
     }
-    resolve_existing(&expanded).map_err(|error| {
+    fs::canonicalize(&expanded).map_err(|error| {
         format!(
             "fs_request_grant requires an existing path because the shell sandbox cannot bind a nonexistent target: {}. Request an existing parent directory instead ({})",
             expanded.display(),

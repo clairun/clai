@@ -577,11 +577,11 @@ pub enum SandboxSessionBusConfig {
     /// Only the keyring (the Secret Service, `org.freedesktop.secrets`),
     /// through an `xdg-dbus-proxy` that CLAI runs for each command: `gh`,
     /// `git-credential-libsecret` and `secret-tool` work, other desktop
-    /// services are not there. Without the proxy (not installed, or the
-    /// Flatpak build) there is no bus, never the whole one, and the sandbox
-    /// status and each command result say why. Also what an agent saved
-    /// before the modes gets, whose switch was on or missing: the whole bus
-    /// it had reached services that start programs outside the sandbox.
+    /// services are not there. Without the proxy installed there
+    /// is no bus, never the whole one, and the sandbox status and each
+    /// command result say why. Also what an agent saved before the modes gets,
+    /// whose switch was on or missing: the whole bus it had
+    /// reached services that start programs outside the sandbox.
     #[default]
     KeyringOnly,
     /// The whole bus, unfiltered: any desktop service, including ones that
