@@ -132,7 +132,7 @@ Download the latest build for your platform from the
 |-------------|----------|
 | Windows     | `.msi` / `.exe` |
 | macOS       | `.dmg` |
-| Linux       | `.deb`, `.rpm`, or `.flatpak` |
+| Linux       | `.deb` or `.rpm` |
 | Arch Linux  | AUR: [`clai-desktop-bin`](https://aur.archlinux.org/packages/clai-desktop-bin) |
 
 On Debian/Ubuntu you can install from the CLAI apt repository instead —

@@ -1,32 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-/// The user's real home directory. On a native install this is
-/// `dirs::home_dir()`. Inside Flatpak `$HOME` is the sandboxed per-app
-/// home, so we resolve the *real* host home (via `flatpak-spawn`) and
-/// cache it — this is what makes `~/.clai` (and any `~/...` path) point at
-/// the same location the native `.deb` install uses, rather than an
-/// isolated copy under `~/.var/app/run.clai.CLAI/`. The host
-/// home is reachable inside the sandbox because the Flatpak is granted
-/// `--filesystem=home`. Falls back to `dirs::home_dir()` if resolution
-/// fails, so a missing host-spawn permission degrades to isolated-but-
-/// working rather than broken.
-///
-/// This is also the home the shell filesystem policy is compiled against
+/// The user's home directory: the base for `~/.clai` and any `~/...` path,
+/// the home the shell filesystem policy is compiled against
 /// (`EffectiveFilesystemPolicy::from_config`) and the base for `~` in
 /// `fs_request_grant`. Use it instead of `providers::get_home_dir` so every
-/// caller shares one cached host lookup and one answer.
+/// caller gets one answer.
 pub(crate) fn real_home() -> Option<PathBuf> {
-    if crate::providers::is_flatpak() {
-        static REAL_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-        return REAL_HOME
-            .get_or_init(|| {
-                crate::providers::get_home_dir()
-                    .map(PathBuf::from)
-                    .or_else(dirs::home_dir)
-            })
-            .clone();
-    }
     dirs::home_dir()
 }
 
@@ -86,7 +65,6 @@ mod tests {
 
     #[test]
     fn expand_tilde_joins_under_home_when_resolvable() {
-        // Tests run on the host (not Flatpak), so real_home() == home_dir().
         if let Some(home) = dirs::home_dir() {
             assert_eq!(expand_tilde(Path::new("~/.clai")), home.join(".clai"));
             assert_eq!(expand_tilde(Path::new("~")), home);

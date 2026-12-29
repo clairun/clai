@@ -2,8 +2,8 @@
  * WebGL renderer probing for the integrated terminal.
  *
  * xterm's WebglAddon is the fastest renderer only when the browser gives it a
- * hardware-accelerated WebGL2 context. On Linux WebKitGTK (especially under
- * Flatpak or with NVIDIA drivers) WebGL frequently falls back to a software
+ * hardware-accelerated WebGL2 context. On Linux WebKitGTK (especially
+ * with NVIDIA drivers) WebGL frequently falls back to a software
  * rasterizer (llvmpipe/SwiftShader), where the WebGL renderer is *slower*
  * than xterm's built-in DOM renderer. The addon's own fallback only fires on
  * context loss, not on a software context, so we probe up front and skip the

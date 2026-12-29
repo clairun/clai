@@ -42,7 +42,7 @@ export type AppUpdateCheckResult = { support: AppUpdateSupportStatus, lastCheck:
 export type AppUpdateInfo = { currentVersion: string, version: string, date: string | null, body: string | null, 
 /**
  * False for notify-only channels: the user must update through their
- * package channel (e.g. download the new Flatpak bundle) instead of the
+ * package channel (e.g. `apt upgrade`) instead of the
  * in-app installer.
  */
 installable: boolean, 
@@ -65,8 +65,8 @@ export type AppUpdateSupportStatus = {
 supported: boolean, 
 /**
  * The build can at least check for newer releases (a superset of
- * `supported`: notify-only channels like Flatpak can check but not
- * install).
+ * `supported`: notify-only channels like Linux deb/rpm can check but
+ * not install).
  */
 canCheck: boolean, platform: string, arch: string, channel: string, bundleType: string | null, reason: string | null, };
 

@@ -20,7 +20,7 @@ import styles from './MermaidDiagram.module.css';
  * Mermaid is imported dynamically so test environments (jsdom) and code
  * paths that never see a mermaid block don't pay for it. With the
  * singlefile build the chunk is inlined anyway, so there's no runtime
- * fetch in Flatpak/WebKitGTK.
+ * fetch in WebKitGTK.
  */
 
 type MermaidAPI = (typeof import('mermaid'))['default'];

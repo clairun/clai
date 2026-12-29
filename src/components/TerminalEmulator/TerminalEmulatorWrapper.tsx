@@ -66,10 +66,10 @@ async function readClipboardImageAsFile(): Promise<File | null> {
     image = await readImage();
   } catch (err) {
     // A plain text paste lands here too (no image on the clipboard), so this is
-    // not necessarily an error — but a genuine clipboard failure (e.g. the
-    // Flatpak X11 socket being withheld so arboard's XWayland fallback can't
-    // reach an X server) is otherwise indistinguishable and silent. Log at
-    // debug so the real cause is recoverable from devtools without noise.
+    // not necessarily an error — but a genuine clipboard failure (e.g.
+    // arboard's XWayland fallback finding no X server to reach) is otherwise
+    // indistinguishable and silent. Log at debug so the real cause is
+    // recoverable from devtools without noise.
     console.debug('readImage() returned no image (text paste or clipboard error):', err);
     return null;
   }

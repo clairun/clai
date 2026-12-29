@@ -361,8 +361,8 @@ pub(crate) fn connection_env_secrets(connection_id: &str) -> EnvSecrets {
 /// spawn goes through here, so a connection's env (e.g. the config dir that
 /// selects its account) applies to chat turns, summaries and the connection
 /// test alike. Fails for a non-CLI connection, and rather than start the CLI
-/// without part of its env, when a secret cannot be read or the env cannot be
-/// handed over. Returns the resolved binary too, for error messages.
+/// without part of its env, when a secret cannot be read. Returns the resolved
+/// binary too, for error messages.
 pub(crate) fn cli_command(
     connection: &ProviderConnection,
     clai_env: &[(&str, &str)],
@@ -380,15 +380,13 @@ pub(crate) fn cli_command(
         .unwrap_or_else(|| configured_binary.to_string());
     let env = process_env(connection, clai_env)?;
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let command = crate::providers::build_host_cli_command(&binary, &env, working_dir)
-        .map_err(|error| format!("Cannot pass the environment to `{binary}`: {error}"))?;
+    let command = crate::providers::build_host_cli_command(&binary, &env, working_dir);
     Ok((command, binary))
 }
 
 /// The connection's env vars, secrets read from the vault, followed by
 /// `clai_env`. A connection var that names one of CLAI's keys is left out,
-/// so CLAI's value is the only one handed to the process, directly or
-/// through the Flatpak env block.
+/// so CLAI's value is the only one handed to the process.
 fn process_env(
     connection: &ProviderConnection,
     clai_env: &[(&str, &str)],
@@ -1080,9 +1078,7 @@ mod tests {
         assert!(cli_command(&cli_connection("openai"), &[], None).is_err());
     }
 
-    /// Each key reaches the process once, with CLAI's value. The Flatpak path
-    /// hands this list over as-is in an env block, so the list itself must
-    /// hold one value per key.
+    /// Each key reaches the process once, with CLAI's value.
     #[test]
     fn process_env_lists_each_key_once_with_clai_values_last() {
         let mut connection = cli_connection(OPENCODE_PROVIDER_ID);

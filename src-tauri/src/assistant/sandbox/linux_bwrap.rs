@@ -14,36 +14,16 @@ use super::{
 use crate::assistant::network::spawn_roots;
 
 const BWRAP_BIN: &str = "bwrap";
-const FLATPAK_SPAWN_BIN: &str = "flatpak-spawn";
 
 /// Builds the program + argv to launch the sandbox.
-///
-/// On a normal host we exec `bwrap` directly. Inside Flatpak, however,
-/// the app itself already runs in a bubblewrap sandbox whose seccomp
-/// filter blocks creating *nested* user namespaces — a bwrap launched
-/// from here would fail with "creating new namespace failed" (and the
-/// runtime doesn't even ship `bwrap`). So inside Flatpak we run the same
-/// bwrap invocation ON THE HOST via `flatpak-spawn --host bwrap …`: the
-/// host's bwrap can create namespaces, so the sandbox profile and its
-/// security boundary are preserved unchanged. This path requires the
-/// Flatpak to hold the `org.freedesktop.Flatpak` talk permission.
-fn launch_argv(bwrap_args: Vec<OsString>, in_flatpak: bool) -> (&'static str, Vec<OsString>) {
-    if in_flatpak {
-        let mut args = Vec::with_capacity(bwrap_args.len() + 2);
-        args.push(os("--host"));
-        args.push(os(BWRAP_BIN));
-        args.extend(bwrap_args);
-        (FLATPAK_SPAWN_BIN, args)
-    } else {
-        (BWRAP_BIN, bwrap_args)
-    }
+fn launch_argv(bwrap_args: Vec<OsString>) -> (&'static str, Vec<OsString>) {
+    (BWRAP_BIN, bwrap_args)
 }
 
 pub async fn run(mut command: SandboxCommand) -> Result<SandboxCommandOutput, String> {
-    prune_missing_grants(&mut command).await;
+    prune_missing_grants(&mut command);
     let args = bwrap_args(&command)?;
-    let in_flatpak = crate::providers::is_flatpak();
-    let (program, launch_args) = launch_argv(args, in_flatpak);
+    let (program, launch_args) = launch_argv(args);
     let mut child_command = Command::new(program);
     child_command.args(launch_args);
     prepare_stdio(&mut child_command);
@@ -58,11 +38,8 @@ pub async fn run(mut command: SandboxCommand) -> Result<SandboxCommandOutput, St
 
     let child = child_command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            if in_flatpak {
-                "Sandboxed shell is unavailable: `flatpak-spawn` not found — the Flatpak needs the `org.freedesktop.Flatpak` talk permission to run the sandbox on the host.".to_string()
-            } else {
-                "Sandboxed shell is unavailable: bubblewrap (`bwrap`) is not installed or not on PATH".to_string()
-            }
+            "Sandboxed shell is unavailable: bubblewrap (`bwrap`) is not installed or not on PATH"
+                .to_string()
         } else {
             format!("Failed to start sandboxed shell: {}", e)
         }
@@ -167,7 +144,6 @@ pub(crate) fn bwrap_args(command: &SandboxCommand) -> Result<Vec<OsString>, Stri
 /// [`bwrap_args`], told whether the host has `/var/run` as a link to `/run`.
 fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<OsString>, String> {
     validate_profile_paths(command)?;
-    let in_flatpak = crate::providers::is_flatpak();
 
     let mut args = vec![
         os("--unshare-user"),
@@ -250,7 +226,7 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
         ]);
     }
     append_tmp_mount(&mut args, command);
-    append_runtime_file_binds(&mut args, in_flatpak);
+    append_runtime_file_binds(&mut args);
     append_workspace_and_grants(&mut args, command);
     append_socket_masks(&mut args, command);
     append_allowed_socket_binds(&mut args, command, var_run_link);
@@ -277,11 +253,11 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     }
     append_proxy_binds_and_env(&mut args, &command.profile.network);
 
-    // Emitted AFTER the profile env loop: inside Flatpak this overrides the
-    // passed-through DBUS_SESSION_BUS_ADDRESS (which names the proxy socket we
-    // intentionally don't bind) with the host bus path we do bind. --setenv is
-    // last-writer-wins, so ordering matters.
-    let bus = append_session_bus_bind(&mut args, command, in_flatpak);
+    // Emitted AFTER the profile env loop: the address it may set (the keyring
+    // proxy's, or the off address) replaces the passed-through
+    // DBUS_SESSION_BUS_ADDRESS. --setenv is last-writer-wins, so ordering
+    // matters.
+    let bus = append_session_bus_bind(&mut args, command);
 
     args.push(os("--chdir"));
     args.push(command.cwd.as_os_str().to_os_string());
@@ -582,25 +558,10 @@ fn validate_profile_paths(command: &SandboxCommand) -> Result<(), String> {
 /// `*-bind-try`, so bwrap itself never aborts on them. Pruning can only ever
 /// REMOVE access, never widen it. Each pruned grant is logged so the stale
 /// entry can be cleaned from agent settings.
-///
-/// Existence MUST be probed in the same mount namespace the bind resolves in.
-/// In a Flatpak build the inner `bwrap` runs on the host via
-/// `flatpak-spawn --host bwrap …`, so its grant binds resolve against the
-/// *host* filesystem — but this process runs in the Flatpak namespace, where
-/// `/tmp` is a private tmpfs and `/opt`, `/mnt`, … aren't mapped at all. A
-/// plain in-process `Path::exists()` would then report a perfectly valid host
-/// path (e.g. `/tmp/foo`) as missing and wrongly prune a live grant. So inside
-/// Flatpak we probe on the host with `flatpak-spawn --host test -e`.
-async fn prune_missing_grants(command: &mut SandboxCommand) {
-    let in_flatpak = crate::providers::is_flatpak();
+fn prune_missing_grants(command: &mut SandboxCommand) {
     let mut kept = Vec::with_capacity(command.profile.filesystem.path_grants.len());
     for grant in command.profile.filesystem.path_grants.drain(..) {
-        let exists = if in_flatpak {
-            host_path_exists(&grant.host_path).await
-        } else {
-            grant.host_path.exists()
-        };
-        if exists {
+        if grant.host_path.exists() {
             kept.push(grant);
         } else {
             tracing::warn!(
@@ -614,34 +575,8 @@ async fn prune_missing_grants(command: &mut SandboxCommand) {
     command.profile.filesystem.path_grants = kept;
 }
 
-/// Probe path existence on the *host* via `flatpak-spawn --host test -e`.
-///
-/// Fails open (returns `true`) when the probe itself can't be spawned — e.g.
-/// `flatpak-spawn` is missing because the `org.freedesktop.Flatpak` talk
-/// permission isn't granted. Failing open keeps the grant, whose `*-bind-try`
-/// bind then degrades gracefully on its own; the real sandbox launch surfaces
-/// the dedicated "flatpak-spawn not found" message for the spawn problem.
-async fn host_path_exists(path: &Path) -> bool {
-    let status = Command::new(FLATPAK_SPAWN_BIN)
-        .arg("--host")
-        .arg("test")
-        .arg("-e")
-        .arg(path.as_os_str())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
-    match status {
-        Ok(status) => status.success(),
-        // Path grants are always absolute, so `test -e <path>` can't be
-        // confused by a leading-dash argument; only a spawn failure lands here.
-        Err(_) => true,
-    }
-}
-
-fn append_runtime_file_binds(args: &mut Vec<OsString>, in_flatpak: bool) {
-    for bind in runtime_file_binds(in_flatpak) {
+fn append_runtime_file_binds(args: &mut Vec<OsString>) {
+    for bind in runtime_file_binds() {
         for dir in private_parent_dirs_for(&bind.destination) {
             args.push(os("--dir"));
             args.push(dir.into_os_string());
@@ -681,18 +616,14 @@ fn append_runtime_file_binds(args: &mut Vec<OsString>, in_flatpak: bool) {
 /// `workspace_requestUserInput`. This makes the toggle meaningful only
 /// where a session bus actually exists — desktop Linux — and a graceful
 /// no-op everywhere else (headless servers, containers, WSL).
-fn append_session_bus_bind(
-    args: &mut Vec<OsString>,
-    command: &SandboxCommand,
-    in_flatpak: bool,
-) -> Option<PathBuf> {
+fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -> Option<PathBuf> {
     if !matches!(command.profile.session_bus, SandboxSessionBusMode::Allow) {
         return None;
     }
     if let Some(proxy) = &command.profile.session_bus_proxy {
         return Some(append_bus_proxy_bind(args, proxy));
     }
-    let bus_path = resolve_session_bus_socket(in_flatpak);
+    let bus_path = resolve_session_bus_socket();
     if bus_path.is_none()
         && !matches!(command.profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -724,32 +655,11 @@ fn append_session_bus_bind(
         args.push(os("--dir"));
         args.push(dir.into_os_string());
     }
-    // Inside Flatpak the bus path is the host's well-known socket, derived
-    // from $XDG_RUNTIME_DIR without probing the (invisible) host filesystem —
-    // so bind leniently with --ro-bind-try and let a host that genuinely has
-    // no session bus degrade gracefully instead of aborting the sandbox. On a
-    // normal host the path was resolved via an existence check, so a hard
-    // --ro-bind is appropriate.
-    args.push(os(if in_flatpak {
-        "--ro-bind-try"
-    } else {
-        "--ro-bind"
-    }));
+    // The path was resolved via an existence check, so a hard --ro-bind is
+    // appropriate.
+    args.push(os("--ro-bind"));
     args.push(bus_path.clone().into_os_string());
     args.push(bus_path.clone().into_os_string());
-
-    // Inside Flatpak the app's DBUS_SESSION_BUS_ADDRESS names the xdg-dbus-proxy
-    // socket (e.g. unix:path=/run/flatpak/bus) that we deliberately did NOT
-    // bind — it exists only inside the Flatpak mount namespace, not on the host
-    // where bwrap actually runs. Point the sandboxed shell at the host bus we
-    // just bound so libsecret connects to a socket that exists in the sandbox.
-    if in_flatpak {
-        let mut addr = OsString::from("unix:path=");
-        addr.push(bus_path.as_os_str());
-        args.push(os("--setenv"));
-        args.push(os("DBUS_SESSION_BUS_ADDRESS"));
-        args.push(addr);
-    }
     Some(bus_path)
 }
 
@@ -775,30 +685,7 @@ fn append_bus_proxy_bind(args: &mut Vec<OsString>, proxy: &SessionBusProxy) -> P
 /// Locate the host's D-Bus session bus socket on the filesystem. Returns
 /// None if the bus is abstract-socket-only (no file to bind) or simply
 /// absent on this host.
-pub(super) fn resolve_session_bus_socket(in_flatpak: bool) -> Option<PathBuf> {
-    if in_flatpak {
-        // Inside Flatpak, DBUS_SESSION_BUS_ADDRESS points at the
-        // xdg-dbus-proxy socket (`unix:path=/run/flatpak/bus`) and
-        // `$XDG_RUNTIME_DIR/bus` is itself a symlink to that same proxy —
-        // both resolve to paths that exist ONLY inside the Flatpak mount
-        // namespace. But bwrap runs on the HOST via `flatpak-spawn --host
-        // bwrap …`, where the proxy path is absent; binding it aborts setup
-        // with `bwrap: Can't find source path /run/flatpak/bus`.
-        //
-        // The host's real session bus lives at the conventional
-        // `$XDG_RUNTIME_DIR/bus`. XDG_RUNTIME_DIR is identical inside and
-        // outside the sandbox (e.g. `/run/user/<uid>`), so we build that
-        // literal path WITHOUT following symlinks (which would chase back to
-        // the proxy) and WITHOUT probing existence (the host fs isn't visible
-        // from in here — caller binds it with --ro-bind-try). This derivation
-        // is host-agnostic: it never hardcodes a UID or path.
-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
-        let runtime_dir = PathBuf::from(runtime_dir);
-        if !runtime_dir.is_absolute() {
-            return None;
-        }
-        return Some(runtime_dir.join("bus"));
-    }
+pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
     if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
         let addr = addr.to_string_lossy();
         // Address format: `transport:key=value,key=value;transport:...`.
@@ -853,9 +740,9 @@ fn append_workspace_and_grants(args: &mut Vec<OsString>, command: &SandboxComman
 
 /// Emit a single bind. `lenient` selects bwrap's `*-bind-try` variant, which
 /// skips the bind (instead of aborting the entire sandbox) when the source
-/// path is absent at launch time. Used for path grants so one stale or
-/// namespace-invisible grant can't disable every `bash_exec`; the workspace
-/// root binds non-leniently because its absence is a genuine, fatal error.
+/// path is absent at launch time. Used for path grants so one stale
+/// grant can't disable every `bash_exec`; the workspace root binds
+/// non-leniently because its absence is a genuine, fatal error.
 fn append_bind(
     args: &mut Vec<OsString>,
     access: SandboxPathAccess,
@@ -880,34 +767,7 @@ struct RuntimeFileBind {
     destination: PathBuf,
 }
 
-fn runtime_file_binds(in_flatpak: bool) -> Vec<RuntimeFileBind> {
-    if in_flatpak {
-        // Inside Flatpak, `/etc/resolv.conf` and `/etc/localtime` are symlinks
-        // into the Flatpak runtime's own filesystem view — typically targeting
-        // paths under `/run/host/...` that the Flatpak fabricates for the
-        // sandboxed app (e.g. `/run/host/monitor/resolv.conf`). Resolving the
-        // symlink here therefore yields a bind whose source/destination only
-        // exist inside the Flatpak's mount namespace.
-        //
-        // bwrap, however, runs on the *host* via `flatpak-spawn --host bwrap …`
-        // (see `launch_argv`). The host has no such path, so feeding the
-        // resolved source to a bind aborts sandbox setup with
-        //   `bwrap: Can't find source path …: No such file or directory`
-        // before any inner command can run — leaving the sandboxed shell
-        // permanently unavailable in a Flatpak build.
-        //
-        // We can't safely probe the host's filesystem from inside Flatpak (it
-        // has its own view), so we don't chase the symlink chain. The wholesale
-        // `--ro-bind /etc /etc` line in `bwrap_args` is executed by the host's
-        // bwrap and already exposes the host's `/etc/resolv.conf` /
-        // `/etc/localtime` via the host's view. On systemd-resolved hosts where
-        // `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/...` the
-        // target lives outside `/etc` and won't be bound — DNS via resolv.conf
-        // may degrade inside the sandbox, but the sandbox itself stays usable,
-        // which is the necessary condition for the agent to function at all in
-        // a Flatpak install.
-        return Vec::new();
-    }
+fn runtime_file_binds() -> Vec<RuntimeFileBind> {
     [Path::new("/etc/resolv.conf"), Path::new("/etc/localtime")]
         .into_iter()
         .filter_map(resolve_runtime_symlink_bind)
@@ -1044,24 +904,9 @@ mod tests {
     #[test]
     fn launch_argv_runs_bwrap_directly_on_host() {
         let bwrap_args = vec![os("--die-with-parent"), os("--"), os("/bin/sh")];
-        let (program, args) = launch_argv(bwrap_args.clone(), false);
+        let (program, args) = launch_argv(bwrap_args.clone());
         assert_eq!(program, "bwrap");
         assert_eq!(args, bwrap_args);
-    }
-
-    #[test]
-    fn launch_argv_wraps_with_flatpak_spawn_in_flatpak() {
-        let bwrap_args = vec![os("--die-with-parent"), os("--"), os("/bin/sh")];
-        let (program, args) = launch_argv(bwrap_args, true);
-        assert_eq!(program, "flatpak-spawn");
-        // flatpak-spawn --host bwrap <original bwrap args...>
-        let rendered: Vec<String> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(rendered[0], "--host");
-        assert_eq!(rendered[1], "bwrap");
-        assert_eq!(&rendered[2..], &["--die-with-parent", "--", "/bin/sh"]);
     }
 
     #[test]
@@ -1406,7 +1251,7 @@ mod tests {
                 custom_socket.display()
             )),
             Some(other_runtime.path()),
-            || resolve_session_bus_socket(false),
+            resolve_session_bus_socket,
         );
         assert_eq!(resolved.as_deref(), Some(custom_socket.as_path()));
     }
@@ -1417,9 +1262,7 @@ mod tests {
         let bus_path = runtime.path().join("bus");
         std::fs::write(&bus_path, "").unwrap();
 
-        let resolved = with_dbus_env(None, Some(runtime.path()), || {
-            resolve_session_bus_socket(false)
-        });
+        let resolved = with_dbus_env(None, Some(runtime.path()), resolve_session_bus_socket);
         assert_eq!(resolved.as_deref(), Some(bus_path.as_path()));
     }
 
@@ -1432,7 +1275,7 @@ mod tests {
         let resolved = with_dbus_env(
             Some("unix:abstract=/tmp/dbus-XYZ123,guid=abc"),
             None,
-            || resolve_session_bus_socket(false),
+            resolve_session_bus_socket,
         );
         assert!(resolved.is_none());
     }
@@ -1441,7 +1284,7 @@ mod tests {
     fn session_bus_returns_none_when_nothing_is_set() {
         // Headless / containerized / pre-session contexts: no bus exists.
         // The toggle becomes a no-op, no panic.
-        let resolved = with_dbus_env(None, None, || resolve_session_bus_socket(false));
+        let resolved = with_dbus_env(None, None, resolve_session_bus_socket);
         assert!(resolved.is_none());
     }
 
@@ -1460,84 +1303,9 @@ mod tests {
                 real_socket.display()
             )),
             None,
-            || resolve_session_bus_socket(false),
+            resolve_session_bus_socket,
         );
         assert_eq!(resolved.as_deref(), Some(real_socket.as_path()));
-    }
-
-    // Regression: inside Flatpak, DBUS_SESSION_BUS_ADDRESS names the
-    // xdg-dbus-proxy socket (`unix:path=/run/flatpak/bus`) and
-    // `$XDG_RUNTIME_DIR/bus` is a symlink to it — both exist only inside the
-    // Flatpak namespace. bwrap runs on the host (`flatpak-spawn --host bwrap`)
-    // where that path is absent, so binding it aborts the sandbox with
-    // `bwrap: Can't find source path /run/flatpak/bus`. Inside Flatpak we must
-    // instead derive the host's well-known bus path from $XDG_RUNTIME_DIR,
-    // ignoring the proxy address entirely and without probing the (invisible)
-    // host filesystem.
-    #[test]
-    fn session_bus_uses_host_runtime_dir_path_inside_flatpak() {
-        // The proxy address must NOT win, and the runtime dir's bus need not
-        // exist (host fs isn't visible from in here) — so use a path that
-        // does not exist on the test machine.
-        let resolved = with_dbus_env(
-            Some("unix:path=/run/flatpak/bus"),
-            Some(Path::new("/run/user/4242")),
-            || resolve_session_bus_socket(true),
-        );
-        assert_eq!(resolved.as_deref(), Some(Path::new("/run/user/4242/bus")));
-    }
-
-    #[test]
-    fn session_bus_none_inside_flatpak_when_runtime_dir_unset() {
-        let resolved = with_dbus_env(Some("unix:path=/run/flatpak/bus"), None, || {
-            resolve_session_bus_socket(true)
-        });
-        assert!(resolved.is_none());
-    }
-
-    // Inside Flatpak the bus bind must be lenient (--ro-bind-try, since we
-    // can't verify the host socket exists) and the sandboxed shell's
-    // DBUS_SESSION_BUS_ADDRESS must be rewritten to the bound host path so
-    // libsecret connects to a socket that actually exists in the sandbox.
-    #[test]
-    fn session_bus_allow_inside_flatpak_binds_host_path_and_overrides_address() {
-        let mut command = sample_command();
-        command.profile.session_bus = SandboxSessionBusMode::Allow;
-
-        let args = with_dbus_env(
-            Some("unix:path=/run/flatpak/bus"),
-            Some(Path::new("/run/user/4242")),
-            || {
-                let mut args: Vec<OsString> = Vec::new();
-                append_session_bus_bind(&mut args, &command, true);
-                args
-            },
-        );
-
-        let rendered: Vec<String> = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-
-        // Lenient bind of the host bus path (never the proxy path).
-        let host_bus = "/run/user/4242/bus".to_string();
-        assert!(
-            rendered
-                .windows(3)
-                .any(|w| w == ["--ro-bind-try", &host_bus, &host_bus]),
-            "expected lenient --ro-bind-try of the host bus path; rendered: {rendered:?}"
-        );
-        assert!(
-            !rendered.iter().any(|arg| arg.contains("/run/flatpak/bus")),
-            "must never reference the in-namespace proxy path; rendered: {rendered:?}"
-        );
-
-        // Address override points the inner shell at the bound host socket.
-        let addr_idx = rendered
-            .windows(3)
-            .position(|w| w[0] == "--setenv" && w[1] == "DBUS_SESSION_BUS_ADDRESS")
-            .expect("DBUS_SESSION_BUS_ADDRESS should be overridden inside Flatpak");
-        assert_eq!(rendered[addr_idx + 2], "unix:path=/run/user/4242/bus");
     }
 
     #[test]
@@ -2936,18 +2704,6 @@ else:
         );
     }
 
-    // Regression: inside Flatpak the runtime symlinks resolve to paths that
-    // exist only in the Flatpak's mount namespace (e.g.
-    // `/run/host/monitor/resolv.conf`), but bwrap runs on the host via
-    // `flatpak-spawn --host bwrap …` and has no such path. Feeding those
-    // sources to a bind aborts sandbox setup before any command runs, so we
-    // must emit no runtime-file binds at all inside Flatpak and rely on the
-    // wholesale `--ro-bind /etc /etc` line instead.
-    #[test]
-    fn runtime_file_binds_returns_empty_inside_flatpak() {
-        assert!(runtime_file_binds(true).is_empty());
-    }
-
     #[tokio::test]
     async fn run_executes_inside_workspace_and_hides_ungranted_tmp_path() {
         let workspace = tempfile::tempdir().unwrap();
@@ -3130,11 +2886,8 @@ else:
     // the user deleted) is PRUNED so the command still runs; live grants are
     // kept. Previously this aborted every bash_exec up front with
     // "Sandbox path grant does not exist".
-    #[tokio::test]
-    async fn prune_missing_grants_drops_stale_grant_and_keeps_live_ones() {
-        if crate::providers::is_flatpak() {
-            return; // off-Flatpak assertion only (in-process existence probe)
-        }
+    #[test]
+    fn prune_missing_grants_drops_stale_grant_and_keeps_live_ones() {
         let workspace = tempfile::tempdir().unwrap();
         let live = tempfile::tempdir().unwrap();
         let live_grant = SandboxPathGrant {
@@ -3166,7 +2919,7 @@ else:
             ),
         };
 
-        prune_missing_grants(&mut command).await;
+        prune_missing_grants(&mut command);
 
         assert_eq!(
             command.profile.filesystem.path_grants,

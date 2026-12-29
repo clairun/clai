@@ -90,8 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace path use their resolved destinations too. Absolute paths in shell
   configuration must use those destinations when the original symlink spelling
   is not exposed inside the sandbox. Unresolvable optional grants are omitted
-  without disabling unrelated commands or grant requests. Flatpak resolves
-  policy paths on the host, where shell commands run; targets must exist there.
+  without disabling unrelated commands or grant requests.
   `fs_request_grant` resolves the requested path with that same resolver and
   expands `~` to the host home, so the identity it checks for coverage and
   persists is the one the sandbox enforces. Workspace forks drop grants that

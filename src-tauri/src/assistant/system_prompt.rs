@@ -670,7 +670,7 @@ const MAX_NUDGE_PATH_CHARS: usize = 100;
 fn push_craft(prompt: &mut String, dir: &std::path::Path) {
     use crate::assistant::sandbox::filesystem::{agent_path_string, resolve};
     // The path the sandbox exposes, which differs from `dir` when `~` or the
-    // app directory is a symlink, or under Flatpak.
+    // app directory is a symlink.
     let dir_text = agent_path_string(&resolve(dir).unwrap_or_else(|_| dir.to_path_buf()));
     let principles_files = PRINCIPLES.max_files;
     let principles_chars = PRINCIPLES.max_chars;

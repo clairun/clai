@@ -2461,8 +2461,7 @@ const Workspace = () => {
 
   // Drawer header actions for the artifacts panel: hand the workspace
   // folder to the user's editor/terminal (Settings → Applications), and
-  // import files picked in the native dialog (under Flatpak the
-  // FileChooser portal grants access to the picked files).
+  // import files picked in the native dialog.
   const handleOpenWorkspaceIn = useCallback(
     async (target: 'editor' | 'terminal' | 'system') => {
       try {

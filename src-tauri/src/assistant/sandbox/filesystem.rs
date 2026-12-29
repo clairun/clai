@@ -405,60 +405,7 @@ pub enum FilesystemOperation<'a> {
 }
 
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf, String> {
-    resolve_in_execution_namespace(path).map_err(|e| format!("Path {} resolves outside the agent's allowed filesystem grants or cannot be resolved: {}", path.display(), e))
-}
-
-fn resolve_in_execution_namespace(path: &Path) -> std::io::Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    if crate::providers::is_flatpak() {
-        return resolve_on_host(path);
-    }
-    resolve_symlinks_through_existing_ancestor(path)
-}
-
-/// Resolve a path that must already exist, in the namespace the shell sandbox
-/// runs in. `fs_request_grant` uses this so the identity it compares against
-/// the compiled policy, and later persists, is the same one [`compile`]
-/// derives: the host view under Flatpak, the process view elsewhere.
-///
-/// [`compile`]: EffectiveFilesystemPolicy::compile_with
-pub(crate) fn resolve_existing(path: &Path) -> std::io::Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    if crate::providers::is_flatpak() {
-        return resolve_on_host(path);
-    }
-    fs::canonicalize(path)
-}
-
-/// Flatpak launches the shell sandbox on the host. Resolving in the app's
-/// namespace can either discard a live host grant or bind an unrelated path.
-/// Require an existing host target: optional absent grants are skipped, and an
-/// absent cwd cannot be entered anyway. Never fall back to the app's spelling.
-#[cfg(target_os = "linux")]
-fn resolve_on_host(path: &Path) -> std::io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let output = crate::providers::get_host_command("realpath")
-        .args(["--canonicalize-existing", "--zero", "--"])
-        .arg(path)
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "Host path resolution failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let Some(bytes) = output.stdout.strip_suffix(&[0]) else {
-        return Err(std::io::Error::other(
-            "Invalid host path resolution response",
-        ));
-    };
-    let resolved = PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()));
-    if !resolved.is_absolute() || bytes.contains(&0) {
-        return Err(std::io::Error::other(
-            "Invalid host path resolution response",
-        ));
-    }
-    Ok(resolved)
+    resolve_symlinks_through_existing_ancestor(path).map_err(|e| format!("Path {} resolves outside the agent's allowed filesystem grants or cannot be resolved: {}", path.display(), e))
 }
 
 fn authorizes(root: &Path, candidate: &Path, mask: Option<&Path>) -> bool {
@@ -1598,22 +1545,6 @@ mod tests {
             explicit.authorize_read(alias.to_str().unwrap()).unwrap(),
             sibling
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn host_resolution_preserves_path_bytes_and_rejects_unavailable_targets() {
-        use std::os::unix::ffi::OsStringExt;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let target = root.join(std::ffi::OsString::from_vec(b"target-\xff\n".to_vec()));
-        fs::create_dir(&target).unwrap();
-        let alias = root.join("alias");
-        std::os::unix::fs::symlink(&target, &alias).unwrap();
-        assert_eq!(resolve_on_host(&alias).unwrap(), target);
-        fs::remove_dir(&target).unwrap();
-        assert!(resolve_on_host(&alias).is_err());
-        assert!(resolve_on_host(&root.join("missing")).is_err());
     }
 
     #[cfg(unix)]
