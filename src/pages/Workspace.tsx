@@ -12,7 +12,6 @@ import CrewList from '../components/Agents/CrewList';
 import TaskList from '../components/Agents/TaskList';
 import AgentFacepile from '../components/Agents/AgentFacepile';
 import { useStableRoster } from '../components/Agents/useStableRoster';
-import { isModalOpen } from '../hooks/useOverlayLayer';
 import { useOpenTask, type TaskView } from './useOpenTask';
 import { useTaskList } from './useTaskList';
 import { useTask, useTaskStore } from '../workspace/taskStore';
@@ -1946,7 +1945,6 @@ const Workspace = () => {
   // ── Workspace Settings modal openers ───────────────────────────────────
   const openSettings = useCallback(
     (selection?: SettingsSelection | null) => {
-      if (isModalOpen()) return;
       setSettingsSelection(selection ?? null);
       setSettingsOpen(true);
       setAgentError('');

@@ -226,7 +226,6 @@ describe('a notification for another workspace', () => {
   });
 });
 
-// Tab reaches the sidebar behind the window.
 const pressEnterOn = async (element: HTMLElement) => {
   element.focus();
   await userEvent.keyboard('{Enter}');
@@ -239,34 +238,37 @@ const forkFromTheRail = async () => {
 const forkByCommand = () =>
   act(async () => dispatchWorkspaceUiCommand({ action: 'fork', workspaceId: 'a', prompt: 'Go on' }));
 
-// What leaving did: where it went, what it created and what the Fleet has selected.
+// What a departure did: where it went, what it asked the backend to make and what the Fleet has selected.
 const effects = () => ({
   path: path(),
-  made: invoke.mock.calls.filter(([command]) => command === 'workspace_create' || command === 'workspace_fork').map(([command]) => command),
+  made: invoke.mock.calls.filter(([command]) => command === 'workspace_create' || command === 'workspace_fork'),
   fleet: useFleetStore.getState().selectedId,
 });
 const NOTHING = { path: '/workspace/a', made: [], fleet: null };
 
-describe.each([
+it.each([
   ['choosing another workspace', () => pressEnterOn(railRow('b')!), { ...NOTHING, path: '/workspace/b' }],
   ['opening the Fleet', () => pressEnterOn(screen.getByRole('button', { name: 'Open Fleet' })), { ...NOTHING, path: '/fleet', fleet: 'a' }],
   ['opening the Fleet with Ctrl+Shift+M', openFleetByShortcut, { ...NOTHING, path: '/fleet', fleet: 'a' }],
-  ['creating a workspace', () => pressEnterOn(screen.getByRole('button', { name: 'New workspace' })), { ...NOTHING, path: '/workspace/new', made: ['workspace_create'] }],
-  ['forking from the rail', forkFromTheRail, { ...NOTHING, path: '/workspace/fork', made: ['workspace_fork'] }],
-  ['forking with /fork', forkByCommand, { ...NOTHING, path: '/workspace/fork', made: ['workspace_fork'] }],
-])('%s', (_departure, depart, done) => {
-  it('happens at once while no settings window is open', async () => {
-    await renderApp();
-    await depart();
-    await waitFor(() => expect(effects()).toEqual(done));
-  });
+  ['creating a workspace', () => pressEnterOn(screen.getByRole('button', { name: 'New workspace' })), { ...NOTHING, path: '/workspace/new', made: [['workspace_create', { title: null }]] }],
+  ['forking from the rail', forkFromTheRail, { ...NOTHING, path: '/workspace/fork', made: [['workspace_fork', { request: { workspaceId: 'a', prompt: null, title: null } }]] }],
+  ['forking with /fork', forkByCommand, { ...NOTHING, path: '/workspace/fork', made: [['workspace_fork', { request: { workspaceId: 'a', prompt: 'Go on', title: null } }]] }],
+])('%s happens at once while no settings window is open', async (_departure, depart, done) => {
+  await renderApp();
+  await depart();
+  await waitFor(() => expect(effects()).toEqual(done));
+});
+
+// The shortcut also works from inside the window, which covers the button.
+describe('opening the Fleet with Ctrl+Shift+M', () => {
+  const IN_FLEET = { ...NOTHING, path: '/fleet', fleet: 'a' };
 
   describe.each([['the rail', fromTheRail], ['the page', fromThePage]])('with settings opened from %s', (_from, openSettings) => {
     it('closes them and happens when nothing was edited', async () => {
       await renderApp();
       await openSettings();
-      await depart();
-      await waitFor(() => expect(effects()).toEqual(done));
+      await openFleetByShortcut();
+      await waitFor(() => expect(effects()).toEqual(IN_FLEET));
       expect(settings()).toBeNull();
     });
 
@@ -274,7 +276,7 @@ describe.each([
       await renderApp();
       await openSettings();
       await userEvent.type(title(), ' API');
-      await depart();
+      await openFleetByShortcut();
       expect(question()).toBeInTheDocument();
       expect(effects()).toEqual(NOTHING);
       await answer('Stay');
@@ -282,9 +284,9 @@ describe.each([
       expect(effects()).toEqual(NOTHING);
       expect(title()).toHaveValue('Alpha API');
 
-      await depart();
+      await openFleetByShortcut();
       await answer('Discard');
-      await waitFor(() => expect(effects()).toEqual(done));
+      await waitFor(() => expect(effects()).toEqual(IN_FLEET));
       expect(settings()).toBeNull();
       expect(savedTitles()).toEqual([]);
     });
@@ -294,7 +296,7 @@ describe.each([
       await renderApp();
       await openSettings();
       await userEvent.type(title(), ' API');
-      await depart();
+      await openFleetByShortcut();
       await answer('Save');
       expect(await within(settings()!).findAllByText('disk full')).not.toHaveLength(0);
       expect(effects()).toEqual(NOTHING);
@@ -302,9 +304,9 @@ describe.each([
 
       let whileSaving: unknown;
       saveTitle = async () => { whileSaving = effects(); };
-      await depart();
+      await openFleetByShortcut();
       await answer('Save');
-      await waitFor(() => expect(effects()).toEqual(done));
+      await waitFor(() => expect(effects()).toEqual(IN_FLEET));
       expect(settings()).toBeNull();
       expect(whileSaving).toEqual(NOTHING);
       expect(savedTitles().at(-1)).toEqual({ workspaceId: 'a', title: 'Alpha API' });
@@ -317,24 +319,12 @@ describe.each([
       await openSettings();
       await userEvent.type(title(), ' API');
       await answer('Save');
-      await depart();
+      await openFleetByShortcut();
       await act(async () => finishSave());
       expect(question()).toBeNull();
       expect(effects()).toEqual(NOTHING);
       expect(settings()).toBeInTheDocument();
     });
-  });
-});
-
-describe('choosing the workspace already shown', () => {
-  it.each([['the rail', fromTheRail], ['the page', fromThePage]])('asks nothing with settings opened from %s', async (_from, openSettings) => {
-    await renderApp();
-    await openSettings();
-    await userEvent.type(title(), ' API');
-    await pressEnterOn(railRow()!);
-    expect(question()).toBeNull();
-    expect(effects()).toEqual(NOTHING);
-    expect(title()).toHaveValue('Alpha API');
   });
 });
 
@@ -438,16 +428,5 @@ describe('the settings window', () => {
     await act(async () => finishRead());
     expect(screen.getAllByRole('dialog', { name: /settings$/ })).toHaveLength(1);
     expect(title()).toHaveValue('Alpha API');
-  });
-
-  it('does not open from the page behind the one the rail opened', async () => {
-    await renderApp();
-    await userEvent.click(await screen.findByRole('button', { name: /^1 agents/ }));
-    const editMain = await screen.findByRole('button', { name: 'Edit' });
-    await fromTheRail();
-    // Tab reaches what is behind the window.
-    editMain.focus();
-    await userEvent.keyboard('{Enter}');
-    expect(screen.getAllByRole('dialog', { name: /settings$/ })).toHaveLength(1);
   });
 });

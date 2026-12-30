@@ -446,10 +446,7 @@ const WorkspaceRail = ({
           // React tree — so Enter on a menu item (or on any row button)
           // would select the workspace as well as run the action.
           if (e.target !== e.currentTarget) return;
-          if (e.key !== 'Enter') return;
-          // Or the rest of this key press answers the question it may open.
-          e.preventDefault();
-          onSelect(ws.id);
+          if (e.key === 'Enter') onSelect(ws.id);
         }}
         onDragOver={(e) => {
           if (!onArtifactDrop) return;

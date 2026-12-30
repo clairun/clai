@@ -262,14 +262,10 @@ const FleetLayout = () => {
   // Choosing a workspace readies the terminal for it, as a Fleet card does.
   const handleSelect = useCallback(
     (id: string) => {
-      const go = () => {
-        navigate(`/workspace/${id}`);
-        dispatchFocusTerminal();
-      };
-      if (id === selectedId) go();
-      else leaveWorkspace(go);
+      navigate(`/workspace/${id}`);
+      dispatchFocusTerminal();
     },
-    [navigate, selectedId],
+    [navigate],
   );
 
   // Ctrl/Cmd+Shift+M and the rail's Fleet button: to the Fleet, with this
@@ -349,7 +345,7 @@ const FleetLayout = () => {
     if (action === 'settings') {
       handleOpenSettings(workspaceId);
     } else if (action === 'fork') {
-      leaveWorkspace(() => handleFork(workspaceId, prompt));
+      handleFork(workspaceId, prompt);
     }
   }), [handleOpenSettings, handleFork]);
 
@@ -593,12 +589,12 @@ const FleetLayout = () => {
           collapsed={railCollapsed}
           onToggleCollapsed={toggleCollapsed}
           onSelect={handleSelect}
-          onCreate={() => leaveWorkspace(handleCreate)}
+          onCreate={handleCreate}
           onRunNow={handleRunNow}
           onTogglePause={handleTogglePause}
           onToggleStar={handleToggleStar}
           onSettings={handleOpenSettings}
-          onFork={(id) => leaveWorkspace(() => handleFork(id))}
+          onFork={handleFork}
           onDelete={handleRequestDelete}
           runNowBusyId={runNowBusyId}
           forkBusyId={forkBusyId}
