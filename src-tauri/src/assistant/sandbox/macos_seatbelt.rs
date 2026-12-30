@@ -330,7 +330,7 @@ fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Resu
     Ok(())
 }
 
-/// The agents' craft folders and the credentials directory, denied like the
+/// The agents' craft folders and CLAI's private directories, denied like the
 /// workspace container, with a member's own craft allowed again after the
 /// deny.
 fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
@@ -853,17 +853,23 @@ mod tests {
         }
     }
 
-    /// The credentials directory is denied after every allow that covers it,
+    /// A private directory is denied after every allow that covers it,
     /// whatever the grants, and nothing inside it is allowed again.
     #[test]
-    fn profile_hides_the_credentials_directory() {
+    fn profile_hides_the_private_directories() {
+        for name in ["credentials", "run"] {
+            profile_hides(name);
+        }
+    }
+
+    fn profile_hides(name: &str) {
         let temp = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(temp.path()).unwrap();
         let app = home.join(".clai");
         let workspace = app.join("workspaces").join("ws");
-        let credentials = app.join("credentials");
+        let private = app.join(name);
         fs::create_dir_all(workspace.join(".clai").join("tmp")).unwrap();
-        fs::create_dir_all(&credentials).unwrap();
+        fs::create_dir_all(&private).unwrap();
         let private_tmp = tempfile::tempdir_in(workspace.join(".clai").join("tmp")).unwrap();
         let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
         let grant = |path: &Path, access| SandboxPathGrant {
@@ -876,7 +882,7 @@ mod tests {
             vec![grant(&app, SandboxPathAccess::ReadWrite)],
             vec![
                 grant(&home, SandboxPathAccess::ReadOnly),
-                grant(&credentials, SandboxPathAccess::ReadWrite),
+                grant(&private, SandboxPathAccess::ReadWrite),
             ],
         ] {
             let mut command = sample_command(&workspace);
@@ -891,11 +897,11 @@ mod tests {
             let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
             let deny = format!(
                 "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
-                literal(&credentials)
+                literal(&private)
             );
             let denied = profile
                 .find(&deny)
-                .unwrap_or_else(|| panic!("credentials should be denied; profile:\n{profile}"));
+                .unwrap_or_else(|| panic!("private should be denied; profile:\n{profile}"));
             let grant_allow = profile
                 .find("(allow file-read*\n")
                 .unwrap_or_else(|| panic!("the grant should be allowed; profile:\n{profile}"));
@@ -906,7 +912,7 @@ mod tests {
                 for quoted in rule.split('"').skip(1).step_by(2) {
                     let path = Path::new(quoted);
                     assert!(
-                        !path.starts_with(&credentials) && !credentials.starts_with(path),
+                        !path.starts_with(&private) && !private.starts_with(path),
                         "{quoted}; profile:\n{profile}"
                     );
                 }

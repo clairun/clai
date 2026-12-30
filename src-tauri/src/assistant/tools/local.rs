@@ -690,7 +690,7 @@ pub(super) fn filesystem_policy(
 ) -> Result<EffectiveFilesystemPolicy, String> {
     let workspace = ensure_workspace_root(context)?;
     #[cfg(unix)]
-    crate::assistant::sandbox::filesystem::ensure_credentials_dir(&crate::paths::clai_home());
+    crate::assistant::sandbox::filesystem::ensure_private_dirs(&crate::paths::clai_home());
     let craft = context.run_context.craft_dir.as_deref();
     if let Some(dir) = craft {
         // Without it the command runs with no craft, rather than not at all.
@@ -1309,8 +1309,8 @@ async fn execute_fs_request_grant(
 }
 
 /// Why a grant on `path` could never take effect, so the user is not asked
-/// for it: the policy drops grants among the agents' craft folders and in the
-/// credentials directory, and keeps CLAI's own state read-only.
+/// for it: the policy drops grants among the agents' craft folders and in
+/// CLAI's private directories, and keeps CLAI's own state read-only.
 fn grant_refusal(
     filesystem: &EffectiveFilesystemPolicy,
     path: &Path,
@@ -1329,9 +1329,10 @@ fn grant_refusal(
             format!("; you write {place}`{}`", agent_path_string(memory))
         })
         .unwrap_or_default();
-    if filesystem.is_credentials(path) {
+    if filesystem.is_private(path) {
         return Some(format!(
-            "{path_str} holds CLAI's stored credentials, which no grant reaches"
+            "{path_str} holds CLAI's stored credentials or its core's connection, \
+             which no grant reaches"
         ));
     }
     if filesystem.is_agents_craft(path) && !filesystem.covers(path, access) {
@@ -4684,21 +4685,27 @@ mod tests {
         assert!(grant_refusal(&member, &workspace_memory.join("x.md"), ReadWrite).is_some());
     }
 
-    /// No grant on the credentials directory or inside it is ever asked for,
+    /// No grant on a private directory or inside it is ever asked for,
     /// whether it exists yet or not, while a grant on its parent still is.
     #[test]
-    fn grants_on_the_credentials_directory_are_refused_up_front() {
+    fn grants_on_the_private_directories_are_refused_up_front() {
+        for name in ["credentials", "run"] {
+            grants_are_refused_up_front(name);
+        }
+    }
+
+    fn grants_are_refused_up_front(name: &str) {
         use crate::assistant::sandbox::{profile::SandboxPathGrant, SandboxPathAccess};
         use FilesystemPathAccess::{ReadOnly, ReadWrite};
         let temp = tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let app = home.join(".clai");
-        let credentials = app.join("credentials");
+        let private = app.join(name);
         let workspace = app.join("workspaces/ws");
         fs::create_dir_all(workspace.join(".clai/memory")).unwrap();
         for exists in [false, true] {
             if exists {
-                fs::create_dir(&credentials).unwrap();
+                fs::create_dir(&private).unwrap();
             }
             let policy = EffectiveFilesystemPolicy::compile_with(
                 &workspace,
@@ -4711,7 +4718,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            for path in [credentials.clone(), credentials.join("credentials.json")] {
+            for path in [private.clone(), private.join("file")] {
                 for access in [ReadOnly, ReadWrite] {
                     let refusal = grant_refusal(&policy, &path, access)
                         .unwrap_or_else(|| panic!("{} should be refused", path.display()));

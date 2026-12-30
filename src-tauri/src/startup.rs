@@ -57,7 +57,7 @@ pub fn prepare_directories() {
         tracing::warn!(path = %agents_root.display(), "Failed to create agents directory: {}", e);
     }
     #[cfg(unix)]
-    assistant::sandbox::filesystem::ensure_credentials_dir(&paths::clai_home());
+    assistant::sandbox::filesystem::ensure_private_dirs(&paths::clai_home());
 }
 
 /// First-run convenience: if the user has no provider connections yet,

@@ -3498,19 +3498,25 @@ else:
         );
     }
 
-    /// The credentials file cannot be found, listed or read from a shell,
-    /// with a grant over its directory or on the directory itself, and a
-    /// write there lands in the private mask, never on the host.
+    /// A file in a private directory cannot be found, listed or read from a
+    /// shell, with a grant over the directory or on it, and a write there
+    /// lands in the sandbox's own mask, never on the host.
     #[tokio::test]
-    async fn credentials_are_unreachable_inside_the_sandbox() {
+    async fn private_directories_are_unreachable_inside_the_sandbox() {
+        for name in ["credentials", "run"] {
+            is_unreachable_inside_the_sandbox(name).await;
+        }
+    }
+
+    async fn is_unreachable_inside_the_sandbox(name: &str) {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let app = home.join(".clai");
         let workspace = app.join("workspaces").join("ws");
-        let credentials = app.join("credentials");
+        let private = app.join(name);
         std::fs::create_dir_all(workspace.join(".clai/memory")).unwrap();
-        super::super::filesystem::ensure_credentials_dir(&app);
-        let file = credentials.join("credentials.json");
+        super::super::filesystem::ensure_private_dirs(&app);
+        let file = private.join("file");
         std::fs::write(&file, "secret").unwrap();
         let script = format!(
             "if stat '{file}' >/dev/null 2>&1; then echo \"stat {file}\"; fi; \\
@@ -3519,7 +3525,7 @@ else:
              (echo pwned > '{file}'; echo planted > '{dir}/planted') 2>/dev/null; \\
              echo done",
             file = file.display(),
-            dir = credentials.display(),
+            dir = private.display(),
         );
         let grant = |path: &Path, access| SandboxPathGrant {
             host_path: path.to_path_buf(),
@@ -3528,10 +3534,10 @@ else:
         for grants in [
             vec![grant(&home, SandboxPathAccess::ReadOnly)],
             vec![grant(&home, SandboxPathAccess::ReadWrite)],
-            vec![grant(&credentials, SandboxPathAccess::ReadWrite)],
+            vec![grant(&private, SandboxPathAccess::ReadWrite)],
             vec![
                 grant(&home, SandboxPathAccess::ReadOnly),
-                grant(&credentials, SandboxPathAccess::ReadOnly),
+                grant(&private, SandboxPathAccess::ReadOnly),
                 grant(&file, SandboxPathAccess::ReadOnly),
             ],
         ] {
@@ -3571,7 +3577,7 @@ else:
             };
             assert_eq!(output.stdout.trim_end(), "done", "grants: {grants:?}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret");
-            assert!(!credentials.join("planted").exists(), "grants: {grants:?}");
+            assert!(!private.join("planted").exists(), "grants: {grants:?}");
         }
     }
 
