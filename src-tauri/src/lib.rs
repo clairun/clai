@@ -76,6 +76,14 @@ pub mod runtime {
     pub use crate::assistant::runtime::{cancel_run, live_run_count, register_run, LiveRunKey};
 }
 
+/// The core as its own process and its client, for the integration tests that
+/// run them: no command starts it yet.
+#[doc(hidden)]
+pub mod core_process {
+    pub use crate::core::client::{Client, Event, RequestError};
+    pub use crate::core::process::run;
+}
+
 /// Shared application state accessible from all commands.
 ///
 /// This struct holds all the shared resources that commands need access to.
@@ -366,7 +374,9 @@ pub fn run() {
         .manage(state)
         .manage(window_core::WindowRegistry::new())
         .manage(attention_notifications::AttentionNotifications::default())
-        // Setup hook - runs after app is built, gives us AppHandle
+        // Setup hook - runs after app is built, gives us AppHandle.
+        // `core::process::run` runs the core's steps among these for a core
+        // with no window: a step added to one belongs in both.
         .setup(move |app| {
             // Before any window exists, so before any command.
             app.manage(core::methods::Core {

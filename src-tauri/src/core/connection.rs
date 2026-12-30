@@ -1,0 +1,637 @@
+//! The core's connection to its clients on this computer: JSON-RPC 2.0, one
+//! message per line, over a Unix socket or a Windows named pipe. A client
+//! sends requests; it gets their replies and, from its first request on, every
+//! engine event as a notification with the name and payload the window gets.
+
+use std::convert::Infallible;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::methods::{self, Core};
+use crate::assistant::approvals::permissions::AttentionUpdate;
+use crate::assistant::events::ASSISTANT_EVENT_NAME;
+use crate::assistant::host::{
+    ApprovalKind, ApprovalRequest, EngineEvent, EngineHost, RequestRoute, UserRequest,
+};
+use crate::desktop_host::event_names;
+
+/// The longest request, in bytes: a message with its pictures.
+const MAX_REQUEST: usize = 64 * 1024 * 1024;
+/// How many messages may wait for a client to read them. A client with more
+/// waiting is disconnected: the engine never waits for one.
+const MAX_WAITING: usize = 1024;
+/// The pause after the system refused a new connection.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+/// The method answered with an error, which is in `data`.
+const METHOD_FAILED: i32 = -32000;
+
+/// The connected clients: the host of a core with no window.
+#[derive(Default)]
+pub struct Clients(Mutex<Vec<ClientQueue>>);
+
+/// The lines waiting for one client.
+#[derive(Clone)]
+struct ClientQueue {
+    lines: mpsc::Sender<Arc<str>>,
+    fell_behind: CancellationToken,
+}
+
+impl Clients {
+    fn add(&self, client: ClientQueue) {
+        let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.push(client);
+    }
+
+    /// Queues the event for every client and forgets those that are gone or
+    /// too far behind.
+    fn send(&self, name: &str, payload: impl Serialize) -> Result<(), String> {
+        let payload = serde_json::to_string(&payload)
+            .map_err(|error| format!("Failed to send {name}: {error}"))?;
+        let line: Arc<str> =
+            format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{name}\",\"params\":{payload}}}\n").into();
+        let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.retain(|client| {
+            let queued = client.lines.try_send(line.clone()).is_ok();
+            if !queued {
+                client.fell_behind.cancel();
+            }
+            queued
+        });
+        Ok(())
+    }
+
+    fn send_attention(
+        &self,
+        kind: ApprovalKind,
+        workspace_id: Option<&str>,
+        pending_count: u32,
+    ) -> Result<(), String> {
+        let update = AttentionUpdate {
+            workspace_id: workspace_id.map(str::to_string),
+            pending_count,
+        };
+        self.send(event_names(kind).attention, update)
+    }
+}
+
+impl EngineHost for Clients {
+    fn publish(&self, event: EngineEvent<'_>) -> Result<(), String> {
+        match event {
+            EngineEvent::Conversation(envelope) => self.send(ASSISTANT_EVENT_NAME, envelope),
+            EngineEvent::ApprovalRequested { request, pending } => {
+                let kind = request.kind();
+                let name = event_names(kind).requested;
+                match request {
+                    ApprovalRequest::Permission(request) => self.send(name, request),
+                    ApprovalRequest::PathGrant(request) => self.send(name, request),
+                    ApprovalRequest::NetworkAccess(request) => self.send(name, request),
+                }?;
+                self.send_attention(kind, request.workspace_id(), pending)
+            }
+            EngineEvent::ApprovalResolved {
+                kind,
+                request_id,
+                workspace_id,
+                pending,
+            } => {
+                let payload = json!({ "requestId": request_id });
+                self.send(event_names(kind).resolved, payload)?;
+                self.send_attention(kind, workspace_id, pending)
+            }
+        }
+    }
+
+    /// Also with no client: the request waits and is listed to the next one.
+    fn route_request(&self, _request: UserRequest<'_>) -> RequestRoute {
+        RequestRoute::AskUser
+    }
+}
+
+/// `params` are by name only; [`methods::call`] refuses anything else.
+#[derive(Deserialize)]
+struct Request {
+    jsonrpc: String,
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+/// The request on `line`, or the reply that refuses it.
+fn parse(line: &[u8]) -> Result<Request, String> {
+    let request: Request = serde_json::from_slice(line).map_err(|error| {
+        let code = if error.is_data() {
+            INVALID_REQUEST
+        } else {
+            PARSE_ERROR
+        };
+        error_reply(&Value::Null, code, &error.to_string(), None)
+    })?;
+    if request.jsonrpc != "2.0" {
+        let message = "expected jsonrpc 2.0";
+        return Err(error_reply(&request.id, INVALID_REQUEST, message, None));
+    }
+    Ok(request)
+}
+
+fn error_reply(id: &Value, code: i32, message: &str, data: Option<Value>) -> String {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    format!(
+        "{}\n",
+        json!({ "jsonrpc": "2.0", "id": id, "error": error })
+    )
+}
+
+/// Runs the method and returns its reply. The result is the method's own
+/// text: through a `Value` its fields would be sorted.
+async fn answer(core: &Core, request: Request) -> String {
+    let Request { id, method, .. } = &request;
+    let Some(reply) = methods::call(core, method, &request.params) else {
+        let message = format!("no method `{method}`");
+        return error_reply(id, METHOD_NOT_FOUND, &message, None);
+    };
+    match reply.await {
+        Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n"),
+        Err(error) => error_reply(id, METHOD_FAILED, "the method failed", Some(error)),
+    }
+}
+
+/// Serves one client until it leaves, falls behind or sends a request that is
+/// too long. Its requests run side by side, as the window's do, and one that
+/// started runs to its end without it.
+async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Clients>) {
+    let (read, mut write) = tokio::io::split(stream);
+    let (lines, mut waiting) = mpsc::channel::<Arc<str>>(MAX_WAITING);
+    let client = ClientQueue {
+        lines,
+        fell_behind: CancellationToken::new(),
+    };
+    let write_lines = async {
+        while let Some(line) = waiting.recv().await {
+            if write.write_all(line.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = client.fell_behind.cancelled() => {
+            tracing::warn!("Disconnected a client that fell behind");
+        }
+        () = write_lines => {}
+        () = read_requests(read, &core, &clients, &client) => {}
+    }
+}
+
+async fn read_requests(
+    read: impl AsyncRead + Unpin,
+    core: &Core,
+    clients: &Clients,
+    client: &ClientQueue,
+) {
+    let mut read = BufReader::new(read);
+    let mut receives_events = false;
+    loop {
+        let mut line = Vec::new();
+        let mut limited = (&mut read).take(MAX_REQUEST as u64 + 1);
+        if limited.read_until(b'\n', &mut line).await.is_err() || !line.ends_with(b"\n") {
+            if line.len() > MAX_REQUEST {
+                tracing::warn!("Disconnected a client whose request is over {MAX_REQUEST} bytes");
+            }
+            return;
+        }
+        let request = match parse(&line) {
+            Ok(request) => request,
+            Err(reply) => {
+                let _ = client.lines.send(reply.into()).await;
+                continue;
+            }
+        };
+        if !receives_events {
+            clients.add(client.clone());
+            receives_events = true;
+        }
+        let (core, lines) = (core.clone(), client.lines.clone());
+        tokio::spawn(async move {
+            let _ = lines.send(answer(&core, request).await.into()).await;
+        });
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{listen, open, Stream};
+
+#[cfg(unix)]
+mod unix {
+    use std::path::PathBuf;
+
+    use tokio::net::{UnixListener, UnixStream};
+
+    use super::*;
+    use crate::assistant::sandbox::filesystem::RUN_DIR;
+
+    pub type Stream = UnixStream;
+
+    fn socket(home: &Path) -> PathBuf {
+        home.join(RUN_DIR).join("core.sock")
+    }
+
+    /// Serves the clients of the profile at `home`, whose lock the caller
+    /// holds. Returns only when it cannot listen.
+    pub async fn listen(home: &Path, core: Core, clients: Arc<Clients>) -> io::Result<Infallible> {
+        let socket = socket(home);
+        // Left by a core that was killed. `bind` reports one still there.
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => match stream.peer_cred() {
+                    Ok(peer) if peer.uid() == own => {
+                        tokio::spawn(serve(stream, core.clone(), clients.clone()));
+                    }
+                    peer => tracing::warn!(?peer, "Refused a client that is not the core's user"),
+                },
+                Err(error) => {
+                    tracing::warn!("Could not accept a client: {error}");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+
+    pub async fn open(home: &Path) -> io::Result<Stream> {
+        UnixStream::connect(socket(home)).await
+    }
+}
+
+#[cfg(windows)]
+pub use windows::{listen, open, Stream};
+
+#[cfg(windows)]
+mod windows {
+    use std::fmt::Write;
+
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+
+    use super::*;
+
+    pub type Stream = NamedPipeClient;
+
+    /// The pipe of the profile: its full path, with every character but
+    /// letters and digits as its code, since a pipe's name holds no `\`.
+    fn pipe(home: &Path) -> io::Result<String> {
+        let mut name = String::from(r"\\.\pipe\clai-");
+        for character in home.canonicalize()?.to_string_lossy().chars() {
+            if character.is_alphanumeric() {
+                name.push(character);
+            } else {
+                let _ = write!(name, "-{:x}-", u32::from(character));
+            }
+        }
+        Ok(name)
+    }
+
+    /// Another user of this computer may open the pipe but, by its default
+    /// access, only to read, and [`serve`] sends nothing before a request.
+    fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create(name)
+    }
+
+    /// Serves the clients of the profile at `home`, whose lock the caller
+    /// holds. Returns only when it cannot listen.
+    pub async fn listen(home: &Path, core: Core, clients: Arc<Clients>) -> io::Result<Infallible> {
+        let name = pipe(home)?;
+        let mut server = create(&name, true)?;
+        loop {
+            let connected = server.connect().await;
+            // Each instance serves one client: the next one waits before this
+            // one is handed over.
+            let next = loop {
+                match create(&name, false) {
+                    Ok(next) => break next,
+                    Err(error) => {
+                        tracing::warn!("Could not wait for a client: {error}");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                    }
+                }
+            };
+            let stream = std::mem::replace(&mut server, next);
+            match connected {
+                Ok(()) => {
+                    tokio::spawn(serve(stream, core.clone(), clients.clone()));
+                }
+                Err(error) => tracing::warn!("Could not accept a client: {error}"),
+            }
+        }
+    }
+
+    #[allow(clippy::unused_async, reason = "the same signature as on Unix")]
+    pub async fn open(home: &Path) -> io::Result<Stream> {
+        ClientOptions::new().open(pipe(home)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use tokio::io::DuplexStream;
+
+    use super::*;
+    use crate::assistant::approvals::network_access;
+    use crate::assistant::approvals::path_grants::{PathGrantAttentionUpdate, PathGrantRequest};
+    use crate::assistant::approvals::permissions::PermissionRequest;
+    use crate::assistant::events::{AssistantEventEnvelope, AssistantUiEvent};
+    use crate::commands::path_grants::approval_destination_tests::Fixture;
+    use crate::config::FilesystemPathAccess;
+    use crate::core::client::{Client, Event};
+
+    struct Served {
+        _fixture: Fixture,
+        core: Core,
+        clients: Arc<Clients>,
+    }
+
+    impl Served {
+        fn new() -> Self {
+            let fixture = Fixture::new();
+            let clients = Arc::new(Clients::default());
+            let core = Core {
+                state: fixture.state.clone(),
+                host: clients.clone(),
+            };
+            Self {
+                _fixture: fixture,
+                core,
+                clients,
+            }
+        }
+
+        fn connect(&self) -> Client<DuplexStream> {
+            let (near, far) = tokio::io::duplex(4096);
+            tokio::spawn(serve(far, self.core.clone(), self.clients.clone()));
+            Client::new(near)
+        }
+
+        /// A client that gets events.
+        async fn listener(&self) -> Client<DuplexStream> {
+            let mut client = self.connect();
+            let reply = client.call("app_live_run_count", json!({})).await;
+            reply.unwrap().unwrap();
+            client
+        }
+
+        fn publish(&self, number: usize) {
+            let event = conversation(number);
+            let published = self.clients.publish(EngineEvent::Conversation(&event));
+            published.unwrap();
+        }
+    }
+
+    fn conversation(number: usize) -> AssistantEventEnvelope {
+        AssistantEventEnvelope {
+            session_id: "session".to_string(),
+            run_id: None,
+            workspace_id: "ws".to_string(),
+            timestamp: 1,
+            event: AssistantUiEvent::AskUserResolved {
+                pending_id: number.to_string(),
+            },
+        }
+    }
+
+    async fn bounded<T>(work: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, work).await.expect("in time")
+    }
+
+    async fn next(client: &mut Client<DuplexStream>) -> Event {
+        bounded(client.event()).await.unwrap()
+    }
+
+    /// The reply to `line`, sent as it is.
+    async fn raw(client: &mut Client<DuplexStream>, line: &str) -> Value {
+        client.send_line(line).await.unwrap();
+        let reply = bounded(client.receive_line()).await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_no_known_request_gets_an_error() {
+        let served = Served::new();
+        let mut client = served.connect();
+        for (line, code, id) in [
+            ("{", PARSE_ERROR, json!(null)),
+            ("", PARSE_ERROR, json!(null)),
+            ("[]", INVALID_REQUEST, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","method":"m"}"#,
+                INVALID_REQUEST,
+                json!(null),
+            ),
+            (
+                r#"{"jsonrpc":"1.0","id":4,"method":"m"}"#,
+                INVALID_REQUEST,
+                json!(4),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"a","method":"m"}"#,
+                METHOD_NOT_FOUND,
+                json!("a"),
+            ),
+        ] {
+            let reply = raw(&mut client, line).await;
+            assert_eq!(reply["error"]["code"], code, "{line}: {reply}");
+            assert_eq!(reply["id"], id, "{line}: {reply}");
+            assert_eq!(reply["jsonrpc"], "2.0");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_and_an_error_arrive_as_the_method_gave_them() {
+        let served = Served::new();
+        let mut client = served.connect();
+
+        let method = "provider_connection_list_available";
+        let direct = methods::call(&served.core, method, &json!({})).unwrap();
+        let direct = direct.await.unwrap();
+        let through_value: Value = serde_json::from_str(&direct).unwrap();
+        assert_ne!(
+            direct,
+            through_value.to_string(),
+            "the check sees a reordering"
+        );
+        let result = bounded(client.call(method, json!({}))).await.unwrap();
+        assert_eq!(result.unwrap(), direct);
+
+        let params = json!({ "requestId": "gone", "decision": { "kind": "allowOnce" } });
+        let failed = bounded(client.call("submit_permission_decision", params)).await;
+        let error = failed.unwrap().unwrap_err();
+        assert_eq!(error.code, i64::from(METHOD_FAILED));
+        let text = "No pending approval with request_id `gone` (already resolved or cleared)";
+        assert_eq!(error.data, Some(json!(text)));
+    }
+
+    #[tokio::test]
+    async fn events_start_with_the_first_valid_request() {
+        let served = Served::new();
+        let mut client = served.connect();
+        assert_eq!(raw(&mut client, "{").await["error"]["code"], PARSE_ERROR);
+        served.publish(1);
+
+        let reply = bounded(client.call("app_live_run_count", json!({}))).await;
+        reply.unwrap().unwrap();
+        served.publish(2);
+
+        let expected = serde_json::to_string(&conversation(2)).unwrap();
+        assert_eq!(next(&mut client).await.payload, expected);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_too_long_ends_only_its_own_connection() {
+        let served = Served::new();
+        let mut other = served.listener().await;
+        let mut client = served.connect();
+        let request = |length: usize| {
+            let start = r#"{"jsonrpc":"2.0","id":1,"method":"m","params":""#;
+            format!("{start}{}\"}}", "a".repeat(length - start.len() - 2))
+        };
+
+        let longest = bounded(raw(&mut client, &request(MAX_REQUEST))).await;
+        assert_eq!(longest["error"]["code"], METHOD_NOT_FOUND);
+        // The write fails once the core stops reading.
+        let _ = bounded(client.send_line(&request(MAX_REQUEST + 1))).await;
+        let ended = bounded(client.receive_line()).await.unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof);
+
+        served.publish(1);
+        next(&mut other).await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_dropped_and_the_others_go_on() {
+        let served = Served::new();
+        let mut stalled = served.listener().await;
+        let mut reading = served.listener().await;
+
+        let total = 2 * MAX_WAITING;
+        for number in 0..total {
+            served.publish(number);
+            let event = next(&mut reading).await;
+            let expected = serde_json::to_string(&conversation(number)).unwrap();
+            assert_eq!(event.payload, expected);
+        }
+
+        let mut received = 0;
+        while bounded(stalled.event()).await.is_ok() {
+            received += 1;
+        }
+        assert!(received < total, "it was never dropped");
+    }
+
+    /// The names and payloads of `impl EngineHost for AppHandle`.
+    #[tokio::test]
+    async fn each_event_has_the_name_and_payload_the_window_gets() {
+        let served = Served::new();
+        let mut client = served.listener().await;
+        let mut expect = async |event: EngineEvent<'_>, expected: Vec<(&str, String)>| {
+            served.clients.publish(event).unwrap();
+            for (name, payload) in expected {
+                let event = next(&mut client).await;
+                assert_eq!((event.name.as_str(), event.payload), (name, payload));
+            }
+        };
+        fn text(payload: &impl Serialize) -> String {
+            serde_json::to_string(payload).unwrap()
+        }
+
+        let envelope = conversation(1);
+        let expected = vec![("assistant://event", text(&envelope))];
+        expect(EngineEvent::Conversation(&envelope), expected).await;
+
+        let state = &served.core.state;
+        let ws = || Some("ws".to_string());
+        let permission =
+            PermissionRequest::for_agent(state, ws(), None, "git push".into(), Vec::new());
+        let path = PathGrantRequest {
+            request_id: "path".to_string(),
+            workspace_id: ws(),
+            agent_id: None,
+            agent_name: None,
+            requested_path: "/srv".to_string(),
+            requested_access: FilesystemPathAccess::ReadOnly,
+            reason: "test".to_string(),
+        };
+        let network = network_access::tests::request(Some("ws"), None, "mirror.example.org");
+        let attention = |pending_count| {
+            text(&AttentionUpdate {
+                workspace_id: ws(),
+                pending_count,
+            })
+        };
+        // The desktop has a type of its own for path grants.
+        let path_attention = text(&PathGrantAttentionUpdate {
+            workspace_id: ws(),
+            pending_count: 2,
+        });
+        assert_eq!(path_attention, attention(2));
+        for (request, payload, requested, resolved, attended) in [
+            (
+                ApprovalRequest::Permission(&permission),
+                text(&permission),
+                "permissions://request",
+                "permissions://resolved",
+                "permissions://attention",
+            ),
+            (
+                ApprovalRequest::PathGrant(&path),
+                text(&path),
+                "path-grants://request",
+                "path-grants://resolved",
+                "path-grants://attention",
+            ),
+            (
+                ApprovalRequest::NetworkAccess(&network),
+                text(&network),
+                "network-access://request",
+                "network-access://resolved",
+                "network-access://attention",
+            ),
+        ] {
+            let event = EngineEvent::ApprovalRequested {
+                request,
+                pending: 2,
+            };
+            expect(event, vec![(requested, payload), (attended, attention(2))]).await;
+            let event = EngineEvent::ApprovalResolved {
+                kind: request.kind(),
+                request_id: "id",
+                workspace_id: Some("ws"),
+                pending: 1,
+            };
+            let payload = r#"{"requestId":"id"}"#.to_string();
+            expect(event, vec![(resolved, payload), (attended, attention(1))]).await;
+        }
+    }
+}

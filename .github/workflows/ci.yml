@@ -99,6 +99,16 @@ jobs:
           CLAI_REQUIRE_BUS_PROXY: 1
         run: cargo test
 
+      # Runs the core and its clients under two user ids, which needs root.
+      # Only here: this machine is thrown away after the job.
+      - name: Core connection between two users
+        working-directory: src-tauri
+        run: |
+          program=$(cargo test --no-run --test core_process --message-format=json |
+            jq -r 'select(.target.name == "core_process" and .executable != null).executable')
+          sudo "$program" --ignored --exact linux::only_the_cores_user_reaches_it | tee two-users.log
+          grep -q '1 passed' two-users.log
+
       - name: Build Tauri app (debug, no bundle)
         run: npm run tauri -- build --debug --no-bundle
 

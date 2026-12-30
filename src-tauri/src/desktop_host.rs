@@ -94,13 +94,13 @@ impl EngineHost for AppHandle {
 }
 
 /// The names the frontend listens to for one kind of approval.
-struct EventNames {
-    requested: &'static str,
-    resolved: &'static str,
-    attention: &'static str,
+pub(crate) struct EventNames {
+    pub(crate) requested: &'static str,
+    pub(crate) resolved: &'static str,
+    pub(crate) attention: &'static str,
 }
 
-fn event_names(kind: ApprovalKind) -> EventNames {
+pub(crate) fn event_names(kind: ApprovalKind) -> EventNames {
     match kind {
         ApprovalKind::Permission => EventNames {
             requested: PERMISSION_REQUEST_EVENT,
