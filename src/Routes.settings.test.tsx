@@ -1,0 +1,195 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Outlet, useLocation } from 'react-router';
+import type { WorkspaceDetails, WorkspaceListEntry } from './generated/bindings';
+
+// A notification click arrives as `window://navigate`. The routes, the rail,
+// the workspace page and its settings window are the real ones; the backend is
+// replaced at `invoke`, and the desktop side that sends the event is not here.
+type Handler = (event: { payload: unknown }) => void;
+const windowListeners = vi.hoisted(() => new Map<string, Handler>());
+const invoke = vi.hoisted(() => vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn(async () => {}) }));
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => ({
+    listen: async (name: string, handler: Handler) => {
+      windowListeners.set(name, handler);
+      return () => windowListeners.delete(name);
+    },
+  }),
+}));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({ isVisible: async () => true, isMinimized: async () => false, onResized: async () => () => {} }),
+}));
+vi.mock('./layouts/MainLayout', () => ({ default: () => <Outlet /> }));
+vi.mock('./components/TerminalEmulator/WorkspaceTerminal', () => ({ default: () => null }));
+vi.mock('./workspace/components/WorkspaceContextBar', () => ({ default: () => null }));
+vi.mock('./components/Settings/AgentBehaviorForm', () => ({ AgentBehaviorForm: () => null }));
+
+import AppRoutes from './Routes';
+import { WindowUiProvider } from './windowUi';
+
+const TITLES: Record<string, string> = { a: 'Alpha', b: 'Beta', c: 'Gamma' };
+const entry = (id: string) => ({
+  id, kind: 'general', title: TITLES[id], enabled: true, messageCount: 0n, runningTaskCount: 0n,
+  connectedWorkspaceIds: [], refusesWorkspaceWork: false, serviceDescription: '', updatedAt: 1n,
+}) as unknown as WorkspaceListEntry;
+const detailsOf = (id: string) => ({
+  workspaceId: id, kind: 'general', title: TITLES[id], tasks: [], taskTotal: 0n, runs: [], memories: [],
+  assignedAgents: [{ id: `main-${id}`, workspaceId: id, isDefault: true, displayName: 'Main', enabled: true, providerConnectionIds: [], skillIds: [], selectedMcpServerIds: [] }],
+  defaultWorkspaceAgentId: `main-${id}`, rootPath: `/tmp/${id}`, providerConnectionIds: [], providerConnectionNames: [],
+  selectedMcpServerIds: [], disabledMcpServerIds: [], session: null, artifactCount: 0n, queuedMessageIds: [], enabled: true,
+}) as unknown as WorkspaceDetails;
+
+let saveTitle: () => Promise<unknown>;
+let readDetails: (id: string) => Promise<WorkspaceDetails>;
+
+beforeEach(() => {
+  saveTitle = async () => null;
+  readDetails = async (id) => detailsOf(id);
+  invoke.mockImplementation(async (command, args) => {
+    switch (command) {
+      case 'workspace_list': return ['a', 'b', 'c'].map(entry);
+      case 'workspace_get_details': return readDetails(args!.workspaceId as string);
+      case 'workspace_set_title': return saveTitle();
+      case 'get_scheduler_paused': return false;
+      case 'get_app_update_status': return { update: null, support: null };
+      default: return null;
+    }
+  });
+});
+
+const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
+const path = () => screen.getByTestId('path').textContent;
+const railRow = () => document.querySelector<HTMLElement>('[data-workspace-id="a"]');
+const settings = () => screen.queryByRole('dialog', { name: /settings$/ });
+const title = () => screen.getByLabelText(/^Title/);
+const question = () => screen.queryByText('Save your changes before leaving?');
+const answer = (name: string) => userEvent.click(within(settings()!).getByRole('button', { name }));
+const savedTitles = () => invoke.mock.calls.filter(([command]) => command === 'workspace_set_title').map(([, args]) => args);
+const clickNotification = (workspaceId: string) =>
+  act(async () => windowListeners.get('window://navigate')!({ payload: { workspaceId } }));
+
+const renderApp = async () => {
+  render(
+    <WindowUiProvider><MemoryRouter initialEntries={['/workspace/a']}>
+      <Path />
+      <AppRoutes />
+    </MemoryRouter></WindowUiProvider>
+  );
+  await waitFor(() => expect(windowListeners.has('window://navigate')).toBe(true));
+  await waitFor(() => expect(railRow()).toBeInTheDocument());
+};
+
+// The two places that open the settings of workspace `a`.
+const fromTheRail = async () => {
+  await userEvent.click(within(railRow()!).getByRole('button', { name: 'More actions' }));
+  await userEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+  await screen.findByRole('dialog', { name: 'Alpha settings' });
+};
+const fromThePage = async () => {
+  await userEvent.click(await screen.findByRole('button', { name: /^1 agents/ }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+  await userEvent.click(within(settings()!).getByRole('button', { name: 'General' }));
+};
+
+describe('a notification for another workspace', () => {
+  it('opens it at once while no settings window is open', async () => {
+    await renderApp();
+    await clickNotification('b');
+    expect(path()).toBe('/workspace/b');
+  });
+
+  describe.each([['the rail', fromTheRail], ['the page', fromThePage]])('with settings opened from %s', (_from, openSettings) => {
+    const edit = async () => {
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+    };
+
+    it('closes them and opens it when nothing was edited', async () => {
+      await renderApp();
+      await openSettings();
+      await clickNotification('b');
+      expect(path()).toBe('/workspace/b');
+      expect(settings()).toBeNull();
+    });
+
+    it('leaves them open when this window already shows that workspace', async () => {
+      await edit();
+      await clickNotification('a');
+      expect(question()).toBeNull();
+      expect(title()).toHaveValue('Alpha API');
+    });
+
+    it('asks first, and Stay keeps the draft, the workspace and the focus', async () => {
+      await edit();
+      await clickNotification('b');
+      expect(question()).toBeInTheDocument();
+      expect(path()).toBe('/workspace/a');
+      // Again while the question is up: focus is now on its Stay button.
+      await clickNotification('c');
+
+      await answer('Stay');
+      expect(question()).toBeNull();
+      expect(path()).toBe('/workspace/a');
+      expect(title()).toHaveValue('Alpha API');
+      expect(title()).toHaveFocus();
+    });
+
+    it('discards without saving, then opens the one clicked last', async () => {
+      await edit();
+      await clickNotification('b');
+      await clickNotification('c');
+      await answer('Discard');
+      expect(path()).toBe('/workspace/c');
+      expect(settings()).toBeNull();
+      expect(savedTitles()).toEqual([]);
+    });
+
+    it('saves the workspace that was edited before it opens the other', async () => {
+      let finishSave = () => {};
+      saveTitle = () => new Promise((resolve) => { finishSave = () => resolve(null); });
+      await edit();
+      await clickNotification('b');
+      await answer('Save');
+      expect(path()).toBe('/workspace/a');
+      expect(settings()).toBeInTheDocument();
+
+      await act(async () => finishSave());
+      await waitFor(() => expect(path()).toBe('/workspace/b'));
+      expect(settings()).toBeNull();
+      expect(savedTitles()).toEqual([{ workspaceId: 'a', title: 'Alpha API' }]);
+      // The re-read of the edited workspace did not land on this page.
+      await waitFor(() => expect(document.querySelector('h1')).toHaveTextContent('Beta'));
+    });
+
+    it('stays, with the draft and the reason, when the save fails', async () => {
+      saveTitle = async () => { throw new Error('disk full'); };
+      await edit();
+      await clickNotification('b');
+      await answer('Save');
+      expect(await within(settings()!).findAllByText('disk full')).not.toHaveLength(0);
+      expect(path()).toBe('/workspace/a');
+      expect(title()).toHaveValue('Alpha API');
+    });
+
+    it('does not let a finishing save undo a later click', async () => {
+      await edit();
+      await clickNotification('b');
+      let finishRead = () => {};
+      readDetails = (id) => (id === 'a'
+        ? new Promise((resolve) => { finishRead = () => resolve({ ...detailsOf('a'), title: 'Alpha API' }); })
+        : Promise.resolve(detailsOf(id)));
+      await answer('Save');
+      await clickNotification('c');
+      await act(async () => finishRead());
+      // The page read as edited until now, so the later click was asked about.
+      await answer('Discard');
+      expect(path()).toBe('/workspace/c');
+      expect(settings()).toBeNull();
+    });
+  });
+});

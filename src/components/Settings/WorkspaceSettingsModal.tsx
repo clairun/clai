@@ -54,6 +54,7 @@ const scheduleSummary = (details: WorkspaceDetails | null): string => {
 // Keep in sync with WorkspaceContextBar: the self-loading context bar
 // listens for this to refetch its workspace details after a settings save.
 import { notifySettingsChanged } from '../../utils/settingsEvents';
+import { onLeaveWorkspace } from '../../utils/workspaceUiEvents';
 
 const WORKSPACE_SETTINGS_CHANGED_EVENT = 'workspace-settings-changed';
 
@@ -113,6 +114,8 @@ const SettingsWindow = ({
   const focusNext = useRef<FocusTarget | null>('nav');
   // What had focus when the leave question opened; Stay hands it back.
   const leaveFocus = useRef<HTMLElement | null>(null);
+  // Where the user last asked to go. A save still finishing must not undo it.
+  const lastLeave = useRef<(() => void) | null>(null);
 
   const showPage = useCallback((next: Selection, focus: FocusTarget | null) => {
     focusNext.current = focus;
@@ -213,13 +216,15 @@ const SettingsWindow = ({
 
   const leave = useCallback((go: () => void) => {
     if (saving) return;
+    lastLeave.current = go;
     if (!dirty) {
       go();
       return;
     }
-    leaveFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Asked again while the question is up, focus is on its own buttons.
+    if (!pendingLeave) leaveFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPendingLeave(() => go);
-  }, [saving, dirty]);
+  }, [saving, dirty, pendingLeave]);
 
   const stay = useCallback(() => {
     setPendingLeave(null);
@@ -234,6 +239,9 @@ const SettingsWindow = ({
 
   const handleClose = useCallback(() => leave(onClose), [leave, onClose]);
 
+  // A notification for another workspace: close, so that it is seen.
+  useEffect(() => onLeaveWorkspace((go) => leave(() => { onClose(); go(); })), [leave, onClose]);
+
   const answerLeave = useCallback(async (answer: 'stay' | 'discard' | 'save') => {
     const go = pendingLeave;
     if (!go || answer === 'stay') {
@@ -245,7 +253,7 @@ const SettingsWindow = ({
       stay();
       return;
     }
-    go();
+    if (lastLeave.current === go) go();
   }, [pendingLeave, savePage, stay]);
 
   // Escape, innermost first: answer Stay to an open question, let a search
