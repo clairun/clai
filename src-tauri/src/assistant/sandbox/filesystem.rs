@@ -613,9 +613,8 @@ fn link_targets(app: &Path) -> Result<Vec<PathBuf>, String> {
     let mut targets = Vec::new();
     for entry in entries {
         let path = entry.map_err(|error| unresolved(app, &error))?.path();
-        if path.is_symlink() {
-            targets.extend(try_target(path)?);
-        }
+        // Anything but a symlink is its own target.
+        targets.extend(try_target(path.clone())?.filter(|target| *target != path));
     }
     Ok(targets)
 }
@@ -1399,6 +1398,8 @@ mod tests {
         let compile = || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(&app));
 
         set_mode(&locked, 0o000);
+        // Neither target exists, so a user whom modes do not restrict gets an
+        // error too.
         for target in [base.join("missing"), locked.join("target")] {
             for name in ["agents", "credentials", "skills"] {
                 let link = app.join(name);
@@ -1407,7 +1408,10 @@ mod tests {
                 fs::remove_file(&link).unwrap();
             }
         }
-        compile().expect("no links left");
+        let skills = app.join("skills");
+        fs::create_dir(&skills).unwrap();
+        std::os::unix::fs::symlink(base.join("missing"), skills.join("x")).unwrap();
+        compile().expect("only links directly inside the app directory count");
 
         if fs::read_dir(&locked).is_ok() {
             eprintln!("skipped: permissions do not restrict this user");
@@ -1416,6 +1420,7 @@ mod tests {
         // Its entries can be listed but not inspected, then the reverse.
         set_mode(&app, 0o600);
         assert_unresolved(compile(), &app.join("agents"));
+        link_targets(&app).expect_err("whether `skills` is a symlink is unknown");
         set_mode(&app, 0o300);
         assert_unresolved(compile(), &app);
     }
