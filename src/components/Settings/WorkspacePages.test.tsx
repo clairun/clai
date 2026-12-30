@@ -339,6 +339,31 @@ describe('SchedulePage', () => {
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
   });
 
+  const INVALID = 'Invalid cron expression: `2026` is not a valid day of the week (0-7 or Sun-Sat).';
+
+  it.each([false, true])('says why an invalid schedule cannot run and keeps its buttons (paused: %s)', async (schedulePaused) => {
+    const details = {
+      ...DETAILS,
+      scheduleEnabled: true,
+      schedulePaused,
+      scheduleKind: { type: 'cron', expression: '0 9 * * * 2026', timezone: 'UTC' },
+      scheduleError: INVALID,
+    } as WorkspaceDetails;
+    await act(async () => {
+      render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+    });
+
+    expect(screen.getByText('Invalid schedule')).toBeInTheDocument();
+    expect(screen.getByText(
+      'No next run can be planned. Correct the schedule and save. If a run was already scheduled, it may still start once.'
+    )).toBeInTheDocument();
+    expect(screen.getByText(INVALID)).toBeInTheDocument();
+    expect(screen.queryByText('Running')).toBeNull();
+    expect(screen.queryByText('Paused')).toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Run now' })).toHaveLength(schedulePaused ? 0 : 1);
+    expect(screen.getByRole('button', { name: schedulePaused ? 'Resume' : 'Pause' })).toBeEnabled();
+  });
+
   describe('next runs as time passes', () => {
     const NOW = Date.UTC(2026, 5, 1, 9, 0, 0);
 

@@ -322,6 +322,10 @@ export const SchedulePage = ({
 
   const paused = !!details?.schedulePaused;
   const savedOn = !!details?.scheduleEnabled;
+  const scheduleError = details?.scheduleError;
+  const [statusText, statusDot] = scheduleError
+    ? ['Invalid schedule', styles.dotInvalid]
+    : paused ? ['Paused', styles.dotPaused] : ['Running', styles.dotRunning];
 
   useReportDirty(
     enabled !== savedOn || JSON.stringify(draft) !== JSON.stringify(draftFrom(details?.scheduleKind)),
@@ -513,11 +517,8 @@ export const SchedulePage = ({
                 <>
                   <div className={styles.status}>
                     <span className={styles.statusLabel}>
-                      <span
-                        className={`${styles.dot} ${paused ? styles.dotPaused : styles.dotRunning}`}
-                        aria-hidden="true"
-                      />
-                      {paused ? 'Paused' : 'Running'}
+                      <span className={`${styles.dot} ${statusDot}`} aria-hidden="true" />
+                      {statusText}
                     </span>
                     <span className={styles.statusActions}>
                       {!paused && (
@@ -546,6 +547,14 @@ export const SchedulePage = ({
                       </button>
                     </span>
                   </div>
+                  {scheduleError && (
+                    <>
+                      <p className={form.lede}>
+                        No next run can be planned. Correct the schedule and save. If a run was already scheduled, it may still start once.
+                      </p>
+                      <p className={form.lede}>{scheduleError}</p>
+                    </>
+                  )}
                   {runNowSkipped && <p role="status">Run now skipped: session busy</p>}
                 </>
               ) : (

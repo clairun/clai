@@ -1182,6 +1182,33 @@ describe('Workspace header', () => {
     expect(screen.getByRole('button', { name: 'Pause schedule' })).toHaveTextContent('');
   });
 
+  it.each([false, true])('says in the header that the schedule is invalid, and why (paused: %s)', async (schedulePaused) => {
+    const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    getWorkspaceDetails.mockImplementation(async (_workspaceId, options) => {
+      // As the backend sends it: no countdown key when the schedule is invalid.
+      const { nextRunInSeconds: _omitted, ...details } = detailsFor(options, {
+        kind: 'agent',
+        runs: [{ id: 'run-1', status: 'completed', startedAt: 1n, completedAt: 2n }] as unknown as WorkspaceDetails['runs'],
+        scheduleEnabled: true,
+        schedulePaused,
+        scheduleKind: { type: 'cron', expression: '0 9 * * * 2026', timezone: localZone },
+        scheduleError: 'Invalid cron expression',
+      });
+      return details as WorkspaceDetails;
+    });
+    renderWorkspace();
+    const pill = await screen.findByTitle(
+      `Invalid schedule · cron: 0 9 * * * 2026, ${localZone} · Invalid cron expression`
+    );
+    expect(pill.textContent).toBe('Invalid schedule · cron: 0 9 * * * 2026');
+    expect(pill).toHaveClass(styles.schedulePillPaused!);
+    // The run summary, where the countdown would be, is on screen.
+    expect(screen.getByText(/^Last:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Next:/)).toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Run now' })).toHaveLength(schedulePaused ? 0 : 1);
+    expect(screen.getByRole('button', { name: schedulePaused ? 'Resume schedule' : 'Pause schedule' })).toBeInTheDocument();
+  });
+
   it('names a foreign cron zone in the schedule pill', async () => {
     const foreignZone = Intl.DateTimeFormat().resolvedOptions().timeZone === 'Asia/Tokyo' ? 'UTC' : 'Asia/Tokyo';
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>

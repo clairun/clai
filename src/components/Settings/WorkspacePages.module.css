@@ -143,6 +143,10 @@
   background: var(--color-warning);
 }
 
+.dotInvalid {
+  background: var(--color-error);
+}
+
 .preview {
   margin: 0;
   padding: 0;
