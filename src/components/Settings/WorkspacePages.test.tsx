@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createRef, type ComponentProps } from 'react';
@@ -63,7 +63,7 @@ beforeEach(() => {
   mockInvoke.mockReset();
   mockInvoke.mockImplementation((cmd: string) => {
     if (cmd === 'workspace_host_timezone') return Promise.resolve('Europe/Madrid');
-    if (cmd === 'workspace_preview_schedule') return Promise.resolve([Date.now() + 3_600_000]);
+    if (cmd === 'workspace_preview_schedule') return Promise.resolve([Date.now() + 5_400_000]);
     return Promise.resolve(null);
   });
 });
@@ -240,7 +240,7 @@ describe('SchedulePage', () => {
     expect(screen.getByLabelText('Timezone')).toHaveValue('Europe/Madrid');
     await user.click(screen.getByRole('button', { name: 'Weekdays 9am' }));
     expect(screen.getByLabelText('Cron expression')).toHaveValue('0 9 * * 1-5');
-    expect(await screen.findByText('in 1h')).toBeInTheDocument();
+    expect(await screen.findByText('in 1 h')).toBeInTheDocument();
 
     await user.clear(screen.getByLabelText('Cron expression'));
     let verdict: { ok: boolean; error?: string } | undefined;
@@ -274,7 +274,7 @@ describe('SchedulePage', () => {
     } as WorkspaceDetails;
     render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
 
-    const runs = (await screen.findAllByRole('listitem')).map((run) => run.textContent);
+    const runs = (await screen.findAllByRole('listitem')).map((run) => run.firstElementChild?.textContent);
     expect(runs).toHaveLength(3);
     expect(runs[0]).toBe(new Date(onMinute).toLocaleString(undefined, {
       year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -337,5 +337,83 @@ describe('SchedulePage', () => {
     await act(async () => { rerender(page(saved({ schedulePaused: true }))); });
     expect(screen.getByLabelText('Cron expression')).toHaveValue('0 10 * * *');
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  });
+
+  describe('next runs as time passes', () => {
+    const NOW = Date.UTC(2026, 5, 1, 9, 0, 0);
+
+    // `answer` stands in for the backend, called at each fetch.
+    const renderPreview = async (answer: () => number[]) => {
+      vi.useFakeTimers({ now: NOW });
+      onTestFinished(() => { vi.useRealTimers(); });
+      mockInvoke.mockImplementation(async (cmd: string) => (cmd === 'workspace_preview_schedule' ? answer() : null));
+      const details = {
+        ...DETAILS,
+        scheduleEnabled: true,
+        scheduleKind: { type: 'cron', expression: '*/15 * * * * *', timezone: 'UTC' },
+      } as WorkspaceDetails;
+      let view!: ReturnType<typeof render>;
+      await act(async () => {
+        view = render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+      });
+      // The page previews more than once while it opens; the tests count from here.
+      mockInvoke.mockClear();
+      return view;
+    };
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const fetches = () => mockInvoke.mock.calls.filter(([cmd]) => cmd === 'workspace_preview_schedule').length;
+    const relativeTimes = () => screen.getAllByRole('listitem').map((run) => run.lastElementChild?.textContent);
+
+    it('counts in seconds, then fetches again when the first run passes', async () => {
+      const runs = [20_000, 80_000, 140_000, 200_000].map((offset) => NOW + offset);
+      await renderPreview(() => runs.filter((ms) => ms > Date.now()).slice(0, 3));
+      expect(relativeTimes()).toEqual(['in 20 s', 'in 1 min', 'in 2 min']);
+
+      await advance(19_999);
+      expect(fetches()).toBe(0);
+      await advance(1);
+      expect(fetches()).toBe(1);
+      expect(relativeTimes()).toEqual(['in 1 min', 'in 2 min', 'in 3 min']);
+
+      // The new list has its own timer.
+      await advance(60_000);
+      expect(fetches()).toBe(2);
+      expect(relativeTimes()).toEqual(['in 1 min', 'in 2 min']);
+    });
+
+    it.each([
+      ['an error', () => { throw 'Invalid cron expression'; }],
+      ['no runs', () => []],
+    ])('stops fetching after %s', async (_result, later) => {
+      await renderPreview(() => (Date.now() < NOW + 20_000 ? [NOW + 20_000] : later()));
+      await advance(20_000);
+      expect(fetches()).toBe(1);
+      expect(screen.queryByRole('listitem')).toBeNull();
+      await advance(3_600_000);
+      expect(fetches()).toBe(1);
+    });
+
+    it('does not fetch in a tight loop when the first run is already past', async () => {
+      await renderPreview(() => [NOW - 1]);
+      expect(relativeTimes()).toEqual(['due now']);
+      await advance(3000);
+      expect(fetches()).toBe(3);
+    });
+
+    it('waits for a run further away than a timer can be set', async () => {
+      await renderPreview(() => [NOW + 45 * 86_400_000]);
+      expect(relativeTimes()).toEqual(['in 45 d']);
+      await advance(60_000);
+      expect(fetches()).toBe(0);
+    });
+
+    it('drops the timer when the draft changes or the page closes', async () => {
+      const { unmount } = await renderPreview(() => [NOW + 20_000]);
+      await act(async () => { screen.getByRole('button', { name: 'Hourly' }).click(); });
+      expect(fetches()).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });
