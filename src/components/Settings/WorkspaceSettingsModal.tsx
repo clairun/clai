@@ -128,6 +128,14 @@ const SettingsWindow = ({
     (nav?.querySelector<HTMLElement>(`[data-nav="${key}"]`) ?? nav?.querySelector<HTMLElement>('[data-nav]'))?.focus();
   }, []);
 
+  // The app behind the window takes no focus and no input. This window and all
+  // it opens are portaled outside the root.
+  useEffect(() => {
+    const app = document.getElementById('root');
+    app?.setAttribute('inert', '');
+    return () => app?.removeAttribute('inert');
+  }, []);
+
   useEffect(() => {
     if (!focusNext.current) return;
     const target = focusNext.current;

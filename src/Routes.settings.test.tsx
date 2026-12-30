@@ -31,7 +31,7 @@ vi.mock('./components/Settings/AgentBehaviorForm', () => ({ AgentBehaviorForm: (
 import AppRoutes from './Routes';
 import { WindowUiProvider } from './windowUi';
 import { useFleetStore } from './fleet/fleetStore';
-import { dispatchWorkspaceUiCommand } from './utils/workspaceUiEvents';
+import { dispatchWorkspaceUiCommand, FOCUS_TERMINAL_EVENT } from './utils/workspaceUiEvents';
 
 const TITLES: Record<string, string> = { a: 'Alpha', b: 'Beta', c: 'Gamma', new: 'New', fork: 'Fork' };
 const entry = (id: string) => ({
@@ -85,15 +85,22 @@ const savedTitles = () => invoke.mock.calls.filter(([command]) => command === 'w
 const clickNotification = (workspaceId: string) =>
   act(async () => windowListeners.get('window://navigate')!({ payload: { workspaceId } }));
 
+// The app's own root element, as in index.html.
+const appIsInert = () => document.getElementById('root')!.hasAttribute('inert');
 const renderApp = async () => {
-  render(
+  const container = document.createElement('div');
+  container.id = 'root';
+  document.body.append(container);
+  const view = render(
     <WindowUiProvider><MemoryRouter initialEntries={['/workspace/a']}>
       <Path />
       <AppRoutes />
-    </MemoryRouter></WindowUiProvider>
+    </MemoryRouter></WindowUiProvider>,
+    { container }
   );
   await waitFor(() => expect(windowListeners.has('window://navigate')).toBe(true));
   await waitFor(() => expect(railRow()).toBeInTheDocument());
+  return view;
 };
 
 // The two places that open the settings of workspace `a`.
@@ -328,6 +335,74 @@ describe('choosing the workspace already shown', () => {
     expect(question()).toBeNull();
     expect(effects()).toEqual(NOTHING);
     expect(title()).toHaveValue('Alpha API');
+  });
+});
+
+// jsdom does not enforce `inert`: these check when it is set, not what it stops.
+describe('the app behind the settings window', () => {
+  describe.each([['the rail', fromTheRail], ['the page', fromThePage]])('opened from %s', (_from, openSettings) => {
+    it.each([
+      ['the close button', () => answer('Close settings')],
+      ['Escape', () => userEvent.keyboard('{Escape}')],
+      ['a click beside the window', () => userEvent.click(settings()!.parentElement!)],
+      ['a notification for another workspace', () => clickNotification('b')],
+      ['the Fleet shortcut', openFleetByShortcut],
+    ])('is inert until %s closes it', async (_way, close) => {
+      await renderApp();
+      expect(appIsInert()).toBe(false);
+      await openSettings();
+      expect(appIsInert()).toBe(true);
+      expect(settings()!.closest('[inert]')).toBeNull();
+      await close();
+      expect(settings()).toBeNull();
+      expect(appIsInert()).toBe(false);
+    });
+
+    it('stays inert through the question until Discard', async () => {
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+      await clickNotification('b');
+      await answer('Stay');
+      expect(appIsInert()).toBe(true);
+      await clickNotification('b');
+      await answer('Discard');
+      expect(appIsInert()).toBe(false);
+    });
+
+    it('stays inert through a failed save until one succeeds and leaves', async () => {
+      saveTitle = async () => { throw new Error('disk full'); };
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+      await clickNotification('b');
+      await answer('Save');
+      expect(appIsInert()).toBe(true);
+      saveTitle = async () => null;
+      await clickNotification('b');
+      await answer('Save');
+      await waitFor(() => expect(settings()).toBeNull());
+      expect(appIsInert()).toBe(false);
+    });
+
+    it('is usable again before the next workspace gives its message box the keyboard', async () => {
+      await renderApp();
+      await openSettings();
+      const inertAtFocus: boolean[] = [];
+      const onFocusRequest = () => inertAtFocus.push(appIsInert());
+      window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusRequest);
+      await clickNotification('b');
+      window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusRequest);
+      expect(inertAtFocus).toEqual([false]);
+    });
+
+    it('is not left inert when the app is unmounted', async () => {
+      const view = await renderApp();
+      const root = document.getElementById('root')!;
+      await openSettings();
+      view.unmount();
+      expect(root).not.toHaveAttribute('inert');
+    });
   });
 });
 

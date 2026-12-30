@@ -690,3 +690,48 @@ describe('WorkspaceSettingsModal cross-window dependencies', () => {
     await waitFor(() => expect(screen.getByTestId('agent-deps')).toHaveTextContent('Beta | Provider B'));
   });
 });
+
+describe('WorkspaceSettingsModal and the app behind it', () => {
+  // The element the app is mounted in, as in index.html.
+  const renderInRoot = (ui: React.ReactElement) => {
+    const root = document.createElement('div');
+    root.id = 'root';
+    document.body.append(root);
+    return { root, ...render(ui, { container: root }) };
+  };
+  const settingsOf = (workspaceId: string, isOpen = true) => (
+    <WorkspaceSettingsModal isOpen={isOpen} onClose={vi.fn()} workspaceId={workspaceId} workspaceList={NO_WORKSPACES} details={DETAILS} />
+  );
+
+  it('keeps the app inert when it restarts for another workspace, until it closes', () => {
+    const { root, rerender } = renderInRoot(settingsOf('ws-1', false));
+    expect(root).not.toHaveAttribute('inert');
+    rerender(settingsOf('ws-1'));
+    expect(root).toHaveAttribute('inert');
+    rerender(settingsOf('ws-2'));
+    expect(root).toHaveAttribute('inert');
+    rerender(settingsOf('ws-2', false));
+    expect(root).not.toHaveAttribute('inert');
+  });
+
+  it('does not leave the app inert when a render error takes it down', () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const Broken = (): React.ReactElement => { throw new Error('broken'); };
+    const { root, rerender } = renderInRoot(settingsOf('ws-1'));
+    expect(root).toHaveAttribute('inert');
+    expect(() => rerender(<Broken />)).toThrow('broken');
+    expect(root).not.toHaveAttribute('inert');
+    logged.mockRestore();
+  });
+
+  it('leaves the global Settings opened over it usable', () => {
+    const { root } = renderInRoot(<>{settingsOf('ws-1')}<SettingsModal isOpen onClose={vi.fn()} /></>);
+    expect(root).toHaveAttribute('inert');
+    expect(screen.getByRole('dialog', { name: 'Settings' }).closest('[inert]')).toBeNull();
+  });
+
+  it('is what makes the app inert, not the global Settings', () => {
+    const { root } = renderInRoot(<SettingsModal isOpen onClose={vi.fn()} />);
+    expect(root).not.toHaveAttribute('inert');
+  });
+});
