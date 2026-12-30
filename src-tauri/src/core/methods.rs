@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assistant::host::EngineHost;
-use crate::assistant::{providers, runtime};
+use crate::assistant::{providers, runtime, sandbox};
 use crate::commands::{
     agent_craft, app_info, assistant, credential_storage, fleet, global_agents, mcp_servers,
     network_access, path_grants, permissions, provider_connections, skills, workspace,
@@ -280,6 +280,12 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
                 workspace::create_workspace(params.title, &core.state).await
             },
         ),
+        "workspace_fork" => answer(method, params, |Request { request }| async move {
+            workspace::fork_workspace(request, &core.state).await
+        }),
+        "workspace_list" => answer(method, params, |_: IgnoredAny| async move {
+            workspace::list_workspaces(&core.state).await
+        }),
         "workspace_set_provider" => answer(method, params, |params| async move {
             workspace::set_provider(core, params)
         }),
@@ -340,6 +346,9 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "app_version_detail" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(app_info::version_detail())
+        }),
+        "get_sandbox_status" => answer(method, params, |_: IgnoredAny| async {
+            Ok::<_, String>(sandbox::status())
         }),
         "app_live_run_count" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(runtime::live_run_count())

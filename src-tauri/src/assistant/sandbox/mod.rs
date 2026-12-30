@@ -590,6 +590,20 @@ mod tests {
             .contains("helper is not installed"));
     }
 
+    #[tokio::test]
+    async fn the_window_reads_the_status_by_method_name() {
+        let fixture = crate::commands::path_grants::approval_destination_tests::Fixture::new();
+        let core = crate::core::methods::Core {
+            state: fixture.state.clone(),
+            host: crate::assistant::host_tests::TestHost::without_user(),
+        };
+        let params = serde_json::json!({});
+        assert_eq!(
+            crate::core::methods::tests::call(&core, "get_sandbox_status", params).await,
+            Ok(serde_json::to_value(status()).unwrap())
+        );
+    }
+
     #[test]
     fn status_serializes_in_camel_case() {
         let json = serde_json::to_value(status_for(Some(SandboxBackend::Seatbelt))).unwrap();

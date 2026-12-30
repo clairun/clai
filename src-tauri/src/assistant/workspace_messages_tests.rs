@@ -24,7 +24,6 @@ use crate::assistant::tools::{available_tools, execute_tool, ToolExecutionContex
 use crate::assistant::types::{ContentPart, MessageOrigin, RunStatus, RunTrigger, SessionContext};
 use crate::assistant::workspace_agents::load_workspace_agent_rows;
 use crate::assistant::workspace_tasks_repo::{self, TaskStatus, WorkspaceTaskRow};
-use crate::commands::workspace::{fork_workspace, WorkspaceForkRequest};
 use crate::config::global_agents::AgentDefinition;
 use crate::config::workspace_config::{WorkspaceAgent, WorkspaceAssignment};
 use crate::config::{workspace_config, NetworkMode, SandboxSessionBusConfig, WorkspaceConfig};
@@ -1537,13 +1536,10 @@ async fn a_fork_starts_without_connections_and_takes_work() {
     let world = connected_world().await;
     world.refuse_work(&world.reviewers, true).await;
     world.describe("Code reviews.").await.unwrap();
-    let request = WorkspaceForkRequest {
-        workspace_id: world.reviewers.workspace_id.clone(),
-        title: None,
-        prompt: None,
-    };
-    let fork = fork_workspace(request, &world.core.state).await.unwrap();
-    let fork = workspace_config::load(&root(&world, &fork)).unwrap();
+    let params = json!({ "request": { "workspaceId": world.reviewers.workspace_id } });
+    let fork = methods::tests::call(&world.core, "workspace_fork", params).await;
+    let fork = root(&world, fork.unwrap().as_str().unwrap());
+    let fork = workspace_config::load(&fork).unwrap();
     assert_eq!(fork.connected_workspace_ids, Vec::<String>::new());
     assert!(!fork.refuses_workspace_work);
     assert_eq!(fork.service_description, "");

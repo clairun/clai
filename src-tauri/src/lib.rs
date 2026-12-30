@@ -518,14 +518,11 @@ pub fn run() {
             commands::system_apps::workspace_import_files,
             commands::workspace::workspace_pick_and_store_image,
             commands::workspace::workspace_pick_image,
-            commands::workspace::workspace_fork,
-            commands::workspace::workspace_list,
             commands::workspace::set_scheduler_paused,
             commands::workspace::get_scheduler_paused,
             commands::workspace::workspace_host_timezone,
             commands::workspace::workspace_delete,
             commands::workspace::workspace_set_title,
-            commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
