@@ -228,6 +228,7 @@ const detailsFor = (
   scheduleEnabled: false,
   schedulePaused: false,
   scheduleKind: null,
+  scheduleError: null,
   nextRunInSeconds: null,
   ...overrides,
 });
