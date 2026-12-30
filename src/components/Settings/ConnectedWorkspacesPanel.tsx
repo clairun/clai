@@ -63,6 +63,11 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
     !!own?.connectedWorkspaceIds.includes(other.id) && other.connectedWorkspaceIds.includes(workspaceId);
   const connected = others.filter(isConnected).sort((a, b) => titleOf(a).localeCompare(titleOf(b)));
 
+  // Tells workspaces of the same name apart; empty when the name is enough.
+  const shortId = (workspace: WorkspaceListEntry) =>
+    workspaces.some((w) => w.id !== workspace.id && titleOf(w) === titleOf(workspace)) ? workspace.id.slice(0, 8) : '';
+  const nameOf = (workspace: WorkspaceListEntry) => [titleOf(workspace), shortId(workspace)].filter(Boolean).join(' ');
+
   const closeSearch = () => {
     // Esc or a choice leaves focus in the search; a click elsewhere took it.
     if (search.current?.contains(document.activeElement)) connectButton.current?.focus();
@@ -70,7 +75,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
   };
 
   const disconnect = (other: WorkspaceListEntry) => change(async () => {
-    const name = titleOf(other);
+    const name = nameOf(other);
     const confirmed = await askOnce(
       `${name} and ${title} will no longer be able to ask each other for work. Work in progress continues, but its answer is not delivered unless you reconnect them before it ends.`,
       { title: `Disconnect ${name}?`, kind: 'warning', okLabel: 'Disconnect', cancelLabel: 'Cancel' }
@@ -93,7 +98,8 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
           run with the receiving workspace&apos;s own agents, models and permissions, so they can use anything it can
           reach.
         </p>
-        {(error || workspacesError) && <p className={form.errorBanner} role="alert">{error || workspacesError}</p>}
+        {error && <p className={form.errorBanner} role="alert">{error}</p>}
+        {workspacesError && <p className={form.errorBanner} role="alert">{workspacesError}</p>}
         {own && (
           <>
             <Switch
@@ -135,7 +141,8 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
                   entries={others.filter((other) => !isConnected(other)).map((other) => ({
                     id: other.id,
                     title: titleOf(other),
-                    detail: `${formatCount(Number(other.messageCount))} messages · ${formatRelativeTime(other.updatedAt)}`,
+                    detail: [shortId(other), `${formatCount(Number(other.messageCount))} messages`, formatRelativeTime(other.updatedAt)]
+                      .filter(Boolean).join(' · '),
                   }))}
                   placeholder="Search workspaces"
                   emptyText="No workspaces to connect."
@@ -156,10 +163,11 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
                 {connected.map((other) => (
                   <li key={other.id} className={form.listItem}>
                     <span className={styles.name} title={titleOf(other)}>{titleOf(other)}</span>
+                    {shortId(other) && <span className={form.panelMeta}>{shortId(other)}</span>}
                     <button
                       type="button"
                       className={form.quietButton}
-                      aria-label={`Disconnect ${titleOf(other)}`}
+                      aria-label={`Disconnect ${nameOf(other)}`}
                       onClick={() => disconnect(other)}
                     >
                       Disconnect

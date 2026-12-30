@@ -137,6 +137,46 @@ describe('ConnectedWorkspacesPanel', () => {
     expect(screen.getByRole('combobox')).toHaveFocus();
   });
 
+  it('connects the row highlighted with the arrow keys on Enter, also in an empty search', async () => {
+    const user = await openSearch();
+    await user.keyboard('{ArrowDown}{ArrowDown}{Enter}');
+    expect(api.setWorkspacesConnected.mock.calls).toEqual([['ws-1', 'half', true]]);
+  });
+
+  it('picks nothing on the Enter that ends an input-method composition', async () => {
+    const user = await openSearch();
+    await user.keyboard('clai');
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter', isComposing: true });
+    expect(api.setWorkspacesConnected).not.toHaveBeenCalled();
+    expect(screen.getByRole('combobox')).toBeInTheDocument();
+  });
+
+  it('shows a short id with the names that more than one workspace has, and only there', async () => {
+    saved = [
+      entry('ws-1', 'Reviews', ['aaaaaaaa-1111', 'zeta']),
+      entry('aaaaaaaa-1111', 'CLAI', ['ws-1']),
+      entry('bbbbbbbb-2222', 'CLAI'),
+      entry('zeta-0000', 'Docs'),
+      entry('zeta', 'Zeta', ['ws-1']),
+    ];
+    const user = await openSearch();
+    expect(screen.getAllByRole('option').map((o) => o.lastChild?.textContent)).toEqual([
+      expect.stringMatching(/^bbbbbbbb · 3 messages · /),
+      expect.stringMatching(/^3 messages · /),
+    ]);
+    expect(within(connections()).getAllByRole('listitem').map((row) => row.textContent)).toEqual([
+      'CLAIaaaaaaaaDisconnect', 'ZetaDisconnect',
+    ]);
+    expect(screen.getByRole('button', { name: 'Disconnect Zeta' })).toBeInTheDocument();
+
+    ask.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole('button', { name: 'Disconnect CLAI aaaaaaaa' }));
+    expect(ask).toHaveBeenCalledWith(
+      expect.stringMatching(/^CLAI aaaaaaaa and Reviews will/),
+      expect.objectContaining({ title: 'Disconnect CLAI aaaaaaaa?' })
+    );
+  });
+
   it('closes on Escape, without a call and without closing what is around it', async () => {
     const user = await openSearch();
     const outside = vi.fn();
@@ -215,6 +255,14 @@ describe('ConnectedWorkspacesPanel', () => {
     await user.click(acceptSwitch());
     await waitFor(() => expect(acceptSwitch()).not.toBeChecked());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows a failed read beside the failed change before it', async () => {
+    const user = await renderPanel();
+    api.setRefusesWorkspaceWork.mockRejectedValueOnce('disk full');
+    api.listWorkspaces.mockRejectedValueOnce('no database');
+    await user.click(acceptSwitch());
+    await waitFor(() => expect(screen.getAllByRole('alert').map((a) => a.textContent)).toEqual(['disk full', 'no database']));
   });
 
   it('claims no state when the saved one cannot be read', async () => {
