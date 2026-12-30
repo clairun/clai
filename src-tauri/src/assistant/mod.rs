@@ -43,3 +43,6 @@ pub mod workspace_tasks_repo;
 pub(crate) mod host_tests;
 #[cfg(test)]
 mod repository_tests;
+
+#[cfg(test)]
+mod workspace_messages_tests;

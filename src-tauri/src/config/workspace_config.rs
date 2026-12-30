@@ -241,6 +241,17 @@ pub struct WorkspaceConfig {
     /// accumulated from in-run approvals.
     #[serde(default)]
     pub filesystem_grants: Vec<FilesystemPathGrant>,
+    /// Workspaces this one may exchange work with. Two workspaces are
+    /// connected only while each lists the other.
+    #[serde(default)]
+    pub connected_workspace_ids: Vec<String>,
+    /// The user paused work from connected workspaces. The connections stay.
+    #[serde(default)]
+    pub refuses_workspace_work: bool,
+    /// What the workspace does and what to send it, in the user's words, for
+    /// the agents of connected workspaces. Empty when there is none.
+    #[serde(default)]
+    pub service_description: String,
 }
 
 /// A teammate definition made callable inside one workspace.
@@ -306,6 +317,12 @@ struct WorkspaceConfigFile {
     context: String,
     #[serde(default)]
     filesystem_grants: Vec<FilesystemPathGrant>,
+    #[serde(default)]
+    connected_workspace_ids: Vec<String>,
+    #[serde(default)]
+    refuses_workspace_work: bool,
+    #[serde(default)]
+    service_description: String,
 }
 
 /// Distinguishes an absent key from an explicit `null`: serde only calls a
@@ -377,6 +394,9 @@ impl From<WorkspaceConfigFile> for WorkspaceConfig {
             assignments: file.assignments,
             context: file.context,
             filesystem_grants: file.filesystem_grants,
+            connected_workspace_ids: file.connected_workspace_ids,
+            refuses_workspace_work: file.refuses_workspace_work,
+            service_description: file.service_description,
         }
     }
 }
@@ -405,6 +425,9 @@ impl From<WorkspaceConfig> for WorkspaceConfigFile {
             assignments: config.assignments,
             context: config.context,
             filesystem_grants: config.filesystem_grants,
+            connected_workspace_ids: config.connected_workspace_ids,
+            refuses_workspace_work: config.refuses_workspace_work,
+            service_description: config.service_description,
         }
     }
 }
@@ -499,6 +522,9 @@ impl WorkspaceConfig {
             assignments: Vec::new(),
             context: String::new(),
             filesystem_grants: Vec::new(),
+            connected_workspace_ids: Vec::new(),
+            refuses_workspace_work: false,
+            service_description: String::new(),
         }
     }
 

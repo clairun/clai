@@ -16,6 +16,12 @@ pub trait EngineHost: Send + Sync {
     /// A host can refuse a request but not approve it: approvals come only
     /// from the user or from the agent's saved settings.
     fn route_request(&self, request: UserRequest<'_>) -> RequestRoute;
+
+    /// Whether runs here may exchange work with connected workspaces: the
+    /// program must stay open for the work and its answer.
+    fn serves_connected_workspaces(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -287,7 +287,7 @@ export const cardFeed = (card: FleetCard, live: FleetLive, now: number): FleetFe
     } else if (origin.kind === 'agent') {
       if (said.text.startsWith(ASSIGNMENT_PREFIX)) continue;
       lines.push(fromSaid(said, speaker(agentRef(origin.agent)), to));
-    } else {
+    } else if (origin.kind === 'task') {
       reported.add(`${origin.taskId}:${origin.cycleNo}`);
       lines.push(fromSaid(said, speaker(agentRef(origin.agent)), to, OUTCOMES[origin.status] ?? null));
     }

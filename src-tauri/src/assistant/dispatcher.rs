@@ -16,6 +16,7 @@ use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_lifecycle::{self, RunEnd};
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals;
+use crate::assistant::tools::workspace_messages;
 use crate::assistant::tools::workspace_tasks::{self, FinishedCycle};
 use crate::assistant::types::{
     AssistantMessage, AssistantRun, AssistantSession, ContentPart, MessageId, ProviderConnection,
@@ -96,10 +97,16 @@ pub async fn send_message(
     })
 }
 
-/// Restart: kicks every session restart recovery left with pending signals.
-/// Each run started here holds a [`STARTUP_RESUME_BUDGET`] permit until it
-/// ends; the rest wait for one.
+/// Restart: delivers the results other workspaces are still owed, then kicks
+/// the conversations that asked and every session restart recovery left with
+/// pending signals.
+/// A run this starts holds a [`STARTUP_RESUME_BUDGET`] permit until its turn
+/// ends; the rest wait for one. Two wake-ups at start take none: a result
+/// that `make_way` delivers, and the kick of a resumed run that ends.
 pub async fn resume_workspace(deps: AssistantDeps) {
+    for (asker, session_id) in workspace_messages::deliver_undelivered(&deps).await {
+        resume_within_budget(&asker, vec![session_id]).await;
+    }
     let sessions = match signals::sessions_with_pending(&deps.pool).await {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -111,10 +118,15 @@ pub async fn resume_workspace(deps: AssistantDeps) {
             return;
         }
     };
-    resume_sessions(sessions, &STARTUP_RESUME_BUDGET, |session_id, permit| {
-        let deps = deps.clone();
-        async move { dispatch(&deps, &session_id, Some(permit)).await }
-    })
+    resume_within_budget(&deps, sessions).await;
+}
+
+async fn resume_within_budget(deps: &AssistantDeps, sessions: Vec<String>) {
+    resume_sessions(
+        sessions,
+        &STARTUP_RESUME_BUDGET,
+        |session_id, permit| async move { dispatch(deps, &session_id, Some(permit)).await },
+    )
     .await;
 }
 
@@ -143,19 +155,20 @@ async fn dispatch(
     let session = repository::get_session(&deps.pool, session_id)
         .await?
         .ok_or_else(|| format!("Assistant session not found: {}", session_id))?;
-    let outcome = claim(
-        &deps.pool,
-        &deps.workspace_id,
-        session_id,
-        |connection_id| {
-            deps.state
-                .config_manager
-                .lock()
-                .ok()?
-                .get_provider_connection(connection_id)
-        },
-    )
-    .await?;
+    let connection = |connection_id: &str| {
+        deps.state
+            .config_manager
+            .lock()
+            .ok()?
+            .get_provider_connection(connection_id)
+    };
+    let mut outcome = claim(&deps.pool, &deps.workspace_id, session_id, connection).await?;
+    // Boxed because a delivery kicks the session that asked.
+    if matches!(outcome, Kick::Idle)
+        && Box::pin(workspace_messages::make_way(deps, session_id)).await?
+    {
+        outcome = claim(&deps.pool, &deps.workspace_id, session_id, connection).await?;
+    }
 
     if let Kick::Started {
         run,
@@ -353,7 +366,9 @@ pub(crate) async fn run_to_end(
     ))
     .await;
     if let Some(finished) = finished {
+        let task = finished.task.clone();
         workspace_tasks::announce_finished(deps, finished).await;
+        workspace_messages::deliver_result(deps, &task).await;
     }
     kick_logged(deps, &session_id).await;
     turn_error

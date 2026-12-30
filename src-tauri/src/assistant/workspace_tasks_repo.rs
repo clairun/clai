@@ -110,6 +110,10 @@ pub struct WorkspaceTaskResponse {
     pub parent_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_task_id: Option<String>,
+    /// The connected workspace that asked for the task, if one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub asked_by_workspace_id: Option<String>,
     pub depth: i64,
     pub cycle_no: i64,
     /// Set when a stop was requested for the current cycle.
@@ -134,6 +138,16 @@ pub struct WorkspaceTaskSendResponse {
     pub run: Option<AssistantRun>,
 }
 
+/// Who asked for a task that came from another workspace. That workspace
+/// keeps no row of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskedBy {
+    pub(crate) workspace_id: String,
+    /// Where its answer goes there: a task id, or `workspace` for the main
+    /// conversation.
+    pub(crate) reply_address: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceTaskRow {
     pub(crate) id: String,
@@ -151,6 +165,7 @@ pub(crate) struct WorkspaceTaskRow {
     pub(crate) parent_session_id: Option<String>,
     pub(crate) parent_run_id: Option<String>,
     pub(crate) parent_task_id: Option<String>,
+    pub(crate) asked_by: Option<AskedBy>,
     pub(crate) depth: i64,
     pub(crate) cycle_no: i64,
     pub(crate) stop_requested_at: Option<i64>,
@@ -161,8 +176,9 @@ pub(crate) struct WorkspaceTaskRow {
 
 const TASK_COLUMNS: &str = "id, created_by_workspace_agent_id, assigned_to_workspace_agent_id, \
      assigned_agent_definition_id, title, instructions, status, failure_reason, result_summary, \
-     error, session_id, run_id, parent_session_id, parent_run_id, parent_task_id, depth, \
-     cycle_no, stop_requested_at, created_at, updated_at, completed_at";
+     error, session_id, run_id, parent_session_id, parent_run_id, parent_task_id, \
+     asked_by_workspace_id, reply_address, depth, cycle_no, stop_requested_at, created_at, \
+     updated_at, completed_at";
 
 impl WorkspaceTaskRow {
     fn from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<Self, String> {
@@ -185,6 +201,13 @@ impl WorkspaceTaskRow {
             parent_session_id: row.get("parent_session_id"),
             parent_run_id: row.get("parent_run_id"),
             parent_task_id: row.get("parent_task_id"),
+            asked_by: row
+                .get::<Option<String>, _>("asked_by_workspace_id")
+                .zip(row.get("reply_address"))
+                .map(|(workspace_id, reply_address)| AskedBy {
+                    workspace_id,
+                    reply_address,
+                }),
             depth: row.get("depth"),
             cycle_no: row.get("cycle_no"),
             stop_requested_at: row.get("stop_requested_at"),
@@ -231,6 +254,7 @@ impl WorkspaceTaskRow {
             parent_session_id: self.parent_session_id,
             parent_run_id: self.parent_run_id,
             parent_task_id: self.parent_task_id,
+            asked_by_workspace_id: self.asked_by.map(|asked_by| asked_by.workspace_id),
             depth: self.depth,
             cycle_no: self.cycle_no,
             stop_requested_at: self.stop_requested_at,
@@ -363,12 +387,13 @@ pub(crate) async fn list_open_and_recent_tasks(
 }
 
 /// Where a task was assigned from: the caller's session and run, and the
-/// task that session belongs to, if any.
+/// task that session belongs to, if any; or the workspace that asked.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaskLineage {
     pub(crate) parent_session_id: Option<String>,
     pub(crate) parent_run_id: Option<String>,
     pub(crate) parent_task_id: Option<String>,
+    pub(crate) asked_by: Option<AskedBy>,
     pub(crate) depth: i64,
 }
 
@@ -395,15 +420,16 @@ pub(crate) async fn create_task_row(
     ensure_within_limits(conn, task).await?;
     let now = now_ms();
     let failed = error.is_some();
+    let asked_by = task.lineage.asked_by.as_ref();
     sqlx::query(
         r#"
         INSERT INTO workspace_tasks (
             id, created_by_workspace_agent_id, assigned_to_workspace_agent_id,
             assigned_agent_definition_id, title, instructions, status, failure_reason, error,
-            parent_session_id, parent_run_id, parent_task_id, depth, created_at, updated_at,
-            completed_at
+            parent_session_id, parent_run_id, parent_task_id, asked_by_workspace_id,
+            reply_address, depth, created_at, updated_at, completed_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(task.id)
@@ -418,6 +444,8 @@ pub(crate) async fn create_task_row(
     .bind(&task.lineage.parent_session_id)
     .bind(&task.lineage.parent_run_id)
     .bind(&task.lineage.parent_task_id)
+    .bind(asked_by.map(|asked_by| &asked_by.workspace_id))
+    .bind(asked_by.map(|asked_by| &asked_by.reply_address))
     .bind(task.lineage.depth)
     .bind(now)
     .bind(now)
@@ -438,7 +466,7 @@ async fn ensure_within_limits(
         ));
     }
     if let Some(creator) = task.created_by_workspace_agent_id {
-        signals::ensure_sender_budget(conn, creator).await?;
+        signals::ensure_sender_budget(conn, creator, "you").await?;
     }
     Ok(())
 }
@@ -455,6 +483,7 @@ pub(crate) async fn lineage_for_caller(
         parent_run_id: Some(run_id.to_string()),
         depth: parent.as_ref().map_or(0, |task| task.depth + 1),
         parent_task_id: parent.map(|task| task.id),
+        asked_by: None,
     })
 }
 
@@ -465,16 +494,20 @@ const RESUMES_STOPPED_TASK: &str = "s.kind IN ('user_message', 'agent_message') 
 
 /// Sessions with input no run has taken, except input left on a stopped
 /// task that does not resume it: that waits there until a later message
-/// does.
-pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<String>, String> {
+/// does. Only `session_id`, if given.
+pub(crate) async fn sessions_with_startable_input(
+    pool: &DbPool,
+    session_id: Option<&str>,
+) -> Result<Vec<String>, String> {
     sqlx::query_scalar(&format!(
         "SELECT DISTINCT s.target_session_id FROM session_signals s \
          LEFT JOIN workspace_tasks ON workspace_tasks.session_id = s.target_session_id \
-         WHERE s.status = 'pending' \
+         WHERE s.status = 'pending' AND (?1 IS NULL OR s.target_session_id = ?1) \
            AND (workspace_tasks.status IS NULL OR workspace_tasks.status != 'stopped' \
                 OR ({RESUMES_STOPPED_TASK})) \
          ORDER BY s.target_session_id"
     ))
+    .bind(session_id)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to list sessions with input to run: {}", e))
@@ -484,9 +517,11 @@ pub(crate) async fn sessions_with_startable_input(pool: &DbPool) -> Result<Vec<S
 /// run the dispatcher just claimed its input for. Only a finished task opens
 /// one: a new task, a completed or failed one, or a stopped one that `run_id`
 /// claimed a message for that was sent after the stop. A task parked by
-/// [`park_for_subtasks`] continues its cycle instead. `None` when the
-/// session is not a task session or the task is not finished. Call inside
-/// the claim transaction, after the claim.
+/// [`park_for_subtasks`] continues its cycle instead. A task another
+/// workspace asked for opens none until the result of its last cycle was
+/// delivered or dropped, because opening clears that result. `None` when the
+/// session is not a task session or no cycle can open. Call inside the claim
+/// transaction, after the claim.
 pub(crate) async fn open_cycle(
     conn: &mut SqliteConnection,
     session_id: &str,
@@ -501,6 +536,8 @@ pub(crate) async fn open_cycle(
             stop_requested_at = NULL,
             updated_at = ?
         WHERE session_id = ?
+          AND (asked_by_workspace_id IS NULL OR status IN ('queued', 'running')
+               OR delivered_cycle IS cycle_no)
           AND (status IN ('completed', 'failed')
                OR (status IN ('queued', 'running') AND run_id IS NULL)
                OR (status = 'stopped' AND EXISTS (
@@ -625,6 +662,47 @@ pub(crate) async fn finish_cycle(
     .await
     .map_err(|e| format!("Failed to finish workspace task cycle: {}", e))?;
     row.as_ref().map(WorkspaceTaskRow::from_sql).transpose()
+}
+
+/// Ended tasks another workspace asked for whose last result it has not been
+/// given; only the task of `session_id`, if given.
+pub(crate) async fn undelivered_tasks(
+    pool: &DbPool,
+    session_id: Option<&str>,
+) -> Result<Vec<WorkspaceTaskRow>, String> {
+    let rows = sqlx::query(&format!(
+        "SELECT {TASK_COLUMNS} FROM workspace_tasks \
+         WHERE asked_by_workspace_id IS NOT NULL AND delivered_cycle IS NOT cycle_no \
+           AND status IN ('completed', 'failed', 'stopped') \
+           AND (?1 IS NULL OR session_id = ?1) \
+         ORDER BY updated_at"
+    ))
+    .bind(session_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to list undelivered task results: {}", e))?;
+    rows.iter().map(WorkspaceTaskRow::from_sql).collect()
+}
+
+/// Records that the result of cycle `cycle_no`, the task's last, needs no
+/// further delivery.
+pub(crate) async fn mark_delivered(
+    pool: &DbPool,
+    task_id: &str,
+    cycle_no: i64,
+) -> Result<(), String> {
+    retry_busy(move || async move {
+        sqlx::query(
+            "UPDATE workspace_tasks SET delivered_cycle = cycle_no WHERE id = ? AND cycle_no = ?",
+        )
+        .bind(task_id)
+        .bind(cycle_no)
+        .execute(pool)
+        .await?;
+        Ok::<_, TxError>(())
+    })
+    .await
+    .map_err(|e| format!("Failed to mark task result delivered: {}", e))
 }
 
 /// `queued | running → stopping`, recording the request.

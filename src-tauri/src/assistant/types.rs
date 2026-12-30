@@ -293,6 +293,18 @@ pub enum MessageOrigin {
         cycle_no: i64,
         status: TaskStatus,
     },
+    /// Sent by an agent of a connected workspace.
+    Workspace { workspace_id: String, title: String },
+    /// The outcome of one cycle of a task this session gave to a connected
+    /// workspace.
+    WorkspaceTask {
+        workspace_id: String,
+        workspace_title: String,
+        task_id: String,
+        title: String,
+        cycle_no: i64,
+        status: TaskStatus,
+    },
 }
 
 /// An agent as it was when the message was written; never regenerated.

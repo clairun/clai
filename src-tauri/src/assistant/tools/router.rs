@@ -48,7 +48,9 @@ pub async fn execute_tool(
         | "workspace_assignTask"
         | "workspace_getTaskResult"
         | "workspace_sendTaskMessage"
-        | "workspace_stopTask" => {
+        | "workspace_stopTask"
+        | "workspace_listTeams"
+        | "workspace_sendRequest" => {
             workspace_tasks::execute(deps, context, name_for_dispatch, params).await
         }
         "ask_user" => ask_user::execute(deps, context, params).await,

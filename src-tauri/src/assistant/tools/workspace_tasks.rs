@@ -4,7 +4,8 @@ use crate::assistant::events::AssistantUiEvent;
 use crate::assistant::repository;
 use crate::assistant::runtime::{self, LiveRunKey};
 use crate::assistant::signals::{self, NewEvent, SignalKind};
-use crate::assistant::tools::ToolExecutionContext;
+use crate::assistant::tools::{workspace_messages, ToolExecutionContext};
+use crate::assistant::turn_common::render_origin_header;
 use crate::assistant::types::{
     AgentRefSnapshot, AssistantMessage, AssistantRun, ContentPart, MessageOrigin, MessageRole,
     ProviderConnection, RunStatus, SessionContext,
@@ -14,8 +15,8 @@ use crate::assistant::workspace_agents::{
     workspace_agent_display_names, WorkspaceAgentRow,
 };
 use crate::assistant::workspace_tasks_repo::{
-    self, create_task_row, CycleOutcome, FailureReason, NewTask, TaskStatus, WorkspaceTaskRow,
-    WorkspaceTaskSendResponse,
+    self, create_task_row, CycleOutcome, FailureReason, NewTask, TaskStatus, WorkspaceTaskResponse,
+    WorkspaceTaskRow, WorkspaceTaskSendResponse,
 };
 use crate::config::first_enabled_connection;
 use crate::db::retry::{retry_busy_with, Patience, TxError};
@@ -108,10 +109,10 @@ pub async fn execute(
                 outcome => outcome.into_task(),
             };
             let agent_names = workspace_agent_display_names(&deps.state, &deps.workspace_id);
-            Ok(serde_json::json!({
-                "ok": true,
-                "task": task.into_response(&deps.workspace_id, &agent_names),
-            }))
+            Ok(task_answer(
+                deps,
+                task.into_response(&deps.workspace_id, &agent_names),
+            ))
         }
         "workspace_sendTaskMessage" => {
             let params: SendWorkspaceTaskMessageParams = serde_json::from_value(params)
@@ -132,12 +133,16 @@ pub async fn execute(
                 );
             }
             let sent = send_task_message(deps, &params.task_id, &params.message, origin).await?;
-            Ok(serde_json::json!({
-                "ok": true,
-                "task": sent.task,
-                "queued": sent.queued,
-                "run": sent.run,
-            }))
+            let mut answer = task_answer(deps, sent.task);
+            answer["queued"] = sent.queued.into();
+            answer["run"] = serde_json::json!(sent.run);
+            Ok(answer)
+        }
+        "workspace_listTeams" => workspace_messages::list_teams(deps),
+        "workspace_sendRequest" => {
+            let params = serde_json::from_value(params)
+                .map_err(|e| format!("Invalid workspace_sendRequest params: {}", e))?;
+            workspace_messages::send(deps, context, &roster, params).await
         }
         _ => Err(format!("Unknown workspace task tool: {}", tool_name)),
     }
@@ -314,10 +319,26 @@ async fn task_result(
     let task = workspace_tasks_repo::load_task(&deps.pool, task_id)
         .await?
         .ok_or_else(|| not_found(task_id))?;
-    Ok(serde_json::json!({
-        "ok": true,
-        "task": task.into_response(&deps.workspace_id, agent_names),
-    }))
+    Ok(task_answer(
+        deps,
+        task.into_response(&deps.workspace_id, agent_names),
+    ))
+}
+
+/// A tool's answer about `task`, whose text the model reads: it says so when
+/// that text is another workspace's.
+fn task_answer(deps: &AssistantDeps, task: WorkspaceTaskResponse) -> serde_json::Value {
+    let asked_by = task.asked_by_workspace_id.clone();
+    let mut answer = serde_json::json!({ "ok": true, "task": task });
+    if let Some(workspace_id) = asked_by {
+        let title = workspace_messages::asker_title(deps, &workspace_id);
+        let origin = MessageOrigin::Workspace {
+            workspace_id,
+            title,
+        };
+        answer["origin"] = render_origin_header(&origin).into();
+    }
+    answer
 }
 
 /// Emits `task_updated` for `task` on its own session.
@@ -348,17 +369,16 @@ pub(crate) async fn announce_finished(deps: &AssistantDeps, finished: FinishedCy
 }
 
 /// Shows an automated event in its session and wakes the session.
-async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
-    if let Ok(Some(parent)) = repository::get_session(&deps.pool, &message.session_id).await {
-        let _ = deps.emit(
-            &parent,
-            None,
-            AssistantUiEvent::MessageCreated {
-                message: message.clone(),
-            },
-        );
-    }
+pub(super) async fn announce_event(deps: &AssistantDeps, message: AssistantMessage) {
+    emit_created(deps, &message).await;
     dispatcher::kick_logged(deps, &message.session_id).await;
+}
+
+pub(super) async fn emit_created(deps: &AssistantDeps, message: &AssistantMessage) {
+    if let Ok(Some(session)) = repository::get_session(&deps.pool, &message.session_id).await {
+        let message = message.clone();
+        let _ = deps.emit(&session, None, AssistantUiEvent::MessageCreated { message });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -453,7 +473,7 @@ async fn end_cycle(
 }
 
 /// The automated event that tells the parent how a cycle ended.
-fn result_event<'a>(
+pub(super) fn result_event<'a>(
     task: &WorkspaceTaskRow,
     parent_session_id: &'a str,
     roster: &[WorkspaceAgentRow],
@@ -590,7 +610,7 @@ async fn sender_origin(
     })
 }
 
-async fn reply_address(
+pub(super) async fn reply_address(
     pool: &DbPool,
     roster: &[WorkspaceAgentRow],
     session_id: &str,
@@ -607,7 +627,7 @@ async fn reply_address(
         .map(|_| "workspace".to_string()))
 }
 
-fn validated_message(text: &str) -> Result<&str, String> {
+pub(super) fn validated_message(text: &str) -> Result<&str, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("invalid_input: message is required.".to_string());
@@ -624,17 +644,8 @@ async fn dispatch_message(
     deps: &AssistantDeps,
     message: &AssistantMessage,
 ) -> Result<(bool, Option<AssistantRun>), String> {
-    let session_id = &message.session_id;
-    if let Ok(Some(session)) = repository::get_session(&deps.pool, session_id).await {
-        let _ = deps.emit(
-            &session,
-            None,
-            AssistantUiEvent::MessageCreated {
-                message: message.clone(),
-            },
-        );
-    }
-    let (run_id, queued) = match dispatcher::kick(deps, session_id).await? {
+    emit_created(deps, message).await;
+    let (run_id, queued) = match dispatcher::kick(deps, &message.session_id).await? {
         Kick::Started { run, .. } => (Some(run.id), false),
         Kick::Busy { run_id } => (Some(run_id), true),
         Kick::Idle | Kick::Deferred => (None, true),
@@ -702,7 +713,7 @@ pub(crate) async fn deliver_message(
         })?
     };
     if let MessageOrigin::Agent { agent, .. } = &origin {
-        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id).await?;
+        signals::ensure_sender_budget(&mut tx, &agent.workspace_agent_id, "you").await?;
     }
     let message = signals::insert_event(
         &mut tx,
@@ -745,6 +756,15 @@ pub(crate) async fn stop_task(deps: &AssistantDeps, task_id: &str) -> Result<Sto
         match request_stop(&deps.pool, &deps.workspace_id, &id, &roster).await {
             Ok(sub) => announce_stop(deps, &sub).await,
             Err(error) => tracing::error!(task_id = %id, error, "Failed to stop subtask"),
+        }
+    }
+    // Last: it may wait on the other workspace's database.
+    if let StopOutcome::Stopped(finished) = &outcome {
+        let task = &finished.task;
+        workspace_messages::deliver_result(deps, task).await;
+        // Input that came during the delivery may not have started the task.
+        if let (Some(_), Some(session_id)) = (&task.asked_by, &task.session_id) {
+            dispatcher::kick_logged(deps, session_id).await;
         }
     }
     Ok(outcome)
@@ -868,7 +888,7 @@ pub(crate) fn task_session_context(assignee_id: &str) -> SessionContext {
     }
 }
 
-fn resolve_first_connection(
+pub(super) fn resolve_first_connection(
     deps: &AssistantDeps,
     agent: &WorkspaceAgentRow,
 ) -> Result<ProviderConnection, String> {
@@ -965,7 +985,7 @@ pub(crate) fn authorize_caller<'rows>(
 
 /// Tasks are per workspace database, so another workspace's task id is
 /// simply unknown here.
-fn not_found(task_id: &str) -> String {
+pub(super) fn not_found(task_id: &str) -> String {
     format!("not_found: workspace task {task_id} does not exist.")
 }
 

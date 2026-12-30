@@ -102,7 +102,12 @@ pub(super) async fn run_session_turn(
         session.context.automation_id.as_deref(),
     );
     let run_context = match run_context {
-        Ok(run_context) => Arc::new(run_context),
+        Ok(mut run_context) => {
+            if !deps.host.serves_connected_workspaces() {
+                run_context.connected_workspaces.clear();
+            }
+            Arc::new(run_context)
+        }
         Err(error) => {
             let error = AssistantEngineError::RunConfig(error);
             return fail_before_start(deps, &session, &input, error).await;

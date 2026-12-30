@@ -23,6 +23,9 @@ pub struct RunContext {
     pub mcp_server_ids: Vec<String>,
     pub execution: ExecutionCapabilityConfig,
     pub workspace_agents: Vec<WorkspaceAgentSummary>,
+    /// Titles of the workspaces the agent may message: none while it is
+    /// disabled.
+    pub connected_workspaces: Vec<String>,
     /// The run's workspace directory, resolved with the rest of the config.
     pub workspace_root: PathBuf,
     /// A member's craft, shared by every workspace that assigns its
@@ -90,6 +93,18 @@ pub fn resolve_run_context(
         .definition_id()
         .map(|id| crate::agent_craft::craft_dir(&crate::paths::clai_agents_root(), id))
         .transpose()?;
+    let connected_workspaces = if agent.enabled {
+        state
+            .workspace_index
+            .read()
+            .map_err(|e| format!("Workspace index lock error: {e}"))?
+            .connected(workspace_id)
+            .into_iter()
+            .map(|other| other.title.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let skill_ids = workspace_config::refs_to_skill_ids(&app_config, &agent.selected_skills);
 
     Ok(RunContext {
@@ -104,6 +119,7 @@ pub fn resolve_run_context(
         mcp_server_ids: workspace_config::enabled_mcp_ids(&agent.selected_mcp_servers),
         execution: agent.execution.clone(),
         workspace_agents,
+        connected_workspaces,
         workspace_root: root,
         craft_dir,
     })

@@ -30,6 +30,22 @@ pub struct WorkspaceLocator {
     /// — deriving it here by hand is what made this locator disagree with the
     /// snapshot about `paused`. Refreshed via `insert_config`.
     pub schedule: ScheduleSurface,
+    /// Mirrors `WorkspaceConfig::connected_workspace_ids`.
+    pub connected_workspace_ids: Vec<String>,
+    /// Mirrors `WorkspaceConfig::refuses_workspace_work`.
+    pub refuses_workspace_work: bool,
+    /// Mirrors `WorkspaceConfig::service_description`.
+    pub service_description: String,
+}
+
+impl WorkspaceLocator {
+    /// Whether this workspace lists `workspace_id`: its own half of a
+    /// connection.
+    pub fn lists(&self, workspace_id: &str) -> bool {
+        self.connected_workspace_ids
+            .iter()
+            .any(|id| id == workspace_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +212,21 @@ impl WorkspaceIndex {
             starred_at: config.starred_at,
             default_agent_id: config.main_agent_id().to_string(),
             schedule: config.schedule.surface(),
+            connected_workspace_ids: config.connected_workspace_ids.clone(),
+            refuses_workspace_work: config.refuses_workspace_work,
+            service_description: config.service_description.clone(),
         });
+    }
+
+    /// The workspaces connected to `id`: each lists the other.
+    pub fn connected(&self, id: &str) -> Vec<&WorkspaceLocator> {
+        let listed = self.by_id.get(id).map(|own| &own.connected_workspace_ids);
+        listed
+            .into_iter()
+            .flatten()
+            .filter_map(|other| self.by_id.get(other))
+            .filter(|other| other.lists(id))
+            .collect()
     }
 
     /// Insert an already-built locator, no `config.json` read involved.
