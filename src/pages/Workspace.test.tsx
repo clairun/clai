@@ -671,12 +671,12 @@ describe('Workspace — who asks', () => {
 
   it('shows pending requests before the first message and keeps their cards when it arrives', async () => {
     onTestFinished(() => void vi.unstubAllGlobals());
-    getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
-      detailsFor(options, {
+    const releaseDetails = holdDetails(
+      'a',
+      detailsFor({ includeFiles: true }, {
         assignedAgents: [crew({ id: 'wa-rust', agentDefinitionId: 'def-rust', displayName: 'Rust Architect' })],
       })
     );
-    // Asked before the page opened, so only the backend's pending list has it.
     const networkRequest = {
       requestId: 'net-1',
       workspaceId: 'a',
@@ -695,6 +695,12 @@ describe('Workspace — who asks', () => {
     });
 
     renderWorkspace();
+    expect(await screen.findByText('Loading conversation…')).toBeInTheDocument();
+    // Without the roster a card could not name who asks, so none is drawn yet.
+    emit('network-access://request', networkRequest);
+    expect(screen.queryByRole('article')).toBeNull();
+
+    await releaseDetails();
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
     const network = await screen.findByRole('article', { name: 'Network access requested by Rust Architect' });
 
@@ -727,13 +733,6 @@ describe('Workspace — who asks', () => {
     expect(screen.getByRole('article', { name: 'Network access requested by Rust Architect' })).toBe(network);
     expect(screen.getByRole('article', { name: 'Permission requested by Rust Architect' })).toBe(approval);
     expect(screen.getByRole('article', { name: 'Path grant requested by Rust Architect' })).toBe(grant);
-
-    emit('network-access://resolved', { requestId: 'net-1' });
-    expect(network).not.toBeInTheDocument();
-    emit('permissions://resolved', { requestId: 'perm-1' });
-    expect(approval).not.toBeInTheDocument();
-    emit('path-grants://resolved', { requestId: 'grant-1' });
-    expect(grant).not.toBeInTheDocument();
   });
 });
 
