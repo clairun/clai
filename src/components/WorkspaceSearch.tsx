@@ -24,11 +24,16 @@ interface WorkspaceSearchProps {
   onClose: () => void;
 }
 
+const PINNED = 'pinned';
+const keyOf = (entry: WorkspaceSearchEntry | null): string => entry?.id ?? PINNED;
+
 /**
  * A search field over a list of workspaces, keyboard first: the field has
  * focus, typing highlights the first match, Enter picks the highlighted
  * option, Esc closes. Without a pinned option nothing is highlighted until
- * the user types or uses the arrows, so a stray Enter picks nothing.
+ * the user types or uses the arrows, so a stray Enter picks nothing. The
+ * highlight belongs to a workspace, not to a row: when the list changes it
+ * moves with it, or goes if the workspace is gone.
  */
 const WorkspaceSearch = ({
   entries,
@@ -40,14 +45,15 @@ const WorkspaceSearch = ({
   onClose,
 }: WorkspaceSearchProps) => {
   const [query, setQuery] = useState('');
-  const [active, setActive] = useState<number | null>(null);
+  const [active, setActive] = useState<string | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
 
   const needle = query.trim().toLowerCase();
   const matches = needle ? entries.filter((e) => e.title.toLowerCase().includes(needle)) : entries;
   const options: (WorkspaceSearchEntry | null)[] = pinned ? [null, ...matches] : matches;
-  const firstMatch = pinned ? 1 : 0;
-  const highlighted = active ?? (needle && matches.length > 0 ? firstMatch : firstMatch - 1);
+  if (active === null && needle && matches[0]) setActive(matches[0].id);
+  const at = options.findIndex((option) => keyOf(option) === active);
+  const highlighted = at < 0 && pinned ? 0 : at;
   // The list can open under a resting pointer, which must not arm Enter.
   const pointerHighlights = !!pinned || !!needle;
 
@@ -60,7 +66,7 @@ const WorkspaceSearch = ({
       e.preventDefault();
       if (options.length === 0) return;
       const next = e.key === 'ArrowDown' ? highlighted + 1 : Math.max(highlighted, 0) - 1;
-      setActive((next + options.length) % options.length);
+      setActive(keyOf(options[(next + options.length) % options.length] ?? null));
     } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault();
       const picked = options[highlighted];
@@ -98,14 +104,15 @@ const WorkspaceSearch = ({
       <ul ref={listRef} id="workspace-search-list" className={styles.list} role="listbox" aria-label="Workspaces">
         {options.map((entry, index) => (
           <li
-            key={entry?.id ?? 'pinned'}
+            key={keyOf(entry)}
             id={optionId(index)}
             role="option"
             aria-selected={index === highlighted}
             className={pointerHighlights ? styles.option : `${styles.option} ${styles.unarmed}`}
             // Keep focus in the search, so a click doesn't close it first.
             onMouseDown={(e) => e.preventDefault()}
-            onMouseEnter={pointerHighlights ? () => setActive(index) : undefined}
+            // Not on enter: rows also move under a resting pointer.
+            onMouseMove={pointerHighlights ? () => setActive(keyOf(entry)) : undefined}
             onClick={() => onPick(entry)}
           >
             {entry ? (
