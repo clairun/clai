@@ -810,6 +810,10 @@ mod tests {
     mod schedule_edits {
         use super::*;
         use crate::agents::scheduler::Scheduler;
+        use crate::assistant::host_tests::TestHost;
+        use crate::core::methods::tests::call;
+        use futures::FutureExt;
+        use serde_json::json;
 
         /// Weekly, on a day that is never within a day of now.
         fn weekly() -> ScheduleKind {
@@ -851,6 +855,13 @@ mod tests {
 
         async fn set_paused(state: &AppState, paused: bool) {
             edit(state, |schedule| schedule.paused = paused).await;
+        }
+
+        fn core(state: &AppState) -> Core {
+            Core {
+                state: state.clone(),
+                host: TestHost::without_user(),
+            }
         }
 
         async fn next_due_ms(state: &AppState) -> Option<i64> {
@@ -910,6 +921,40 @@ mod tests {
                 stored_config(&state).schedule.next_run_at_unix_ms,
                 Some(next)
             );
+        }
+
+        /// The run ends while the resume is being saved: both wait for the
+        /// scheduler, which serves them in the order they asked.
+        #[tokio::test]
+        async fn a_resume_landing_as_a_run_ends_keeps_the_next_time_from_its_end() {
+            let (_temp, state) = scheduled_workspace(ScheduleKind::Interval {
+                interval_minutes: 30,
+            })
+            .await;
+            let before = chrono::Utc::now().timestamp_millis();
+            let fired_at = before - 60_000;
+            edit(&state, |schedule| {
+                schedule.next_run_at_unix_ms = Some(fired_at);
+            })
+            .await;
+            let id = claim_next_instance(&state.scheduler).await.expect("due");
+            let agent = agent_config(&state);
+            set_paused(&state, true).await;
+            let core = core(&state);
+
+            let held = state.scheduler.lock().await;
+            let mut completion = Box::pin(complete_tick(&state, &id, true, true, &agent));
+            assert!(completion.as_mut().now_or_never().is_none());
+            let params = json!({ "workspaceId": "ws", "paused": false });
+            let mut resume = Box::pin(call(&core, "workspace_set_schedule_paused", params));
+            assert!(resume.as_mut().now_or_never().is_none());
+            drop(held);
+            completion.await;
+            resume.await.unwrap();
+
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert!(stored > Some(before));
+            assert_eq!(next_due_ms(&state).await, stored, "live and stored");
         }
 
         #[tokio::test]
