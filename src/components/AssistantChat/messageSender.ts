@@ -99,8 +99,8 @@ export const requestingAgent = (
 
 /**
  * Who wrote a message. Only `user` renders in the user's style; anything the
- * user did not type is an agent, a task, or (for an origin this build does not
- * know) "System".
+ * user did not type is an agent, a task, another workspace, or (for an origin
+ * this build does not know) "System".
  */
 export type MessageSender =
   | { kind: 'user' }
@@ -110,6 +110,14 @@ export type MessageSender =
       kind: 'task';
       agent: SenderAgent;
       taskId: string;
+      title: string;
+      status: TaskStatus;
+      cycleNo: number;
+    }
+  | { kind: 'workspace'; workspaceTitle: string }
+  | {
+      kind: 'workspace_task';
+      workspaceTitle: string;
       title: string;
       status: TaskStatus;
       cycleNo: number;
@@ -134,6 +142,17 @@ export const resolveMessageSender = (
         kind: 'task',
         agent: resolveAgent(origin.agent, roster),
         taskId: origin.taskId,
+        title: origin.title,
+        status: origin.status,
+        cycleNo: Number(origin.cycleNo),
+      };
+    // Both carry the workspace's name as it was when the message was written.
+    case 'workspace':
+      return { kind: 'workspace', workspaceTitle: origin.title };
+    case 'workspace_task':
+      return {
+        kind: 'workspace_task',
+        workspaceTitle: origin.workspaceTitle,
         title: origin.title,
         status: origin.status,
         cycleNo: Number(origin.cycleNo),

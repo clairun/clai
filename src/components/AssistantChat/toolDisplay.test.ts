@@ -5,6 +5,7 @@ import {
   cleanToolName,
   inlineTaskCard,
   guessLang,
+  requestedWorkspaceId,
   summarizeToolCall,
   toPreviewText,
 } from './toolDisplay';
@@ -261,6 +262,23 @@ describe('summarizeToolCall via mcp__ prefix', () => {
       verb: 'Bash',
       arg: 'go test ./...',
     });
+  });
+});
+
+describe('requestedWorkspaceId', () => {
+  const result = { ok: true, workspaceId: 'ws-2', task: { id: 'task-1' } };
+
+  it('finds where a completed request went', () => {
+    expect(requestedWorkspaceId('mcp__clai__workspace_sendRequest', result)).toBe('ws-2');
+  });
+
+  it.each([
+    ['without a result', 'workspace_sendRequest', null],
+    ['with a refusal', 'workspace_sendRequest', { ...result, ok: false }],
+    ['stored before the result named the workspace', 'workspace_sendRequest', { ok: true, task: { id: 'task-1' } }],
+    ['of another tool', 'workspace_sendTaskMessage', result],
+  ])('is null for a call %s', (_, tool, payload) => {
+    expect(requestedWorkspaceId(tool, payload)).toBeNull();
   });
 });
 

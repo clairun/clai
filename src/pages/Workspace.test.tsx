@@ -2731,6 +2731,79 @@ describe('Workspace task store', () => {
     expect(getWorkspaceDetails.mock.calls.length).toBe(polls);
   });
 
+  it('shows a request to another workspace and its result as their events arrive', async () => {
+    render(
+      <MemoryRouter initialEntries={['/workspace/a']}>
+        <AssistantEvents />
+        <Routes>
+          <Route element={<FleetOutlet />}>
+            <Route path="/workspace/:workspaceId" element={<Workspace />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(useAssistantStore.getState().sessions['sess-a']).toBeDefined());
+
+    const emit = (event: unknown) => act(() => {
+      for (const handler of eventHandlers.get('assistant://event') ?? []) {
+        handler({ payload: { sessionId: 'sess-a', runId: 'run-1', workspaceId: 'a', timestamp: 0, event } });
+      }
+    });
+    const call = {
+      id: 'tc-1',
+      runId: 'run-1',
+      sessionId: 'sess-a',
+      toolName: 'workspace_sendRequest',
+      params: { message: 'Review PR #231.' },
+      status: 'running',
+      result: null,
+      error: null,
+      startedAt: 1n,
+      completedAt: null,
+      hasFullResult: false,
+      hasFullInput: true,
+    };
+    emit({
+      type: 'message_created',
+      payload: {
+        message: {
+          ...streamingAssistantMessage('sess-a', 'm1'),
+          content: [{ type: 'tool_use', tool_call_id: 'tc-1', tool_name: 'workspace_sendRequest', arguments: {} }],
+          orderKey: 1n,
+        },
+      },
+    });
+    emit({ type: 'tool_call_started', payload: { tool_call: call } });
+    expect(await screen.findByText('Review PR #231.')).toBeInTheDocument();
+    expect(screen.queryByText('Message to')).toBeNull();
+
+    emit({
+      type: 'tool_call_completed',
+      payload: { tool_call: { ...call, status: 'completed', completedAt: 2n, result: { ok: true, workspaceId: 'b', task: { id: 'task-9' } } } },
+    });
+    expect(screen.getByText('Message to').parentElement).toHaveTextContent('Message to Beta');
+
+    emit({
+      type: 'message_created',
+      payload: {
+        message: {
+          ...userMessage('sess-a', 'm2', 'Two findings.'),
+          orderKey: 2n,
+          origin: {
+            kind: 'workspace_task',
+            workspaceId: 'b',
+            workspaceTitle: 'Beta',
+            taskId: 'task-9',
+            title: 'Review PR',
+            cycleNo: 1n,
+            status: 'completed',
+          },
+        },
+      },
+    });
+    expect(await screen.findByRole('article', { name: 'Result from Beta: Review PR, Completed' })).toBeInTheDocument();
+  });
+
   it('first details load shows restart-stopped task without event', async () => {
     getWorkspaceDetails.mockImplementation(async (_workspaceId, options) =>
       detailsFor(options, { tasks: [{ ...RUNNING, status: 'stopped' }] })

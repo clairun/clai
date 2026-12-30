@@ -208,6 +208,7 @@ export const summarizeToolCall = (toolName: string, params: unknown): ToolCallSu
       return { verb: 'Stop task', arg: get('taskId') };
     // The chat's compact params keep only the message, not who it went to.
     case 'workspace_sendTaskMessage':
+    case 'workspace_sendRequest':
       return { verb: 'Message', arg: get('message') };
     default:
       return { verb: name || 'tool', arg: firstScalarParam(obj) };
@@ -318,6 +319,16 @@ export const inlineTaskCard = (
       ? clampCardText(stringField(task, 'error').trim())
       : '',
   };
+};
+
+/**
+ * The workspace a `workspace_sendRequest` went to, or null: another tool, or
+ * a call that was refused or has no result yet. Its task lives over there.
+ */
+export const requestedWorkspaceId = (toolName: string, result: unknown): string | null => {
+  if (cleanToolName(toolName) !== 'workspace_sendRequest') return null;
+  const payload = asPayloadObject(result);
+  return payload?.ok === true ? stringField(payload, 'workspaceId') || null : null;
 };
 
 /**
