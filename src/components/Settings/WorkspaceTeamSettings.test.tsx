@@ -114,11 +114,13 @@ const policy = {
 beforeEach(() => {
   mockInvoke.mockReset();
   mockAsk.mockReset();
-  mockInvoke.mockImplementation((cmd: string) => {
+  mockInvoke.mockImplementation((cmd: string, args?: { assignment?: object }) => {
     if (cmd === 'agent_definitions_list') return Promise.resolve(DEFINITIONS);
     if (cmd === 'workspace_team_policy') return Promise.resolve(policy);
     if (cmd === 'workspace_assign_agent') return Promise.resolve('assign-2');
-    if (cmd === 'workspace_configure_assignment') return Promise.resolve(null);
+    // Answers with the row it stored, stamped with the time of the save.
+    if (cmd === 'workspace_configure_assignment')
+      return Promise.resolve({ ...args?.assignment, updatedAt: 50 });
     if (cmd === 'workspace_save_team_policy') return Promise.resolve(null);
     if (cmd === 'workspace_delete_agent') return Promise.resolve(null);
     return Promise.reject(new Error(`unexpected invoke: ${cmd}`));
@@ -230,6 +232,30 @@ describe('AssignmentSection editor', () => {
       assignment: { ...ASSIGNMENT, context: 'Docs only' },
     });
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  // The backend refuses a row older than the stored one, so a second save has
+  // to start from the row the first one stored.
+  it('saves again from the row the previous save stored', async () => {
+    const user = userEvent.setup();
+    const ref = createRef<SectionHandle>();
+    const onDirtyChange = vi.fn();
+    render(
+      <AssignmentSection ref={ref} workspaceId={WORKSPACE} agentId="assign-1" onDirtyChange={onDirtyChange} />
+    );
+    await user.type(await screen.findByLabelText('Context for this workspace'), ' and docs');
+    expect(await submitPage(ref)).toEqual({ ok: true });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    await user.click(screen.getByRole('switch', { name: 'Enabled in this workspace' }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(await submitPage(ref)).toEqual({ ok: true });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    expect(mockInvoke).toHaveBeenLastCalledWith('workspace_configure_assignment', {
+      workspaceId: WORKSPACE,
+      assignment: { ...ASSIGNMENT, context: 'API crate only and docs', enabled: false, updatedAt: 50 },
+    });
   });
 
   it('reports a failed save and keeps the draft dirty', async () => {

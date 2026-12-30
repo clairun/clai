@@ -150,7 +150,7 @@ export const assignWorkspaceAgent = async (
 export const configureWorkspaceAssignment = async (
   workspaceId: string,
   assignment: WorkspaceAssignmentPayload
-): Promise<void> => {
+): Promise<WorkspaceAssignmentPayload> => {
   try {
     return await invoke('workspace_configure_assignment', { workspaceId, assignment });
   } catch (error) {

@@ -1556,9 +1556,6 @@ const ChatFirstLayout = ({
             />
           )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
-          <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-          <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-          <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
         </>
       ) : isHydrating ? (
         <div className={styles.chatFirstLoading} aria-live="polite" aria-busy="true">
@@ -1591,6 +1588,16 @@ const ChatFirstLayout = ({
             documents, and use any attached MCP servers.
           </p>
         </div>
+      )}
+      {/* Outside the branches above: a task can ask before the chat has a
+          message, and its card must survive the first one arriving. Not while
+          loading: the roster that names who asks is not here yet. */}
+      {!isHydrating && (
+        <>
+          <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+        </>
       )}
     </div>
   );
