@@ -523,6 +523,7 @@ pub fn run() {
             commands::workspace::workspace_host_timezone,
             commands::workspace::workspace_delete,
             commands::workspace::workspace_set_title,
+            commands::sandbox::get_sandbox_status,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
