@@ -3681,8 +3681,9 @@ print(names(sys.argv[1]), names(sys.argv[2]), reach(sys.argv[3]), reach(sys.argv
             }];
             let mut args = bwrap_args(&command).unwrap();
             if always_shown {
-                let after_usr = args.iter().position(|arg| arg == "/usr").unwrap() + 2;
-                args.splice(after_usr..after_usr, [os("--ro-bind"), os(&app), os(&app)]);
+                // After the sandbox's own `/tmp`, where this test's folders are.
+                let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
+                args.splice(after_tmp..after_tmp, [os("--ro-bind"), os(&app), os(&app)]);
             }
             let output = Command::new(BWRAP_BIN)
                 .args(args)
