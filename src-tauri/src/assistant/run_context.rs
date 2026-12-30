@@ -26,6 +26,9 @@ pub struct RunContext {
     /// Titles of the workspaces the agent may message: none while it is
     /// disabled.
     pub connected_workspaces: Vec<String>,
+    /// Another workspace asked for the task this run works on. The engine sets
+    /// it from the task: [`resolve_run_context`] does not know the session.
+    pub asked_by_workspace: bool,
     /// The run's workspace directory, resolved with the rest of the config.
     pub workspace_root: PathBuf,
     /// A member's craft, shared by every workspace that assigns its
@@ -120,6 +123,7 @@ pub fn resolve_run_context(
         execution: agent.execution.clone(),
         workspace_agents,
         connected_workspaces,
+        asked_by_workspace: false,
         workspace_root: root,
         craft_dir,
     })

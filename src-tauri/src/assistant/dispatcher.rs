@@ -236,7 +236,7 @@ pub(crate) async fn claim(
     };
 
     // A task session is linked when it is created, so this read cannot go
-    // stale. Its runs keep the worker trigger: it selects the worker prompt.
+    // stale. Its runs keep the task trigger: it selects the task prompt.
     let task_session = workspace_tasks_repo::load_task_for_session(pool, session_id)
         .await?
         .is_some();
