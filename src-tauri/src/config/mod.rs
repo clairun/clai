@@ -151,7 +151,15 @@ impl ConfigManager {
             source: e,
         })?;
 
-        serde_json::from_str(&contents).map_err(|e| ConfigError::Parse { source: e })
+        let config: ClaiConfig =
+            serde_json::from_str(&contents).map_err(|e| ConfigError::Parse { source: e })?;
+        if config.workspace_dirs.len() != 1 {
+            return Err(ConfigError::WorkspaceDirs {
+                path: path.clone(),
+                count: config.workspace_dirs.len(),
+            });
+        }
+        Ok(config)
     }
 
     /// Saves the current config to disk.
@@ -580,6 +588,9 @@ pub enum ConfigError {
     /// Error parsing config file.
     Parse { source: serde_json::Error },
 
+    /// The config file lists no workspace directory, or several.
+    WorkspaceDirs { path: PathBuf, count: usize },
+
     /// Error serializing config.
     Serialize { source: serde_json::Error },
 }
@@ -592,6 +603,12 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "Failed to {}: {}", operation, source)
             }
             ConfigError::Parse { source } => write!(f, "Failed to parse config: {}", source),
+            ConfigError::WorkspaceDirs { path, count } => write!(
+                f,
+                "{} lists {count} workspace directories in \"workspaceDirs\". CLAI uses one. \
+                 List exactly one and start CLAI again. Nothing was changed.",
+                path.display()
+            ),
             ConfigError::Serialize { source } => {
                 write!(f, "Failed to serialize config: {}", source)
             }
@@ -602,7 +619,7 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            ConfigError::NoConfigDir => None,
+            ConfigError::NoConfigDir | ConfigError::WorkspaceDirs { .. } => None,
             ConfigError::Io { source, .. } => Some(source),
             ConfigError::Parse { source } => Some(source),
             ConfigError::Serialize { source } => Some(source),
@@ -639,6 +656,40 @@ mod tests {
 
         let loaded = ConfigManager::load_from_file(&manager.config_path).unwrap();
         assert!(loaded.scheduler_paused);
+    }
+
+    #[test]
+    fn a_config_must_list_exactly_one_workspace_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("config.json");
+        let load = |json: &str| {
+            fs::write(&path, json).unwrap();
+            ConfigManager::load_from_file(&path)
+        };
+
+        assert_eq!(
+            load("{}").unwrap().workspace_dirs,
+            [Path::new("~/.clai/workspaces")]
+        );
+        assert_eq!(
+            load(r#"{"workspaceDirs": ["/srv/clai"]}"#)
+                .unwrap()
+                .workspace_dirs,
+            [Path::new("/srv/clai")]
+        );
+        for (json, count) in [
+            (r#"{"workspaceDirs": []}"#, 0),
+            (r#"{"workspaceDirs": ["/srv/clai", "/srv/more"]}"#, 2),
+        ] {
+            assert_eq!(
+                load(json).unwrap_err().to_string(),
+                format!(
+                    "{} lists {count} workspace directories in \"workspaceDirs\". CLAI uses one. \
+                     List exactly one and start CLAI again. Nothing was changed.",
+                    path.display()
+                )
+            );
+        }
     }
 
     // Note: tests that exercised the agent-side sweep on MCP/skill-source

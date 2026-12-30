@@ -105,17 +105,9 @@ pub fn register_detected_providers(config_manager: &ConfigManager) {
 
 /// Opens every workspace database, or creates the first workspace.
 pub async fn initialize_workspace_storage(state: &AppState) -> Result<(), String> {
-    {
-        let config = state
-            .config_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?
-            .get();
-        for dir in config.expanded_workspace_dirs() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("Failed to create workspace dir {}: {}", dir.display(), e))?;
-        }
-    }
+    let base = state.workspace_create_target()?;
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("Failed to create workspace dir {}: {}", base.display(), e))?;
 
     let is_empty = state
         .workspace_index
@@ -128,7 +120,6 @@ pub async fn initialize_workspace_storage(state: &AppState) -> Result<(), String
         let id = uuid::Uuid::new_v4().to_string();
         let manager_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp_millis();
-        let base = state.workspace_create_target(None)?;
         let root = base.join(&id);
         let mut config = workspace_config::WorkspaceConfig::new(
             id.clone(),

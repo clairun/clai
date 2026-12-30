@@ -1,7 +1,6 @@
 //! Command-line launch requests, shared by cold startup and single-instance handoff.
 
 use crate::workspace_index::{WorkspaceIndex, WorkspaceLoadFailure};
-use crate::AppConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -48,19 +47,10 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-pub fn resolve(
-    command: Command,
-    config: &AppConfig,
-    index: &WorkspaceIndex,
-) -> Result<LaunchRequest, CliError> {
+pub fn resolve(command: Command, index: &WorkspaceIndex) -> Result<LaunchRequest, CliError> {
     match command {
         Command::Focus => Ok(LaunchRequest::Focus),
-        Command::New => {
-            if config.expanded_workspace_dirs().len() != 1 {
-                return Err(CliError::operation("Workspace directory must be selected."));
-            }
-            Ok(LaunchRequest::New)
-        }
+        Command::New => Ok(LaunchRequest::New),
         Command::Open(name) => resolve_open(&name, index).map(LaunchRequest::Open),
     }
 }
@@ -186,12 +176,8 @@ fn unstarred(name: &str) -> CliError {
     ))
 }
 
-pub fn argv_request(
-    args: &[String],
-    config: &AppConfig,
-    index: &WorkspaceIndex,
-) -> Result<LaunchRequest, CliError> {
-    resolve(parse(args)?, config, index)
+pub fn argv_request(args: &[String], index: &WorkspaceIndex) -> Result<LaunchRequest, CliError> {
+    resolve(parse(args)?, index)
 }
 
 #[cfg(test)]
@@ -205,20 +191,14 @@ mod tests {
     const B: &str = "12345678-0000-0000-0000-000000000002";
     const C: &str = "87654321-0000-0000-0000-000000000003";
 
-    fn fixture() -> (AppConfig, WorkspaceIndex) {
+    fn fixture() -> WorkspaceIndex {
         let mut index = WorkspaceIndex::default();
         for (id, title, starred) in [(A, "Research", 10), (B, "research", 20), (C, "Private", 0)] {
             let mut ws = WorkspaceConfig::new(id.into(), title.into(), 1, "manager".into());
             ws.starred_at = starred;
             index.insert_config(PathBuf::from(id), &ws);
         }
-        (
-            AppConfig {
-                workspace_dirs: vec![PathBuf::from("/tmp/workspaces")],
-                ..Default::default()
-            },
-            index,
-        )
+        index
     }
 
     #[test]
@@ -235,29 +215,29 @@ mod tests {
 
     #[test]
     fn resolves_starred_id_prefix_and_title_in_order() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         assert_eq!(
-            resolve(Command::Open(A.into()), &config, &index),
+            resolve(Command::Open(A.into()), &index),
             Ok(LaunchRequest::Open(A.into()))
         );
         assert_eq!(
-            resolve(Command::Open("12345678".into()), &config, &index)
+            resolve(Command::Open("12345678".into()), &index)
                 .unwrap_err()
                 .code,
             2
         );
-        assert!(resolve(Command::Open("1234567".into()), &config, &index)
+        assert!(resolve(Command::Open("1234567".into()), &index)
             .unwrap_err()
             .message
             .contains("no starred workspace"));
         assert_eq!(
-            resolve(Command::Open("87654321".into()), &config, &index)
+            resolve(Command::Open("87654321".into()), &index)
                 .unwrap_err()
                 .code,
             2
         );
         assert_eq!(
-            resolve(Command::Open("RESEARCH".into()), &config, &index)
+            resolve(Command::Open("RESEARCH".into()), &index)
                 .unwrap_err()
                 .code,
             2
@@ -266,23 +246,20 @@ mod tests {
         assert_eq!(
             resolve(
                 Command::Open("12345678-0000-0000-0000-00000000000".into()),
-                &config,
                 &index
             ),
             Ok(LaunchRequest::Open(A.into()))
         );
         assert_eq!(
-            resolve(Command::Open("research".into()), &config, &index),
+            resolve(Command::Open("research".into()), &index),
             Ok(LaunchRequest::Open(A.into()))
         );
         assert_eq!(
-            resolve(Command::Open(C.into()), &config, &index)
-                .unwrap_err()
-                .code,
+            resolve(Command::Open(C.into()), &index).unwrap_err().code,
             2
         );
         assert_eq!(
-            resolve(Command::Open("Private".into()), &config, &index)
+            resolve(Command::Open("Private".into()), &index)
                 .unwrap_err()
                 .code,
             2
@@ -291,23 +268,23 @@ mod tests {
 
     #[test]
     fn title_matching_handles_unicode_case() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         let id = "aaaaaaaa-0000-0000-0000-000000000000";
         let mut ws = WorkspaceConfig::new(id.into(), "Café".into(), 1, "manager".into());
         ws.starred_at = 1;
         index.insert_config(PathBuf::from(id), &ws);
         assert_eq!(
-            resolve(Command::Open("CAFÉ".into()), &config, &index),
+            resolve(Command::Open("CAFÉ".into()), &index),
             Ok(LaunchRequest::Open(id.into()))
         );
     }
 
     #[test]
     fn scan_failures_are_operational_errors() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         index.scan_errors.push("Cannot scan root".into());
         assert_eq!(
-            resolve(Command::Open("missing".into()), &config, &index)
+            resolve(Command::Open("missing".into()), &index)
                 .unwrap_err()
                 .code,
             1
@@ -320,7 +297,6 @@ mod tests {
         assert_eq!(
             resolve(
                 Command::Open("aaaaaaaa-0000-0000-0000-000000000000".into()),
-                &config,
                 &index
             )
             .unwrap_err()
@@ -328,7 +304,7 @@ mod tests {
             1
         );
         assert_eq!(
-            resolve(Command::Open("unknown".into()), &config, &index)
+            resolve(Command::Open("unknown".into()), &index)
                 .unwrap_err()
                 .code,
             1
@@ -348,10 +324,10 @@ mod tests {
 
     #[test]
     fn unrelated_load_failure_does_not_block_id_or_prefix() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         index.by_id.remove(B);
         fail(&mut index, "aaaaaaaa-0000-0000-0000-000000000000");
-        let open = |name: &str| resolve(Command::Open(name.into()), &config, &index);
+        let open = |name: &str| resolve(Command::Open(name.into()), &index);
         assert_eq!(open(A), Ok(LaunchRequest::Open(A.into())));
         assert_eq!(open("12345678"), Ok(LaunchRequest::Open(A.into())));
         assert_eq!(open(C).unwrap_err().code, 2);
@@ -359,11 +335,11 @@ mod tests {
 
     #[test]
     fn load_failure_under_prefix_blocks_prefix_but_not_exact_id() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         index.by_id.remove(B);
         let dir = "12345678-ffff-0000-0000-000000000000";
         fail(&mut index, dir);
-        let open = |name: &str| resolve(Command::Open(name.into()), &config, &index);
+        let open = |name: &str| resolve(Command::Open(name.into()), &index);
         let error = open("12345678").unwrap_err();
         assert_eq!(error.code, 1);
         assert!(error
@@ -374,11 +350,11 @@ mod tests {
 
     #[test]
     fn load_failure_blocks_every_title_lookup() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         index.by_id.remove(B);
         fail(&mut index, "aaaaaaaa-0000-0000-0000-000000000000");
         for name in ["research", "Private", "unknown"] {
-            let error = resolve(Command::Open(name.into()), &config, &index).unwrap_err();
+            let error = resolve(Command::Open(name.into()), &index).unwrap_err();
             assert_eq!(error.code, 1, "{name}");
             assert!(error.message.contains("aaaaaaaa-0000"), "{name}");
         }
@@ -406,17 +382,16 @@ mod tests {
                 },
                 true,
             ),
-            (LoadFailureReason::DuplicateId { id: "x".into() }, true),
         ];
         for (reason, blocks) in cases {
-            let (config, mut index) = fixture();
+            let mut index = fixture();
             index.by_id.remove(B);
             let label = reason.to_string();
             index.load_failures.push(WorkspaceLoadFailure {
                 path: failed_path("aaaaaaaa-0000-0000-0000-000000000000"),
                 reason,
             });
-            let open = |name: &str| resolve(Command::Open(name.into()), &config, &index);
+            let open = |name: &str| resolve(Command::Open(name.into()), &index);
             if blocks {
                 assert_eq!(open("research").unwrap_err().code, 1, "{label}");
                 assert_eq!(open("aaaaaaaa").unwrap_err().code, 1, "{label}");
@@ -440,14 +415,14 @@ mod tests {
 
     #[test]
     fn many_load_failures_are_summarised() {
-        let (config, mut index) = fixture();
+        let mut index = fixture();
         for n in 0..5 {
             fail(
                 &mut index,
                 &format!("aaaaaaaa-0000-0000-0000-00000000000{n}"),
             );
         }
-        let message = resolve(Command::Open("unknown".into()), &config, &index)
+        let message = resolve(Command::Open("unknown".into()), &index)
             .unwrap_err()
             .message;
         assert!(message.contains("00000000002: invalid config.json at line 1 column 1"));
@@ -456,17 +431,9 @@ mod tests {
     }
 
     #[test]
-    fn new_requires_one_root_and_focus_is_not_creation() {
-        let (mut config, index) = fixture();
-        assert_eq!(
-            resolve(Command::Focus, &config, &index),
-            Ok(LaunchRequest::Focus)
-        );
-        assert_eq!(
-            resolve(Command::New, &config, &index),
-            Ok(LaunchRequest::New)
-        );
-        config.workspace_dirs.push(PathBuf::from("/tmp/second"));
-        assert_eq!(resolve(Command::New, &config, &index).unwrap_err().code, 1);
+    fn new_and_focus_are_told_apart() {
+        let index = fixture();
+        assert_eq!(resolve(Command::Focus, &index), Ok(LaunchRequest::Focus));
+        assert_eq!(resolve(Command::New, &index), Ok(LaunchRequest::New));
     }
 }

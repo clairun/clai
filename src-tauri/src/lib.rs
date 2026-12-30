@@ -254,30 +254,13 @@ impl AppState {
         })
     }
 
-    pub fn workspace_create_target(&self, requested: Option<&Path>) -> Result<PathBuf, String> {
+    pub fn workspace_create_target(&self) -> Result<PathBuf, String> {
         let config = self
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?
             .get();
-        let dirs = config.expanded_workspace_dirs();
-        let base = match requested {
-            Some(path) => {
-                let expanded = paths::expand_tilde(path);
-                if !dirs.iter().any(|dir| dir == &expanded) {
-                    return Err(format!(
-                        "Workspace directory is not configured: {}",
-                        expanded.display()
-                    ));
-                }
-                expanded
-            }
-            None if dirs.len() == 1 => dirs[0].clone(),
-            None => {
-                return Err("Workspace directory must be selected.".to_string());
-            }
-        };
-        Ok(base)
+        Ok(config.workspace_dir())
     }
 
     pub async fn workspace_db(&self, workspace_id: &str) -> Result<db::DbPool, String> {
@@ -341,9 +324,8 @@ pub fn run() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch_request = {
-        let config = state.config_manager.lock().expect("config lock").get();
         let index = state.workspace_index.read().expect("workspace index lock");
-        cli::argv_request(&args, &config, &index)
+        cli::argv_request(&args, &index)
     }
     .unwrap_or_else(|error| {
         eprintln!("{}", error.message);
@@ -574,7 +556,7 @@ async fn dispatch_cli_handoff(app: tauri::AppHandle, args: Vec<String>) {
     };
     let argv: Vec<String> = args.into_iter().skip(1).collect();
     let fresh_index = WorkspaceIndex::scan(&config);
-    match cli::argv_request(&argv, &config, &fresh_index) {
+    match cli::argv_request(&argv, &fresh_index) {
         Ok(cli::LaunchRequest::Focus) => window_core::show_recent_window(&app),
         Ok(cli::LaunchRequest::Open(id)) => {
             dispatch_cli_open(&app, state.inner(), &fresh_index, id);

@@ -1001,11 +1001,13 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn expanded_workspace_dirs(&self) -> Vec<PathBuf> {
-        self.workspace_dirs
-            .iter()
-            .map(|path| paths::expand_tilde(path))
-            .collect()
+    /// The directory that holds the profile's workspaces. Loading refuses a
+    /// config that does not list exactly one.
+    pub fn workspace_dir(&self) -> PathBuf {
+        let [dir] = self.workspace_dirs.as_slice() else {
+            panic!("a loaded config lists exactly one workspace directory");
+        };
+        paths::expand_tilde(dir)
     }
 }
 

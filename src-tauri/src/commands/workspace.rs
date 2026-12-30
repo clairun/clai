@@ -2915,7 +2915,7 @@ pub(crate) async fn create_workspace(
     let now = now_millis();
     let display_title = title.unwrap_or_else(|| "New Workspace".to_string());
 
-    let root = state.workspace_create_target(None)?.join(&id);
+    let root = state.workspace_create_target()?.join(&id);
     let memory_dir = root.join(".clai").join("memory").join("journal");
     fs::create_dir_all(&memory_dir)
         .map_err(|e| format!("Failed to create workspace directory: {}", e))?;
@@ -3062,7 +3062,7 @@ pub async fn workspace_fork(
     };
 
     // Mirror workspace_create's filesystem + index + pool plumbing.
-    let root = state.workspace_create_target(None)?.join(&new_id);
+    let root = state.workspace_create_target()?.join(&new_id);
     let memory_dir = root.join(".clai").join("memory").join("journal");
     fs::create_dir_all(&memory_dir)
         .map_err(|e| format!("Failed to create workspace directory: {}", e))?;
