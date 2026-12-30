@@ -320,18 +320,19 @@ pub struct ConfigureAssignment {
 }
 
 /// Edit the local overlays of one assignment. Never touches shared behavior.
+/// Returns the stored row, which the next edit has to start from.
 pub fn configure_assignment(
     core: Core,
     ConfigureAssignment {
         workspace_id,
         assignment,
     }: ConfigureAssignment,
-) -> Result<(), String> {
+) -> Result<WorkspaceAssignment, String> {
     let state = &core.state;
-    state.update_workspace_config(&workspace_id, |config| {
+    let (stored, _) = state.update_workspace_config(&workspace_id, |config| {
         apply_assignment_edit(config, &assignment, now_millis())
     })?;
-    Ok(())
+    Ok(stored)
 }
 
 /// Write the local overlays of an existing assignment. Identity is fixed: an
@@ -341,7 +342,7 @@ fn apply_assignment_edit(
     config: &mut WorkspaceConfig,
     edit: &WorkspaceAssignment,
     now: i64,
-) -> Result<(), String> {
+) -> Result<WorkspaceAssignment, String> {
     let Some(current) = config
         .assignments
         .iter_mut()
@@ -369,7 +370,7 @@ fn apply_assignment_edit(
     current.filesystem_grants = edit.filesystem_grants.clone();
     current.updated_at = now;
     config.updated_at = now;
-    Ok(())
+    Ok(current.clone())
 }
 
 #[derive(Deserialize)]
@@ -781,10 +782,9 @@ mod tests {
         assert_eq!(assignment["id"], assignment_id);
         assignment["context"] = json!("docs only");
         let configure = json!({ "workspaceId": WORKSPACE_ID, "assignment": assignment });
-        assert_eq!(
-            call(&core, "workspace_configure_assignment", configure).await,
-            Ok(Value::Null)
-        );
+        call(&core, "workspace_configure_assignment", configure)
+            .await
+            .expect("configured");
         let grants = json!([{ "path": "/srv/data", "access": "read_only" }]);
         let team = json!({
             "workspaceId": WORKSPACE_ID,
@@ -800,6 +800,44 @@ mod tests {
         assert_eq!(saved["context"], "House rules");
         assert_eq!(saved["filesystemGrants"], grants);
         assert_eq!(saved["assignments"][1]["context"], "docs only");
+    }
+
+    #[tokio::test]
+    async fn a_crew_member_is_saved_again_from_the_row_the_last_save_returned() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let configure = |assignment: &Value| {
+            let params = json!({ "workspaceId": WORKSPACE_ID, "assignment": assignment });
+            call(&core, "workspace_configure_assignment", params)
+        };
+        let stored = || async {
+            let params = json!({ "workspaceId": WORKSPACE_ID });
+            let policy = call(&core, "workspace_team_policy", params).await;
+            policy.expect("policy")["assignments"][0].take()
+        };
+
+        // The fixture dates this row 1970, so any save makes it stale.
+        let loaded = stored().await;
+        let mut first = loaded.clone();
+        first["context"] = json!("docs only");
+        let mut second = configure(&first).await.expect("first save");
+        assert_eq!(second, stored().await);
+
+        second["enabled"] = json!(false);
+        let saved = configure(&second).await.expect("second save");
+        assert_eq!(saved, stored().await);
+        assert_eq!(saved["context"], "docs only");
+        assert_eq!(saved["enabled"], false);
+
+        let error = configure(&loaded).await.expect_err("stale row");
+        assert_eq!(
+            error,
+            "This agent's workspace settings changed while you were editing. Reload before saving."
+        );
+        assert_eq!(saved, stored().await);
     }
 
     #[test]

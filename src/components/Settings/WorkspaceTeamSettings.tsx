@@ -249,9 +249,10 @@ export const AssignmentSection = ({
       if (!assignment) return { ok: true };
       const next = { ...assignment, enabled, context, filesystemGrants: grants };
       try {
-        await configureWorkspaceAssignment(workspaceId, next);
-        // The saved row is the new baseline, so the page reads clean.
-        setAssignments((rows) => rows.map((row) => (row.id === next.id ? next : row)));
+        const stored = await configureWorkspaceAssignment(workspaceId, next);
+        // The stored row is the new baseline: the page reads clean, and the
+        // next save is not refused as older than this one.
+        setAssignments((rows) => rows.map((row) => (row.id === stored.id ? stored : row)));
         setError(null);
         return { ok: true };
       } catch (e: unknown) {
