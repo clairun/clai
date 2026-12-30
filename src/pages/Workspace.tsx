@@ -1590,10 +1590,15 @@ const ChatFirstLayout = ({
         </div>
       )}
       {/* Outside the branches above: a task can ask before the chat has a
-          message, and its card must survive the first one arriving. */}
-      <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-      <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-      <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          message, and its card must survive the first one arriving. Not while
+          loading: the roster that names who asks is not here yet. */}
+      {!isHydrating && (
+        <>
+          <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+        </>
+      )}
     </div>
   );
 };
