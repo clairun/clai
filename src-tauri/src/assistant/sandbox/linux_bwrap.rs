@@ -3773,7 +3773,7 @@ else:
     #[tokio::test]
     async fn no_policy_while_the_app_directory_is_locked_and_the_usual_one_after() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::fs_removal::ForcedTempDir::new();
         let base = temp.path().canonicalize().unwrap();
         let home = base.join("home");
         let app = home.join(".clai");
@@ -3789,23 +3789,27 @@ else:
             access: SandboxPathAccess::ReadWrite,
         }];
 
-        let lock = format!("chmod 000 {}", home.display());
-        let Some(_) = run_with_clai_home(&workspace, &home, &app, &grants, &lock).await else {
+        let lock = format!("chmod 000 '{}'", home.display());
+        let Some(output) = run_with_clai_home(&workspace, &home, &app, &grants, &lock).await else {
             return;
         };
+        assert!(output.success, "stderr: {}", output.stderr);
+        if std::fs::symlink_metadata(&app).is_ok() {
+            eprintln!("skipped: permissions do not restrict this user");
+            return;
+        }
         let locked = super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
             &workspace,
             &grants,
             Some(&home),
             Some(&app),
         );
-        // Before asserting, so the temporary directory can be removed.
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         let error = locked.unwrap_err();
         assert!(error.contains(app.to_str().unwrap()), "{error}");
 
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         let script = format!(
-            "{WRITE_PROBE} w notes; w {}; test -e {} || echo hidden",
+            "{WRITE_PROBE} w notes; w '{}'; test -e '{}' || echo hidden",
             config.display(),
             credentials.display()
         );

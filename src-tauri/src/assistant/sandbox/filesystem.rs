@@ -126,17 +126,23 @@ impl EffectiveFilesystemPolicy {
             .transpose()?;
         let workspace_root = resolve(workspace)?;
         let home = home.map(resolve).transpose()?;
-        // An error, not an absent app directory: the policy would not know
-        // what to protect.
+        // An app directory, or an entry of it, that cannot be looked up is an
+        // error, not an absent one: the policy would not know what to protect.
         let app = clai_home
-            .filter(|path| path.is_absolute())
             .map(resolve)
-            .transpose()?;
-        let agents = app.as_deref().and_then(|app| target(app.join(AGENTS_DIR)));
+            .transpose()?
+            .filter(|_| clai_home.is_some_and(Path::is_absolute));
+        let agents = app
+            .as_deref()
+            .map(|app| try_target(app.join(AGENTS_DIR)))
+            .transpose()?
+            .flatten();
         // Also known while missing, so a grant on it is dropped before the
         // app creates it.
         let credentials = app.as_deref().map(|app| app.join(CREDENTIALS_DIR));
-        let credentials = credentials.map(|dir| target(dir.clone()).unwrap_or(dir));
+        let credentials = credentials
+            .map(|dir| try_target(dir.clone()).map(|found| found.unwrap_or(dir)))
+            .transpose()?;
         let mut path_grants = Vec::new();
         for grant in grants {
             // Optional grants may go stale (including dangling symlinks). Never
@@ -166,17 +172,13 @@ impl EffectiveFilesystemPolicy {
             }
         }
         let own_state = target(workspace_root.join(STATE_DIR));
-        let state: Vec<PathBuf> = app
-            .into_iter()
-            .flat_map(|app| {
-                let links: Vec<PathBuf> = entries(&app)
-                    .filter(|entry| entry.is_symlink())
-                    .filter_map(target)
-                    .collect();
-                std::iter::once(app).chain(links)
-            })
-            .chain(state_entries(&workspace_root))
-            .collect();
+        let mut state = Vec::new();
+        if let Some(app) = app {
+            let links = link_targets(&app)?;
+            state.push(app);
+            state.extend(links);
+        }
+        state.extend(state_entries(&workspace_root));
         let member = craft.is_some();
         let memory = memory_dir(craft, agents.as_deref(), own_state);
         let containers = containers(&workspace_root, mask.as_deref());
@@ -408,7 +410,15 @@ pub enum FilesystemOperation<'a> {
 }
 
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf, String> {
-    resolve_symlinks_through_existing_ancestor(path).map_err(|e| format!("Path {} resolves outside the agent's allowed filesystem grants or cannot be resolved: {}", path.display(), e))
+    resolve_symlinks_through_existing_ancestor(path).map_err(|e| unresolved(path, &e))
+}
+
+fn unresolved(path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "Path {} resolves outside the agent's allowed filesystem grants or cannot be resolved: {}",
+        path.display(),
+        error
+    )
 }
 
 fn authorizes(root: &Path, candidate: &Path, mask: Option<&Path>) -> bool {
@@ -592,14 +602,39 @@ fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.path())
 }
 
-/// Where writes to `path` land: `path`, or its target when it is a symlink.
-/// `None` when it is missing or dangling.
-fn target(path: PathBuf) -> Option<PathBuf> {
-    if fs::symlink_metadata(&path).ok()?.file_type().is_symlink() {
-        resolve(&path).ok()
-    } else {
-        Some(path)
+/// Where writes to the symlinks directly inside the app directory land.
+/// Empty when the app directory is missing.
+fn link_targets(app: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match fs::read_dir(app) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unresolved(app, &error)),
+    };
+    let mut targets = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| unresolved(app, &error))?.path();
+        if path.is_symlink() {
+            targets.extend(try_target(path)?);
+        }
     }
+    Ok(targets)
+}
+
+/// Where writes to `path` land: `path`, or its target when it is a symlink.
+/// `None` when it is missing; an error when that cannot be told or the symlink
+/// cannot be resolved, as when it is dangling.
+fn try_target(path: PathBuf) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_symlink() => resolve(&path).map(Some),
+        Ok(_) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unresolved(&path, &error)),
+    }
+}
+
+/// [`try_target`], with `None` for an error too.
+fn target(path: PathBuf) -> Option<PathBuf> {
+    try_target(path).ok().flatten()
 }
 
 /// Resolve `path` through symlinks so a requested shell working directory is
@@ -1307,25 +1342,92 @@ mod tests {
     #[test]
     fn an_unresolvable_app_directory_is_an_error_but_a_missing_one_is_not() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::fs_removal::ForcedTempDir::new();
         let base = temp.path().canonicalize().unwrap();
         let workspace = base.join("ws");
         let parent = base.join("parent");
         let app = parent.join(".clai");
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&parent).unwrap();
-        let compile =
-            || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(app.as_path()));
+        let compile = || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(&app));
 
         compile().expect("missing");
         fs::create_dir(&app).unwrap();
         compile().expect("existing");
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
-        let locked = compile();
-        // Before asserting, so the temporary directory can be removed.
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        let error = locked.unwrap_err();
-        assert!(error.contains(app.to_str().unwrap()), "{error}");
+        if fs::symlink_metadata(&app).is_ok() {
+            eprintln!("skipped: permissions do not restrict this user");
+            return;
+        }
+        assert_unresolved(compile(), &app);
+    }
+
+    /// A relative app directory that resolves is not used, as if none were
+    /// given; one that cannot be resolved is an error all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_app_directory_is_unused_but_must_resolve() {
+        let workspace = tempfile::tempdir().unwrap();
+        let compile = |app| EffectiveFilesystemPolicy::compile_in(workspace.path(), &[], None, app);
+
+        // Tests run in the package directory: `src` is a directory there, and
+        // nothing can be looked up below the file `Cargo.toml`.
+        assert_eq!(
+            format!("{:?}", compile(Some(Path::new("src"))).unwrap()),
+            format!("{:?}", compile(None).unwrap())
+        );
+        let unresolvable = Path::new("Cargo.toml/.clai");
+        assert_unresolved(compile(Some(unresolvable)), unresolvable);
+    }
+
+    /// No policy is compiled while an entry of the app directory, or where a
+    /// symlink directly inside it leads, cannot be looked up.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_directory_entry_that_cannot_be_looked_up_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::fs_removal::ForcedTempDir::new();
+        let base = temp.path().canonicalize().unwrap();
+        let workspace = base.join("ws");
+        let app = base.join(".clai");
+        let locked = base.join("locked");
+        for dir in [&workspace, &app, &locked] {
+            fs::create_dir(dir).unwrap();
+        }
+        let set_mode =
+            |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        let compile = || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(&app));
+
+        set_mode(&locked, 0o000);
+        for target in [base.join("missing"), locked.join("target")] {
+            for name in ["agents", "credentials", "skills"] {
+                let link = app.join(name);
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                assert_unresolved(compile(), &link);
+                fs::remove_file(&link).unwrap();
+            }
+        }
+        compile().expect("no links left");
+
+        if fs::read_dir(&locked).is_ok() {
+            eprintln!("skipped: permissions do not restrict this user");
+            return;
+        }
+        // Its entries can be listed but not inspected, then the reverse.
+        set_mode(&app, 0o600);
+        assert_unresolved(compile(), &app.join("agents"));
+        set_mode(&app, 0o300);
+        assert_unresolved(compile(), &app);
+    }
+
+    /// The error is about `path` itself, not about something inside it.
+    #[cfg(unix)]
+    fn assert_unresolved(policy: Result<EffectiveFilesystemPolicy, String>, path: &Path) {
+        let error = policy.unwrap_err();
+        assert!(
+            error.starts_with(&format!("Path {} ", path.display())),
+            "{error}"
+        );
     }
 
     /// When the agents directory is a symlink, its target is what is hidden,
