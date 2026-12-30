@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Outlet, Route, Routes } from 'react-router';
 
 const api = vi.hoisted(() => ({ stopWorkspaceTask: vi.fn() }));
 vi.mock('../../workspace/client', () => api);
@@ -467,5 +468,36 @@ describe('task stop', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('transport closed');
     rerender(<TaskList {...props} tasks={[{ ...running, cycleNo: 2n, updatedAt: 2n }]} />);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('a task from another workspace', () => {
+  const ASKED = task({
+    title: 'Review PR',
+    createdByWorkspaceAgentId: null,
+    createdByDisplayName: null,
+    assignedToWorkspaceAgentId: 'wa-main',
+    askedByWorkspaceId: 'ws-2',
+  });
+  const renderAmong = (workspaces: { id: string; title: string }[]) =>
+    render(
+      <MemoryRouter>
+        <Routes>
+          <Route element={<Outlet context={{ workspaces }} />}>
+            <Route path="/" element={<TaskList tasks={[ASKED]} roster={ROSTER} />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    );
+
+  it('says which one asked', () => {
+    renderAmong([{ id: 'ws-2', title: 'CLAI' }]);
+    expect(screen.getByText('Main · from CLAI')).toBeInTheDocument();
+  });
+
+  it('is plainly the Main\'s when that workspace is gone', () => {
+    renderAmong([]);
+    expect(screen.getByText('Main')).toBeInTheDocument();
+    expect(screen.queryByText(/from/)).toBeNull();
   });
 });
