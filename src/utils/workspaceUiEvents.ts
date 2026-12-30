@@ -88,6 +88,25 @@ export const dispatchFocusTerminal = (): void => {
   window.dispatchEvent(new Event(FOCUS_TERMINAL_EVENT));
 };
 
+const LEAVE_WORKSPACE_EVENT = 'clai-leave-workspace';
+
+/**
+ * Runs `go`, which leaves this workspace. While a Workspace Settings window
+ * is open, that window runs it instead, once its unsaved changes are settled.
+ */
+export const leaveWorkspace = (go: () => void): void => {
+  if (window.dispatchEvent(new CustomEvent(LEAVE_WORKSPACE_EVENT, { detail: go, cancelable: true }))) go();
+};
+
+export const onLeaveWorkspace = (handler: (go: () => void) => void): (() => void) => {
+  const listener = (event: Event) => {
+    event.preventDefault();
+    handler((event as CustomEvent<() => void>).detail);
+  };
+  window.addEventListener(LEAVE_WORKSPACE_EVENT, listener);
+  return () => window.removeEventListener(LEAVE_WORKSPACE_EVENT, listener);
+};
+
 const QUOTE_EVENT = 'clai-quote';
 
 /** Adds a quote to the message box's draft. Nothing is sent. */

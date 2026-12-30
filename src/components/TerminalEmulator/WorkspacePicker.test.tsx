@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import type { WorkspaceListEntry } from '../../generated/bindings';
@@ -100,6 +100,24 @@ describe('the Fleet terminal workspace picker', () => {
       fleet: { cards: { ...s.fleet.cards, 'new-1': emptyCard('new-1', 'New Workspace') } },
     }));
     expect(await screen.findByRole('button', { name: '→ New Workspace' })).toBeInTheDocument();
+  });
+
+  it('falls back to creating when the highlighted workspace leaves the list', async () => {
+    const user = userEvent.setup();
+    renderComposer();
+    await user.click(screen.getByRole('button', { name: '+ Create workspace' }));
+    await screen.findByText('Old report');
+    act(() => useFleetStore.setState((s) => ({
+      fleet: { ...s.fleet, cards: { ...s.fleet.cards, gone: emptyCard('gone', 'Gone soon') } },
+    })));
+    await user.keyboard('gone');
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('Gone soon');
+    act(() => useFleetStore.setState((s) => ({ fleet: { ...s.fleet, cards: { live: s.fleet.cards.live! } } })));
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('Create workspace');
+
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(useFleetStore.getState().selectedId).toBeNull();
   });
 
   it('closes on Esc without changing the target, back in the input', async () => {

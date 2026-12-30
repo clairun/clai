@@ -1,10 +1,10 @@
 /* General and Schedule: what only these two pages need. */
 
-.narrow {
+.fields {
   display: flex;
   flex-direction: column;
   gap: 20px;
-  max-width: 560px;
+  min-width: 0;
 }
 
 .facts {

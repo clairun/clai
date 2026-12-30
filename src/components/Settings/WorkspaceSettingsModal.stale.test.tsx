@@ -49,6 +49,8 @@ const MAIN: AgentDetail = {
   updatedAt: 5,
 };
 
+const NO_WORKSPACES = { workspaces: [], workspacesError: '', loadWorkspaces: async () => {} };
+
 const DETAILS = {
   workspaceId: 'ws-1',
   title: 'Backend',
@@ -85,6 +87,7 @@ describe('WorkspaceSettingsModal: a Main save refused as stale', () => {
         isOpen
         onClose={vi.fn()}
         workspaceId="ws-1"
+        workspaceList={NO_WORKSPACES}
         details={DETAILS}
         initialSelection={{ kind: 'agent', agentId: 'agent-main' }}
       />,

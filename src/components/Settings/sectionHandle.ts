@@ -8,7 +8,8 @@ import { useEffect, useRef } from 'react';
 export interface SectionResult {
   ok: boolean;
   error?: string;
-  warning?: string;
+  /** The saved title's launcher warning, null when there is none; absent when no title was saved. */
+  warning?: string | null;
   /** Set when the submit created a record; the window moves to it. */
   createdId?: string;
 }

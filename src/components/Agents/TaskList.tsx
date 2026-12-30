@@ -15,6 +15,7 @@ import {
   taskDisplayStatus,
 } from '../../utils/taskDisplay';
 import { buildTaskTree, type TaskNode } from '../../utils/taskTree';
+import { useWorkspaceTitle } from '../../workspace/useWorkspaceTitle';
 import AgentAvatar from './AgentAvatar';
 import TaskStopButton from './TaskStopButton';
 import { identityFor, taskIdentity, type AgentActivity, type AgentIdentity } from './agentIdentity';
@@ -132,6 +133,7 @@ const TaskList = ({ tasks, roster, onViewTask, onLoadOlder, loadingOlder }: Task
     });
   }, []);
 
+  const workspaceTitle = useWorkspaceTitle();
   const nameOf = (agentId: string | null, fallback: string | null): string | null => {
     const agent = roster.find((entry) => entry.id === agentId);
     if (agent) return agent.isDefault ? 'Main' : agent.displayName;
@@ -200,6 +202,7 @@ const TaskList = ({ tasks, roster, onViewTask, onLoadOlder, loadingOlder }: Task
               task.assignedToWorkspaceAgentId,
               task.assignedAgentDisplayName
             );
+            const askedBy = workspaceTitle(task.askedByWorkspaceId);
             // A task only opens if there is a transcript to open and someone
             // listening; otherwise the row stays inert rather than looking
             // clickable and doing nothing.
@@ -261,7 +264,7 @@ const TaskList = ({ tasks, roster, onViewTask, onLoadOlder, loadingOlder }: Task
                         <span aria-hidden="true">→</span>
                       </>
                     )}
-                    <span>{assigneeName}</span>
+                    <span>{askedBy ? `${assigneeName} · from ${askedBy}` : assigneeName}</span>
                     <span className={styles.metaTime}>{formatRelativeTime(task.updatedAt)}</span>
                   </div>
                   {childCount > 0 && (

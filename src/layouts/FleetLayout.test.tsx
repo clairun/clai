@@ -4,7 +4,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router';
 
-import FleetLayout from './FleetLayout';
+import FleetLayout, { type WorkspaceList } from './FleetLayout';
 import { WindowUiProvider } from '../windowUi';
 import { useFleetActivityStore } from '../stores/fleetActivityStore';
 import { useFleetStore } from '../fleet/fleetStore';
@@ -55,12 +55,15 @@ vi.mock('../hooks/useAvailableAppUpdate', () => ({ useAvailableAppUpdate: () => 
 // `onChanged` path. Renders nothing while closed, and no `role="dialog"`, so
 // the delete-dialog assertions below stay unambiguous.
 vi.mock('../components/Settings/WorkspaceSettingsModal', () => ({
-  default: ({ isOpen, onChanged }: { isOpen: boolean; onChanged: () => void }) =>
-    isOpen ? (
+  default: ({ isOpen, onChanged, workspaceList }: { isOpen: boolean; onChanged: () => void; workspaceList: WorkspaceList }) =>
+    isOpen ? (<>
+      <output data-testid="settings-list">
+        {workspaceList.workspaces.map((w) => w.title).join()}|{workspaceList.workspacesError}
+      </output>
       <button type="button" data-testid="settings-modal" onClick={onChanged}>
         Save settings
       </button>
-    ) : null,
+    </>) : null,
 }));
 
 vi.mock('../components/Settings', () => ({
@@ -536,6 +539,30 @@ describe('FleetLayout workspace settings', () => {
     for (const call of getWorkspaceDetails.mock.calls) {
       expect(call).toEqual(['a', METADATA_ONLY]);
     }
+  });
+});
+
+describe('FleetLayout settings workspace list', () => {
+  it('keeps the settings window up to date, and says when a read failed', async () => {
+    listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
+    getSchedulerPaused.mockResolvedValue(false);
+    getWorkspaceDetails.mockResolvedValue({ workspaceId: 'a' } as WorkspaceDetails);
+    renderFleet();
+    const row = await screen.findByRole('button', { name: /^Alpha/ });
+    await userEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    await userEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: 'Settings' }));
+    const save = await screen.findByTestId('settings-modal');
+    expect(screen.getByTestId('settings-list')).toHaveTextContent('Alpha|');
+
+    listWorkspaces.mockResolvedValue([entry('a', 'Alpha'), entry('b', 'Beta')]);
+    await userEvent.click(save);
+    await waitFor(() => expect(screen.getByTestId('settings-list')).toHaveTextContent('Alpha,Beta|'));
+
+    listWorkspaces.mockRejectedValueOnce('no database');
+    await userEvent.click(save);
+    await waitFor(() => expect(screen.getByTestId('settings-list')).toHaveTextContent('Alpha,Beta|no database'));
+    await userEvent.click(save);
+    await waitFor(() => expect(screen.getByTestId('settings-list')).toHaveTextContent(/Beta\|$/));
   });
 });
 

@@ -125,6 +125,10 @@
   min-width: 0;
 }
 
+.requestTo {
+  max-width: 100%;
+}
+
 .arrow {
   color: var(--color-text-tertiary);
 }
