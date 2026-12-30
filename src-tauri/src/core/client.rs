@@ -80,7 +80,10 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
         self.send_line(&request.to_string()).await?;
         loop {
             let message = self.receive().await?;
-            if message.id == Some(self.last_id) {
+            // An error with no id is about a request the core could not read:
+            // the one that waits here.
+            let unread = message.id.is_none() && message.error.is_some();
+            if unread || message.id == Some(self.last_id) {
                 return Ok(match message.error {
                     Some(error) => Err(error),
                     None => Ok(message

@@ -518,6 +518,21 @@ mod tests {
         assert_eq!(error.data, Some(json!(text)));
     }
 
+    /// Its params are nested deeper than the core reads.
+    #[tokio::test]
+    async fn a_call_the_core_cannot_read_gets_its_error() {
+        let served = Served::new();
+        let mut client = served.connect();
+        let params = (0..200).fold(json!({}), |inner, _| json!([inner]));
+
+        let reply = bounded(client.call("app_live_run_count", params)).await;
+
+        let error = reply.unwrap().unwrap_err();
+        assert_eq!(error.code, i64::from(PARSE_ERROR), "{error:?}");
+        let reply = bounded(client.call("app_live_run_count", json!({}))).await;
+        reply.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn events_start_with_the_first_valid_request() {
         let served = Served::new();
