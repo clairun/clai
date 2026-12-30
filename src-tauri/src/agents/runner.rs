@@ -958,6 +958,26 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_edit_is_saved_only_once_it_holds_the_scheduler() {
+            let (_temp, state) = scheduled_workspace(weekly()).await;
+            let core = core(&state);
+
+            let held = state.scheduler.lock().await;
+            let kind = json!({ "type": "interval", "intervalMinutes": 5 });
+            let params = json!({ "workspaceId": "ws", "kind": kind });
+            let mut edit = Box::pin(call(&core, "workspace_set_schedule", params));
+            assert!(edit.as_mut().now_or_never().is_none());
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert_eq!(stored, None, "saved before it holds the scheduler");
+            drop(held);
+            edit.await.unwrap();
+
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert!(stored.is_some());
+            assert_eq!(next_due_ms(&state).await, stored, "live and stored");
+        }
+
+        #[tokio::test]
         async fn a_pending_run_now_survives_edits_but_not_turning_the_schedule_off() {
             let (_temp, state) = scheduled_workspace(weekly()).await;
             assert!(state.scheduler.lock().await.force_ready("agent-1"));

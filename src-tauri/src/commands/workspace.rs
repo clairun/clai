@@ -3246,6 +3246,8 @@ pub struct SetSchedule {
 pub async fn set_schedule(core: Core, params: SetSchedule) -> Result<(), String> {
     let state = &core.state;
     let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
+    // Held through the save, so a run cannot end between it and the apply.
+    let mut scheduler = state.scheduler.lock().await;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
         match params.kind {
             None => {
@@ -3268,8 +3270,6 @@ pub async fn set_schedule(core: Core, params: SetSchedule) -> Result<(), String>
         config.updated_at = now_millis();
         Ok(())
     })?;
-
-    let mut scheduler = state.scheduler.lock().await;
     crate::agents::init::apply_workspace_schedule(&mut scheduler, &config);
 
     Ok(())
@@ -3330,6 +3330,8 @@ pub struct SetSchedulePaused {
 pub async fn set_schedule_paused(core: Core, params: SetSchedulePaused) -> Result<(), String> {
     let state = &core.state;
     let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
+    // Held through the save, so a run cannot end between it and the apply.
+    let mut scheduler = state.scheduler.lock().await;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
         if !config.schedule.enabled {
             return Err("Workspace is not periodic.".to_string());
@@ -3338,8 +3340,6 @@ pub async fn set_schedule_paused(core: Core, params: SetSchedulePaused) -> Resul
         config.updated_at = now_millis();
         Ok(())
     })?;
-
-    let mut scheduler = state.scheduler.lock().await;
     crate::agents::init::apply_workspace_schedule(&mut scheduler, &config);
 
     Ok(())
