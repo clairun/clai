@@ -131,17 +131,20 @@ struct Request {
 
 /// The request on `line`, or the reply that refuses it.
 fn parse(line: &[u8]) -> Result<Request, String> {
-    let request: Request = serde_json::from_slice(line).map_err(|error| {
-        let code = if error.is_data() {
-            INVALID_REQUEST
-        } else {
-            PARSE_ERROR
-        };
-        error_reply(&Value::Null, code, &error.to_string(), None)
-    })?;
+    let invalid = |id: &Value, message: &str| error_reply(id, INVALID_REQUEST, message, None);
+    let line: Value = serde_json::from_slice(line)
+        .map_err(|error| error_reply(&Value::Null, PARSE_ERROR, &error.to_string(), None))?;
+    // Serde would also take an array, as the fields in their order.
+    if !line.is_object() {
+        return Err(invalid(&Value::Null, "expected an object"));
+    }
+    let request: Request =
+        serde_json::from_value(line).map_err(|error| invalid(&Value::Null, &error.to_string()))?;
+    if !(request.id.is_string() || request.id.is_number()) {
+        return Err(invalid(&Value::Null, "expected a string or a number as id"));
+    }
     if request.jsonrpc != "2.0" {
-        let message = "expected jsonrpc 2.0";
-        return Err(error_reply(&request.id, INVALID_REQUEST, message, None));
+        return Err(invalid(&request.id, "expected jsonrpc 2.0"));
     }
     Ok(request)
 }
@@ -445,6 +448,17 @@ mod tests {
             ("{", PARSE_ERROR, json!(null)),
             ("", PARSE_ERROR, json!(null)),
             ("[]", INVALID_REQUEST, json!(null)),
+            (r#"["2.0",1,"m",{}]"#, INVALID_REQUEST, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"m"}"#,
+                INVALID_REQUEST,
+                json!(null),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":{"a":1},"method":"m"}"#,
+                INVALID_REQUEST,
+                json!(null),
+            ),
             (
                 r#"{"jsonrpc":"2.0","method":"m"}"#,
                 INVALID_REQUEST,
