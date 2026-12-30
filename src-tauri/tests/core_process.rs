@@ -19,13 +19,20 @@ use serde_json::{json, Value};
 const ROLE: &str = "CLAI_TEST_ROLE";
 const DEADLINE: Duration = Duration::from_secs(60);
 
+/// The profile a child was given. Without one it would use the user's own.
+fn given_home() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("CLAI_HOME").unwrap_or_default());
+    assert!(home.is_absolute(), "no profile given");
+    home
+}
+
 /// Not a test: the core, in the child that has the role.
 #[test]
 fn core_child() {
     if std::env::var(ROLE).as_deref() != Ok("core") {
         return;
     }
-    assert!(std::env::var_os("CLAI_HOME").is_some(), "no profile given");
+    given_home();
     tracing_subscriber::fmt().with_env_filter("info").init();
     let Err(error) = core_process::run();
     panic!("{error}");
@@ -500,8 +507,7 @@ mod linux {
         if std::env::var(ROLE).as_deref() != Ok("client") {
             return;
         }
-        let home = std::env::var_os("CLAI_HOME").expect("no profile given");
-        let mut client = match Client::connect(Path::new(&home)).await {
+        let mut client = match Client::connect(&given_home()).await {
             Ok(client) => client,
             Err(error) => return println!("client: not connected: {:?}", error.kind()),
         };
@@ -546,17 +552,20 @@ mod linux {
             command.uid(id).gid(id).current_dir("/").env("HOME", &home);
             command
         };
-        let client = |id| {
-            let output = as_user(id, "linux::client_child", "client").output();
-            String::from_utf8(output.unwrap().stdout).unwrap()
+        let client = async |id| {
+            let command = as_user(id, "linux::client_child", "client");
+            let mut command = tokio::process::Command::from(command);
+            let output = command.kill_on_drop(true).output();
+            let output = tokio::time::timeout(DEADLINE, output).await;
+            String::from_utf8(output.expect("in time").unwrap().stdout).unwrap()
         };
         let core = Core::spawn(as_user(OWNER, "core_child", "core"), &profile);
 
         until("the core answers its own user", async || {
-            client(OWNER).contains("client: answered: true")
+            client(OWNER).await.contains("client: answered: true")
         })
         .await;
-        let refused = client(OTHER);
+        let refused = client(OTHER).await;
         assert!(
             refused.contains("client: not connected: PermissionDenied"),
             "{refused}"
@@ -565,12 +574,12 @@ mod linux {
         // The check on each connection holds without the directory's.
         open(&home.join("run"), 0o755);
         open(&home.join("run/core.sock"), 0o777);
-        let refused = client(OTHER);
+        let refused = client(OTHER).await;
         assert!(
             refused.contains("client: disconnected"),
             "{refused}{}",
             core.log()
         );
-        assert!(client(OWNER).contains("client: answered: true"));
+        assert!(client(OWNER).await.contains("client: answered: true"));
     }
 }

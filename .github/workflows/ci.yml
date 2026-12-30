@@ -103,6 +103,8 @@ jobs:
       # Only here: this machine is thrown away after the job.
       - name: Core connection between two users
         working-directory: src-tauri
+        # Unlike the default, it fails the step when the test before `tee` fails.
+        shell: bash
         run: |
           program=$(cargo test --no-run --test core_process --message-format=json |
             jq -r 'select(.target.name == "core_process" and .executable != null).executable')
