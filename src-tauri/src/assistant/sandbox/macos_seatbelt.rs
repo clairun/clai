@@ -259,6 +259,16 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
         profile.push_str(HOST_NETWORK_SYSTEM_SOCKET);
         profile.push('\n');
     }
+    // Connecting to a Unix socket takes no file access, so hiding the
+    // directory is not enough.
+    let private = command
+        .profile
+        .filesystem
+        .private
+        .iter()
+        .map(|path| path_literal(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    append_path_rule(&mut profile, "deny network-outbound", "subpath", &private);
     append_rule(&mut profile, "file-read-metadata", &metadata_filters);
     append_rule(&mut profile, "file-read*", &read_filters);
     append_rule(&mut profile, "file-write*", &write_filters);
@@ -917,6 +927,97 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A command of a workspace in `home`'s app directory, which has the
+    /// directory of the core's socket.
+    fn command_in_app(home: &Path, grants: &[SandboxPathGrant]) -> SandboxCommand {
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces").join("ws");
+        fs::create_dir_all(workspace.join(".clai").join("tmp")).unwrap();
+        fs::create_dir_all(app.join("run")).unwrap();
+        let mut command = sample_command(&workspace);
+        command.profile.filesystem =
+            super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                &workspace,
+                grants,
+                Some(home),
+                Some(&app),
+            )
+            .unwrap();
+        command
+    }
+
+    /// Also when no grant exposes the directory and no file rule names it.
+    #[test]
+    fn profile_refuses_connections_into_the_private_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let command = command_in_app(&home, &[]);
+        assert!(command.profile.filesystem.hidden.is_empty());
+
+        let profile = seatbelt_profile(&command, &home).unwrap();
+
+        let run = escape_sbpl_string(&home.join(".clai/run").display().to_string());
+        let (_, after) = profile.split_once("(allow network*)").unwrap();
+        let (_, rule) = after.split_once("(deny network-outbound\n").unwrap();
+        let (rule, rest) = rule.split_once("\n)").unwrap();
+        assert!(rule.contains(&format!("(subpath \"{run}\")")), "{rule}");
+        assert!(!rest.contains("(allow network"), "{rest}");
+    }
+
+    /// With the real `sandbox-exec`. The control socket differs only in its
+    /// directory, so a refusal there would be for another reason. With the
+    /// network off no socket is reached.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_command_cannot_connect_to_a_socket_in_a_private_directory() {
+        use std::io::Write;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use SandboxNetworkMode::{Disabled, Host};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        command_in_app(&home, &[]);
+        let listen = |socket: PathBuf| {
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let _ = stream.unwrap().write_all(b"reached");
+                }
+            });
+            socket
+        };
+        let private = listen(home.join(".clai/run/core.sock"));
+        let control = listen(home.join(".clai/control.sock"));
+        let private_link = home.join("private.sock");
+        symlink(&private, &private_link).unwrap();
+        let control_link = home.join("link.sock");
+        symlink(&control, &control_link).unwrap();
+        let none: &[SandboxPathGrant] = &[];
+        let granted: &[SandboxPathGrant] = &[SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadOnly,
+        }];
+
+        for (network, grants, socket, reached) in [
+            (Host, none, &control, true),
+            (Host, none, &private, false),
+            (Host, granted, &control, true),
+            (Host, granted, &private, false),
+            (Host, granted, &control_link, true),
+            (Host, granted, &private_link, false),
+            (Disabled, granted, &control, false),
+            (Disabled, granted, &private, false),
+        ] {
+            let mut command = command_in_app(&home, grants);
+            command.argv = vec![os("/usr/bin/nc"), os("-U"), os(socket)];
+            command.timeout_ms = 30_000;
+            command.profile.network = network.clone();
+            let output = run(command).await.unwrap();
+            let case = format!("{network:?} {grants:?} {socket:?}: {output:?}");
+            assert_eq!(output.stdout.contains("reached"), reached, "{case}");
         }
     }
 

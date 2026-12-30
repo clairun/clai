@@ -83,7 +83,7 @@ pub struct EffectiveFilesystemPolicy {
     agents: Option<PathBuf>,
     /// [`PRIVATE_DIRS`], resolved, whether or not they exist or a root
     /// exposes them.
-    private: Vec<PathBuf>,
+    pub private: Vec<PathBuf>,
 }
 
 impl EffectiveFilesystemPolicy {

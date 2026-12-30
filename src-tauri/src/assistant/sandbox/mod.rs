@@ -15,6 +15,8 @@ pub mod scratch;
 
 #[cfg(target_os = "linux")]
 mod linux_bwrap;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux_bwrap::bwrap_args;
 #[cfg(any(target_os = "macos", all(test, target_family = "unix")))]
 mod macos_seatbelt;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

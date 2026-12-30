@@ -765,9 +765,11 @@ fn sandbox_profile(
                 crate::assistant::sandbox::filesystem::resolve_configured_path(&grant.path).ok()
             })
             .collect();
-        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(&grants, &|path| {
+        let (mut allowed, skipped) = crate::assistant::sandbox::granted_sockets(&grants, &|path| {
             filesystem.covers(path, FilesystemPathAccess::ReadWrite)
         });
+        // Bound after the masks, a granted socket would show through them.
+        allowed.retain(|socket| !filesystem.is_private(&socket.host));
         SocketPolicy {
             allowed,
             skipped,
@@ -4544,6 +4546,18 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn offline_context(workspace: &Path, saved: Vec<FilesystemPathGrant>) -> ToolExecutionContext {
+        let mut context = context_with_grants(workspace, saved);
+        let mut execution = context.run_context.execution.clone();
+        execution.sandbox.network_access = network(NetworkMode::Off);
+        context.run_context = std::sync::Arc::new(RunContext {
+            execution,
+            ..(*context.run_context).clone()
+        });
+        context
+    }
+
     /// The sockets a shell profile hands over for these saved and run-only
     /// grants.
     #[cfg(target_os = "linux")]
@@ -4553,13 +4567,7 @@ mod tests {
         run_only: Vec<FilesystemPathGrant>,
     ) -> SocketPolicy {
         use crate::assistant::sandbox::{status_for, SandboxBackend};
-        let mut context = context_with_grants(workspace, saved);
-        let mut execution = context.run_context.execution.clone();
-        execution.sandbox.network_access = network(NetworkMode::Off);
-        context.run_context = std::sync::Arc::new(RunContext {
-            execution,
-            ..(*context.run_context).clone()
-        });
+        let context = offline_context(workspace, saved);
         for grant in run_only {
             context.add_session_grant(grant);
         }
@@ -4627,6 +4635,58 @@ mod tests {
         let sockets = sockets_for(workspace.path(), Vec::new(), run_only);
         assert_eq!(sockets.allowed.len(), 1, "{sockets:?}");
         assert_eq!(sockets.allowed[0].host, socket);
+    }
+
+    /// The socket the core listens on stays hidden from a command whose grant
+    /// names it, itself or through a link, while another socket is handed over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_grant_on_a_private_socket_never_counts() {
+        use crate::assistant::sandbox::{
+            bwrap_args, profile::SandboxPathGrant, status_for, SandboxBackend, SandboxPathAccess,
+        };
+        let temp = tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces/ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir(app.join("run")).unwrap();
+        let private = app.join("run/core.sock");
+        let _core = std::os::unix::net::UnixListener::bind(&private).unwrap();
+        let link = home.join("link.sock");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let (_dir, ordinary, _listener) = listening_socket();
+
+        let read = FilesystemPathAccess::ReadOnly;
+        let grants = [&home, &private, &link, &ordinary].map(|path| grant_on(path, read));
+        let context = offline_context(&workspace, grants.to_vec());
+        let home_grant = SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadOnly,
+        };
+        let filesystem = EffectiveFilesystemPolicy::compile_in(
+            &workspace,
+            &[home_grant],
+            Some(&home),
+            Some(&app),
+        )
+        .unwrap();
+        let status = status_for(Some(SandboxBackend::Bubblewrap));
+        let profile = sandbox_profile(&context, workspace.clone(), filesystem, &status).unwrap();
+
+        let allowed: Vec<_> = profile.sockets.allowed.iter().map(|s| &s.host).collect();
+        assert_eq!(allowed, [&ordinary]);
+        let args = bwrap_args(&SandboxCommand {
+            argv: vec!["true".into()],
+            cwd: workspace,
+            timeout_ms: 1_000,
+            max_output_chars: 1_000,
+            profile,
+        })
+        .unwrap();
+        let named = |path: &Path| args.iter().any(|arg| arg == path.as_os_str());
+        assert!(named(&ordinary), "{args:?}");
+        assert!(!named(&private) && !named(&link), "{args:?}");
     }
 
     /// Grants the policy would drop or keep read-only are refused before the
