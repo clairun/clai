@@ -35,10 +35,7 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 
-use std::sync::Arc;
 use std::time::Duration;
-
-use tauri::{AppHandle, Manager};
 
 use crate::agents::{SchedulerState, SharedScheduler};
 use crate::assistant::dispatcher;
@@ -50,6 +47,7 @@ use crate::assistant::types::{
     AssistantRun, AssistantSession, ProviderConnection, RunStatus, RunTrigger,
 };
 use crate::config::{workspace_config, AgentConfig};
+use crate::core::methods::Core;
 use crate::db::DbPool;
 use crate::AppState;
 
@@ -133,13 +131,13 @@ const START_FAILURE_RETRY_MS: i64 = 5 * 60 * 1000;
 ///
 /// # Arguments
 ///
-/// * `app_handle` - Tauri app handle for accessing state and emitting events
+/// * `core` - The state, and the host that gets the runs' events and requests
 /// * `scheduler` - The shared agent scheduler
 ///
 /// # Returns
 ///
 /// A handle to the spawned task (can be used to abort if needed).
-pub fn start_agent_runner(app_handle: AppHandle, scheduler: SharedScheduler) {
+pub fn start_agent_runner(core: Core, scheduler: SharedScheduler) {
     tracing::info!(
         max_check_interval_secs = MAX_CHECK_INTERVAL.as_secs(),
         "Starting agent runner"
@@ -154,7 +152,7 @@ pub fn start_agent_runner(app_handle: AppHandle, scheduler: SharedScheduler) {
             tracing::debug!("Checking for ready agents...");
 
             // Check for and run agents
-            if let Err(e) = run_next_agent(&app_handle, &scheduler).await {
+            if let Err(e) = run_next_agent(&core, &scheduler).await {
                 tracing::error!(error = %e, "Agent runner error");
             }
 
@@ -180,10 +178,7 @@ fn delay_until_next_check(next_due_ms: Option<i64>, now_ms: i64) -> Duration {
 /// 2. Gets the next ready agent (if any)
 /// 3. Executes the agent
 /// 4. Marks it complete
-async fn run_next_agent(
-    app_handle: &AppHandle,
-    scheduler: &SharedScheduler,
-) -> Result<(), RunnerError> {
+async fn run_next_agent(core: &Core, scheduler: &SharedScheduler) -> Result<(), RunnerError> {
     let Some(instance_id) = claim_next_instance(scheduler).await else {
         tracing::debug!("No agents ready");
         return Ok(());
@@ -191,7 +186,7 @@ async fn run_next_agent(
     release_slot_on_error(
         scheduler,
         &instance_id,
-        run_claimed_instance(app_handle, scheduler, &instance_id),
+        run_claimed_instance(core, scheduler, &instance_id),
     )
     .await
 }
@@ -250,11 +245,11 @@ async fn release_slot_on_error(
     reason = "lint debt: cognitive complexity 85 against a budget of 25"
 )]
 async fn run_claimed_instance(
-    app_handle: &AppHandle,
+    core: &Core,
     scheduler: &SharedScheduler,
     instance_id: &str,
 ) -> Result<(), RunnerError> {
-    let state = app_handle.state::<AppState>();
+    let state = &core.state;
 
     tracing::info!(instance_id = %instance_id, "Running agent");
 
@@ -270,7 +265,7 @@ async fn run_claimed_instance(
 
     tracing::debug!(agent_id = %agent_id, "Got agent instance");
 
-    let agent_config = load_workspace_agent_as_config(state.inner(), &workspace_id, &agent_id)?
+    let agent_config = load_workspace_agent_as_config(state, &workspace_id, &agent_id)?
         .ok_or_else(|| RunnerError::AgentNotFound(agent_id.clone()))?;
     let workspace_pool = state
         .workspace_db(&agent_config.workspace_id)
@@ -295,10 +290,9 @@ async fn run_claimed_instance(
 
     tracing::debug!(agent_name = %agent_config.name, "Got agent config");
 
-    let connection = resolve_agent_connection(state.inner(), &agent_config)?;
+    let connection = resolve_agent_connection(state, &agent_config)?;
 
-    let session =
-        ensure_workspace_manager_session(app_handle, &workspace_pool, &agent_config).await?;
+    let session = ensure_workspace_manager_session(core, &workspace_pool, &agent_config).await?;
 
     let manual = scheduler
         .lock()
@@ -315,7 +309,7 @@ async fn run_claimed_instance(
             manual,
         },
         |event| {
-            let _ = emit_event(app_handle, &workspace_id, &session, None, event);
+            let _ = emit_event(core.host.as_ref(), &workspace_id, &session, None, event);
         },
     )
     .await?;
@@ -323,7 +317,7 @@ async fn run_claimed_instance(
     let result = match run {
         Some(run) => {
             run_scheduled_agent(
-                app_handle,
+                core,
                 &agent_config.workspace_id,
                 &workspace_pool,
                 &session,
@@ -346,7 +340,7 @@ async fn run_claimed_instance(
             false
         }
     };
-    complete_tick(state.inner(), instance_id, success, ran, &agent_config).await;
+    complete_tick(state, instance_id, success, ran, &agent_config).await;
 
     Ok(())
 }
@@ -550,7 +544,7 @@ impl std::error::Error for RunnerError {}
 /// agent's configuration is resolved when the run starts, so an existing row
 /// is used as-is.
 async fn ensure_workspace_manager_session(
-    app_handle: &AppHandle,
+    core: &Core,
     pool: &DbPool,
     agent_config: &crate::config::AgentConfig,
 ) -> Result<crate::assistant::types::AssistantSession, RunnerError> {
@@ -559,7 +553,7 @@ async fn ensure_workspace_manager_session(
         .map_err(RunnerError::AssistantPersistence)?;
 
     emit_event(
-        app_handle,
+        core.host.as_ref(),
         &agent_config.workspace_id,
         &session,
         None,
@@ -600,7 +594,7 @@ fn resolve_agent_connection(
 }
 
 async fn run_scheduled_agent(
-    app_handle: &AppHandle,
+    core: &Core,
     workspace_id: &str,
     pool: &DbPool,
     session: &AssistantSession,
@@ -610,8 +604,8 @@ async fn run_scheduled_agent(
     let deps = AssistantDeps {
         workspace_id: workspace_id.to_string(),
         pool: pool.clone(),
-        state: app_handle.state::<AppState>().inner().clone(),
-        host: Arc::new(app_handle.clone()),
+        state: core.state.clone(),
+        host: core.host.clone(),
     };
 
     tracing::info!(
@@ -1106,6 +1100,64 @@ mod tests {
                 .expect("scheduled agent resolves");
         assert_eq!(agent.workspace_id, "ws-ok");
         assert!(agent.schedule_enabled);
+    }
+
+    /// A due schedule runs to its end with no Tauri app: the run and its
+    /// answer are stored, the core's host gets the events, and the schedule
+    /// advances.
+    #[tokio::test]
+    async fn a_due_schedule_runs_on_the_given_core() {
+        use crate::assistant::host_tests::{core, done, provider, workspace_with_main};
+        use crate::assistant::types::{ContentPart, MessageRole};
+
+        let url = provider(|_| async { done() }).await;
+        let (workspace, deps, host, session) = workspace_with_main("ws-tick", url).await;
+        let mut config = workspace_config::load(workspace.path()).unwrap();
+        config.schedule.enabled = true;
+        config.schedule.kind = ScheduleKind::Interval {
+            interval_minutes: 30,
+        };
+        workspace_config::save(workspace.path(), &config).unwrap();
+        let scheduler = &deps.state.scheduler;
+        apply_workspace_schedule(&mut *scheduler.lock().await, &config);
+        let before = chrono::Utc::now().timestamp_millis();
+
+        let core = core(&deps);
+        let tick = run_next_agent(&core, scheduler);
+        tokio::time::timeout(Duration::from_secs(30), tick)
+            .await
+            .expect("the tick ends")
+            .unwrap();
+
+        let run = repository::latest_run(&deps.pool, &session.id)
+            .await
+            .unwrap()
+            .expect("the tick stores a run");
+        assert_eq!(run.trigger, RunTrigger::Scheduled);
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+
+        let messages = repository::list_messages(&deps.pool, &session.id)
+            .await
+            .unwrap();
+        let answer = messages.last().expect("the answer is saved");
+        assert_eq!(answer.role, MessageRole::Assistant);
+        assert!(
+            matches!(&answer.content[..], [ContentPart::Text { text }] if text == "done"),
+            "{answer:?}"
+        );
+
+        let events = host.conversation();
+        let published = |kind: &str| events.iter().find(|event| event["event"]["type"] == kind);
+        assert!(published("session_created").is_some(), "{events:?}");
+        for kind in ["run_started", "run_completed"] {
+            let event = published(kind).unwrap_or_else(|| panic!("no {kind}: {events:?}"));
+            assert_eq!(event["runId"], run.id);
+        }
+
+        let stored = workspace_config::load(workspace.path()).unwrap();
+        let next_fire = stored.schedule.next_run_at_unix_ms;
+        assert!(next_fire.unwrap() >= before + 30 * 60 * 1000);
+        assert_eq!(scheduler.lock().await.next_due_ms(), next_fire);
     }
 
     mod busy_tick {
