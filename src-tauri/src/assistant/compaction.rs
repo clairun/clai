@@ -14,6 +14,7 @@ use crate::assistant::providers;
 use crate::assistant::providers::retry::{retry_transient, RetryHooks, RetryStop};
 use crate::assistant::providers::types::{ProviderError, ProviderStream};
 use crate::assistant::token_estimate::{json_string, text_tokens, MESSAGE_FRAMING_TOKENS};
+use crate::assistant::turn_common::render_origin_header;
 use crate::assistant::types::{
     AssistantCompaction, AssistantMessage, AssistantSession, CompactionStrategy, CompactionTrigger,
     CompletionRequest, ContentPart, MessageRole, ProviderConnection, ProviderEvent,
@@ -983,7 +984,9 @@ fn summary_message_text(body: &str) -> String {
     format!("{SUMMARY_MESSAGE_PREAMBLE}\n\n{body}")
 }
 
-/// One transcript entry: a `[role message id]` header, then the content.
+/// One transcript entry: a `[role message id]` header, then the content. An
+/// automated event is labelled `automated` and leads with its origin header, so
+/// the summary does not attribute it to the user.
 /// Thinking is dropped, images become a placeholder, and tool arguments and
 /// results are clipped with a pointer to the source row.
 fn render_message(message: &AssistantMessage) -> String {
@@ -1019,7 +1022,10 @@ fn render_message(message: &AssistantMessage) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("[{} message {}]\n{}", role, message.id, body)
+    match render_origin_header(&message.origin) {
+        Some(header) => format!("[automated message {}]\n{header}\n{body}", message.id),
+        None => format!("[{role} message {}]\n{body}", message.id),
+    }
 }
 
 fn clipped_json(value: &serde_json::Value, max_bytes: usize, message_id: &str) -> String {
@@ -1152,7 +1158,9 @@ mod tests {
     use crate::assistant::token_estimate::message_tokens;
     use crate::assistant::token_estimate::tool_tokens;
     use crate::assistant::types::ToolDefinition;
-    use crate::assistant::types::{ContentPart, MessageRole};
+    use crate::assistant::types::{
+        AgentRefSnapshot, ContentPart, MessageOrigin, MessageRole, TaskStatus,
+    };
     use crate::db::DbPool;
 
     #[tokio::test]
@@ -2583,6 +2591,75 @@ mod tests {
         assert!(rendered.contains("...[clipped; full value in source message row-7]"));
     }
 
+    fn agent_ref() -> Box<AgentRefSnapshot> {
+        Box::new(AgentRefSnapshot {
+            workspace_agent_id: "agent-1".into(),
+            agent_definition_id: None,
+            display_name: "Manager".into(),
+            is_default: true,
+            avatar: None,
+        })
+    }
+
+    fn agent_origin() -> MessageOrigin {
+        MessageOrigin::Agent {
+            agent: agent_ref(),
+            session_id: None,
+            run_id: None,
+            reply_address: Some("workspace".into()),
+        }
+    }
+
+    #[test]
+    fn rendering_labels_automated_messages_with_their_origin() {
+        let origins = [
+            agent_origin(),
+            MessageOrigin::Task {
+                task_id: "task-1".into(),
+                agent: agent_ref(),
+                title: "Review".into(),
+                cycle_no: 1,
+                status: TaskStatus::Completed,
+            },
+            MessageOrigin::Workspace {
+                workspace_id: "ws-1".into(),
+                title: "Reviews".into(),
+            },
+            MessageOrigin::WorkspaceTask {
+                workspace_id: "ws-1".into(),
+                workspace_title: "Reviews".into(),
+                task_id: "task-1".into(),
+                title: "Review".into(),
+                cycle_no: 1,
+                status: TaskStatus::Completed,
+            },
+        ];
+        for origin in origins {
+            let mut message = msg("row-7", MessageRole::User, vec![text("hold")]);
+            message.origin = origin;
+            let header = render_origin_header(&message.origin).unwrap();
+            assert_eq!(
+                render_message(&message),
+                format!("[automated message row-7]\n{header}\nhold")
+            );
+        }
+    }
+
+    #[test]
+    fn rendering_labels_other_rows_with_their_role() {
+        assert_eq!(
+            render_message(&msg("row-7", MessageRole::User, vec![text("hold")])),
+            "[user message row-7]\nhold"
+        );
+        assert_eq!(
+            render_message(&summary_msg("row-8", "earlier")),
+            format!(
+                "[system message row-8]\n{}",
+                summary_message_text("earlier")
+            )
+        );
+    }
+
     /// The 200,000-token fallback at each boundary: the turn trigger with no
     /// system prompt or tools, the rendered guard on a route whose turn
     /// trigger is far away, and the assembled summary request against S.
@@ -2854,14 +2931,19 @@ mod tests {
     /// the same repository writes and `RunConversation` calls.
     mod run_flow {
         use super::super::*;
-        use super::{compact_with, ids, plan, text, tool_result_msg, tool_use_msg};
+        use super::{
+            agent_origin, compact_with, ids, meta, no_interrupts, plan, recorder, text,
+            tool_result_msg, tool_use_msg, Recorded,
+        };
+        use crate::assistant::compaction_budget::FALLBACK_STANDALONE_ALLOWANCE;
         use crate::assistant::repository;
         use crate::assistant::repository::{
             complete_compaction, create_compaction, create_message, create_run, create_session,
             create_user_message_with_content,
         };
         use crate::assistant::signals::{
-            consume, delete_pending_user_message, edit_pending_user_message, list_open_content,
+            consume, delete_pending_user_message, edit_pending_user_message, insert_event,
+            list_open_content, NewEvent, SignalKind,
         };
         use crate::assistant::types::SessionContext;
         use crate::db::test_support::workspace_pool;
@@ -3031,6 +3113,75 @@ mod tests {
                     .len(),
                 3
             );
+        }
+
+        #[tokio::test]
+        async fn a_compaction_tells_the_summarizer_which_message_was_automated() {
+            let (_tmp, pool, session) = db_session().await;
+            let user = add_text(&pool, &session.id, "check the tests").await;
+            let automated = insert_event(
+                &mut pool.acquire().await.unwrap(),
+                NewEvent {
+                    session_id: &session.id,
+                    kind: SignalKind::AgentMessage,
+                    text: "hold".to_string(),
+                    origin: agent_origin(),
+                    delivery_key: None,
+                    connection_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            add_text(&pool, &session.id, "newest").await;
+            let before = repository::list_messages(&pool, &session.id).await.unwrap();
+            let mut conversation = RunConversation::load(&pool, &session.id).await.unwrap();
+
+            let interrupts = no_interrupts();
+            let job = SummaryJob::new(
+                &conversation,
+                0,
+                Some(FALLBACK_STANDALONE_ALLOWANCE),
+                None,
+                &interrupts,
+            )
+            .unwrap()
+            .expect("the first two rows are eligible");
+            let recorded = Recorded::default();
+            let meta = CompactionMeta {
+                session_id: &session.id,
+                ..meta()
+            };
+            let prepared = job
+                .prepare(meta, &interrupts, recorder(&recorded))
+                .await
+                .unwrap();
+            crate::assistant::compaction_service::commit_compaction(
+                &pool,
+                &mut conversation,
+                prepared,
+            )
+            .await
+            .unwrap();
+
+            let header = render_origin_header(&automated.origin).unwrap();
+            assert_eq!(
+                recorded.lock().unwrap()[0].1,
+                format!(
+                    "{TRANSCRIPT_HEADER}[user message {}]\ncheck the tests\n\n\
+                     [automated message {}]\n{header}\nhold",
+                    user.id, automated.id
+                )
+            );
+            let after = repository::list_messages(&pool, &session.id).await.unwrap();
+            for row in before {
+                let stored = after.iter().find(|message| message.id == row.id).unwrap();
+                assert_eq!(stored.origin, row.origin);
+                assert_eq!(
+                    serde_json::to_value(&stored.content).unwrap(),
+                    serde_json::to_value(&row.content).unwrap()
+                );
+            }
         }
 
         /// A complete summary above the former 24,000-byte limit is stored
