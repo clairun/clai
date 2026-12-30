@@ -112,7 +112,7 @@ describe('FacetRail', () => {
   it('keeps the subtasks choice above the task list, enabled only while a task is ticked', async () => {
     const user = userEvent.setup();
     const facets = withTasks(10);
-    facets.task.values.push({ ...facets.task.values[0], key: ['A'], label: 'Workspace chat (no task)' });
+    facets.task.values.push(...manyTasks(1).map((task) => ({ ...task, key: ['A'], label: 'Workspace chat (no task)' })));
     render(<Harness facets={facets} />);
     const scope = screen.getByRole('radiogroup', { name: 'Task scope' });
     const radios = within(scope).getAllByRole('radio');
