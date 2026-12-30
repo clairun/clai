@@ -33,7 +33,7 @@ import { errText } from '../fleet/workspaceStatus';
 import { cardAttention } from '../fleet/fleetModel';
 import { useFleetStore } from '../fleet/fleetStore';
 import { useFleetToggle } from '../fleet/useFleetToggle';
-import { dispatchFocusTerminal, onWorkspaceUiCommand, setPendingForkPrompt } from '../utils/workspaceUiEvents';
+import { dispatchFocusTerminal, leaveWorkspace, onWorkspaceUiCommand, setPendingForkPrompt } from '../utils/workspaceUiEvents';
 import { useComposerFocus } from '../hooks/useComposerFocus';
 import type { WorkspaceDetails, WorkspaceListEntry } from '../generated/bindings';
 import styles from './FleetLayout.module.css';
@@ -262,18 +262,22 @@ const FleetLayout = () => {
   // Choosing a workspace readies the terminal for it, as a Fleet card does.
   const handleSelect = useCallback(
     (id: string) => {
-      navigate(`/workspace/${id}`);
-      dispatchFocusTerminal();
+      const go = () => {
+        navigate(`/workspace/${id}`);
+        dispatchFocusTerminal();
+      };
+      if (id === selectedId) go();
+      else leaveWorkspace(go);
     },
-    [navigate],
+    [navigate, selectedId],
   );
 
   // Ctrl/Cmd+Shift+M and the rail's Fleet button: to the Fleet, with this
   // workspace selected there.
-  const openFleet = useCallback(() => {
+  const openFleet = useCallback(() => leaveWorkspace(() => {
     if (selectedId) useFleetStore.getState().select(selectedId);
     navigate('/fleet');
-  }, [selectedId, navigate]);
+  }), [selectedId, navigate]);
   useFleetToggle(openFleet);
 
   const handleCreate = useCallback(async () => {
@@ -345,7 +349,7 @@ const FleetLayout = () => {
     if (action === 'settings') {
       handleOpenSettings(workspaceId);
     } else if (action === 'fork') {
-      handleFork(workspaceId, prompt);
+      leaveWorkspace(() => handleFork(workspaceId, prompt));
     }
   }), [handleOpenSettings, handleFork]);
 
@@ -589,12 +593,12 @@ const FleetLayout = () => {
           collapsed={railCollapsed}
           onToggleCollapsed={toggleCollapsed}
           onSelect={handleSelect}
-          onCreate={handleCreate}
+          onCreate={() => leaveWorkspace(handleCreate)}
           onRunNow={handleRunNow}
           onTogglePause={handleTogglePause}
           onToggleStar={handleToggleStar}
           onSettings={handleOpenSettings}
-          onFork={handleFork}
+          onFork={(id) => leaveWorkspace(() => handleFork(id))}
           onDelete={handleRequestDelete}
           runNowBusyId={runNowBusyId}
           forkBusyId={forkBusyId}

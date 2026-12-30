@@ -30,9 +30,10 @@ vi.mock('./components/Settings/AgentBehaviorForm', () => ({ AgentBehaviorForm: (
 
 import AppRoutes from './Routes';
 import { WindowUiProvider } from './windowUi';
+import { useFleetStore } from './fleet/fleetStore';
 import { dispatchWorkspaceUiCommand } from './utils/workspaceUiEvents';
 
-const TITLES: Record<string, string> = { a: 'Alpha', b: 'Beta', c: 'Gamma' };
+const TITLES: Record<string, string> = { a: 'Alpha', b: 'Beta', c: 'Gamma', new: 'New', fork: 'Fork' };
 const entry = (id: string) => ({
   id, kind: 'general', title: TITLES[id], enabled: true, messageCount: 0n, runningTaskCount: 0n,
   connectedWorkspaceIds: [], refusesWorkspaceWork: false, serviceDescription: '', updatedAt: 1n,
@@ -53,6 +54,7 @@ beforeEach(() => {
   saveTitle = async () => null;
   order = ['a', 'b', 'c'];
   readDetails = async (id) => detailsOf(id);
+  useFleetStore.setState({ selectedId: null, buffer: null });
   invoke.mockImplementation(async (command, args) => {
     switch (command) {
       case 'workspace_list': return order.map(entry);
@@ -61,6 +63,10 @@ beforeEach(() => {
         return readDetails(workspaceId === 'default' ? order[0]! : workspaceId, options.includeFiles);
       }
       case 'workspace_set_title': return saveTitle();
+      case 'workspace_create': return 'new';
+      case 'workspace_fork': return 'fork';
+      // Never answers: its cards decide which selection stays, and are not the subject.
+      case 'fleet_snapshot': return new Promise(() => {});
       case 'get_scheduler_paused': return false;
       case 'get_app_update_status': return { update: null, support: null };
       default: return null;
@@ -70,7 +76,7 @@ beforeEach(() => {
 
 const Path = () => <output data-testid="path">{useLocation().pathname}</output>;
 const path = () => screen.getByTestId('path').textContent;
-const railRow = () => document.querySelector<HTMLElement>('[data-workspace-id="a"]');
+const railRow = (id = 'a') => document.querySelector<HTMLElement>(`[data-workspace-id="${id}"]`);
 const settings = () => screen.queryByRole('dialog', { name: /settings$/ });
 const title = () => screen.getByLabelText(/^Title/);
 const question = () => screen.queryByText('Save your changes before leaving?');
@@ -210,6 +216,118 @@ describe('a notification for another workspace', () => {
       expect(path()).toBe('/workspace/b');
       expect(settings()).toBeNull();
     });
+  });
+});
+
+// Tab reaches the sidebar behind the window.
+const pressEnterOn = async (element: HTMLElement) => {
+  element.focus();
+  await userEvent.keyboard('{Enter}');
+};
+const openFleetByShortcut = () => userEvent.keyboard('{Control>}{Shift>}M{/Shift}{/Control}');
+const forkFromTheRail = async () => {
+  await pressEnterOn(within(railRow()!).getByRole('button', { name: 'More actions' }));
+  await pressEnterOn(screen.getByRole('menuitem', { name: 'Fork workspace' }));
+};
+const forkByCommand = () =>
+  act(async () => dispatchWorkspaceUiCommand({ action: 'fork', workspaceId: 'a', prompt: 'Go on' }));
+
+// What leaving did: where it went, what it created and what the Fleet has selected.
+const effects = () => ({
+  path: path(),
+  made: invoke.mock.calls.filter(([command]) => command === 'workspace_create' || command === 'workspace_fork').map(([command]) => command),
+  fleet: useFleetStore.getState().selectedId,
+});
+const NOTHING = { path: '/workspace/a', made: [], fleet: null };
+
+describe.each([
+  ['choosing another workspace', () => pressEnterOn(railRow('b')!), { ...NOTHING, path: '/workspace/b' }],
+  ['opening the Fleet', () => pressEnterOn(screen.getByRole('button', { name: 'Open Fleet' })), { ...NOTHING, path: '/fleet', fleet: 'a' }],
+  ['opening the Fleet with Ctrl+Shift+M', openFleetByShortcut, { ...NOTHING, path: '/fleet', fleet: 'a' }],
+  ['creating a workspace', () => pressEnterOn(screen.getByRole('button', { name: 'New workspace' })), { ...NOTHING, path: '/workspace/new', made: ['workspace_create'] }],
+  ['forking from the rail', forkFromTheRail, { ...NOTHING, path: '/workspace/fork', made: ['workspace_fork'] }],
+  ['forking with /fork', forkByCommand, { ...NOTHING, path: '/workspace/fork', made: ['workspace_fork'] }],
+])('%s', (_departure, depart, done) => {
+  it('happens at once while no settings window is open', async () => {
+    await renderApp();
+    await depart();
+    await waitFor(() => expect(effects()).toEqual(done));
+  });
+
+  describe.each([['the rail', fromTheRail], ['the page', fromThePage]])('with settings opened from %s', (_from, openSettings) => {
+    it('closes them and happens when nothing was edited', async () => {
+      await renderApp();
+      await openSettings();
+      await depart();
+      await waitFor(() => expect(effects()).toEqual(done));
+      expect(settings()).toBeNull();
+    });
+
+    it('asks first: Stay changes nothing, Discard goes without saving', async () => {
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+      await depart();
+      expect(question()).toBeInTheDocument();
+      expect(effects()).toEqual(NOTHING);
+      await answer('Stay');
+      expect(question()).toBeNull();
+      expect(effects()).toEqual(NOTHING);
+      expect(title()).toHaveValue('Alpha API');
+
+      await depart();
+      await answer('Discard');
+      await waitFor(() => expect(effects()).toEqual(done));
+      expect(settings()).toBeNull();
+      expect(savedTitles()).toEqual([]);
+    });
+
+    it('stays when the save fails, and goes once it has saved the workspace that was edited', async () => {
+      saveTitle = async () => { throw new Error('disk full'); };
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+      await depart();
+      await answer('Save');
+      expect(await within(settings()!).findAllByText('disk full')).not.toHaveLength(0);
+      expect(effects()).toEqual(NOTHING);
+      expect(title()).toHaveValue('Alpha API');
+
+      let whileSaving: unknown;
+      saveTitle = async () => { whileSaving = effects(); };
+      await depart();
+      await answer('Save');
+      await waitFor(() => expect(effects()).toEqual(done));
+      expect(settings()).toBeNull();
+      expect(whileSaving).toEqual(NOTHING);
+      expect(savedTitles().at(-1)).toEqual({ workspaceId: 'a', title: 'Alpha API' });
+    });
+
+    it('does nothing while a save runs', async () => {
+      let finishSave = () => {};
+      saveTitle = () => new Promise((resolve) => { finishSave = () => resolve(null); });
+      await renderApp();
+      await openSettings();
+      await userEvent.type(title(), ' API');
+      await answer('Save');
+      await depart();
+      await act(async () => finishSave());
+      expect(question()).toBeNull();
+      expect(effects()).toEqual(NOTHING);
+      expect(settings()).toBeInTheDocument();
+    });
+  });
+});
+
+describe('choosing the workspace already shown', () => {
+  it.each([['the rail', fromTheRail], ['the page', fromThePage]])('asks nothing with settings opened from %s', async (_from, openSettings) => {
+    await renderApp();
+    await openSettings();
+    await userEvent.type(title(), ' API');
+    await pressEnterOn(railRow()!);
+    expect(question()).toBeNull();
+    expect(effects()).toEqual(NOTHING);
+    expect(title()).toHaveValue('Alpha API');
   });
 });
 

@@ -235,7 +235,7 @@ const SettingsWindow = ({
 
   const handleClose = useCallback(() => leave(onClose), [leave, onClose]);
 
-  // A notification for another workspace: close, so that it is seen.
+  // Leaving this workspace: close, so that what comes next is seen.
   useEffect(() => onLeaveWorkspace((go) => leave(() => { onClose(); go(); })), [leave, onClose]);
 
   const answerLeave = useCallback(async (answer: 'stay' | 'discard' | 'save') => {

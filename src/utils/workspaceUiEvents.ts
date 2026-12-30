@@ -91,7 +91,7 @@ export const dispatchFocusTerminal = (): void => {
 const LEAVE_WORKSPACE_EVENT = 'clai-leave-workspace';
 
 /**
- * Runs `go`, which opens another workspace. While a Workspace Settings window
+ * Runs `go`, which leaves this workspace. While a Workspace Settings window
  * is open, that window runs it instead, once its unsaved changes are settled.
  */
 export const leaveWorkspace = (go: () => void): void => {
