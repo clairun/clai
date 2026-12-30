@@ -2988,14 +2988,6 @@ fn forkable_grants(grants: &[FilesystemPathGrant], source_root: &Path) -> Vec<Fi
 /// artifacts. Runtime state is deliberately reset: the fork gets a fresh empty
 /// SQLite DB, no runs, no queued messages, no tasks, and its schedule starts
 /// disabled so it never auto-runs immediately after creation.
-#[tauri::command]
-pub async fn workspace_fork(
-    request: WorkspaceForkRequest,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    fork_workspace(request, state.inner()).await
-}
-
 pub(crate) async fn fork_workspace(
     request: WorkspaceForkRequest,
     state: &AppState,
@@ -3122,12 +3114,7 @@ pub(crate) async fn fork_workspace(
 }
 
 /// List all file-backed workspaces.
-#[tauri::command]
-pub async fn workspace_list(state: State<'_, AppState>) -> Result<Vec<WorkspaceListEntry>, String> {
-    list_workspaces(state.inner()).await
-}
-
-async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, String> {
+pub(crate) async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceListEntry>, String> {
     let mut entries = Vec::new();
     let locators = state
         .workspace_index
@@ -5160,6 +5147,54 @@ mod tests {
         }
     }
 
+    /// `/fork` typed on the index page sends `default`, which forks the most
+    /// recently changed workspace.
+    #[tokio::test]
+    async fn the_window_forks_a_workspace_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        write_file(&fixture.root.join("notes.md"), "from W");
+        write_file(&fixture.other_root.join("notes.md"), "from Recent");
+        fixture
+            .state
+            .update_workspace_config(OTHER_WORKSPACE_ID, |config| {
+                config.title = "Recent".to_string();
+                // Later than the forks this test makes.
+                config.updated_at = now_millis() + 60_000;
+                Ok(())
+            })
+            .unwrap();
+        let fork = |id: &str, prompt: Value, title: Value| {
+            let request = json!({ "workspaceId": id, "prompt": prompt, "title": title });
+            send(&core, "workspace_fork", request)
+        };
+
+        for (id, title, expected, notes) in [
+            (WORKSPACE_ID, json!(" Plan B "), "Plan B", "from W"),
+            (WORKSPACE_ID, Value::Null, "W (Fork)", "from W"),
+            ("default", Value::Null, "Recent (Fork)", "from Recent"),
+            ("", Value::Null, "Recent (Fork)", "from Recent"),
+        ] {
+            let new_id = fork(id, json!("Try it"), title).await.unwrap();
+            let root = fixture.state.workspace_root(new_id.as_str().unwrap());
+            let root = root.expect("the fork is open");
+            assert_eq!(workspace_config::load(&root).unwrap().title, expected);
+            assert_eq!(read(&root, "notes.md"), notes);
+            let marker = read(&root, ".clai/memory/fork.md");
+            assert!(marker.ends_with("## Fork Prompt\n\nTry it\n"), "{marker}");
+        }
+
+        assert_eq!(
+            fork("gone", Value::Null, Value::Null).await,
+            Err(json!("Workspace not found: gone"))
+        );
+        *fixture.state.workspace_index.write().unwrap() = WorkspaceIndex::default();
+        assert_eq!(
+            fork("default", Value::Null, Value::Null).await,
+            Err(json!("No workspace is available."))
+        );
+    }
+
     #[tokio::test]
     async fn the_window_controls_a_schedule_by_method_name() {
         let fixture = Fixture::new();
@@ -6469,12 +6504,19 @@ mod tests {
         let mut index = WorkspaceIndex::default();
         for id in [HEALTHY, DAMAGED] {
             let root = parent.join(id);
-            let config = WorkspaceConfig::new(
+            let mut config = WorkspaceConfig::new(
                 id.to_string(),
                 format!("title of {id}"),
                 1_000,
                 DETAILS_MANAGER_ID.to_string(),
             );
+            config.schedule.enabled = true;
+            config.schedule.kind = workspace_config::ScheduleKind::Interval {
+                interval_minutes: 5,
+            };
+            config.connected_workspace_ids = vec!["another".to_string()];
+            config.refuses_workspace_work = true;
+            config.service_description = "Code reviews.".to_string();
             workspace_config::save(&root, &config).expect("seed workspace");
             index.insert_config(root, &config);
         }
@@ -6499,16 +6541,40 @@ mod tests {
             .await
             .expect("break the task count");
 
-        let entries = list_workspaces(&state).await.expect("the list itself");
+        let core = Core {
+            state,
+            host: TestHost::without_user(),
+        };
+        let list = call(&core, "workspace_list", json!({})).await;
+        let list = list.expect("the list itself");
 
-        let healthy = entries.iter().find(|entry| entry.id == HEALTHY).unwrap();
-        assert_eq!(healthy.unavailable, None);
-        assert_eq!(healthy.running_task_count, 0);
-        let damaged = entries.iter().find(|entry| entry.id == DAMAGED).unwrap();
-        assert_eq!(damaged.title, format!("title of {DAMAGED}"));
-        let reason = damaged.unavailable.as_deref().expect("a reason");
-        assert!(reason.contains("not a database"), "{reason}");
+        let entries = list.as_array().unwrap();
         assert_eq!(entries.len(), 2);
+        let entry = |id: &str| entries.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(
+            *entry(HEALTHY),
+            json!({
+                "id": HEALTHY,
+                "kind": "general",
+                "title": format!("title of {HEALTHY}"),
+                "enabled": true,
+                "messageCount": 0,
+                "runningTaskCount": 0,
+                "scheduleEnabled": true,
+                "schedulePaused": false,
+                "scheduleKind": { "type": "interval", "intervalMinutes": 5 },
+                "unread": false,
+                "starred": false,
+                "connectedWorkspaceIds": ["another"],
+                "refusesWorkspaceWork": true,
+                "serviceDescription": "Code reviews.",
+                "updatedAt": 1_000,
+            })
+        );
+        let damaged = entry(DAMAGED);
+        assert_eq!(damaged["title"], format!("title of {DAMAGED}"));
+        let reason = damaged["unavailable"].as_str().expect("a reason");
+        assert!(reason.contains("not a database"), "{reason}");
     }
 
     const DETAILS_WORKSPACE_ID: &str = "77777777-7777-4777-8777-777777777777";

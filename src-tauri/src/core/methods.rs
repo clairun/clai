@@ -280,6 +280,12 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
                 workspace::create_workspace(params.title, &core.state).await
             },
         ),
+        "workspace_fork" => answer(method, params, |Request { request }| async move {
+            workspace::fork_workspace(request, &core.state).await
+        }),
+        "workspace_list" => answer(method, params, |_: IgnoredAny| async move {
+            workspace::list_workspaces(&core.state).await
+        }),
         "workspace_set_provider" => answer(method, params, |params| async move {
             workspace::set_provider(core, params)
         }),
