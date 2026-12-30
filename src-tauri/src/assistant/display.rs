@@ -125,7 +125,12 @@ fn compact_result(tool_name: &str, result: &Value) -> Option<Value> {
             for field in ["instructions", "error", "resultSummary"] {
                 compact.insert(field.to_string(), Value::String(clipped(task.get(field))));
             }
-            Some(json!({"ok": true, "task": compact}))
+            let mut answer = json!({"ok": true, "task": compact});
+            // Only a request to a connected workspace names one: the receiver.
+            if let Some(workspace_id) = object.get("workspaceId") {
+                answer["workspaceId"] = workspace_id.clone();
+            }
+            Some(answer)
         }
         _ => None,
     }
