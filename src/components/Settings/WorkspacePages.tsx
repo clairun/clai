@@ -7,12 +7,13 @@
 
 import React, { useCallback, useEffect, useImperativeHandle, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listWorkspaces, setWorkspaceServiceDescription, setWorkspaceTitle } from '../../workspace/client';
+import { setWorkspaceServiceDescription, setWorkspaceTitle } from '../../workspace/client';
 import ConnectedWorkspacesPanel from './ConnectedWorkspacesPanel';
 import IntervalSelect from './IntervalSelect';
 import { Switch } from './ListEditors';
 import { useReportDirty, type SectionHandle } from './sectionHandle';
 import type { ScheduleKind, WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceList } from '../../layouts/FleetLayout';
 import form from './SettingsForm.module.css';
 import styles from './WorkspacePages.module.css';
 import { useFleetActivityStore } from '../../stores/fleetActivityStore';
@@ -30,12 +31,22 @@ const errText = (err: unknown, fallback: string): string =>
 
 // ── General ──────────────────────────────────────────────────────────
 
-export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }: PageProps) => {
+export const GeneralPage = ({
+  ref,
+  workspaceId,
+  details,
+  workspaceList,
+  saving,
+  onDirtyChange,
+}: PageProps & { workspaceList: WorkspaceList }) => {
   const [title, setTitle] = useState(details?.title || '');
   const [error, setError] = useState<string | null>(null);
-  const [description, setDescription] = useState('');
-  // Null until read: there is nothing to edit, or to save, before that.
-  const [savedDescription, setSavedDescription] = useState<string | null>(null);
+  const [launcherWarning, setLauncherWarning] = useState<string | null>(null);
+  // Undefined until the list is read: nothing to edit, or to save, before that.
+  const savedDescription = workspaceList.workspaces.find((w) => w.id === workspaceId)?.serviceDescription;
+  // Null while the field just shows the saved text.
+  const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null);
+  if (descriptionDraft !== null && descriptionDraft === savedDescription) setDescriptionDraft(null);
   const [descriptionError, setDescriptionError] = useState<string | null>(null);
   const [idCopied, setIdCopied] = useState(false);
 
@@ -45,23 +56,8 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
   // eslint-disable-next-line react-hooks/set-state-in-effect -- the draft mirrors details.title; the dependency is what keeps a same-value refetch from clobbering it.
   useEffect(() => { setTitle(details?.title || ''); }, [details?.title]);
 
-  useEffect(() => {
-    let cancelled = false;
-    listWorkspaces()
-      .then((all) => {
-        if (cancelled) return;
-        const saved = all.find((w) => w.id === workspaceId)?.serviceDescription ?? '';
-        setDescription(saved);
-        setSavedDescription(saved);
-      })
-      .catch((err) => {
-        if (!cancelled) setDescriptionError(errText(err, 'Failed to load the service description.'));
-      });
-    return () => { cancelled = true; };
-  }, [workspaceId]);
-
   const titleDirty = title.trim() !== (details?.title || '').trim();
-  const descriptionDirty = savedDescription !== null && description !== savedDescription;
+  const descriptionDirty = descriptionDraft !== null && descriptionDraft !== savedDescription;
   useReportDirty(titleDirty || descriptionDirty, onDirtyChange);
 
   const workspaceUuid = details?.workspaceId;
@@ -93,12 +89,12 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
       // First, because it can be refused: then nothing was saved.
       if (descriptionDirty) {
         // One line, as the backend keeps it.
-        const line = description.trim().split(/\s+/).join(' ');
+        const line = descriptionDraft.trim().split(/\s+/).join(' ');
         try {
           await setWorkspaceServiceDescription(workspaceId, line);
-          setDescription(line);
-          setSavedDescription(line);
           setDescriptionError(null);
+          setDescriptionDraft(line);
+          await workspaceList.loadWorkspaces();
         } catch (err) {
           const message = errText(err, 'Failed to save the service description.');
           setDescriptionError(message);
@@ -107,9 +103,9 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
       }
       if (!titleDirty) return { ok: true };
       try {
-        const launcherWarning = await setWorkspaceTitle(workspaceId, title.trim());
-        setError(launcherWarning || null);
-        return { ok: true, warning: launcherWarning || undefined };
+        const warning = (await setWorkspaceTitle(workspaceId, title.trim())) || null;
+        setLauncherWarning(warning);
+        return { ok: true, warning };
       } catch (err) {
         const message = errText(err, 'Failed to save title.');
         setError(message);
@@ -144,9 +140,12 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
             <textarea
               id="ws-description"
               className={form.textarea}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              disabled={saving || savedDescription === null}
+              value={descriptionDraft ?? savedDescription ?? ''}
+              onChange={(e) => {
+                setDescriptionDraft(e.target.value);
+                setDescriptionError(null);
+              }}
+              disabled={saving || savedDescription === undefined}
               aria-invalid={!!descriptionError}
               aria-describedby="ws-description-hint"
             />
@@ -180,10 +179,15 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
           </dl>
 
           {error && <p className={form.errorBanner} role="alert">{error}</p>}
+          {launcherWarning && <p className={form.errorBanner} role="alert">{launcherWarning}</p>}
           {descriptionError && <p className={form.errorBanner} role="alert">{descriptionError}</p>}
         </div>
 
-        <ConnectedWorkspacesPanel workspaceId={workspaceId} title={details?.title || 'Workspace'} />
+        <ConnectedWorkspacesPanel
+          workspaceId={workspaceId}
+          title={details?.title || 'Workspace'}
+          workspaceList={workspaceList}
+        />
       </div>
     </div>
   );

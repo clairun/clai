@@ -49,14 +49,21 @@ const COLLAPSED_KEY = 'fleet.rail.collapsed';
 // scripts/workspaceSheetBreakpoint.test.mjs checks the sum.
 const NARROW_WINDOW_QUERY = '(max-width: 1106px)';
 
+/** The rail's workspace list, for whoever shows or changes part of it. */
+export interface WorkspaceList {
+  workspaces: WorkspaceListEntry[];
+  /** Why the last read failed: what `workspaces` holds may be out of date. */
+  workspacesError: string;
+  /** Resolves after a read that started after the call, also if it failed. */
+  loadWorkspaces: () => Promise<void>;
+}
+
 /**
  * Shared via `<Outlet context={...}>` so the nested Workspace view can read
  * the rail's workspace list and trigger an immediate refresh (e.g. after an
  * inline title rename) instead of waiting for the 5s poll.
  */
-export interface FleetOutletContext {
-  workspaces: WorkspaceListEntry[];
-  loadWorkspaces: () => Promise<void>;
+export interface FleetOutletContext extends WorkspaceList {
   attentionCounts: Record<string, number>;
   showAttention: () => void;
 }
@@ -121,6 +128,7 @@ const FleetLayout = () => {
   }, [toggleRail]);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceListEntry[]>([]);
+  const [workspacesError, setWorkspacesError] = useState('');
   const [error, setError] = useState('');
   const [launcherWarning, setLauncherWarning] = useState('');
   const [flash, setFlash] = useState('');
@@ -186,9 +194,12 @@ const FleetLayout = () => {
     try {
       const all = await listWorkspaces();
       setWorkspaces(all || []);
+      setWorkspacesError('');
       setError('');
     } catch (err) {
-      setError(errText(err, 'Failed to load workspaces.'));
+      const message = errText(err, 'Failed to load workspaces.');
+      setWorkspacesError(message);
+      setError(message);
     }
   }, source), [refreshWorkspaces]);
 
@@ -595,7 +606,7 @@ const FleetLayout = () => {
               <p className={styles.unavailableError}>{unavailable}</p>
             </div>
           ) : (
-            <Outlet context={{ workspaces, loadWorkspaces, attentionCounts, showAttention }} />
+            <Outlet context={{ workspaces, workspacesError, loadWorkspaces, attentionCounts, showAttention }} />
           )}
         </div>
       </div>
@@ -605,6 +616,7 @@ const FleetLayout = () => {
         onClose={handleSettingsClose}
         workspaceId={settingsState.workspaceId || ''}
         details={settingsState.details}
+        workspaceList={{ workspaces, workspacesError, loadWorkspaces }}
         onChanged={handleSettingsChanged}
         onLauncherWarning={(warning) => setLauncherWarning(warning || '')}
       />

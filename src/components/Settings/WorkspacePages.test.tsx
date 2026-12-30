@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createRef } from 'react';
+import { createRef, type ComponentProps } from 'react';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('../../workspace/client', () => ({
@@ -14,6 +14,7 @@ vi.mock('../../workspace/client', () => ({
 
 import { invoke } from '@tauri-apps/api/core';
 import { GeneralPage, SchedulePage } from './WorkspacePages';
+import { useListedWorkspaces } from '../../test/useListedWorkspaces';
 import {
   listWorkspaces,
   setRefusesWorkspaceWork,
@@ -36,20 +37,28 @@ const DETAILS = {
   scheduleKind: null,
 } as unknown as WorkspaceDetails;
 
+const General = (props: Omit<ComponentProps<typeof GeneralPage>, 'workspaceList'>) => (
+  <GeneralPage {...props} workspaceList={useListedWorkspaces(listWorkspaces)} />
+);
+
 const submit = async (ref: React.RefObject<SectionHandle | null>) => {
   let result: { ok: boolean; error?: string } | undefined;
   await act(async () => { result = await ref.current!.submit(); });
   return result;
 };
 
+let saved: WorkspaceListEntry;
+
 beforeEach(() => {
   vi.mocked(setWorkspaceTitle).mockReset();
   vi.mocked(setWorkspaceServiceDescription).mockReset();
   vi.mocked(setRefusesWorkspaceWork).mockReset();
   vi.mocked(setWorkspacesConnected).mockReset();
-  vi.mocked(listWorkspaces).mockReset().mockResolvedValue([
-    { id: 'ws-1', title: 'Backend', serviceDescription: 'Reviews PRs.', connectedWorkspaceIds: [], refusesWorkspaceWork: false },
-  ] as unknown as WorkspaceListEntry[]);
+  saved = { id: 'ws-1', title: 'Backend', serviceDescription: 'Reviews PRs.', connectedWorkspaceIds: [], refusesWorkspaceWork: false } as unknown as WorkspaceListEntry;
+  vi.mocked(listWorkspaces).mockReset().mockImplementation(async () => [saved]);
+  vi.mocked(setWorkspaceServiceDescription).mockImplementation(async (_id, serviceDescription) => {
+    saved = { ...saved, serviceDescription };
+  });
   useFleetActivityStore.setState({ runNowSkipped: [] });
   mockInvoke.mockReset();
   mockInvoke.mockImplementation((cmd: string) => {
@@ -64,7 +73,7 @@ describe('GeneralPage', () => {
     const warning = 'Workspace title was saved, but its app launcher could not be updated: permission denied';
     vi.mocked(setWorkspaceTitle).mockResolvedValue(warning);
     const ref = createRef<SectionHandle>();
-    render(<GeneralPage ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} />);
+    render(<General ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} />);
 
     await userEvent.clear(screen.getByLabelText(/Title/));
     await userEvent.type(screen.getByLabelText(/Title/), 'Renamed');
@@ -75,7 +84,7 @@ describe('GeneralPage', () => {
   it('shows where the workspace lives and rejects an empty title', async () => {
     const user = userEvent.setup();
     const ref = createRef<SectionHandle>();
-    render(<GeneralPage ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} />);
+    render(<General ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} />);
     expect(screen.getByText('/home/u/backend')).toBeInTheDocument();
 
     await user.clear(screen.getByLabelText(/Title/));
@@ -90,7 +99,7 @@ describe('GeneralPage', () => {
   const renderGeneral = async () => {
     const ref = createRef<SectionHandle>();
     const onDirtyChange = vi.fn();
-    render(<GeneralPage ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} onDirtyChange={onDirtyChange} />);
+    render(<General ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} onDirtyChange={onDirtyChange} />);
     await waitFor(() => expect(description()).toHaveValue('Reviews PRs.'));
     return { ref, onDirtyChange, user: userEvent.setup() };
   };
@@ -114,7 +123,7 @@ describe('GeneralPage', () => {
 
   it('shows why a description was refused, keeps the draft and saves nothing', async () => {
     const refusal = 'The service description can have at most 300 characters.';
-    vi.mocked(setWorkspaceServiceDescription).mockRejectedValue(refusal);
+    vi.mocked(setWorkspaceServiceDescription).mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
     const { ref, onDirtyChange, user } = await renderGeneral();
     await user.type(screen.getByLabelText(/Title/), ' API');
     await user.type(description(), ' More.');
@@ -125,16 +134,42 @@ describe('GeneralPage', () => {
     expect(description()).toHaveAttribute('aria-invalid', 'true');
     expect(setWorkspaceTitle).not.toHaveBeenCalled();
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await user.type(description(), '{Backspace}');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(description()).toHaveAttribute('aria-invalid', 'false');
+
+    // It also goes when the same text is saved on another try.
+    expect(await submit(ref)).toEqual({ ok: false, error: refusal });
+    expect(screen.getByRole('alert')).toHaveTextContent(refusal);
+    expect(await submit(ref)).toMatchObject({ ok: true });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the saved description as saved when the title save then fails', async () => {
+    vi.mocked(setWorkspaceTitle).mockRejectedValue('disk full');
+    const { ref, onDirtyChange, user } = await renderGeneral();
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.type(description(), ' More.');
+
+    expect(await submit(ref)).toEqual({ ok: false, error: 'disk full' });
+    expect(description()).toHaveValue('Reviews PRs. More.');
+    expect(description()).toHaveAttribute('aria-invalid', 'false');
+    // Only the title is still unsaved.
+    await user.clear(screen.getByLabelText(/Title/));
+    await user.type(screen.getByLabelText(/Title/), 'Backend');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 
   it('keeps an unsaved title and description while the panel is used', async () => {
     const { onDirtyChange, user } = await renderGeneral();
     await user.type(screen.getByLabelText(/Title/), ' API');
     await user.type(description(), ' More.');
-    const reads = vi.mocked(listWorkspaces).mock.calls.length;
 
+    // The re-read after the change also brings what others changed.
+    saved = { ...saved, refusesWorkspaceWork: true, serviceDescription: 'Changed elsewhere.' };
     await user.click(screen.getByRole('switch', { name: 'Accept work from other workspaces' }));
-    await waitFor(() => expect(listWorkspaces).toHaveBeenCalledTimes(reads + 1));
+    await waitFor(() => expect(screen.getByRole('switch')).not.toBeChecked());
 
     expect(setRefusesWorkspaceWork).toHaveBeenCalledWith('ws-1', true);
     expect(screen.getByLabelText(/Title/)).toHaveValue('Backend API');
@@ -145,8 +180,8 @@ describe('GeneralPage', () => {
 
   it('cannot overwrite a description it could not read', async () => {
     vi.mocked(listWorkspaces).mockRejectedValue('no database');
-    render(<GeneralPage ref={createRef()} workspaceId="ws-1" details={DETAILS} saving={false} />);
-    expect(await screen.findAllByRole('alert')).not.toHaveLength(0);
+    render(<General ref={createRef()} workspaceId="ws-1" details={DETAILS} saving={false} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('no database');
     expect(description()).toBeDisabled();
   });
 });

@@ -21,10 +21,7 @@ vi.mock('../../assistant', () => ({
     listProviderConnections: vi.fn().mockResolvedValue([{ id: 'conn-a', name: 'Anthropic', enabled: true, modelId: 'sonnet' }]),
   },
 }));
-vi.mock('../../workspace/client', () => ({
-  setWorkspaceTitle: vi.fn(),
-  listWorkspaces: vi.fn().mockResolvedValue([]),
-}));
+vi.mock('../../workspace/client', () => ({ setWorkspaceTitle: vi.fn() }));
 
 import WorkspaceSettingsModal from './WorkspaceSettingsModal';
 import { StaleAgentError } from '../../api/errors';
@@ -51,6 +48,8 @@ const MAIN: AgentDetail = {
   },
   updatedAt: 5,
 };
+
+const NO_WORKSPACES = { workspaces: [], workspacesError: '', loadWorkspaces: async () => {} };
 
 const DETAILS = {
   workspaceId: 'ws-1',
@@ -88,6 +87,7 @@ describe('WorkspaceSettingsModal: a Main save refused as stale', () => {
         isOpen
         onClose={vi.fn()}
         workspaceId="ws-1"
+        workspaceList={NO_WORKSPACES}
         details={DETAILS}
         initialSelection={{ kind: 'agent', agentId: 'agent-main' }}
       />,

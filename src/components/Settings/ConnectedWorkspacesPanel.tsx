@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  listWorkspaces,
   setRefusesWorkspaceWork,
   setWorkspacesConnected,
 } from '../../workspace/client';
 import type { WorkspaceListEntry } from '../../generated/bindings';
+import type { WorkspaceList } from '../../layouts/FleetLayout';
 import { errText } from '../../fleet/workspaceStatus';
 import { askOnce } from '../../utils/askOnce';
 import { formatCount } from '../../utils/formatCount';
@@ -18,46 +18,46 @@ const titleOf = (workspace: WorkspaceListEntry): string => workspace.title || 'W
 
 /**
  * Which workspaces this one may exchange work with. Every control acts at
- * once, and what shows is always the saved state: each change is followed by
- * a fresh read, whether it worked or not.
+ * once, and what shows is always the saved state: the shared list, read again
+ * after each change, whether it worked or not.
  */
-const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string; title: string }) => {
-  // Null until read, and again when a read fails: the saved state is unknown.
-  const [workspaces, setWorkspaces] = useState<WorkspaceListEntry[] | null>(null);
+const ConnectedWorkspacesPanel = ({ workspaceId, title, workspaceList }: {
+  workspaceId: string;
+  title: string;
+  workspaceList: WorkspaceList;
+}) => {
+  const { workspaces, workspacesError, loadWorkspaces } = workspaceList;
   const [error, setError] = useState<string | null>(null);
+  const [changing, setChanging] = useState(false);
   const [searching, setSearching] = useState(false);
   const connectButton = useRef<HTMLButtonElement>(null);
   const search = useRef<HTMLDivElement>(null);
-  // One change at a time, so an older read never replaces a newer one.
-  const queue = useRef(Promise.resolve());
+  // Nor reopen by itself, taking the focus, once the list can be read again.
+  if (workspacesError && searching) setSearching(false);
 
-  const apply = useCallback((change: () => Promise<void>) => {
-    queue.current = queue.current.then(async () => {
-      let problem: string | null = null;
-      try {
-        await change();
-      } catch (err) {
-        problem = errText(err, 'Failed to save the change.');
-      }
-      try {
-        setWorkspaces(await listWorkspaces());
-      } catch (err) {
-        problem ??= errText(err, 'Failed to load the connected workspaces.');
-        setWorkspaces(null);
-      }
-      setError(problem);
-    });
-  }, []);
-
-  useEffect(() => { apply(async () => {}); }, [apply, workspaceId]);
+  // One at a time: until the saved state is read again, the controls are inert
+  // but keep the focus, which disabling them would drop.
+  const change = async (write: () => Promise<void>) => {
+    if (changing) return;
+    setChanging(true);
+    let problem: string | null = null;
+    try {
+      await write();
+    } catch (err) {
+      problem = errText(err, 'Failed to save the change.');
+    }
+    await loadWorkspaces();
+    setError(problem);
+    setChanging(false);
+  };
 
   // In a small window its results would open out of sight.
   useEffect(() => {
     if (searching) search.current?.scrollIntoView?.({ block: 'nearest' });
   }, [searching]);
 
-  const own = workspaces?.find((w) => w.id === workspaceId);
-  const others = workspaces?.filter((w) => w.id !== workspaceId) ?? [];
+  const own = workspacesError ? undefined : workspaces.find((w) => w.id === workspaceId);
+  const others = workspaces.filter((w) => w.id !== workspaceId);
   // Two workspaces are connected while each lists the other.
   const isConnected = (other: WorkspaceListEntry) =>
     !!own?.connectedWorkspaceIds.includes(other.id) && other.connectedWorkspaceIds.includes(workspaceId);
@@ -69,7 +69,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
     setSearching(false);
   };
 
-  const disconnect = async (other: WorkspaceListEntry) => {
+  const disconnect = (other: WorkspaceListEntry) => change(async () => {
     const name = titleOf(other);
     const confirmed = await askOnce(
       `${name} and ${title} will no longer be able to ask each other for work. Work in progress continues, but its answer is not delivered unless you reconnect them before it ends.`,
@@ -78,11 +78,11 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
     if (!confirmed) return;
     // The button that has focus goes away with its row.
     connectButton.current?.focus();
-    apply(() => setWorkspacesConnected(workspaceId, other.id, false));
-  };
+    await setWorkspacesConnected(workspaceId, other.id, false);
+  });
 
   return (
-    <section className={`${form.panel} ${styles.panel}`} aria-labelledby="connected-workspaces-title">
+    <section className={`${form.panel} ${styles.panel}`} aria-labelledby="connected-workspaces-title" aria-busy={changing}>
       <header className={form.panelHeader}>
         <h3 id="connected-workspaces-title" className={form.panelTitle}>Connected workspaces</h3>
         <span className={form.panelMeta}>Changes apply at once</span>
@@ -93,7 +93,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
           run with the receiving workspace&apos;s own agents, models and permissions, so they can use anything it can
           reach.
         </p>
-        {error && <p className={form.errorBanner} role="alert">{error}</p>}
+        {(error || workspacesError) && <p className={form.errorBanner} role="alert">{error || workspacesError}</p>}
         {own && (
           <>
             <Switch
@@ -102,7 +102,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
                 ? 'New requests are refused, not stored. Work already accepted continues.'
                 : 'Turn off to refuse new requests for a while. The connections stay.'}
               checked={!own.refusesWorkspaceWork}
-              onChange={(accepts) => apply(() => setRefusesWorkspaceWork(workspaceId, !accepts))}
+              onChange={(accepts) => change(() => setRefusesWorkspaceWork(workspaceId, !accepts))}
             />
 
             <div className={styles.listHeader}>
@@ -114,7 +114,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
                 aria-expanded={searching}
                 // Or the search would lose focus and close, and the click reopen it.
                 onMouseDown={(e) => { if (searching) e.preventDefault(); }}
-                onClick={() => (searching ? closeSearch() : setSearching(true))}
+                onClick={() => (searching ? closeSearch() : setSearching(!changing))}
               >
                 Connect workspace
               </button>
@@ -142,7 +142,7 @@ const ConnectedWorkspacesPanel = ({ workspaceId, title }: { workspaceId: string;
                   describedBy="connect-both-ways"
                   onPick={(other) => {
                     closeSearch();
-                    if (other) apply(() => setWorkspacesConnected(workspaceId, other.id, true));
+                    if (other) void change(() => setWorkspacesConnected(workspaceId, other.id, true));
                   }}
                   onClose={closeSearch}
                 />

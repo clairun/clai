@@ -18,6 +18,7 @@ import { AgentBehaviorForm, type AgentFormDeps } from './AgentBehaviorForm';
 import { GeneralPage, SchedulePage } from './WorkspacePages';
 import type { SectionHandle } from './sectionHandle';
 import type { WorkspaceAgentResponse, WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceList } from '../../layouts/FleetLayout';
 import { useOverlayLayer } from '../../hooks/useOverlayLayer';
 import AgentAvatar from '../Agents/AgentAvatar';
 import { identityFor } from '../Agents/agentIdentity';
@@ -61,6 +62,7 @@ interface WorkspaceSettingsModalProps {
   onClose: () => void;
   workspaceId: string;
   details: WorkspaceDetails | null;
+  workspaceList: WorkspaceList;
   /** Page to open on; General when omitted. */
   initialSelection?: Selection | null;
   onChanged?: () => void;
@@ -69,18 +71,20 @@ interface WorkspaceSettingsModalProps {
 
 type FocusTarget = 'heading' | 'nav';
 
-// Mounted only while open, and afresh for each page a caller asks for, so
-// the window's first frame is already the requested page. Keeping it mounted
-// and resetting the page in an effect painted the last page for a frame.
+// Mounted only while open, and afresh for each workspace, so that no draft
+// reaches another one, and for each page a caller asks for, so the window's
+// first frame is already the requested page. Keeping it mounted and resetting
+// the page in an effect painted the last page for a frame.
 // The key compares structurally: callers pass inline literals.
 const WorkspaceSettingsModal = ({ isOpen, ...props }: WorkspaceSettingsModalProps) => (
-  isOpen ? <SettingsWindow key={JSON.stringify(props.initialSelection ?? null)} {...props} /> : null
+  isOpen ? <SettingsWindow key={JSON.stringify([props.workspaceId, props.initialSelection ?? null])} {...props} /> : null
 );
 
 const SettingsWindow = ({
   onClose,
   workspaceId,
   details,
+  workspaceList,
   initialSelection,
   onChanged,
   onLauncherWarning,
@@ -180,7 +184,7 @@ const SettingsWindow = ({
         return false;
       }
       createdId = result.createdId;
-      if (page.kind === 'general') onLauncherWarning?.(result.warning ?? null);
+      if (result.warning !== undefined) onLauncherWarning?.(result.warning);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
       return false;
@@ -198,7 +202,7 @@ const SettingsWindow = ({
     notifySettingsChanged(WORKSPACE_SETTINGS_CHANGED_EVENT);
     await Promise.resolve(onChanged?.());
     return true;
-  }, [saving, onChanged, onLauncherWarning, page.kind, showPage]);
+  }, [saving, onChanged, onLauncherWarning, showPage]);
 
   const discardPage = useCallback(() => {
     focusNext.current = 'heading';
@@ -316,7 +320,7 @@ const SettingsWindow = ({
     const pageProps = { ref: pageRef, workspaceId, saving, onDirtyChange: setDirty };
     switch (sel.kind) {
       case 'general':
-        return <GeneralPage {...pageProps} details={details} />;
+        return <GeneralPage {...pageProps} details={details} workspaceList={workspaceList} />;
       case 'schedule':
         return <SchedulePage {...pageProps} details={details} onDetailsRefresh={onChanged} />;
       case 'team':
