@@ -393,6 +393,7 @@ beforeEach(() => {
   });
   loadSessionMessagesPage.mockResolvedValue(messagePage([]));
   listRuns.mockResolvedValue([]);
+  vi.mocked(assistantClient.listPendingAsks).mockResolvedValue([]);
   readWorkspaceFile.mockRejectedValue(new Error('File not found'));
   // Chat file links ask the backend first; the files linked here all preview.
   openWorkspaceArtifact.mockReset();
