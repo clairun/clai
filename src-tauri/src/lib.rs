@@ -478,8 +478,8 @@ pub fn run() {
             });
 
             // Start the agent runner background task
-            let app_handle = app.handle().clone();
-            agents::start_agent_runner(app_handle, runner_scheduler);
+            let core = app.state::<core::methods::Core>().inner().clone();
+            agents::start_agent_runner(core, runner_scheduler);
 
             // Check for app updates after the frontend has had a chance to
             // mount its global notification listener.

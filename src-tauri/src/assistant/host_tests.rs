@@ -469,7 +469,7 @@ async fn dropping_a_waiting_request_withdraws_it_and_cancels_the_run() {
 
 /// A workspace whose Main, the agent `main`, uses the provider at `url`,
 /// with Main's session and a host that has no user.
-async fn workspace_with_main(
+pub(crate) async fn workspace_with_main(
     workspace_id: &str,
     url: String,
 ) -> (
@@ -604,7 +604,7 @@ pub(super) fn reply(delta: serde_json::Value, finish: &str) -> String {
 }
 
 /// A reply that ends the turn.
-fn done() -> String {
+pub(crate) fn done() -> String {
     reply(json!({ "role": "assistant", "content": "done" }), "stop")
 }
 
@@ -630,7 +630,7 @@ pub(super) fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
 
 /// The URL of an OpenAI-compatible server on this computer that answers
 /// each request, given its body, with what `answer` returns.
-pub(super) async fn provider<F, Fut>(answer: F) -> String
+pub(crate) async fn provider<F, Fut>(answer: F) -> String
 where
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output: axum::response::IntoResponse> + Send,
@@ -692,7 +692,7 @@ async fn run_statuses(pool: &DbPool, session_id: &str) -> Vec<RunStatus> {
     statuses
 }
 
-fn core(deps: &AssistantDeps) -> Core {
+pub(crate) fn core(deps: &AssistantDeps) -> Core {
     Core {
         state: deps.state.clone(),
         host: deps.host.clone(),
