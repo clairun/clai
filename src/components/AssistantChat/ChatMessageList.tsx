@@ -27,11 +27,12 @@ import {
   extractMcpText,
   guessLang,
   inlineTaskCard,
+  requestedWorkspaceId,
   summarizeToolCall,
   toPreviewText,
   type TaskCallCard,
 } from './toolDisplay';
-import TaskCard, { TaskActionCard } from '../Agents/TaskCard';
+import TaskCard, { TaskActionCard, WorkspaceRequestCard } from '../Agents/TaskCard';
 import TaskResultCard from '../Agents/TaskResultCard';
 import AgentAvatar from '../Agents/AgentAvatar';
 import { identityRingColor, type AgentIdentity } from '../Agents/agentIdentity';
@@ -46,6 +47,7 @@ import {
 } from './messageSender';
 import { TaskCardContext, useTaskCardSurface, type TaskCardSurface } from './taskCardContext';
 import { useTask } from '../../workspace/taskStore';
+import { useWorkspaceTitle } from '../../workspace/useWorkspaceTitle';
 import styles from './AssistantChat.module.css';
 import { onScrollChatToBottom } from '../../utils/workspaceUiEvents';
 import ImageAttachment from './ImageAttachment';
@@ -868,10 +870,12 @@ const MessageBlock = memo(({ message, ...props }: MessageBlockProps) => {
   const sender = props.sender ?? { kind: 'user' };
   if (sender.kind === 'user') return <UserMessageBlock message={message} {...props} />;
   if (sender.kind === 'task') return <TaskResultBlock sender={sender} />;
+  if (sender.kind === 'workspace_task') return <TaskResultCard sender={sender} />;
   return (
     <InboxMessageBlock
       message={message}
       agent={sender.kind === 'agent' ? sender.agent : null}
+      fallbackName={sender.kind === 'workspace' ? sender.workspaceTitle : 'System'}
       isContinuation={props.isContinuation}
     />
   );
@@ -1054,22 +1058,26 @@ const TaskResultBlock = ({ sender }: { sender: Extract<MessageSender, { kind: 't
     <TaskResultCard
       sender={sender}
       failureReason={sameCycle ? liveTask.failureReason : null}
-      onOpen={onOpenTask}
+      onOpen={onOpenTask && (() => onOpenTask(sender.taskId))}
     />
   );
 };
 
 /**
- * A message another agent sent into this session, or one from an origin this
- * build does not know ("System"). Never the user's style, never editable.
+ * A message another agent or workspace sent into this session, or one from an
+ * origin this build does not know ("System"). Never the user's style, never
+ * editable.
  */
 const InboxMessageBlock = ({
   message,
   agent,
+  fallbackName,
   isContinuation = false,
 }: {
   message: AssistantMessage;
   agent: SenderAgent | null;
+  /** Who sent it when no agent did. */
+  fallbackName: string;
   isContinuation?: boolean;
 }) => {
   const theme = useAppTheme();
@@ -1079,9 +1087,9 @@ const InboxMessageBlock = ({
   return (
     <div className={styles.inboxMessage} style={style}>
       {isContinuation ? (
-        <span className="sr-only">{agent ? agent.name : 'System'}:</span>
+        <span className="sr-only">{agent ? agent.name : fallbackName}:</span>
       ) : (
-        <SenderHeader agent={agent} fallbackName="System" createdAt={message.createdAt} />
+        <SenderHeader agent={agent} fallbackName={fallbackName} createdAt={message.createdAt} />
       )}
       <div className={styles.messageContent}>
         <MarkdownMessage content={getTextContent(message)} />
@@ -1300,9 +1308,9 @@ interface ToolItem {
 
 /**
  * A tool list split at the rows that render something the user came for: a
- * task hand-off, a task's answer. Those are the agent's output, not
- * noise, so they are never collapsed; the plain rows on either side collapse
- * as independent runs.
+ * task hand-off, a task's answer, a request to another workspace. Those are
+ * the agent's output, not noise, so they are never collapsed; the plain rows
+ * on either side collapse as independent runs.
  *
  * A poll that found its task still running is not an answer — it stays in the
  * run as a slim line, so an agent waiting through a dozen polls costs a dozen
@@ -1312,7 +1320,8 @@ type ToolSegment =
   // `key` is the first call's id so a run keeps its expanded/collapsed
   // state as later calls append to it.
   | { kind: 'rows'; key: string; items: ToolItem[] }
-  | { kind: 'task'; key: string; card: TaskCallCard; call?: ToolInvocation };
+  | { kind: 'task'; key: string; card: TaskCallCard; call?: ToolInvocation }
+  | { kind: 'request'; key: string; toolUse: EnrichedToolUse; toWorkspaceId: string };
 
 const splitAtRichRows = (toolUses: EnrichedToolUse[]): ToolSegment[] => {
   const segments: ToolSegment[] = [];
@@ -1323,6 +1332,12 @@ const splitAtRichRows = (toolUses: EnrichedToolUse[]): ToolSegment[] => {
     run = [];
   };
   for (const tu of toolUses) {
+    const toWorkspaceId = requestedWorkspaceId(tu.toolName, tu.result);
+    if (toWorkspaceId) {
+      flushRun();
+      segments.push({ kind: 'request', key: tu.toolCallId, toolUse: tu, toWorkspaceId });
+      continue;
+    }
     const card = inlineTaskCard(tu.toolName, tu.result, tu.error, tu.status);
     if (card && card.variant === 'full') {
       flushRun();
@@ -1356,6 +1371,29 @@ const ChatTaskCard = memo(
     );
   }
 );
+
+/** A request to another workspace; the plain row when that workspace is gone and has no name to show. */
+const WorkspaceRequest = ({
+  workspaceId,
+  toolUse,
+  toWorkspaceId,
+}: {
+  workspaceId: string;
+  toolUse: EnrichedToolUse;
+  toWorkspaceId: string;
+}) => {
+  const workspaceTitle = useWorkspaceTitle()(toWorkspaceId);
+  const { call } = toolUse;
+  const preview = asParamsObject(call?.params)?.message;
+  if (!workspaceTitle || !call || typeof preview !== 'string') {
+    return <CollapsibleToolRows workspaceId={workspaceId} items={[{ toolUse, card: null }]} />;
+  }
+  return (
+    <WorkspaceRequestCard workspaceTitle={workspaceTitle}>
+      <SentTaskMessage workspaceId={workspaceId} call={call} preview={preview} />
+    </WorkspaceRequestCard>
+  );
+};
 
 /**
  * A task message's text. The chat's params carry it clipped to 300 characters
@@ -1418,6 +1456,13 @@ const ToolCallGroup = memo(({ workspaceId, toolUses, owner }: ToolCallGroupProps
       {segments.map((seg) =>
         seg.kind === 'task' ? (
           <ChatTaskCard key={seg.key} card={seg.card} call={seg.call} origin={owner} />
+        ) : seg.kind === 'request' ? (
+          <WorkspaceRequest
+            key={seg.key}
+            workspaceId={workspaceId}
+            toolUse={seg.toolUse}
+            toWorkspaceId={seg.toWorkspaceId}
+          />
         ) : (
           <CollapsibleToolRows key={seg.key} workspaceId={workspaceId} items={seg.items} />
         )

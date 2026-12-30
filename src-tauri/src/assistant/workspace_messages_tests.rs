@@ -1729,3 +1729,68 @@ async fn a_run_without_a_user_is_given_nothing_for_connected_workspaces() {
     assert_ne!(with.1, without.1);
     assert_eq!(given(Arc::new(NoUserHost)).await, without);
 }
+
+/// The chat's card for a request names the receiving workspace, both as the
+/// call ends and when the conversation is loaded again.
+#[tokio::test]
+async fn the_chat_is_told_which_workspace_a_request_went_to() {
+    let params = Arc::new(Mutex::new(Value::Null));
+    let url = provider({
+        let params = params.clone();
+        move |body: String| {
+            let answer = if body.contains("Get a review") && !body.contains(r#""role":"tool""#) {
+                calling("workspace_sendRequest", &[params.lock().unwrap().clone()])
+            } else {
+                reply(json!({ "role": "assistant", "content": "Noted." }), "stop")
+            };
+            async { answer }
+        }
+    })
+    .await;
+    let model = Model {
+        asked: Arc::default(),
+        verdict: Arc::default(),
+        held: Arc::default(),
+        release: Arc::new(Semaphore::new(0)),
+    };
+    let world = world_with(model, url).await;
+    world.connect(true).await;
+    let (product, reviewers) = (&world.product.workspace_id, &world.reviewers.workspace_id);
+    *params.lock().unwrap() = json!({ "workspaceId": reviewers, "message": "Review it" });
+    let host = TestHost::without_user();
+    let core = Core {
+        state: world.core.state.clone(),
+        host: host.clone(),
+    };
+    let call = async |method: &str, params: Value| {
+        let called = methods::call(&core, method, &params);
+        called.expect("a core method").await.unwrap()
+    };
+
+    let message = json!({
+        "workspaceId": product, "sessionId": world.asking, "message": "Get a review",
+        "connectionId": "conn", "images": [],
+    });
+    call("assistant_send_message", message).await;
+    world.quiet().await;
+
+    let events = host.conversation().into_iter();
+    let live: Vec<_> = events
+        .map(|envelope| envelope["event"].clone())
+        .filter(|event| event["type"] == "tool_call_completed")
+        .map(|event| event["payload"]["tool_call"].clone())
+        .collect();
+    let request = json!({ "workspaceId": product, "sessionId": world.asking });
+    let page = call(
+        "assistant_load_session_messages_page",
+        json!({ "request": request }),
+    );
+    let page: Value = serde_json::from_str(&page.await).unwrap();
+    for calls in [&live, page["toolCalls"].as_array().unwrap()] {
+        let [sent] = &calls[..] else {
+            panic!("one call: {calls:?}");
+        };
+        assert_eq!(sent["params"], json!({ "message": "Review it" }));
+        assert_eq!(sent["result"]["workspaceId"], json!(reviewers));
+    }
+}

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Outlet, Route, Routes } from 'react-router';
 
 // VirtualizedList windows its children by scroll geometry, which jsdom
 // doesn't have (zero heights). Replace it with a plain list that renders
@@ -667,6 +668,60 @@ describe('ChatMessageList', () => {
       expect(screen.queryByText('→')).toBeNull();
       const row = screen.getByRole('button', { name: /Message/ });
       expect(within(row).getByText('Heads up: main is frozen.')).toBeInTheDocument();
+    });
+  });
+
+  describe('requests to other workspaces', () => {
+    // A completed request as the chat receives it: only the message of its
+    // params, and of its result only the ids.
+    const request = (message: string, over: Partial<ToolInvocation> = {}) => {
+      const calls = taskCalls([
+        { tool: 'mcp__clai__workspace_sendRequest', result: { ok: true, workspaceId: 'ws-2', task: { id: 'task-9' } } },
+      ]);
+      Object.assign(calls.toolCalls[0]!, { params: { message }, hasFullInput: true, ...over });
+      return calls;
+    };
+
+    // Workspace names come from the list the layout shares with its pages.
+    const renderRequest = (calls: ReturnType<typeof request>, workspaces = [{ id: 'ws-2', title: 'CLAI Reviews' }]) =>
+      render(
+        <MemoryRouter>
+          <Routes>
+            <Route element={<Outlet context={{ workspaces }} />}>
+              <Route path="/" element={<ChatMessageList workspaceId="ws-1" messages={calls.messages} toolCalls={calls.toolCalls} />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      );
+
+    it('draws a sent request as a card that names the workspace and opens nothing', () => {
+      renderRequest(request('Review PR #231.'));
+      expect(screen.getByText('Message to')).toBeInTheDocument();
+      expect(screen.getByText('CLAI Reviews')).toBeInTheDocument();
+      expect(screen.getByText('Review PR #231.')).toBeInTheDocument();
+      expect(screen.queryByRole('button')).toBeNull();
+    });
+
+    it('fetches the rest of a clipped request on demand', async () => {
+      fullInputs.set('tk-0', { workspaceId: 'ws-2', message: 'Review PR #231 and its tests.' });
+      renderRequest(request('Review PR…'));
+      fireEvent.click(screen.getByRole('button', { name: 'Show full message' }));
+      expect(await screen.findByText('Review PR #231 and its tests.')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['refused', { status: 'failed' as const, result: null, error: 'CLAI Reviews is not accepting work.' }],
+      ['running', { status: 'running' as const, result: null }],
+    ])('keeps a %s request as a plain row', (_, over) => {
+      renderRequest(request('Review PR #231.', over));
+      expect(screen.queryByText('Message to')).toBeNull();
+      expect(screen.getByRole('button', { name: /Message/ })).toHaveTextContent('Review PR #231.');
+    });
+
+    it('keeps a request to a deleted workspace as a plain row', () => {
+      renderRequest(request('Review PR #231.'), []);
+      expect(screen.queryByText('Message to')).toBeNull();
+      expect(screen.getByRole('button', { name: /Message/ })).toHaveTextContent('Review PR #231.');
     });
   });
 
@@ -1613,6 +1668,50 @@ describe('ChatMessageList', () => {
       expect(screen.queryByText('Queued')).toBeNull();
       expect(screen.queryByRole('button', { name: 'Remove queued message' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Edit queued message' })).toBeNull();
+    });
+
+    it('names the workspace a request came from, never "System" or the user', () => {
+      const { container } = list([
+        msg({
+          id: 'w1',
+          role: 'user',
+          content: [{ type: 'text', text: 'Review PR #231.' }],
+          origin: { kind: 'workspace', workspaceId: 'ws-2', title: 'CLAI' },
+        }),
+      ]);
+      expect(screen.getByText('CLAI')).toBeInTheDocument();
+      expect(screen.getByText('Review PR #231.')).toBeInTheDocument();
+      expect(screen.queryByText('System')).toBeNull();
+      expect(container.querySelector('[class*="userMessage"]')).toBeNull();
+    });
+
+    it("shows another workspace's result as a card with no click", () => {
+      const onOpenTask = vi.fn();
+      list(
+        [
+          msg({
+            id: 'w1',
+            role: 'user',
+            content: [{ type: 'text', text: 'Two findings.' }],
+            origin: {
+              kind: 'workspace_task',
+              workspaceId: 'ws-2',
+              workspaceTitle: 'CLAI Reviews',
+              taskId: 'task-9',
+              title: 'Review PR #231',
+              cycleNo: 1n,
+              status: 'completed',
+            },
+          }),
+        ],
+        { onOpenTask }
+      );
+      const card = screen.getByRole('article', { name: 'Result from CLAI Reviews: Review PR #231, Completed' });
+      expect(card).toHaveTextContent('CLAI Reviews · task result');
+      expect(card).toHaveTextContent('Completed');
+      fireEvent.click(card);
+      expect(onOpenTask).not.toHaveBeenCalled();
+      expect(within(card).queryByRole('button')).toBeNull();
     });
 
     describe('task result cards', () => {

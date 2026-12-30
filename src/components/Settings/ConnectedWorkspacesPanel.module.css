@@ -1,0 +1,44 @@
+/* Room for the controls and a few rows; the page scrolls in a lower window. */
+.panel {
+  min-height: 440px;
+}
+
+/* The connections give up their height first; what still does not fit scrolls. */
+.body {
+  overflow-y: auto;
+}
+
+.listHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* Opens in the panel, pushing the connections down. */
+.search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px;
+  border: 1px solid var(--color-border-medium);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elevated);
+}
+
+/* Five rows, so that connections still show below. */
+.search [role='listbox'] {
+  max-height: 208px;
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--color-text-primary);
+}

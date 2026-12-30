@@ -2,16 +2,18 @@
  * The workspace-level pages of the settings window: General and Schedule.
  * Both are drafts saved through the window's save bar (`SectionHandle`);
  * Pause/Resume and Run now act at once, because they are commands rather
- * than settings.
+ * than settings, and so does the connected workspaces panel, which says so.
  */
 
 import React, { useCallback, useEffect, useImperativeHandle, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { setWorkspaceTitle } from '../../workspace/client';
+import { setWorkspaceServiceDescription, setWorkspaceTitle } from '../../workspace/client';
+import ConnectedWorkspacesPanel from './ConnectedWorkspacesPanel';
 import IntervalSelect from './IntervalSelect';
 import { Switch } from './ListEditors';
 import { useReportDirty, type SectionHandle } from './sectionHandle';
 import type { ScheduleKind, WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceList } from '../../layouts/FleetLayout';
 import form from './SettingsForm.module.css';
 import styles from './WorkspacePages.module.css';
 import { useFleetActivityStore } from '../../stores/fleetActivityStore';
@@ -29,9 +31,23 @@ const errText = (err: unknown, fallback: string): string =>
 
 // ── General ──────────────────────────────────────────────────────────
 
-export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }: PageProps) => {
+export const GeneralPage = ({
+  ref,
+  workspaceId,
+  details,
+  workspaceList,
+  saving,
+  onDirtyChange,
+}: PageProps & { workspaceList: WorkspaceList }) => {
   const [title, setTitle] = useState(details?.title || '');
   const [error, setError] = useState<string | null>(null);
+  const [launcherWarning, setLauncherWarning] = useState<string | null>(null);
+  // Undefined until the list is read: nothing to edit, or to save, before that.
+  const savedDescription = workspaceList.workspaces.find((w) => w.id === workspaceId)?.serviceDescription;
+  // Null while the field just shows the saved text.
+  const [descriptionDraft, setDescriptionDraft] = useState<string | null>(null);
+  if (descriptionDraft !== null && descriptionDraft === savedDescription) setDescriptionDraft(null);
+  const [descriptionError, setDescriptionError] = useState<string | null>(null);
   const [idCopied, setIdCopied] = useState(false);
 
   // The draft follows the saved title when it changes underneath (a save
@@ -40,7 +56,9 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
   // eslint-disable-next-line react-hooks/set-state-in-effect -- the draft mirrors details.title; the dependency is what keeps a same-value refetch from clobbering it.
   useEffect(() => { setTitle(details?.title || ''); }, [details?.title]);
 
-  useReportDirty(title.trim() !== (details?.title || '').trim(), onDirtyChange);
+  const titleDirty = title.trim() !== (details?.title || '').trim();
+  const descriptionDirty = descriptionDraft !== null && descriptionDraft !== savedDescription;
+  useReportDirty(titleDirty || descriptionDirty, onDirtyChange);
 
   const workspaceUuid = details?.workspaceId;
   const copyId = async () => {
@@ -55,6 +73,8 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
   };
 
   const check = (): string | null => {
+    // A fork can inherit a title over the limit; that must not hold back the rest.
+    if (!titleDirty) return null;
     const trimmed = title.trim();
     if (!trimmed) return 'Workspace title cannot be empty.';
     if (trimmed.length > 100) return 'Workspace title must be 100 characters or less.';
@@ -68,10 +88,26 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
       return problem ? { ok: false, error: problem } : { ok: true };
     },
     submit: async () => {
+      // First, because it can be refused: then nothing was saved.
+      if (descriptionDirty) {
+        // One line, as the backend keeps it.
+        const line = descriptionDraft.trim().split(/\s+/).join(' ');
+        try {
+          await setWorkspaceServiceDescription(workspaceId, line);
+          setDescriptionError(null);
+          setDescriptionDraft(line);
+          await workspaceList.loadWorkspaces();
+        } catch (err) {
+          const message = errText(err, 'Failed to save the service description.');
+          setDescriptionError(message);
+          return { ok: false, error: message };
+        }
+      }
+      if (!titleDirty) return { ok: true };
       try {
-        const launcherWarning = await setWorkspaceTitle(workspaceId, title.trim());
-        setError(launcherWarning || null);
-        return { ok: true, warning: launcherWarning || undefined };
+        const warning = (await setWorkspaceTitle(workspaceId, title.trim())) || null;
+        setLauncherWarning(warning);
+        return { ok: true, warning };
       } catch (err) {
         const message = errText(err, 'Failed to save title.');
         setError(message);
@@ -82,48 +118,78 @@ export const GeneralPage = ({ ref, workspaceId, details, saving, onDirtyChange }
 
   return (
     <div className={form.page}>
-      <div className={styles.narrow}>
-        <div className={form.field}>
-          <label className={form.label} htmlFor="ws-title">
-            Title <span className={form.required} aria-hidden="true">*</span>
-          </label>
-          <input
-            id="ws-title"
-            type="text"
-            className={form.input}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            disabled={saving}
-            maxLength={100}
-            aria-invalid={!!error}
-          />
-          <p className={form.hint}>Shown in the Fleet view and at the top of this workspace.</p>
+      <div className={form.columns}>
+        <div className={styles.fields}>
+          <div className={form.field}>
+            <label className={form.label} htmlFor="ws-title">
+              Title <span className={form.required} aria-hidden="true">*</span>
+            </label>
+            <input
+              id="ws-title"
+              type="text"
+              className={form.input}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              disabled={saving}
+              maxLength={100}
+              aria-invalid={!!error}
+            />
+            <p className={form.hint}>Shown in the Fleet view and at the top of this workspace.</p>
+          </div>
+
+          <div className={form.field}>
+            <label className={form.label} htmlFor="ws-description">Service description</label>
+            <textarea
+              id="ws-description"
+              className={form.textarea}
+              value={descriptionDraft ?? savedDescription ?? ''}
+              onChange={(e) => {
+                setDescriptionDraft(e.target.value);
+                setDescriptionError(null);
+              }}
+              disabled={saving || savedDescription === undefined}
+              aria-invalid={!!descriptionError}
+              aria-describedby="ws-description-hint"
+            />
+            <p id="ws-description-hint" className={form.hint}>
+              Optional. Shown to the agents of connected workspaces, with this workspace&apos;s name. Say what it
+              does and what to send.
+            </p>
+          </div>
+
+          <dl className={styles.facts}>
+            <dt>Workspace ID</dt>
+            <dd>
+              <button
+                type="button"
+                className={`${styles.copyId} ${idCopied ? styles.copyIdDone : ''}`}
+                onClick={copyId}
+                disabled={!details?.workspaceId}
+                aria-label={idCopied ? 'Workspace ID copied' : 'Copy workspace ID'}
+                title={idCopied ? 'Copied' : 'Click to copy'}
+              >
+                <code>{details?.workspaceId}</code>
+                <span className={styles.copyIdState} aria-hidden="true">{idCopied ? 'Copied' : 'Copy'}</span>
+              </button>
+            </dd>
+            {details?.rootPath && (
+              <>
+                <dt>Folder</dt>
+                <dd><code className={form.code}>{details.rootPath}</code></dd>
+              </>
+            )}
+          </dl>
+
+          {error && <p className={form.errorBanner} role="alert">{error}</p>}
+          {launcherWarning && <p className={form.errorBanner} role="alert">{launcherWarning}</p>}
+          {descriptionError && <p className={form.errorBanner} role="alert">{descriptionError}</p>}
         </div>
 
-        <dl className={styles.facts}>
-          <dt>Workspace ID</dt>
-          <dd>
-            <button
-              type="button"
-              className={`${styles.copyId} ${idCopied ? styles.copyIdDone : ''}`}
-              onClick={copyId}
-              disabled={!details?.workspaceId}
-              aria-label={idCopied ? 'Workspace ID copied' : 'Copy workspace ID'}
-              title={idCopied ? 'Copied' : 'Click to copy'}
-            >
-              <code>{details?.workspaceId}</code>
-              <span className={styles.copyIdState} aria-hidden="true">{idCopied ? 'Copied' : 'Copy'}</span>
-            </button>
-          </dd>
-          {details?.rootPath && (
-            <>
-              <dt>Folder</dt>
-              <dd><code className={form.code}>{details.rootPath}</code></dd>
-            </>
-          )}
-        </dl>
-
-        {error && <p className={form.errorBanner} role="alert">{error}</p>}
+        <ConnectedWorkspacesPanel
+          workspaceId={workspaceId}
+          title={details?.title || 'Workspace'}
+          workspaceList={workspaceList}
+        />
       </div>
     </div>
   );

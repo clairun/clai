@@ -2,7 +2,8 @@
  * A task's result as it arrived in the caller's chat: who sent it and the
  * status it had. The status is frozen at delivery — the tasks drawer owns
  * "what is happening now". The result text is written for the agent, so the
- * card leaves it to the task's log; clicking the card opens that log.
+ * card leaves it to the task's log; clicking the card opens that log. A result
+ * from another workspace has no face, and its log is over there.
  */
 import type { MessageSender } from '../AssistantChat/messageSender';
 import { taskDisplayStatus } from '../../utils/taskDisplay';
@@ -11,31 +12,35 @@ import pills from './taskStatus.module.css';
 import styles from './TaskResultCard.module.css';
 
 export interface TaskResultCardProps {
-  sender: Extract<MessageSender, { kind: 'task' }>;
+  sender: Extract<MessageSender, { kind: 'task' | 'workspace_task' }>;
   /** The failure reason of the card's cycle, when known; only the live task carries it. */
   failureReason?: string | null;
   /** Omit to render the card inert. */
-  onOpen?: (taskId: string) => void;
+  onOpen?: () => void;
 }
 
 const TaskResultCard = ({ sender, failureReason, onOpen }: TaskResultCardProps) => {
-  const { agent, taskId, title, status, cycleNo } = sender;
+  const { title, status, cycleNo } = sender;
+  const agent = sender.kind === 'task' ? sender.agent : null;
+  const name = sender.kind === 'task' ? sender.agent.name : sender.workspaceTitle;
   const pill = taskDisplayStatus({ status, failureReason });
   // The card's spans would run together as a name, so it carries one.
-  const label = `Result from ${agent.name}: ${title}, ${pill.label}`;
+  const label = `Result from ${name}: ${title}, ${pill.label}`;
 
   const body = (
     <>
-      <AgentAvatar
-        identity={agent.identity}
-        size={30}
-        activity={agent.presence === 'disabled' ? 'disabled' : 'none'}
-        className={styles.face}
-      />
+      {agent && (
+        <AgentAvatar
+          identity={agent.identity}
+          size={30}
+          activity={agent.presence === 'disabled' ? 'disabled' : 'none'}
+          className={styles.face}
+        />
+      )}
       <span className={styles.main}>
         <span className={styles.head}>
           <span className={styles.who}>
-            {agent.name}
+            {name}
             <span className={styles.lead}> · task result</span>
           </span>
           {cycleNo > 1 && <span className={styles.cycle}>cycle {cycleNo}</span>}
@@ -58,7 +63,7 @@ const TaskResultCard = ({ sender, failureReason, onOpen }: TaskResultCardProps) 
       type="button"
       className={`${styles.card} ${styles.openable}`}
       aria-label={label}
-      onClick={() => onOpen(taskId)}
+      onClick={() => onOpen()}
       title={`Open the log of "${title}"`}
     >
       {body}

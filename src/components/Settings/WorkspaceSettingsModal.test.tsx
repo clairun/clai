@@ -14,7 +14,10 @@ vi.mock('../../api/client', () => ({
 vi.mock('../../assistant', () => ({
   assistantClient: { listProviderConnections: vi.fn().mockResolvedValue([]) },
 }));
-vi.mock('../../workspace/client', () => ({ setWorkspaceTitle: vi.fn() }));
+vi.mock('../../workspace/client', () => ({
+  setWorkspaceTitle: vi.fn(),
+  setWorkspaceServiceDescription: vi.fn(),
+}));
 // The sections have their own tests; here they are stubs that keep the page
 // contract (a handle, dirty on input) so what is under test is the shell.
 vi.mock('./WorkspaceTeamSettings', async () => {
@@ -42,7 +45,7 @@ vi.mock('./AgentBehaviorForm', async () => {
   const { useImperativeHandle, useState } = await import('react');
   const api = await import('../../api/client');
   return {
-    AgentBehaviorForm: ({ ref, agentId, onDirtyChange, deps }: PageStubProps & { agentId: string | null; deps: { mcpServers: { name: string }[]; providerConnections: { name: string }[] } }) => {
+    AgentBehaviorForm: ({ ref, agentId, saving, onDirtyChange, deps }: PageStubProps & { agentId: string | null; deps: { mcpServers: { name: string }[]; providerConnections: { name: string }[] } }) => {
       const [inner, setInner] = useState(false);
       useImperativeHandle(ref, () => ({
         validate: () => ({ ok: true }),
@@ -62,7 +65,7 @@ vi.mock('./AgentBehaviorForm', async () => {
         <>
           {inner ? <p>Inside a source</p> : <button type="button" onClick={() => setInner(true)}>Open a source</button>}
           <input type="search" aria-label="Search skills" defaultValue="rust" />
-          <input aria-label="Agent name" onChange={() => onDirtyChange?.(true)} />
+          <input aria-label="Agent name" disabled={saving} onChange={() => onDirtyChange?.(true)} />
           <output data-testid="agent-deps">{deps.mcpServers.map((item) => item.name).join(",")} | {deps.providerConnections.map((item) => item.name).join(",")}</output>
         </>
       );
@@ -82,17 +85,20 @@ vi.mock('./AgentLibrarySettings', () => ({ default: () => <div data-testid="libr
 import WorkspaceSettingsModal from './WorkspaceSettingsModal';
 import SettingsModal, { TABS } from './SettingsModal';
 import { OPEN_GLOBAL_SETTINGS_EVENT, openGlobalSettings } from '../../utils/globalSettings';
-import type { WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceDetails, WorkspaceListEntry } from '../../generated/bindings';
 import type { SectionHandle } from './sectionHandle';
 import { invoke } from '@tauri-apps/api/core';
-import { setWorkspaceTitle } from '../../workspace/client';
+import { setWorkspaceServiceDescription, setWorkspaceTitle } from '../../workspace/client';
 import { getMcpServers, workspaceCreateAgent, workspaceUpdateAgent } from '../../api/client';
 import { assistantClient } from '../../assistant';
 
 interface PageStubProps {
   ref?: React.Ref<SectionHandle>;
+  saving?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
 }
+
+const NO_WORKSPACES = { workspaces: [], workspacesError: '', loadWorkspaces: async () => {} };
 
 const DETAILS = {
   workspaceId: 'ws-1',
@@ -123,6 +129,7 @@ const renderStack = () => {
           isOpen
           onClose={onClose}
           workspaceId="ws-1"
+          workspaceList={NO_WORKSPACES}
           details={DETAILS}
           initialSelection={{ kind: 'general' }}
         />
@@ -232,6 +239,7 @@ const renderModal = (
       isOpen
       onClose={onClose}
       workspaceId="ws-1"
+      workspaceList={NO_WORKSPACES}
       details={{ ...DETAILS, assignedAgents: [CREW, MAIN], ...details } as unknown as WorkspaceDetails}
       initialSelection={initialSelection}
     />,
@@ -407,6 +415,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
           isOpen={open}
           onClose={() => { onClose(); setOpen(false); }}
           workspaceId="ws-1"
+          workspaceList={NO_WORKSPACES}
           details={DETAILS}
           initialSelection={{ kind: 'general' }}
           onLauncherWarning={setLauncherWarning}
@@ -502,6 +511,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
           isOpen
           onClose={() => {}}
           workspaceId="ws-1"
+          workspaceList={NO_WORKSPACES}
           details={details}
           onChanged={() => setDetails({
             ...details,
@@ -532,7 +542,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
     expect(within(nav()).queryByRole('button', { name: /Not set up yet/ })).toBeNull();
   });
 
-  it('is already on the created Main while the refetch runs, so a second Save updates it', async () => {
+  it('moves to the created Main at once, locked until the refetch is done, and then updates it', async () => {
     const user = userEvent.setup();
     vi.mocked(workspaceCreateAgent).mockClear();
     vi.mocked(workspaceUpdateAgent).mockClear();
@@ -542,6 +552,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
         isOpen
         onClose={() => {}}
         workspaceId="ws-1"
+        workspaceList={NO_WORKSPACES}
         details={{ ...DETAILS, defaultWorkspaceAgentId: null } as unknown as WorkspaceDetails}
         onChanged={() => new Promise<void>((resolve) => { finishRefetch = resolve; })}
       />,
@@ -550,9 +561,12 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
     await user.click(navItem(/^MainNot set up yet/));
     await user.type(screen.getByLabelText('Agent name'), 'Main');
     await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
+    expect(pageHeading('Main')).toHaveFocus();
+    expect(screen.getByLabelText('Agent name')).toBeDisabled();
+    await act(async () => finishRefetch());
+
     await user.type(screen.getByLabelText('Agent name'), ' edit');
     await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
-
     expect(workspaceCreateAgent).toHaveBeenCalledTimes(1);
     expect(workspaceUpdateAgent).toHaveBeenCalledWith({ agentId: 'agent-new' });
     await act(async () => finishRefetch());
@@ -571,7 +585,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
 
 describe('WorkspaceSettingsModal reopening', () => {
   it('never puts the page it was closed on in the DOM when reopened on another', async () => {
-    const props = { onClose: vi.fn(), workspaceId: 'ws-1', details: { ...DETAILS, assignedAgents: [MAIN] } as unknown as WorkspaceDetails };
+    const props = { onClose: vi.fn(), workspaceId: 'ws-1', workspaceList: NO_WORKSPACES, details: { ...DETAILS, assignedAgents: [MAIN] } as unknown as WorkspaceDetails };
     const { rerender } = render(<WorkspaceSettingsModal {...props} isOpen initialSelection={{ kind: 'agent', agentId: MAIN.id }} />);
     expect(screen.getByRole('button', { name: 'Open a source' })).toBeInTheDocument();
     rerender(<WorkspaceSettingsModal {...props} isOpen={false} initialSelection={{ kind: 'agent', agentId: MAIN.id }} />);
@@ -593,13 +607,78 @@ describe('WorkspaceSettingsModal reopening', () => {
   });
 });
 
+describe('WorkspaceSettingsModal General page', () => {
+  const listed = (id: string, serviceDescription: string) =>
+    ({ id, title: 'Backend', serviceDescription, connectedWorkspaceIds: [], refusesWorkspaceWork: false, messageCount: 0n, updatedAt: 1n }) as unknown as WorkspaceListEntry;
+  const workspaceList = { ...NO_WORKSPACES, workspaces: [listed('ws-1', 'Reviews PRs.'), listed('ws-2', 'Writes docs.')] };
+  const description = () => screen.getByLabelText('Service description');
+
+  it('starts afresh when it is given another workspace, even one of the same name', async () => {
+    const user = userEvent.setup();
+    const props = { isOpen: true, onClose: vi.fn(), workspaceList };
+    const { rerender } = render(<WorkspaceSettingsModal {...props} workspaceId="ws-1" details={DETAILS} />);
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.type(description(), ' More.');
+    await user.click(screen.getByRole('button', { name: 'Connect workspace' }));
+    expect(screen.getByRole('combobox')).toBeInTheDocument();
+
+    rerender(<WorkspaceSettingsModal {...props} workspaceId="ws-2" details={{ ...DETAILS, workspaceId: 'ws-2' }} />);
+    expect(screen.getByLabelText(/Title/)).toHaveValue('Backend');
+    expect(description()).toHaveValue('Writes docs.');
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(saveBar()).toBeNull();
+  });
+
+  it('takes no edits until the page is read again after a save, and then does', async () => {
+    const user = userEvent.setup();
+    let finishRead = () => {};
+    render(
+      <WorkspaceSettingsModal
+        isOpen onClose={vi.fn()} workspaceId="ws-1" details={DETAILS} workspaceList={workspaceList}
+        onChanged={() => new Promise<void>((resolve) => { finishRead = resolve; })}
+      />
+    );
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
+    expect(setWorkspaceTitle).toHaveBeenCalledWith('ws-1', 'Backend API');
+    expect(screen.getByLabelText(/Title/)).toBeDisabled();
+    expect(description()).toBeDisabled();
+    expect(pageHeading('General')).toHaveFocus();
+
+    await act(async () => finishRead());
+    await user.type(screen.getByLabelText(/Title/), ' 2');
+    expect(screen.getByLabelText(/Title/)).toHaveValue('Backend API 2');
+  });
+
+  it('leaves the launcher warning alone unless the title was saved', async () => {
+    const user = userEvent.setup();
+    vi.mocked(setWorkspaceTitle).mockResolvedValue(null);
+    const onLauncherWarning = vi.fn();
+    render(
+      <WorkspaceSettingsModal
+        isOpen onClose={vi.fn()} workspaceId="ws-1" details={DETAILS} workspaceList={workspaceList}
+        onLauncherWarning={onLauncherWarning}
+      />
+    );
+    const save = () => user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
+    await user.type(description(), ' More.');
+    await save();
+    expect(setWorkspaceServiceDescription).toHaveBeenCalledWith('ws-1', 'Reviews PRs. More.');
+    expect(onLauncherWarning).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await save();
+    expect(onLauncherWarning.mock.calls).toEqual([[null]]);
+  });
+});
+
 describe('WorkspaceSettingsModal cross-window dependencies', () => {
   it('refreshes MCP servers and providers while the agent page stays open', async () => {
     const servers = vi.mocked(getMcpServers);
     const connections = vi.mocked(assistantClient.listProviderConnections);
     servers.mockResolvedValue([{ id: 'a', name: 'Alpha' }] as never);
     connections.mockResolvedValue([{ id: 'p', name: 'Provider A' }] as never);
-    render(<WorkspaceSettingsModal isOpen onClose={vi.fn()} workspaceId="ws-1" details={DETAILS} initialSelection={{ kind: 'new-main' }} />);
+    render(<WorkspaceSettingsModal isOpen onClose={vi.fn()} workspaceId="ws-1" workspaceList={NO_WORKSPACES} details={DETAILS} initialSelection={{ kind: 'new-main' }} />);
     await waitFor(() => expect(screen.getByTestId('agent-deps')).toHaveTextContent('Alpha | Provider A'));
 
     servers.mockResolvedValue([{ id: 'b', name: 'Beta' }] as never);
@@ -609,5 +688,50 @@ describe('WorkspaceSettingsModal cross-window dependencies', () => {
     connections.mockResolvedValue([{ id: 'q', name: 'Provider B' }] as never);
     act(() => window.dispatchEvent(new CustomEvent('assistant-provider-connections-changed')));
     await waitFor(() => expect(screen.getByTestId('agent-deps')).toHaveTextContent('Beta | Provider B'));
+  });
+});
+
+describe('WorkspaceSettingsModal and the app behind it', () => {
+  // The element the app is mounted in, as in index.html.
+  const renderInRoot = (ui: React.ReactElement) => {
+    const root = document.createElement('div');
+    root.id = 'root';
+    document.body.append(root);
+    return { root, ...render(ui, { container: root }) };
+  };
+  const settingsOf = (workspaceId: string, isOpen = true) => (
+    <WorkspaceSettingsModal isOpen={isOpen} onClose={vi.fn()} workspaceId={workspaceId} workspaceList={NO_WORKSPACES} details={DETAILS} />
+  );
+
+  it('keeps the app inert when it restarts for another workspace, until it closes', () => {
+    const { root, rerender } = renderInRoot(settingsOf('ws-1', false));
+    expect(root).not.toHaveAttribute('inert');
+    rerender(settingsOf('ws-1'));
+    expect(root).toHaveAttribute('inert');
+    rerender(settingsOf('ws-2'));
+    expect(root).toHaveAttribute('inert');
+    rerender(settingsOf('ws-2', false));
+    expect(root).not.toHaveAttribute('inert');
+  });
+
+  it('does not leave the app inert when a render error takes it down', () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const Broken = (): React.ReactElement => { throw new Error('broken'); };
+    const { root, rerender } = renderInRoot(settingsOf('ws-1'));
+    expect(root).toHaveAttribute('inert');
+    expect(() => rerender(<Broken />)).toThrow('broken');
+    expect(root).not.toHaveAttribute('inert');
+    logged.mockRestore();
+  });
+
+  it('leaves the global Settings opened over it usable', () => {
+    const { root } = renderInRoot(<>{settingsOf('ws-1')}<SettingsModal isOpen onClose={vi.fn()} /></>);
+    expect(root).toHaveAttribute('inert');
+    expect(screen.getByRole('dialog', { name: 'Settings' }).closest('[inert]')).toBeNull();
+  });
+
+  it('is what makes the app inert, not the global Settings', () => {
+    const { root } = renderInRoot(<SettingsModal isOpen onClose={vi.fn()} />);
+    expect(root).not.toHaveAttribute('inert');
   });
 });

@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspaces can ask each other for work.** Connect two workspaces in
+  *Settings → General*, and either one's agents can ask the other's main agent
+  for something, such as a code review. The request becomes an ordinary task
+  there, and the answer returns to the conversation that asked. Nothing is
+  connected until you do it, and a connection always works both ways. Requests
+  start without asking you and run with the receiving workspace's own agents,
+  models and permissions; a request changes no permission. Turn off *Accept work
+  from other workspaces* to refuse new requests for a while. An optional
+  *Service description*, at most 300 characters, tells the agents of connected
+  workspaces what this one does and what to send. A workspace accepts at most 60
+  messages an hour from each other workspace, and `clai exec` runs take no part.
+  If you disconnect two workspaces while work is in progress, its answer can be
+  lost.
 - **Choose how hard a model thinks.** A provider connection has a *Thinking
   level*: Low, Medium, High, Extra high, Max, or the provider's default. CLAI
   sends it with every request of that connection, to API providers, Claude Code

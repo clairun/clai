@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { Outlet, useMatch, useNavigate } from 'react-router';
 import {
@@ -18,6 +19,7 @@ import WorkspaceRail from '../components/Fleet/WorkspaceRail';
 import WorkspaceSettingsModal from '../components/Settings/WorkspaceSettingsModal';
 import AppUpdateBadge from '../components/AppUpdateBadge';
 import { useAvailableAppUpdate } from '../hooks/useAvailableAppUpdate';
+import { isModalOpen } from '../hooks/useOverlayLayer';
 import { createSingleFlight, type RefreshSource } from '../utils/singleFlight';
 import { openGlobalSettings } from '../utils/globalSettings';
 import { useWindowUi, openWorkspaceWindow } from '../windowUi';
@@ -31,7 +33,7 @@ import { errText } from '../fleet/workspaceStatus';
 import { cardAttention } from '../fleet/fleetModel';
 import { useFleetStore } from '../fleet/fleetStore';
 import { useFleetToggle } from '../fleet/useFleetToggle';
-import { dispatchFocusTerminal, onWorkspaceUiCommand, setPendingForkPrompt } from '../utils/workspaceUiEvents';
+import { dispatchFocusTerminal, leaveWorkspace, onWorkspaceUiCommand, setPendingForkPrompt } from '../utils/workspaceUiEvents';
 import { useComposerFocus } from '../hooks/useComposerFocus';
 import type { WorkspaceDetails, WorkspaceListEntry } from '../generated/bindings';
 import styles from './FleetLayout.module.css';
@@ -49,14 +51,21 @@ const COLLAPSED_KEY = 'fleet.rail.collapsed';
 // scripts/workspaceSheetBreakpoint.test.mjs checks the sum.
 const NARROW_WINDOW_QUERY = '(max-width: 1106px)';
 
+/** The rail's workspace list, for whoever shows or changes part of it. */
+export interface WorkspaceList {
+  workspaces: WorkspaceListEntry[];
+  /** Why the last read failed: what `workspaces` holds may be out of date. */
+  workspacesError: string;
+  /** Resolves after a read that started after the call, also if it failed. */
+  loadWorkspaces: () => Promise<void>;
+}
+
 /**
  * Shared via `<Outlet context={...}>` so the nested Workspace view can read
  * the rail's workspace list and trigger an immediate refresh (e.g. after an
  * inline title rename) instead of waiting for the 5s poll.
  */
-export interface FleetOutletContext {
-  workspaces: WorkspaceListEntry[];
-  loadWorkspaces: () => Promise<void>;
+export interface FleetOutletContext extends WorkspaceList {
   attentionCounts: Record<string, number>;
   showAttention: () => void;
 }
@@ -121,6 +130,7 @@ const FleetLayout = () => {
   }, [toggleRail]);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceListEntry[]>([]);
+  const [workspacesError, setWorkspacesError] = useState('');
   const [error, setError] = useState('');
   const [launcherWarning, setLauncherWarning] = useState('');
   const [flash, setFlash] = useState('');
@@ -186,9 +196,12 @@ const FleetLayout = () => {
     try {
       const all = await listWorkspaces();
       setWorkspaces(all || []);
+      setWorkspacesError('');
       setError('');
     } catch (err) {
-      setError(errText(err, 'Failed to load workspaces.'));
+      const message = errText(err, 'Failed to load workspaces.');
+      setWorkspacesError(message);
+      setError(message);
     }
   }, source), [refreshWorkspaces]);
 
@@ -257,10 +270,10 @@ const FleetLayout = () => {
 
   // Ctrl/Cmd+Shift+M and the rail's Fleet button: to the Fleet, with this
   // workspace selected there.
-  const openFleet = useCallback(() => {
+  const openFleet = useCallback(() => leaveWorkspace(() => {
     if (selectedId) useFleetStore.getState().select(selectedId);
     navigate('/fleet');
-  }, [selectedId, navigate]);
+  }), [selectedId, navigate]);
   useFleetToggle(openFleet);
 
   const handleCreate = useCallback(async () => {
@@ -277,7 +290,11 @@ const FleetLayout = () => {
     if (!id) return;
     try {
       const details = await getWorkspaceDetails(id, SETTINGS_DETAILS_OPTIONS);
-      setSettingsState({ open: true, workspaceId: id, details });
+      // One may have opened while this read ran, the workspace page's own included.
+      if (isModalOpen()) return;
+      // Not `id`: it can be the `default` alias, which each call resolves anew.
+      // At once, so that no click can open another between the check and this.
+      flushSync(() => setSettingsState({ open: true, workspaceId: details.workspaceId, details }));
     } catch (err) {
       setError(errText(err, 'Failed to open workspace settings.'));
     }
@@ -595,7 +612,7 @@ const FleetLayout = () => {
               <p className={styles.unavailableError}>{unavailable}</p>
             </div>
           ) : (
-            <Outlet context={{ workspaces, loadWorkspaces, attentionCounts, showAttention }} />
+            <Outlet context={{ workspaces, workspacesError, loadWorkspaces, attentionCounts, showAttention }} />
           )}
         </div>
       </div>
@@ -605,6 +622,7 @@ const FleetLayout = () => {
         onClose={handleSettingsClose}
         workspaceId={settingsState.workspaceId || ''}
         details={settingsState.details}
+        workspaceList={{ workspaces, workspacesError, loadWorkspaces }}
         onChanged={handleSettingsChanged}
         onLauncherWarning={(warning) => setLauncherWarning(warning || '')}
       />

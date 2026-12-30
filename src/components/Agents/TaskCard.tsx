@@ -193,3 +193,14 @@ const TaskActionCardImpl = ({ card, origin, roster, onOpen, children }: TaskActi
 };
 
 export const TaskActionCard = memo(TaskActionCardImpl);
+
+/** A message to another workspace. Nothing to open: its task is over there. */
+export const WorkspaceRequestCard = ({ workspaceTitle, children }: { workspaceTitle: string; children: ReactNode }) => (
+  <div className={`${styles.card} ${styles.action}`}>
+    <span className={`${styles.who} ${styles.requestTo}`}>
+      <span className={styles.lead}>Message to </span>
+      {workspaceTitle}
+    </span>
+    <div className={styles.bubble}>{children}</div>
+  </div>
+);

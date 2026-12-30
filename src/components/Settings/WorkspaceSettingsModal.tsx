@@ -18,6 +18,7 @@ import { AgentBehaviorForm, type AgentFormDeps } from './AgentBehaviorForm';
 import { GeneralPage, SchedulePage } from './WorkspacePages';
 import type { SectionHandle } from './sectionHandle';
 import type { WorkspaceAgentResponse, WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceList } from '../../layouts/FleetLayout';
 import { useOverlayLayer } from '../../hooks/useOverlayLayer';
 import AgentAvatar from '../Agents/AgentAvatar';
 import { identityFor } from '../Agents/agentIdentity';
@@ -53,6 +54,7 @@ const scheduleSummary = (details: WorkspaceDetails | null): string => {
 // Keep in sync with WorkspaceContextBar: the self-loading context bar
 // listens for this to refetch its workspace details after a settings save.
 import { notifySettingsChanged } from '../../utils/settingsEvents';
+import { onLeaveWorkspace } from '../../utils/workspaceUiEvents';
 
 const WORKSPACE_SETTINGS_CHANGED_EVENT = 'workspace-settings-changed';
 
@@ -61,6 +63,7 @@ interface WorkspaceSettingsModalProps {
   onClose: () => void;
   workspaceId: string;
   details: WorkspaceDetails | null;
+  workspaceList: WorkspaceList;
   /** Page to open on; General when omitted. */
   initialSelection?: Selection | null;
   onChanged?: () => void;
@@ -69,18 +72,20 @@ interface WorkspaceSettingsModalProps {
 
 type FocusTarget = 'heading' | 'nav';
 
-// Mounted only while open, and afresh for each page a caller asks for, so
-// the window's first frame is already the requested page. Keeping it mounted
-// and resetting the page in an effect painted the last page for a frame.
+// Mounted only while open, and afresh for each workspace, so that no draft
+// reaches another one, and for each page a caller asks for, so the window's
+// first frame is already the requested page. Keeping it mounted and resetting
+// the page in an effect painted the last page for a frame.
 // The key compares structurally: callers pass inline literals.
 const WorkspaceSettingsModal = ({ isOpen, ...props }: WorkspaceSettingsModalProps) => (
-  isOpen ? <SettingsWindow key={JSON.stringify(props.initialSelection ?? null)} {...props} /> : null
+  isOpen ? <SettingsWindow key={JSON.stringify([props.workspaceId, props.initialSelection ?? null])} {...props} /> : null
 );
 
 const SettingsWindow = ({
   onClose,
   workspaceId,
   details,
+  workspaceList,
   initialSelection,
   onChanged,
   onLauncherWarning,
@@ -123,6 +128,14 @@ const SettingsWindow = ({
     (nav?.querySelector<HTMLElement>(`[data-nav="${key}"]`) ?? nav?.querySelector<HTMLElement>('[data-nav]'))?.focus();
   }, []);
 
+  // The app behind the window takes no focus and no input. This window and all
+  // it opens are portaled outside the root.
+  useEffect(() => {
+    const app = document.getElementById('root');
+    app?.setAttribute('inert', '');
+    return () => app?.removeAttribute('inert');
+  }, []);
+
   useEffect(() => {
     if (!focusNext.current) return;
     const target = focusNext.current;
@@ -161,7 +174,8 @@ const SettingsWindow = ({
     };
   }, []);
 
-  // Saves the visible page and stays on it. Resolves true on success.
+  // Saves the visible page and stays on it. Resolves true on success. The page
+  // stays locked until it is read again: that read would drop newer edits.
   const savePage = useCallback(async () => {
     const handle = pageRef.current;
     if (!handle || saving) return false;
@@ -172,33 +186,31 @@ const SettingsWindow = ({
     }
     setSaveError(null);
     setSaving(true);
-    let createdId: string | undefined;
     try {
       const result = await handle.submit();
       if (!result.ok) {
         setSaveError(result.error || 'Save failed.');
         return false;
       }
-      createdId = result.createdId;
-      if (page.kind === 'general') onLauncherWarning?.(result.warning ?? null);
+      if (result.warning !== undefined) onLauncherWarning?.(result.warning);
+      // A create continues on the new record's own page before the refetch,
+      // so a second Save updates it instead of creating another. Otherwise the
+      // save bar is about to unmount with focus in it: hand focus to the title.
+      if (result.createdId) {
+        showPage({ kind: 'agent', agentId: result.createdId }, 'heading');
+      } else {
+        headingRef.current?.focus();
+      }
+      notifySettingsChanged(WORKSPACE_SETTINGS_CHANGED_EVENT);
+      await onChanged?.();
+      return true;
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
       setSaving(false);
     }
-    // A create continues on the new record's own page before the refetch,
-    // so a second Save updates it instead of creating another. Otherwise the
-    // save bar is about to unmount with focus in it: hand focus to the title.
-    if (createdId) {
-      showPage({ kind: 'agent', agentId: createdId }, 'heading');
-    } else {
-      headingRef.current?.focus();
-    }
-    notifySettingsChanged(WORKSPACE_SETTINGS_CHANGED_EVENT);
-    await Promise.resolve(onChanged?.());
-    return true;
-  }, [saving, onChanged, onLauncherWarning, page.kind, showPage]);
+  }, [saving, onChanged, onLauncherWarning, showPage]);
 
   const discardPage = useCallback(() => {
     focusNext.current = 'heading';
@@ -213,9 +225,10 @@ const SettingsWindow = ({
       go();
       return;
     }
-    leaveFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Asked again while the question is up, focus is on its own buttons.
+    if (!pendingLeave) leaveFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPendingLeave(() => go);
-  }, [saving, dirty]);
+  }, [saving, dirty, pendingLeave]);
 
   const stay = useCallback(() => {
     setPendingLeave(null);
@@ -229,6 +242,9 @@ const SettingsWindow = ({
   }, [leave, page, showPage]);
 
   const handleClose = useCallback(() => leave(onClose), [leave, onClose]);
+
+  // Leaving this workspace: close, so that what comes next is seen.
+  useEffect(() => onLeaveWorkspace((go) => leave(() => { onClose(); go(); })), [leave, onClose]);
 
   const answerLeave = useCallback(async (answer: 'stay' | 'discard' | 'save') => {
     const go = pendingLeave;
@@ -299,7 +315,7 @@ const SettingsWindow = ({
 
   const pageSubtitle = (sel: Selection): string | null => {
     switch (sel.kind) {
-      case 'general': return 'What this workspace is called and where it lives.';
+      case 'general': return 'What this workspace is called, where it lives and who can send it work.';
       case 'schedule': return 'Run the main agent on its own, on a timer or a cron schedule.';
       case 'team': return 'What every agent in this workspace shares.';
       case 'new-main': return 'This workspace has no main agent yet. It answers your messages and runs on the schedule.';
@@ -316,7 +332,7 @@ const SettingsWindow = ({
     const pageProps = { ref: pageRef, workspaceId, saving, onDirtyChange: setDirty };
     switch (sel.kind) {
       case 'general':
-        return <GeneralPage {...pageProps} details={details} />;
+        return <GeneralPage {...pageProps} details={details} workspaceList={workspaceList} />;
       case 'schedule':
         return <SchedulePage {...pageProps} details={details} onDetailsRefresh={onChanged} />;
       case 'team':

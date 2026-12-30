@@ -1623,7 +1623,7 @@ const Workspace = () => {
   // immediately after changes (e.g. a title rename) instead of waiting for
   // its 5s poll. Optional-chained so the page is resilient if ever rendered
   // outside that layout.
-  const { loadWorkspaces, workspaces, attentionCounts, showAttention } = useOutletContext<FleetOutletContext>() ?? {};
+  const { loadWorkspaces, workspaces, workspacesError, attentionCounts, showAttention } = useOutletContext<FleetOutletContext>() ?? {};
   const workspaceId = params.workspaceId || DEFAULT_WORKSPACE_ID;
   const isGenericWorkspace = workspaceId === DEFAULT_WORKSPACE_ID;
   const [rawDetails, setDetails] = useState<WorkspaceDetails | null>(null);
@@ -2897,6 +2897,7 @@ const Workspace = () => {
         onClose={handleSettingsClose}
         workspaceId={workspaceId}
         details={details}
+        workspaceList={{ workspaces, workspacesError, loadWorkspaces }}
         initialSelection={settingsSelection}
         onChanged={handleSettingsChanged}
         onLauncherWarning={(warning) => setLauncherWarning(warning || '')}

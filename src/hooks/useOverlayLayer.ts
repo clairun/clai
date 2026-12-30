@@ -36,6 +36,9 @@ const release = (stack: object[], token: object): void => {
   if (at >= 0) stack.splice(at, 1);
 };
 
+/** Whether a modal of the list above is open. */
+export const isModalOpen = (): boolean => scrollLocks.length > 0;
+
 export interface OverlayLayerOptions {
   /** Default true. False for a dropdown: it orders Escape, it is not a modal. */
   lockScroll?: boolean;

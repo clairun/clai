@@ -7,6 +7,7 @@ import FleetIndex from './pages/FleetIndex';
 import Workspace from './pages/Workspace';
 import { listWorkspaces } from './workspace/client';
 import { useWindowUi } from './windowUi';
+import { leaveWorkspace } from './utils/workspaceUiEvents';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { listen } from '@tauri-apps/api/event';
@@ -98,7 +99,11 @@ const WindowRouteEvents = () => {
     let active = true;
     const unlisteners: Array<() => void> = [];
     void getCurrentWebviewWindow().listen<{ workspaceId: string }>('window://navigate', (event) => {
-      if (event.payload?.workspaceId) navigate(`/workspace/${event.payload.workspaceId}`);
+      const target = event.payload?.workspaceId;
+      if (!target) return;
+      const go = () => navigate(`/workspace/${target}`);
+      if (matchPath(WORKSPACE_PATH, pathnameRef.current)?.params.workspaceId === target) go();
+      else leaveWorkspace(go);
     }).then((unlisten) => { if (active) unlisteners.push(unlisten); else unlisten(); });
     void listen<{ workspaceId: string }>('workspace://deleted', (event) => {
       if (matchPath(WORKSPACE_PATH, pathnameRef.current)?.params.workspaceId === event.payload?.workspaceId) {
