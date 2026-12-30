@@ -379,6 +379,13 @@ pub struct OneServer {
     id: String,
 }
 
+/// The parameters of a method that works on one login in progress.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OneLogin {
+    login_id: String,
+}
+
 #[tauri::command]
 pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerResponse>, String> {
     let servers = state
@@ -396,10 +403,9 @@ pub fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerRespon
         .collect())
 }
 
-#[tauri::command]
-pub async fn start_mcp_oauth_login(
+pub async fn start_oauth_login(
+    core: Core,
     request: StartMcpOAuthLoginRequest,
-    state: State<'_, AppState>,
 ) -> Result<McpOAuthStartResponse, String> {
     let name = request.name.trim().to_string();
     if name.is_empty() {
@@ -407,7 +413,8 @@ pub async fn start_mcp_oauth_login(
     }
     let url = validate_http_url(&request.url)?;
     if let Some(server_id) = request.server_id.as_deref() {
-        let exists = state
+        let exists = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?
@@ -475,7 +482,7 @@ pub async fn start_mcp_oauth_login(
         authorization_session,
         callback_listener,
     };
-    state.pending_mcp_oauth.lock().await.insert(pending);
+    core.state.pending_mcp_oauth.lock().await.insert(pending);
 
     Ok(McpOAuthStartResponse {
         login_id,
@@ -485,12 +492,10 @@ pub async fn start_mcp_oauth_login(
     })
 }
 
-#[tauri::command]
-pub async fn finish_mcp_oauth_login(
-    login_id: String,
-    state: State<'_, AppState>,
-) -> Result<McpServerResponse, String> {
-    let pending = state
+pub async fn finish_oauth_login(core: Core, params: OneLogin) -> Result<McpServerResponse, String> {
+    let OneLogin { login_id } = params;
+    let pending = core
+        .state
         .pending_mcp_oauth
         .lock()
         .await
@@ -536,7 +541,8 @@ pub async fn finish_mcp_oauth_login(
     };
 
     let server = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -581,26 +587,24 @@ pub async fn finish_mcp_oauth_login(
         }
     };
 
-    sync_mcp_client_manager(&state).await;
+    sync_mcp_client_manager(&core.state).await;
     Ok(McpServerResponse::from_config(server, None))
 }
 
-#[tauri::command]
-pub async fn cancel_mcp_oauth_login(
-    login_id: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state.pending_mcp_oauth.lock().await.cancel(&login_id);
+pub async fn cancel_oauth_login(core: Core, params: OneLogin) -> Result<(), String> {
+    core.state
+        .pending_mcp_oauth
+        .lock()
+        .await
+        .cancel(&params.login_id);
     Ok(())
 }
 
-#[tauri::command]
-pub async fn disconnect_mcp_oauth(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<McpServerResponse, String> {
+pub async fn disconnect_oauth(core: Core, params: OneServer) -> Result<McpServerResponse, String> {
+    let OneServer { id } = params;
     let server = {
-        let config_manager = state
+        let config_manager = core
+            .state
             .config_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
@@ -621,7 +625,7 @@ pub async fn disconnect_mcp_oauth(
             .ok_or_else(|| "MCP server not found after disconnect".to_string())?
     };
 
-    sync_mcp_client_manager(&state).await;
+    sync_mcp_client_manager(&core.state).await;
     Ok(McpServerResponse::from_config(server, None))
 }
 
@@ -956,6 +960,12 @@ fn validate_http_url(raw_url: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use reqwest::Url;
     use serde_json::{json, Value};
 
     use super::*;
@@ -964,6 +974,7 @@ mod tests {
     use crate::config::workspace_config::McpRef;
     use crate::config::McpEnvVar;
     use crate::core::methods::tests::call;
+    use crate::mcp::client::STATUS_TOOL;
 
     #[test]
     fn secret_hint_reveals_last4_only_when_long_enough() {
@@ -1389,5 +1400,246 @@ mod tests {
             );
         }
         assert_eq!(saved(&core), json!([]));
+    }
+
+    /// A loopback site that is both an MCP server's address and where users
+    /// log in to it. It serves no MCP, so connecting to it always fails.
+    async fn spawn_login_site() -> String {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = json!({
+            "issuer": origin,
+            "authorization_endpoint": format!("{origin}/authorize"),
+            "token_endpoint": format!("{origin}/token"),
+            "client_id_metadata_document_supported": true,
+        });
+        let token = json!({ "access_token": "access-1", "token_type": "Bearer" });
+        let router = Router::new()
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || async move { Json(metadata) }),
+            )
+            .route("/token", post(move || async move { Json(token) }));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        origin
+    }
+
+    /// Plays the user's browser: agrees to the login and goes back to CLAI.
+    /// Returns what CLAI asked the login page for.
+    async fn agree_in_browser(started: &Value) -> HashMap<String, String> {
+        let page = Url::parse(started["authorizationUrl"].as_str().unwrap()).unwrap();
+        let asked: HashMap<String, String> = page.query_pairs().into_owned().collect();
+        let answer = [("code", "code-1"), ("state", asked["state"].as_str())];
+        let back = Url::parse_with_params(&asked["redirect_uri"], answer).unwrap();
+        let shown = tokio::time::timeout(Duration::from_secs(10), reqwest::get(back))
+            .await
+            .expect("CLAI answers the browser")
+            .unwrap();
+        assert!(shown.status().is_success());
+        asked
+    }
+
+    /// Finishes a login whose browser part is over, so it has nothing to wait for.
+    async fn finish_login(core: &Core, login: Value) -> Result<Value, Value> {
+        let finish = call(core, "finish_mcp_oauth_login", login);
+        tokio::time::timeout(Duration::from_secs(10), finish)
+            .await
+            .expect("no wait for the browser")
+    }
+
+    /// What connecting to this server comes to: null when connections do not
+    /// know it, "needs_login" when it takes a login that is not stored, and
+    /// "disconnected" when the site was reached but serves no MCP.
+    async fn connection_status(core: &Core, id: &str) -> Value {
+        let mut manager = core.state.mcp_client_manager.lock().await;
+        let report = manager
+            .execute_tool(&[id.to_string()], STATUS_TOOL, json!({}))
+            .await
+            .unwrap();
+        report["servers"][0]["status"].clone()
+    }
+
+    #[tokio::test]
+    async fn the_window_logs_an_mcp_server_in_and_out_by_method_name() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let url = format!("{}/mcp", spawn_login_site().await);
+
+        let request = json!({
+            "serverId": null,
+            "name": " Docs ",
+            "url": url,
+            "scopes": ["read", " "],
+            "clientId": "client-1",
+            "clientSecret": "client-secret-1",
+            "clientMetadataUrl": null,
+        });
+        let started = call(
+            &core,
+            "start_mcp_oauth_login",
+            json!({ "request": request }),
+        )
+        .await
+        .unwrap();
+        let expires_at = started["expiresAt"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(expires_at).unwrap() > chrono::Utc::now());
+        assert_eq!(saved(&core), json!([]));
+        let asked = agree_in_browser(&started).await;
+        assert_eq!(asked["client_id"], "client-1");
+        assert_eq!(asked["scope"], "read");
+
+        let login = json!({ "loginId": started["loginId"] });
+        let connected = finish_login(&core, login.clone()).await.unwrap();
+        assert_eq!(connected["id"], started["serverId"]);
+        assert_eq!(connected["name"], "Docs");
+        assert_eq!(connected["enabled"], true);
+        assert_eq!(
+            connected["transport"],
+            json!({ "type": "http", "url": url, "headers": [] })
+        );
+        assert_eq!(connected["auth"]["connected"], true);
+        assert_eq!(connected["auth"]["scopes"], json!(["read"]));
+        assert_eq!(connected["auth"]["client_secret_configured"], true);
+        assert_eq!(saved(&core), json!([connected]));
+        let id = connected["id"].as_str().unwrap();
+        assert_eq!(connection_status(&core, id).await, "disconnected");
+        // A login is finished once.
+        assert_eq!(
+            finish_login(&core, login).await,
+            Err(json!(format!(
+                "OAuth login session not found: {}",
+                started["loginId"].as_str().unwrap()
+            )))
+        );
+
+        let disconnected = call(&core, "disconnect_mcp_oauth", json!({ "id": id }))
+            .await
+            .unwrap();
+        assert_eq!(disconnected["auth"], json!({ "type": "none" }));
+        assert_eq!(saved(&core), json!([disconnected]));
+        for secret_ref in [
+            oauth::oauth_credential_ref(id),
+            oauth::oauth_client_secret_ref(id),
+        ] {
+            assert_eq!(McpSecretStorage::get_secret(&secret_ref).unwrap(), None);
+        }
+        // Connections no longer ask for the login that was removed.
+        assert_eq!(connection_status(&core, id).await, "disconnected");
+
+        // Logging in again updates the server.
+        let request = json!({ "serverId": id, "name": "Docs 2", "enabled": false, "url": url });
+        let started = call(
+            &core,
+            "start_mcp_oauth_login",
+            json!({ "request": request }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started["serverId"], id);
+        let asked = agree_in_browser(&started).await;
+        assert_eq!(asked["client_id"], oauth::CLAI_CLIENT_METADATA_URL);
+        let login = json!({ "loginId": started["loginId"] });
+        let again = finish_login(&core, login).await.unwrap();
+        assert_eq!(again["id"], id);
+        assert_eq!(again["name"], "Docs 2");
+        assert_eq!(again["enabled"], false);
+        assert_eq!(again["auth"]["connected"], true);
+        assert_eq!(again["auth"]["client_secret_configured"], false);
+        assert_eq!(saved(&core), json!([again]));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_mcp_login_cannot_be_finished() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let request = json!({ "name": "Docs", "url": spawn_login_site().await });
+        let started = call(
+            &core,
+            "start_mcp_oauth_login",
+            json!({ "request": request }),
+        )
+        .await
+        .unwrap();
+        let login = json!({ "loginId": started["loginId"] });
+
+        // Cancelling what is already gone is no error.
+        for _ in 0..2 {
+            let cancelled = call(&core, "cancel_mcp_oauth_login", login.clone()).await;
+            assert_eq!(cancelled, Ok(Value::Null));
+        }
+
+        assert_eq!(
+            finish_login(&core, login).await,
+            Err(json!(format!(
+                "OAuth login session not found: {}",
+                started["loginId"].as_str().unwrap()
+            )))
+        );
+        assert_eq!(saved(&core), json!([]));
+    }
+
+    #[tokio::test]
+    async fn mcp_login_methods_refuse_what_they_cannot_log_in_or_out() {
+        let fixture = Fixture::new();
+        let core = core(&fixture);
+        let local = server("local-tools", stdio_transport(vec![]));
+        core.state
+            .config_manager
+            .lock()
+            .unwrap()
+            .add_mcp_server(local)
+            .unwrap();
+        let before = saved(&core);
+        let start = |server_id: Option<&str>, name: &str, url: &str| json!({ "request": { "serverId": server_id, "name": name, "url": url } });
+        for (method, params, error) in [
+            (
+                "start_mcp_oauth_login",
+                start(None, " ", ""),
+                "MCP server name is required",
+            ),
+            (
+                "start_mcp_oauth_login",
+                start(Some("gone"), "Docs", " "),
+                "HTTP MCP server URL is required",
+            ),
+            (
+                "start_mcp_oauth_login",
+                start(None, "Docs", "not a url"),
+                "Invalid MCP server URL: relative URL without a base",
+            ),
+            (
+                "start_mcp_oauth_login",
+                start(None, "Docs", "ftp://127.0.0.1/mcp"),
+                "MCP OAuth requires an HTTP or HTTPS URL, got scheme `ftp`",
+            ),
+            (
+                "start_mcp_oauth_login",
+                start(Some("gone"), "Docs", "http://127.0.0.1:1/mcp"),
+                "MCP server not found: gone",
+            ),
+            (
+                "finish_mcp_oauth_login",
+                json!({ "loginId": "gone" }),
+                "OAuth login session not found: gone",
+            ),
+            (
+                "disconnect_mcp_oauth",
+                json!({ "id": "gone" }),
+                "MCP server not found: gone",
+            ),
+            (
+                "disconnect_mcp_oauth",
+                json!({ "id": "local-tools" }),
+                "MCP server is not configured for OAuth: local-tools",
+            ),
+        ] {
+            assert_eq!(
+                call(&core, method, params).await,
+                Err(json!(error)),
+                "{method}"
+            );
+        }
+        assert_eq!(saved(&core), before);
     }
 }

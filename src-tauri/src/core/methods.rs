@@ -326,6 +326,18 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
             mcp_servers::update(core, request)
         }),
         "delete_mcp_server" => answer(method, params, |params| mcp_servers::delete(core, params)),
+        "start_mcp_oauth_login" => answer(method, params, |Request { request }| {
+            mcp_servers::start_oauth_login(core, request)
+        }),
+        "finish_mcp_oauth_login" => answer(method, params, |params| {
+            mcp_servers::finish_oauth_login(core, params)
+        }),
+        "cancel_mcp_oauth_login" => answer(method, params, |params| {
+            mcp_servers::cancel_oauth_login(core, params)
+        }),
+        "disconnect_mcp_oauth" => answer(method, params, |params| {
+            mcp_servers::disconnect_oauth(core, params)
+        }),
         "app_version_detail" => answer(method, params, |_: IgnoredAny| async {
             Ok::<_, String>(app_info::version_detail())
         }),
