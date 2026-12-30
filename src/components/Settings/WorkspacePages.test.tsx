@@ -121,6 +121,25 @@ describe('GeneralPage', () => {
     expect(setWorkspacesConnected).not.toHaveBeenCalled();
   });
 
+  it('checks the title only when it was edited, as a fork can inherit one over the limit', async () => {
+    const ref = createRef<SectionHandle>();
+    render(<General ref={ref} workspaceId="ws-1" details={{ ...DETAILS, title: 'x'.repeat(110) }} saving={false} />);
+    await waitFor(() => expect(description()).toHaveValue('Reviews PRs.'));
+    const validate = () => {
+      let verdict: { ok: boolean; error?: string } | undefined;
+      act(() => { verdict = ref.current!.validate(); });
+      return verdict;
+    };
+    await userEvent.type(description(), ' More.');
+    expect(validate()).toEqual({ ok: true });
+    expect(await submit(ref)).toEqual({ ok: true });
+    expect(setWorkspaceServiceDescription).toHaveBeenCalledWith('ws-1', 'Reviews PRs. More.');
+    expect(setWorkspaceTitle).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByLabelText(/Title/), '{Backspace}');
+    expect(validate()).toEqual({ ok: false, error: 'Workspace title must be 100 characters or less.' });
+  });
+
   it('shows why a description was refused, keeps the draft and saves nothing', async () => {
     const refusal = 'The service description can have at most 300 characters.';
     vi.mocked(setWorkspaceServiceDescription).mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);

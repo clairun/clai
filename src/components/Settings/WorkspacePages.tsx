@@ -73,6 +73,8 @@ export const GeneralPage = ({
   };
 
   const check = (): string | null => {
+    // A fork can inherit a title over the limit; that must not hold back the rest.
+    if (!titleDirty) return null;
     const trimmed = title.trim();
     if (!trimmed) return 'Workspace title cannot be empty.';
     if (trimmed.length > 100) return 'Workspace title must be 100 characters or less.';
