@@ -263,17 +263,15 @@ export const SchedulePage = ({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<number[]>([]);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [hostTimezone, setHostTimezone] = useState('UTC');
+  // null until the lookup below settles. Until then nothing may offer or copy it.
+  const [hostTimezone, setHostTimezone] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     invoke('workspace_host_timezone')
+      .catch(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
       .then((tz) => {
-        if (!cancelled && typeof tz === 'string' && tz) setHostTimezone(tz);
-      })
-      .catch(() => {
-        const fallback = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (!cancelled && fallback) setHostTimezone(fallback);
+        if (!cancelled) setHostTimezone(typeof tz === 'string' && tz ? tz : 'UTC');
       });
     return () => { cancelled = true; };
   }, []);
@@ -323,9 +321,8 @@ export const SchedulePage = ({
   const setType = (type: 'interval' | 'cron') => {
     setDraft((prev) => {
       if (prev.type === type) return prev;
-      return type === 'cron'
-        ? { type: 'cron', expression: '0 * * * *', timezone: hostTimezone || 'UTC' }
-        : { type: 'interval', intervalMinutes: 30 };
+      if (type === 'interval') return { type: 'interval', intervalMinutes: 30 };
+      return hostTimezone === null ? prev : { type: 'cron', expression: '0 * * * *', timezone: hostTimezone };
     });
   };
 
@@ -408,7 +405,7 @@ export const SchedulePage = ({
                   className={form.segment}
                   aria-pressed={draft.type === type}
                   onClick={() => setType(type)}
-                  disabled={off}
+                  disabled={off || (type === 'cron' && draft.type !== 'cron' && hostTimezone === null)}
                 >
                   {type === 'interval' ? 'Interval' : 'Cron'}
                 </button>
@@ -477,7 +474,7 @@ export const SchedulePage = ({
                     autoCorrect="off"
                     autoCapitalize="off"
                   />
-                  {draft.timezone !== hostTimezone && (
+                  {hostTimezone !== null && draft.timezone !== hostTimezone && (
                     <p className={form.hint}>
                       <button
                         type="button"
