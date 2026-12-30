@@ -86,7 +86,8 @@ impl Core {
         std::fs::read_to_string(&self.log).unwrap()
     }
 
-    /// A client of this core, once it listens.
+    /// A client of this core, once it listens. The core may still be starting:
+    /// it answers when it has.
     async fn client(&mut self) -> Client {
         let connected = tokio::time::timeout(DEADLINE, async {
             loop {
@@ -286,6 +287,16 @@ mod linux {
         }
     }
 
+    /// The log of a core that refuses to start.
+    async fn refusal(core: &mut Core) -> String {
+        until("the core ends", async || {
+            core.child.try_wait().unwrap().is_some()
+        })
+        .await;
+        assert!(!core.child.wait().unwrap().success());
+        core.log()
+    }
+
     /// Makes the workspace's schedule due before the core starts.
     fn schedule_due(profile: &Profile) {
         profile.edit_workspace(|config| {
@@ -371,14 +382,9 @@ mod linux {
         let config = std::fs::read(profile.config_path()).unwrap();
 
         let mut second = Core::start(&profile);
-        until("the second core ends", async || {
-            second.child.try_wait().unwrap().is_some()
-        })
-        .await;
+        let log = refusal(&mut second).await;
 
-        let log = second.log();
         assert!(log.contains("Another core runs on the profile"), "{log}");
-        assert!(!second.child.wait().unwrap().success());
         assert!(std::fs::read(profile.config_path()).unwrap() == config);
         assert_eq!(profile.rows::<String>(ALL_RUNS).await, ["running:"]);
         call(&mut client, "workspace_list", json!({})).await;
@@ -386,9 +392,32 @@ mod linux {
         first.kill();
         disable_skills(&profile);
         let mut next = Core::start(&profile);
-        next.client().await;
+        let mut client = next.client().await;
+        call(&mut client, "workspace_list", json!({})).await;
         let runs: Vec<String> = profile.rows(ALL_RUNS).await;
         assert_eq!(runs[0], INTERRUPTED);
+    }
+
+    /// Its socket's path is longer than the system allows.
+    #[tokio::test]
+    async fn a_core_that_cannot_listen_touches_nothing() {
+        let dir = tempfile::Builder::new()
+            .prefix(&"long".repeat(30))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let profile = Profile::new_in(dir, "http://127.0.0.1:9");
+        make_offline(&profile);
+        // A core that loads this config rewrites it: it adds the skills.
+        profile.edit_config(|config| config["skillSources"] = json!([]));
+        let config = std::fs::read(profile.config_path()).unwrap();
+
+        let log = refusal(&mut Core::start(&profile)).await;
+
+        assert!(log.contains("Cannot listen for clients"), "{log}");
+        assert!(std::fs::read(profile.config_path()).unwrap() == config);
+        for workspace in [WORKSPACE, OTHER_WORKSPACE] {
+            assert!(!profile.database(workspace).exists());
+        }
     }
 
     /// A question asked with no client connected waits, and the next client

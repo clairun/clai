@@ -236,7 +236,7 @@ async fn read_requests(
 }
 
 #[cfg(unix)]
-pub use unix::{listen, open, Stream};
+pub use unix::{accept, bind, open, Stream};
 
 #[cfg(unix)]
 mod unix {
@@ -253,13 +253,16 @@ mod unix {
         home.join(RUN_DIR).join("core.sock")
     }
 
-    /// Serves the clients of the profile at `home`, whose lock the caller
-    /// holds. Returns only when it cannot listen.
-    pub async fn listen(home: &Path, core: Core, clients: Arc<Clients>) -> io::Result<Infallible> {
+    /// Listens for the clients of the profile at `home`, whose lock the caller
+    /// holds. One that connects waits for [`accept`].
+    pub fn bind(home: &Path) -> io::Result<UnixListener> {
         let socket = socket(home);
         // Left by a core that was killed. `bind` reports one still there.
         let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)?;
+        UnixListener::bind(&socket)
+    }
+
+    pub async fn accept(listener: UnixListener, core: Core, clients: Arc<Clients>) -> Infallible {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let own = unsafe { libc::geteuid() };
         loop {
@@ -284,7 +287,7 @@ mod unix {
 }
 
 #[cfg(windows)]
-pub use windows::{listen, open, Stream};
+pub use windows::{accept, bind, open, Stream};
 
 #[cfg(windows)]
 mod windows {
@@ -321,11 +324,19 @@ mod windows {
             .create(name)
     }
 
-    /// Serves the clients of the profile at `home`, whose lock the caller
-    /// holds. Returns only when it cannot listen.
-    pub async fn listen(home: &Path, core: Core, clients: Arc<Clients>) -> io::Result<Infallible> {
+    /// Listens for the clients of the profile at `home`, whose lock the caller
+    /// holds. One that connects waits for [`accept`].
+    pub fn bind(home: &Path) -> io::Result<(String, NamedPipeServer)> {
         let name = pipe(home)?;
-        let mut server = create(&name, true)?;
+        let server = create(&name, true)?;
+        Ok((name, server))
+    }
+
+    pub async fn accept(
+        (name, mut server): (String, NamedPipeServer),
+        core: Core,
+        clients: Arc<Clients>,
+    ) -> Infallible {
         loop {
             let connected = server.connect().await;
             // Each instance serves one client: the next one waits before this

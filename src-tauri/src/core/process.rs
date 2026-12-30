@@ -22,6 +22,9 @@ pub fn run() -> Result<Infallible, String> {
     // Before `load_state`, which can rewrite `config.json`.
     let _lock = lock(&home)?;
     tauri::async_runtime::block_on(async {
+        // Before any work resumes: a core that cannot listen must not start it.
+        let listener = connection::bind(&home)
+            .map_err(|error| format!("Cannot listen for clients: {error}"))?;
         let clients = Arc::new(Clients::default());
         let core = Core {
             state: startup::load_state(None)?,
@@ -43,9 +46,7 @@ pub fn run() -> Result<Infallible, String> {
         let scheduler = core.state.scheduler.clone();
         agents::init::populate_scheduler_from_workspace_agents(&scheduler, &core.state).await;
         agents::start_agent_runner(core.clone(), scheduler);
-        connection::listen(&home, core, clients)
-            .await
-            .map_err(|error| format!("Cannot listen for clients: {error}"))
+        match connection::accept(listener, core, clients).await {}
     })
 }
 
