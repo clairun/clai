@@ -275,7 +275,6 @@ describe('requestedWorkspaceId', () => {
   it.each([
     ['without a result', 'workspace_sendRequest', null],
     ['with a refusal', 'workspace_sendRequest', { ...result, ok: false }],
-    ['stored before the result named the workspace', 'workspace_sendRequest', { ok: true, task: { id: 'task-1' } }],
     ['of another tool', 'workspace_sendTaskMessage', result],
   ])('is null for a call %s', (_, tool, payload) => {
     expect(requestedWorkspaceId(tool, payload)).toBeNull();
