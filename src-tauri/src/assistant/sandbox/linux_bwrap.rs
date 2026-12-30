@@ -257,7 +257,7 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     // proxy's, or the off address) replaces the passed-through
     // DBUS_SESSION_BUS_ADDRESS. --setenv is last-writer-wins, so ordering
     // matters.
-    let bus = append_session_bus_bind(&mut args, command);
+    let bus = append_session_bus_bind(&mut args, command, resolve_session_bus_socket);
 
     args.push(os("--chdir"));
     args.push(command.cwd.as_os_str().to_os_string());
@@ -616,14 +616,22 @@ fn append_runtime_file_binds(args: &mut Vec<OsString>) {
 /// `workspace_requestUserInput`. This makes the toggle meaningful only
 /// where a session bus actually exists — desktop Linux — and a graceful
 /// no-op everywhere else (headless servers, containers, WSL).
-fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -> Option<PathBuf> {
+fn append_session_bus_bind(
+    args: &mut Vec<OsString>,
+    command: &SandboxCommand,
+    host_bus: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if !matches!(command.profile.session_bus, SandboxSessionBusMode::Allow) {
         return None;
     }
     if let Some(proxy) = &command.profile.session_bus_proxy {
         return Some(append_bus_proxy_bind(args, proxy));
     }
-    let bus_path = resolve_session_bus_socket();
+    // A command that can write the socket's directory can put a link there.
+    let bus_path = host_bus().filter(|path| {
+        path.canonicalize()
+            .is_ok_and(|host| !command.profile.filesystem.is_private(&host))
+    });
     if bus_path.is_none()
         && !matches!(command.profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -1335,6 +1343,34 @@ mod tests {
             triple_idx.is_some(),
             "session_bus Allow should emit --ro-bind <path> <path> at the resolved socket; rendered: {rendered:?}"
         );
+    }
+
+    /// A link in the bus's place does not show a private directory's socket.
+    #[test]
+    fn a_session_bus_that_leads_to_a_private_directory_is_not_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(app.join("run")).unwrap();
+        let bus = app.join("bus");
+        let mut command = sample_command();
+        command.profile.session_bus = SandboxSessionBusMode::Allow;
+        command.profile.filesystem =
+            super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                &app.join("workspaces/ws"),
+                &[],
+                None,
+                Some(&app),
+            )
+            .unwrap();
+        for (target, bound) in [("other.sock", true), ("run/core.sock", false)] {
+            let _ = std::fs::remove_file(&bus);
+            std::fs::write(app.join(target), "").unwrap();
+            std::os::unix::fs::symlink(app.join(target), &bus).unwrap();
+            let mut args = Vec::new();
+            let result = append_session_bus_bind(&mut args, &command, || Some(bus.clone()));
+            assert_eq!(result.is_some(), bound, "{target}");
+            assert_eq!(args.contains(&os(&bus)), bound, "{target}: {args:?}");
+        }
     }
 
     #[test]
