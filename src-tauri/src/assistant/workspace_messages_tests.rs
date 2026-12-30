@@ -1789,7 +1789,7 @@ async fn the_chat_is_told_which_workspace_a_request_went_to() {
         "assistant_load_session_messages_page",
         json!({ "request": request }),
     );
-    let page = page.await;
+    let page: Value = serde_json::from_str(&page.await).unwrap();
     for calls in [&live, page["toolCalls"].as_array().unwrap()] {
         let [sent] = &calls[..] else {
             panic!("one call: {calls:?}");
