@@ -259,16 +259,6 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
         profile.push_str(HOST_NETWORK_SYSTEM_SOCKET);
         profile.push('\n');
     }
-    // Connecting to a Unix socket takes no file access, so hiding the
-    // directory is not enough.
-    let private = command
-        .profile
-        .filesystem
-        .private
-        .iter()
-        .map(|path| path_literal(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(&mut profile, "deny network-outbound", "subpath", &private);
     append_rule(&mut profile, "file-read-metadata", &metadata_filters);
     append_rule(&mut profile, "file-read*", &read_filters);
     append_rule(&mut profile, "file-write*", &write_filters);
@@ -350,7 +340,9 @@ fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), S
         .iter()
         .map(|path| path_literal(path))
         .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(profile, "deny file-read* file-write*", "subpath", &hidden);
+    // Connecting to a Unix socket takes no file access.
+    let rule = "deny file-read* file-write* network-outbound";
+    append_path_rule(profile, rule, "subpath", &hidden);
     if let Some(memory) = filesystem
         .memory
         .as_deref()
@@ -829,7 +821,7 @@ mod tests {
         let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
 
         let deny = format!(
-            "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
+            "(deny file-read* file-write* network-outbound\n  (subpath \"{}\")\n)",
             literal(&agents)
         );
         let denied = profile
@@ -887,6 +879,7 @@ mod tests {
             access,
         };
         for grants in [
+            vec![],
             vec![grant(&home, SandboxPathAccess::ReadOnly)],
             vec![grant(&home, SandboxPathAccess::ReadWrite)],
             vec![grant(&app, SandboxPathAccess::ReadWrite)],
@@ -906,16 +899,18 @@ mod tests {
                 .unwrap();
             let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
             let deny = format!(
-                "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
+                "(deny file-read* file-write* network-outbound\n  (subpath \"{}\")\n)",
                 literal(&private)
             );
             let denied = profile
                 .find(&deny)
                 .unwrap_or_else(|| panic!("private should be denied; profile:\n{profile}"));
-            let grant_allow = profile
-                .find("(allow file-read*\n")
-                .unwrap_or_else(|| panic!("the grant should be allowed; profile:\n{profile}"));
-            assert!(grant_allow < denied, "{grants:?}; profile:\n{profile}");
+            for allow in ["(allow file-read*\n", "(allow network*)"] {
+                let allowed = profile
+                    .find(allow)
+                    .unwrap_or_else(|| panic!("no {allow}; profile:\n{profile}"));
+                assert!(allowed < denied, "{grants:?}; profile:\n{profile}");
+            }
             for (at, _) in profile[denied..].match_indices("(allow ") {
                 let rule = &profile[denied + at..];
                 let rule = &rule[..rule.find("\n)").unwrap()];
@@ -932,6 +927,7 @@ mod tests {
 
     /// A command of a workspace in `home`'s app directory, which has the
     /// directory of the core's socket.
+    #[cfg(target_os = "macos")]
     fn command_in_app(home: &Path, grants: &[SandboxPathGrant]) -> SandboxCommand {
         let app = home.join(".clai");
         let workspace = app.join("workspaces").join("ws");
@@ -947,24 +943,6 @@ mod tests {
             )
             .unwrap();
         command
-    }
-
-    /// Also when no grant exposes the directory and no file rule names it.
-    #[test]
-    fn profile_refuses_connections_into_the_private_directories() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = fs::canonicalize(temp.path()).unwrap();
-        let command = command_in_app(&home, &[]);
-        assert!(command.profile.filesystem.hidden.is_empty());
-
-        let profile = seatbelt_profile(&command, &home).unwrap();
-
-        let run = escape_sbpl_string(&home.join(".clai/run").display().to_string());
-        let (_, after) = profile.split_once("(allow network*)").unwrap();
-        let (_, rule) = after.split_once("(deny network-outbound\n").unwrap();
-        let (rule, rest) = rule.split_once("\n)").unwrap();
-        assert!(rule.contains(&format!("(subpath \"{run}\")")), "{rule}");
-        assert!(!rest.contains("(allow network"), "{rest}");
     }
 
     /// With the real `sandbox-exec`. The control socket differs only in its

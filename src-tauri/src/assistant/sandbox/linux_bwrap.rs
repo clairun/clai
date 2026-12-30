@@ -3617,6 +3617,87 @@ else:
         }
     }
 
+    /// Prints what the two directories list, then whether the two sockets
+    /// connect.
+    const PRIVATE_SCRIPT: &str = r#"import os, socket, sys
+def names(path):
+    return os.listdir(path) if os.path.exists(path) else []
+def reach(path):
+    try:
+        socket.socket(socket.AF_UNIX).connect(path)
+        return "ok"
+    except OSError as error:
+        return type(error).__name__
+print(names(sys.argv[1]), names(sys.argv[2]), reach(sys.argv[3]), reach(sys.argv[4]))
+"#;
+
+    /// Wherever the profile is and however it is spelled, its private
+    /// directories are empty and the core's socket is not there, while a
+    /// granted socket connects. No test can write under the directories every
+    /// sandbox shows, so one more bind among theirs stands in.
+    #[tokio::test]
+    async fn a_custom_profile_is_protected_as_the_default_one() {
+        use super::super::filesystem::{from_current_dir, EffectiveFilesystemPolicy};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join("profile");
+        let workspace = home.join("ws");
+        let (credentials, run_dir) = (app.join("credentials"), app.join("run"));
+        for dir in [&workspace, &credentials, &run_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(credentials.join("credentials.json"), "secret").unwrap();
+        let (core, granted) = (run_dir.join("core.sock"), home.join("granted.sock"));
+        let _listeners =
+            [&core, &granted].map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        let relative = from_current_dir(&app);
+        let none: &[SandboxPathGrant] = &[];
+        let home_grant: &[SandboxPathGrant] = &[SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadOnly,
+        }];
+        let probe = tmp_e2e_command(&workspace, None, "true");
+        if run_or_skip(probe).await.is_none() {
+            return;
+        }
+
+        for (profile, grants, always_shown) in [
+            (&app, none, false),
+            (&app, home_grant, false),
+            (&relative, home_grant, false),
+            (&app, none, true),
+        ] {
+            let mut command = tmp_e2e_command(&workspace, None, "");
+            command.argv = vec![os("python3"), os("-c"), os(PRIVATE_SCRIPT)];
+            command
+                .argv
+                .extend([&credentials, &run_dir, &core, &granted].map(os));
+            command.profile.filesystem =
+                EffectiveFilesystemPolicy::compile_in(&workspace, grants, None, Some(profile))
+                    .unwrap();
+            command.profile.sockets.allowed = vec![AllowedSocket {
+                path: granted.clone(),
+                host: granted.clone(),
+            }];
+            let mut args = bwrap_args(&command).unwrap();
+            if always_shown {
+                let after_usr = args.iter().position(|arg| arg == "/usr").unwrap() + 2;
+                args.splice(after_usr..after_usr, [os("--ro-bind"), os(&app), os(&app)]);
+            }
+            let output = Command::new(BWRAP_BIN)
+                .args(args)
+                .kill_on_drop(true)
+                .output();
+            let limit = std::time::Duration::from_secs(20);
+            let output = tokio::time::timeout(limit, output).await.unwrap().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "[] [] FileNotFoundError ok",
+                "{profile:?} {grants:?} {always_shown}: {output:?}"
+            );
+        }
+    }
+
     /// E1: a command cannot plant project configuration for the provider
     /// CLIs, which run on the host in the workspace, nor move it aside.
     #[tokio::test]
