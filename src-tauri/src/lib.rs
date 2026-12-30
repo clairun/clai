@@ -501,10 +501,6 @@ pub fn run() {
             commands::assistant::assistant_cancel_usage_report,
             // MCP server commands
             commands::mcp_servers::get_mcp_servers,
-            commands::mcp_servers::start_mcp_oauth_login,
-            commands::mcp_servers::finish_mcp_oauth_login,
-            commands::mcp_servers::cancel_mcp_oauth_login,
-            commands::mcp_servers::disconnect_mcp_oauth,
             // Skill catalog commands
             commands::skills::skills_list,
             commands::skills::skills_catalog,
