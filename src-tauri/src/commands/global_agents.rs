@@ -401,6 +401,11 @@ pub struct SaveTeamPolicy {
     workspace_id: String,
     context: String,
     filesystem_grants: Vec<FilesystemPathGrant>,
+    /// The values the page was loaded with. Both must match the stored ones,
+    /// so a save from a page left open cannot undo a newer one, such as
+    /// granting again a path that was removed.
+    expected_context: String,
+    expected_filesystem_grants: Vec<FilesystemPathGrant>,
 }
 
 pub fn save_team_policy(
@@ -409,10 +414,17 @@ pub fn save_team_policy(
         workspace_id,
         context,
         filesystem_grants,
+        expected_context,
+        expected_filesystem_grants,
     }: SaveTeamPolicy,
 ) -> Result<(), String> {
     let state = &core.state;
     state.update_workspace_config(&workspace_id, |config| {
+        if config.context != expected_context
+            || config.filesystem_grants != expected_filesystem_grants
+        {
+            return Err("Team settings changed in another window. Copy any edits you want to keep, then choose Discard to load the latest settings.".to_string());
+        }
         config.context = context.clone();
         config.filesystem_grants = filesystem_grants.clone();
         config.updated_at = now_millis();
@@ -801,6 +813,8 @@ mod tests {
             "workspaceId": WORKSPACE_ID,
             "context": "House rules",
             "filesystemGrants": grants,
+            "expectedContext": "",
+            "expectedFilesystemGrants": [],
         });
         assert_eq!(
             call(&core, "workspace_save_team_policy", team).await,
@@ -811,6 +825,142 @@ mod tests {
         assert_eq!(saved["context"], "House rules");
         assert_eq!(saved["filesystemGrants"], grants);
         assert_eq!(saved["assignments"][1]["context"], "docs only");
+    }
+
+    async fn load_team(core: &Core) -> Value {
+        let params = json!({ "workspaceId": WORKSPACE_ID });
+        call(core, "workspace_team_policy", params)
+            .await
+            .expect("policy")
+    }
+
+    /// Saves `draft` as a page that loaded `loaded` does.
+    async fn save_team(core: &Core, loaded: &Value, draft: &Value) -> Result<Value, Value> {
+        let params = json!({
+            "workspaceId": WORKSPACE_ID,
+            "context": draft["context"],
+            "filesystemGrants": draft["filesystemGrants"],
+            "expectedContext": loaded["context"],
+            "expectedFilesystemGrants": loaded["filesystemGrants"],
+        });
+        call(core, "workspace_save_team_policy", params).await
+    }
+
+    #[tokio::test]
+    async fn a_stale_team_save_does_not_bring_back_a_removed_grant() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let mut granted = load_team(&core).await;
+        granted["filesystemGrants"] = json!([{ "path": "/srv/secrets", "access": "read_only" }]);
+        save_team(&core, &load_team(&core).await, &granted)
+            .await
+            .expect("granted");
+
+        let loaded = load_team(&core).await;
+        let mut elsewhere = loaded.clone();
+        elsewhere["filesystemGrants"] = json!([]);
+        save_team(&core, &loaded, &elsewhere)
+            .await
+            .expect("removed elsewhere");
+        let stored = json!(fixture.config());
+
+        let mut draft = loaded.clone();
+        draft["context"] = json!("House rules");
+        let error = save_team(&core, &loaded, &draft)
+            .await
+            .expect_err("stale save");
+        assert_eq!(
+            error,
+            "Team settings changed in another window. Copy any edits you want to keep, then choose Discard to load the latest settings."
+        );
+        assert_eq!(json!(fixture.config()), stored);
+
+        // Loaded again, the same edit is saved and the grant stays removed.
+        let loaded = load_team(&core).await;
+        let mut draft = loaded.clone();
+        draft["context"] = json!("House rules");
+        save_team(&core, &loaded, &draft).await.expect("fresh save");
+        assert_eq!(load_team(&core).await, draft);
+        assert_eq!(draft["filesystemGrants"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_stale_team_save_does_not_revert_a_newer_context() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let loaded = load_team(&core).await;
+        let mut elsewhere = loaded.clone();
+        elsewhere["context"] = json!("House rules");
+        save_team(&core, &loaded, &elsewhere)
+            .await
+            .expect("edited elsewhere");
+        let stored = json!(fixture.config());
+
+        let mut draft = loaded.clone();
+        draft["filesystemGrants"] = json!([{ "path": "/srv/data", "access": "read_only" }]);
+        let error = save_team(&core, &loaded, &draft)
+            .await
+            .expect_err("stale save");
+        assert_eq!(
+            error,
+            "Team settings changed in another window. Copy any edits you want to keep, then choose Discard to load the latest settings."
+        );
+        assert_eq!(json!(fixture.config()), stored);
+    }
+
+    #[tokio::test]
+    async fn a_team_save_goes_through_while_the_stored_policy_is_the_one_it_started_from() {
+        let fixture = Fixture::new();
+        let core = Core {
+            state: fixture.state.clone(),
+            host: TestHost::without_user(),
+        };
+        let loaded = load_team(&core).await;
+        let mut first = loaded.clone();
+        first["context"] = json!("House rules");
+        first["filesystemGrants"] = json!([
+            { "path": "/srv/data", "access": "read_write" },
+            {
+                "path": "/srv/logs",
+                "access": "read_only",
+                "origin": { "kind": "approval", "reason": "logs", "grantedAtUnixMs": 1_000 },
+            },
+        ]);
+        save_team(&core, &loaded, &first).await.expect("first save");
+
+        // The page does not load again after its own save.
+        let mut second = first.clone();
+        second["context"] = json!("House rules, revised");
+        save_team(&core, &first, &second)
+            .await
+            .expect("second save");
+
+        // Changed elsewhere and put back.
+        save_team(&core, &second, &loaded).await.expect("changed");
+        save_team(&core, &loaded, &second).await.expect("put back");
+
+        fixture
+            .state
+            .update_workspace_config(WORKSPACE_ID, |config| {
+                config.assignments[0].context = "docs only".to_string();
+                config.updated_at += 1;
+                Ok(())
+            })
+            .expect("unrelated write");
+        let mut third = second.clone();
+        third["context"] = json!("");
+        save_team(&core, &second, &third).await.expect("third save");
+
+        let stored = load_team(&core).await;
+        assert_eq!(stored["context"], "");
+        assert_eq!(stored["filesystemGrants"], first["filesystemGrants"]);
+        assert_eq!(stored["assignments"][0]["context"], "docs only");
     }
 
     #[tokio::test]

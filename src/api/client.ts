@@ -168,16 +168,25 @@ export const getWorkspaceTeamPolicy = async (
   }
 };
 
+/**
+ * `expectedContext` and `expectedFilesystemGrants` must be the values the page
+ * was loaded with; the backend rejects a stale save rather than overwriting a
+ * newer one.
+ */
 export const saveWorkspaceTeamPolicy = async (
   workspaceId: string,
   context: string,
-  filesystemGrants: PathGrantPayload[]
+  filesystemGrants: PathGrantPayload[],
+  expectedContext: string,
+  expectedFilesystemGrants: PathGrantPayload[]
 ): Promise<void> => {
   try {
     return await invoke('workspace_save_team_policy', {
       workspaceId,
       context,
       filesystemGrants,
+      expectedContext,
+      expectedFilesystemGrants,
     });
   } catch (error) {
     return handleApiError(error, 'Failed to save workspace team settings');

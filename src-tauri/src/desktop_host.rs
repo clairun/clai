@@ -239,6 +239,8 @@ mod core_first_tests {
                     "workspaceId": WORKSPACE_ID,
                     "context": "House rules",
                     "filesystemGrants": [{ "path": "/srv/data", "access": "read_only" }],
+                    "expectedContext": "",
+                    "expectedFilesystemGrants": [],
                 })
             ),
             Ok("null".to_string())
