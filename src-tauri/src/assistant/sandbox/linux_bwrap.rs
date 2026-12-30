@@ -3767,6 +3767,64 @@ else:
         assert!(!linked.join("x").exists());
     }
 
+    /// Once a command has locked the directory holding the app directory, the
+    /// next one gets no policy to run with. When access is back, the usual
+    /// policy applies again.
+    #[tokio::test]
+    async fn no_policy_while_the_app_directory_is_locked_and_the_usual_one_after() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = crate::fs_removal::ForcedTempDir::new();
+        let base = temp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let app = home.join(".clai");
+        let workspace = base.join("ws");
+        let config = app.join("config.json");
+        let credentials = app.join("credentials/credentials.json");
+        std::fs::create_dir_all(credentials.parent().unwrap()).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&config, "config").unwrap();
+        std::fs::write(&credentials, "credentials").unwrap();
+        let grants = [SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadWrite,
+        }];
+
+        let lock = format!("chmod 000 '{}'", home.display());
+        let Some(output) = run_with_clai_home(&workspace, &home, &app, &grants, &lock).await else {
+            return;
+        };
+        assert!(output.success, "stderr: {}", output.stderr);
+        if std::fs::symlink_metadata(&app).is_ok() {
+            eprintln!("skipped: permissions do not restrict this user");
+            return;
+        }
+        let locked = super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+            &workspace,
+            &grants,
+            Some(&home),
+            Some(&app),
+        );
+        let error = locked.unwrap_err();
+        assert!(error.contains(app.to_str().unwrap()), "{error}");
+
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!(
+            "{WRITE_PROBE} w notes; w '{}'; test -e '{}' || echo hidden",
+            config.display(),
+            credentials.display()
+        );
+        let output = run_with_clai_home(&workspace, &home, &app, &grants, &script)
+            .await
+            .unwrap();
+        let expected = format!("wrote notes\nrefused {}\nhidden", config.display());
+        assert_eq!(output.stdout.trim(), expected, "stderr: {}", output.stderr);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "config");
+        assert_eq!(
+            std::fs::read_to_string(&credentials).unwrap(),
+            "credentials"
+        );
+    }
+
     /// A read-write grant on the workspace directory: a sibling workspace can
     /// be written but not renamed away, its `.clai` stays read-only, and no
     /// new workspace can be planted next to it.

@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Shell commands are refused while CLAI cannot reach its own folder**
+  (`~/.clai`), or where a link directly inside it leads. Viewing images and
+  requests for folder access are refused too. The error names the path and the
+  reason, and all of them work again once the path is back within reach.
 - **A schedule edited during its run takes effect when the run ends.** The end
   of the run put back the next time of the old schedule: a weekly schedule
   changed to every 15 seconds waited until the next week, even after a restart.
