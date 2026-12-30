@@ -158,6 +158,13 @@ pub(crate) fn build_system_prompt(
         }
     }
 
+    if !context.connected_workspaces.is_empty() {
+        prompt.push_str(&format!(
+            "Connected teams: {}. `workspace_listTeams` shows what each does and what to send it; `workspace_sendRequest` asks one, and the answer arrives in this conversation.\n\n",
+            context.connected_workspaces.join(", ")
+        ));
+    }
+
     if matches!(trigger, RunTrigger::WorkspaceTask) {
         prompt.push_str(
             "## Task Worker Context\n\

@@ -13,7 +13,7 @@ use crate::assistant::{providers, runtime};
 use crate::commands::{
     agent_craft, app_info, assistant, credential_storage, fleet, global_agents, mcp_servers,
     network_access, path_grants, permissions, provider_connections, skills, workspace,
-    workspace_agents,
+    workspace_agents, workspace_connections,
 };
 use crate::config::workspace_config;
 use crate::mcp::oauth;
@@ -161,6 +161,15 @@ pub fn call(core: &Core, method: &str, params: &Value) -> Option<Reply> {
         }),
         "workspace_set_agent_enabled" => answer(method, params, |Request { request }| async move {
             workspace_agents::set_enabled(core, request)
+        }),
+        "workspace_set_connected" => answer(method, params, |params| async move {
+            workspace_connections::set_connected(core, params)
+        }),
+        "workspace_set_refuses_work" => answer(method, params, |params| async move {
+            workspace_connections::set_refuses_work(core, params)
+        }),
+        "workspace_set_service_description" => answer(method, params, |params| async move {
+            workspace_connections::set_service_description(core, params)
         }),
         "assistant_get_session" => answer(method, params, |params| {
             assistant::get_session(core, params)

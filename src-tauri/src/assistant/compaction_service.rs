@@ -354,7 +354,7 @@ pub(crate) async fn run_compaction(
         session,
         AssistantUiEvent::SessionCompacted {
             compaction: outcome.compaction.clone(),
-            summary_message: outcome.summary_message.clone(),
+            summary_message: Box::new(outcome.summary_message.clone()),
         },
     );
     attempt.emit(session, CompactionPhase::Completed, None, false, None);

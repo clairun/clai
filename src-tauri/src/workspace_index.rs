@@ -30,6 +30,22 @@ pub struct WorkspaceLocator {
     /// — deriving it here by hand is what made this locator disagree with the
     /// snapshot about `paused`. Refreshed via `insert_config`.
     pub schedule: ScheduleSurface,
+    /// Mirrors `WorkspaceConfig::connected_workspace_ids`.
+    pub connected_workspace_ids: Vec<String>,
+    /// Mirrors `WorkspaceConfig::refuses_workspace_work`.
+    pub refuses_workspace_work: bool,
+    /// Mirrors `WorkspaceConfig::service_description`.
+    pub service_description: String,
+}
+
+impl WorkspaceLocator {
+    /// Whether this workspace lists `workspace_id`: its own half of a
+    /// connection.
+    pub fn lists(&self, workspace_id: &str) -> bool {
+        self.connected_workspace_ids
+            .iter()
+            .any(|id| id == workspace_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +57,6 @@ pub struct WorkspaceLoadFailure {
 #[derive(Debug, Clone)]
 pub enum LoadFailureReason {
     IdMismatch { expected: String, actual: String },
-    DuplicateId { id: String },
     Unreadable(std::io::ErrorKind),
     InvalidConfig { line: usize, column: usize },
     DbCorrupt(String),
@@ -69,7 +84,7 @@ impl LoadFailureReason {
     fn may_hide_config(&self) -> bool {
         match self {
             Self::Unreadable(kind) => *kind != std::io::ErrorKind::NotFound,
-            Self::IdMismatch { .. } | Self::DuplicateId { .. } | Self::InvalidConfig { .. } => true,
+            Self::IdMismatch { .. } | Self::InvalidConfig { .. } => true,
             Self::DbCorrupt(_) | Self::MigrationFailed(_) => false,
         }
     }
@@ -80,7 +95,6 @@ impl std::fmt::Display for LoadFailureReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::IdMismatch { .. } => f.write_str("config id does not match directory name"),
-            Self::DuplicateId { .. } => f.write_str("duplicate workspace id"),
             Self::Unreadable(std::io::ErrorKind::NotFound) => f.write_str("missing config.json"),
             Self::Unreadable(kind) => write!(f, "unreadable config.json ({kind})"),
             Self::InvalidConfig { line, column } => {
@@ -105,91 +119,80 @@ pub struct WorkspaceIndex {
 impl WorkspaceIndex {
     pub fn scan(config: &AppConfig) -> Self {
         let mut index = WorkspaceIndex::default();
-        for workspace_dir in config.expanded_workspace_dirs() {
-            let entries = match fs::read_dir(&workspace_dir) {
-                Ok(entries) => entries,
+        let workspace_dir = config.workspace_dir();
+        let entries = match fs::read_dir(&workspace_dir) {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                index.scan_errors.push(format!(
+                    "Cannot scan workspace directory {}: {}",
+                    workspace_dir.display(),
+                    error
+                ));
+                None
+            }
+        };
+
+        for entry in entries.into_iter().flatten() {
+            let entry = match entry {
+                Ok(entry) => entry,
                 Err(error) => {
                     index.scan_errors.push(format!(
-                        "Cannot scan workspace directory {}: {}",
+                        "Cannot read workspace directory entry in {}: {}",
                         workspace_dir.display(),
                         error
                     ));
                     continue;
                 }
             };
-
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        index.scan_errors.push(format!(
-                            "Cannot read workspace directory entry in {}: {}",
-                            workspace_dir.display(),
-                            error
-                        ));
-                        continue;
-                    }
-                };
-                let path = entry.path();
-                let Some(dir_name) = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                // Only UUID-named entries can be workspaces. Ignore unrelated
-                // files and links before following their metadata.
-                if dir_name.starts_with('.') || Uuid::parse_str(&dir_name).is_err() {
-                    continue;
-                }
-                match fs::metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {}
-                    Ok(_) => continue,
-                    Err(error) => {
-                        index.scan_errors.push(format!(
-                            "Cannot inspect workspace entry {}: {}",
-                            path.display(),
-                            error
-                        ));
-                        continue;
-                    }
-                }
-
-                let workspace_config = match workspace_config::load(&path) {
-                    Ok(config) => config,
-                    Err(error) => {
-                        index.load_failures.push(WorkspaceLoadFailure {
-                            path,
-                            reason: LoadFailureReason::from_config_error(&error),
-                        });
-                        continue;
-                    }
-                };
-
-                if workspace_config.id != dir_name {
-                    index.load_failures.push(WorkspaceLoadFailure {
-                        path,
-                        reason: LoadFailureReason::IdMismatch {
-                            expected: dir_name,
-                            actual: workspace_config.id,
-                        },
-                    });
-                    continue;
-                }
-
-                if index.by_id.contains_key(&workspace_config.id) {
-                    index.load_failures.push(WorkspaceLoadFailure {
-                        path,
-                        reason: LoadFailureReason::DuplicateId {
-                            id: workspace_config.id,
-                        },
-                    });
-                    continue;
-                }
-
-                index.insert_config(path, &workspace_config);
+            let path = entry.path();
+            let Some(dir_name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            // Only UUID-named entries can be workspaces. Ignore unrelated
+            // files and links before following their metadata.
+            if dir_name.starts_with('.') || Uuid::parse_str(&dir_name).is_err() {
+                continue;
             }
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    index.scan_errors.push(format!(
+                        "Cannot inspect workspace entry {}: {}",
+                        path.display(),
+                        error
+                    ));
+                    continue;
+                }
+            }
+
+            let workspace_config = match workspace_config::load(&path) {
+                Ok(config) => config,
+                Err(error) => {
+                    index.load_failures.push(WorkspaceLoadFailure {
+                        path,
+                        reason: LoadFailureReason::from_config_error(&error),
+                    });
+                    continue;
+                }
+            };
+
+            if workspace_config.id != dir_name {
+                index.load_failures.push(WorkspaceLoadFailure {
+                    path,
+                    reason: LoadFailureReason::IdMismatch {
+                        expected: dir_name,
+                        actual: workspace_config.id,
+                    },
+                });
+                continue;
+            }
+
+            index.insert_config(path, &workspace_config);
         }
         for error in &index.scan_errors {
             tracing::warn!("{error}");
@@ -209,7 +212,21 @@ impl WorkspaceIndex {
             starred_at: config.starred_at,
             default_agent_id: config.main_agent_id().to_string(),
             schedule: config.schedule.surface(),
+            connected_workspace_ids: config.connected_workspace_ids.clone(),
+            refuses_workspace_work: config.refuses_workspace_work,
+            service_description: config.service_description.clone(),
         });
+    }
+
+    /// The workspaces connected to `id`: each lists the other.
+    pub fn connected(&self, id: &str) -> Vec<&WorkspaceLocator> {
+        let listed = self.by_id.get(id).map(|own| &own.connected_workspace_ids);
+        listed
+            .into_iter()
+            .flatten()
+            .filter_map(|other| self.by_id.get(other))
+            .filter(|other| other.lists(id))
+            .collect()
     }
 
     /// Insert an already-built locator, no `config.json` read involved.
@@ -354,7 +371,7 @@ mod cli_scan_tests {
         let index = WorkspaceIndex::scan(&config);
         assert!(index.scan_errors.is_empty());
         assert_eq!(
-            crate::cli::resolve(crate::cli::Command::Open(id.into()), &config, &index),
+            crate::cli::resolve(crate::cli::Command::Open(id.into()), &index),
             Ok(crate::cli::LaunchRequest::Open(id.into()))
         );
 
@@ -363,19 +380,15 @@ mod cli_scan_tests {
         let incomplete = WorkspaceIndex::scan(&config);
         assert_eq!(incomplete.scan_errors.len(), 1);
         assert_eq!(
-            crate::cli::resolve(crate::cli::Command::Open(id.into()), &config, &incomplete)
+            crate::cli::resolve(crate::cli::Command::Open(id.into()), &incomplete)
                 .unwrap_err()
                 .code,
             1
         );
         assert_eq!(
-            crate::cli::resolve(
-                crate::cli::Command::Open(broken_id.into()),
-                &config,
-                &incomplete
-            )
-            .unwrap_err()
-            .code,
+            crate::cli::resolve(crate::cli::Command::Open(broken_id.into()), &incomplete)
+                .unwrap_err()
+                .code,
             1
         );
     }
@@ -401,7 +414,7 @@ mod cli_scan_tests {
         let index = WorkspaceIndex::scan(&config);
 
         let open = |name: &str| {
-            crate::cli::resolve(crate::cli::Command::Open(name.into()), &config, &index)
+            crate::cli::resolve(crate::cli::Command::Open(name.into()), &index)
                 .unwrap_err()
                 .message
         };
@@ -445,7 +458,7 @@ mod cli_scan_tests {
         name: &str,
     ) -> Result<crate::cli::LaunchRequest, crate::cli::CliError> {
         let index = WorkspaceIndex::scan(config);
-        crate::cli::resolve(crate::cli::Command::Open(name.into()), config, &index)
+        crate::cli::resolve(crate::cli::Command::Open(name.into()), &index)
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod registry;
 pub mod router;
 pub mod vega_chart;
 pub mod view_image;
+pub mod workspace_messages;
 pub mod workspace_tasks;
 
 pub use registry::available_tools;

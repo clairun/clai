@@ -110,6 +110,9 @@ const entry = (
   nextRunInSeconds: null,
   unread: false,
   starred: false,
+  connectedWorkspaceIds: [],
+  refusesWorkspaceWork: false,
+  serviceDescription: '',
   updatedAt: 1n,
   ...overrides,
 });

@@ -260,7 +260,7 @@ async fn bounded<T>(call: impl Future<Output = T>) -> T {
         .expect("the tool call kept waiting")
 }
 
-async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
+pub(super) async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(found) = probe().await {
@@ -592,7 +592,7 @@ async fn tool_calls(pool: &DbPool, run_id: &str) -> Vec<crate::assistant::types:
 }
 
 /// One reply of an OpenAI-compatible server: a stream of one chunk.
-fn reply(delta: serde_json::Value, finish: &str) -> String {
+pub(super) fn reply(delta: serde_json::Value, finish: &str) -> String {
     let chunk = json!({
         "id": "reply",
         "object": "chat.completion.chunk",
@@ -609,7 +609,7 @@ fn done() -> String {
 }
 
 /// A reply that calls `tool` once per element of `arguments`.
-fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
+pub(super) fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
     let calls: Vec<_> = arguments
         .iter()
         .enumerate()
@@ -630,7 +630,7 @@ fn calling(tool: &str, arguments: &[serde_json::Value]) -> String {
 
 /// The URL of an OpenAI-compatible server on this computer that answers
 /// each request, given its body, with what `answer` returns.
-async fn provider<F, Fut>(answer: F) -> String
+pub(super) async fn provider<F, Fut>(answer: F) -> String
 where
     F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output: axum::response::IntoResponse> + Send,
@@ -670,7 +670,7 @@ fn text(text: &str) -> Vec<ContentPart> {
 }
 
 /// Waits until the workspace is quiet; what is left when it cannot be.
-async fn until_quiet(deps: &AssistantDeps) -> PendingWork {
+pub(super) async fn until_quiet(deps: &AssistantDeps) -> PendingWork {
     bounded(run_until_quiet(&deps.workspace_id, &deps.pool))
         .await
         .unwrap()

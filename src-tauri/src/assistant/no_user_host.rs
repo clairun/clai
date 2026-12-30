@@ -45,4 +45,9 @@ impl EngineHost for NoUserHost {
     fn route_request(&self, request: UserRequest<'_>) -> RequestRoute {
         RequestRoute::Refuse(refusal(request))
     }
+
+    /// `clai exec` waits for its own workspace only, then exits.
+    fn serves_connected_workspaces(&self) -> bool {
+        false
+    }
 }
