@@ -30,6 +30,7 @@ vi.mock('./components/Settings/AgentBehaviorForm', () => ({ AgentBehaviorForm: (
 
 import AppRoutes from './Routes';
 import { WindowUiProvider } from './windowUi';
+import { dispatchWorkspaceUiCommand } from './utils/workspaceUiEvents';
 
 const TITLES: Record<string, string> = { a: 'Alpha', b: 'Beta', c: 'Gamma' };
 const entry = (id: string) => ({
@@ -44,15 +45,21 @@ const detailsOf = (id: string) => ({
 }) as unknown as WorkspaceDetails;
 
 let saveTitle: () => Promise<unknown>;
-let readDetails: (id: string) => Promise<WorkspaceDetails>;
+let readDetails: (id: string, withFiles: boolean) => Promise<WorkspaceDetails>;
+// Most recent first; the backend takes `default` for the first one.
+let order: string[];
 
 beforeEach(() => {
   saveTitle = async () => null;
+  order = ['a', 'b', 'c'];
   readDetails = async (id) => detailsOf(id);
   invoke.mockImplementation(async (command, args) => {
     switch (command) {
-      case 'workspace_list': return ['a', 'b', 'c'].map(entry);
-      case 'workspace_get_details': return readDetails(args!.workspaceId as string);
+      case 'workspace_list': return order.map(entry);
+      case 'workspace_get_details': {
+        const { workspaceId, options } = args as { workspaceId: string; options: { includeFiles: boolean } };
+        return readDetails(workspaceId === 'default' ? order[0]! : workspaceId, options.includeFiles);
+      }
       case 'workspace_set_title': return saveTitle();
       case 'get_scheduler_paused': return false;
       case 'get_app_update_status': return { update: null, support: null };
@@ -84,9 +91,12 @@ const renderApp = async () => {
 };
 
 // The two places that open the settings of workspace `a`.
-const fromTheRail = async () => {
+const askTheRail = async () => {
   await userEvent.click(within(railRow()!).getByRole('button', { name: 'More actions' }));
   await userEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
+};
+const fromTheRail = async () => {
+  await askTheRail();
   await screen.findByRole('dialog', { name: 'Alpha settings' });
 };
 const fromThePage = async () => {
@@ -176,20 +186,75 @@ describe('a notification for another workspace', () => {
       expect(title()).toHaveValue('Alpha API');
     });
 
-    it('does not let a finishing save undo a later click', async () => {
+    it('takes no edit and no other destination until the save and the read after it finish', async () => {
+      let finishSave = () => {};
+      let finishRead = () => {};
+      saveTitle = () => new Promise((resolve) => { finishSave = () => resolve(null); });
       await edit();
       await clickNotification('b');
-      let finishRead = () => {};
       readDetails = (id) => (id === 'a'
         ? new Promise((resolve) => { finishRead = () => resolve({ ...detailsOf('a'), title: 'Alpha API' }); })
         : Promise.resolve(detailsOf(id)));
+      const nothingElseStarts = async () => {
+        expect(title()).toBeDisabled();
+        await clickNotification('c');
+        expect(question()).toBeNull();
+        expect(path()).toBe('/workspace/a');
+      };
       await answer('Save');
-      await clickNotification('c');
+      await nothingElseStarts();
+      await act(async () => finishSave());
+      await nothingElseStarts();
+
       await act(async () => finishRead());
-      // The page read as edited until now, so the later click was asked about.
-      await answer('Discard');
-      expect(path()).toBe('/workspace/c');
+      expect(path()).toBe('/workspace/b');
       expect(settings()).toBeNull();
     });
+  });
+});
+
+describe('the settings window', () => {
+  it('stays with the workspace it opened when the default one changes', async () => {
+    await renderApp();
+    // As /settings does on the page with no workspace chosen.
+    await act(async () => dispatchWorkspaceUiCommand({ action: 'settings', workspaceId: 'default' }));
+    expect(settings()).toHaveAccessibleName('Alpha settings');
+    order = ['b', 'a', 'c'];
+
+    await userEvent.click(screen.getByRole('switch', { name: 'Accept work from other workspaces' }));
+    await userEvent.type(title(), ' API');
+    await userEvent.type(screen.getByLabelText('Service description'), 'Builds it.');
+    await answer('Save');
+    const targets = ['workspace_set_refuses_work', 'workspace_set_service_description', 'workspace_set_title']
+      .map((name) => invoke.mock.calls.filter(([command]) => command === name).map(([, args]) => args!.workspaceId));
+    expect(targets).toEqual([['a'], ['a'], ['a']]);
+    expect(settings()).toHaveAccessibleName('Alpha settings');
+  });
+
+  it('does not open from the rail once the page has opened its own', async () => {
+    let finishRead = () => {};
+    await renderApp();
+    await screen.findByRole('button', { name: /^1 agents/ });
+    readDetails = (id, withFiles) => (withFiles
+      ? Promise.resolve(detailsOf(id))
+      : new Promise((resolve) => { finishRead = () => resolve(detailsOf(id)); }));
+    await askTheRail();
+    await fromThePage();
+    await userEvent.type(title(), ' API');
+
+    await act(async () => finishRead());
+    expect(screen.getAllByRole('dialog', { name: /settings$/ })).toHaveLength(1);
+    expect(title()).toHaveValue('Alpha API');
+  });
+
+  it('does not open from the page behind the one the rail opened', async () => {
+    await renderApp();
+    await userEvent.click(await screen.findByRole('button', { name: /^1 agents/ }));
+    const editMain = await screen.findByRole('button', { name: 'Edit' });
+    await fromTheRail();
+    // Tab reaches what is behind the window.
+    editMain.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getAllByRole('dialog', { name: /settings$/ })).toHaveLength(1);
   });
 });

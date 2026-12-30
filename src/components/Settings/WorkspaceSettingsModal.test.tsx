@@ -45,7 +45,7 @@ vi.mock('./AgentBehaviorForm', async () => {
   const { useImperativeHandle, useState } = await import('react');
   const api = await import('../../api/client');
   return {
-    AgentBehaviorForm: ({ ref, agentId, onDirtyChange, deps }: PageStubProps & { agentId: string | null; deps: { mcpServers: { name: string }[]; providerConnections: { name: string }[] } }) => {
+    AgentBehaviorForm: ({ ref, agentId, saving, onDirtyChange, deps }: PageStubProps & { agentId: string | null; deps: { mcpServers: { name: string }[]; providerConnections: { name: string }[] } }) => {
       const [inner, setInner] = useState(false);
       useImperativeHandle(ref, () => ({
         validate: () => ({ ok: true }),
@@ -65,7 +65,7 @@ vi.mock('./AgentBehaviorForm', async () => {
         <>
           {inner ? <p>Inside a source</p> : <button type="button" onClick={() => setInner(true)}>Open a source</button>}
           <input type="search" aria-label="Search skills" defaultValue="rust" />
-          <input aria-label="Agent name" onChange={() => onDirtyChange?.(true)} />
+          <input aria-label="Agent name" disabled={saving} onChange={() => onDirtyChange?.(true)} />
           <output data-testid="agent-deps">{deps.mcpServers.map((item) => item.name).join(",")} | {deps.providerConnections.map((item) => item.name).join(",")}</output>
         </>
       );
@@ -94,6 +94,7 @@ import { assistantClient } from '../../assistant';
 
 interface PageStubProps {
   ref?: React.Ref<SectionHandle>;
+  saving?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
 }
 
@@ -541,7 +542,7 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
     expect(within(nav()).queryByRole('button', { name: /Not set up yet/ })).toBeNull();
   });
 
-  it('is already on the created Main while the refetch runs, so a second Save updates it', async () => {
+  it('moves to the created Main at once, locked until the refetch is done, and then updates it', async () => {
     const user = userEvent.setup();
     vi.mocked(workspaceCreateAgent).mockClear();
     vi.mocked(workspaceUpdateAgent).mockClear();
@@ -560,9 +561,12 @@ describe('WorkspaceSettingsModal navigation and per-page save', () => {
     await user.click(navItem(/^MainNot set up yet/));
     await user.type(screen.getByLabelText('Agent name'), 'Main');
     await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
+    expect(pageHeading('Main')).toHaveFocus();
+    expect(screen.getByLabelText('Agent name')).toBeDisabled();
+    await act(async () => finishRefetch());
+
     await user.type(screen.getByLabelText('Agent name'), ' edit');
     await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
-
     expect(workspaceCreateAgent).toHaveBeenCalledTimes(1);
     expect(workspaceUpdateAgent).toHaveBeenCalledWith({ agentId: 'agent-new' });
     await act(async () => finishRefetch());
@@ -623,6 +627,27 @@ describe('WorkspaceSettingsModal General page', () => {
     expect(description()).toHaveValue('Writes docs.');
     expect(screen.queryByRole('combobox')).toBeNull();
     expect(saveBar()).toBeNull();
+  });
+
+  it('takes no edits until the page is read again after a save, and then does', async () => {
+    const user = userEvent.setup();
+    let finishRead = () => {};
+    render(
+      <WorkspaceSettingsModal
+        isOpen onClose={vi.fn()} workspaceId="ws-1" details={DETAILS} workspaceList={workspaceList}
+        onChanged={() => new Promise<void>((resolve) => { finishRead = resolve; })}
+      />
+    );
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.click(within(saveBar()!).getByRole('button', { name: 'Save' }));
+    expect(setWorkspaceTitle).toHaveBeenCalledWith('ws-1', 'Backend API');
+    expect(screen.getByLabelText(/Title/)).toBeDisabled();
+    expect(description()).toBeDisabled();
+    expect(pageHeading('General')).toHaveFocus();
+
+    await act(async () => finishRead());
+    await user.type(screen.getByLabelText(/Title/), ' 2');
+    expect(screen.getByLabelText(/Title/)).toHaveValue('Backend API 2');
   });
 
   it('leaves the launcher warning alone unless the title was saved', async () => {

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { Outlet, useMatch, useNavigate } from 'react-router';
 import {
@@ -18,6 +19,7 @@ import WorkspaceRail from '../components/Fleet/WorkspaceRail';
 import WorkspaceSettingsModal from '../components/Settings/WorkspaceSettingsModal';
 import AppUpdateBadge from '../components/AppUpdateBadge';
 import { useAvailableAppUpdate } from '../hooks/useAvailableAppUpdate';
+import { isModalOpen } from '../hooks/useOverlayLayer';
 import { createSingleFlight, type RefreshSource } from '../utils/singleFlight';
 import { openGlobalSettings } from '../utils/globalSettings';
 import { useWindowUi, openWorkspaceWindow } from '../windowUi';
@@ -288,7 +290,11 @@ const FleetLayout = () => {
     if (!id) return;
     try {
       const details = await getWorkspaceDetails(id, SETTINGS_DETAILS_OPTIONS);
-      setSettingsState({ open: true, workspaceId: id, details });
+      // One may have opened while this read ran, the workspace page's own included.
+      if (isModalOpen()) return;
+      // Not `id`: it can be the `default` alias, which each call resolves anew.
+      // At once, so that no click can open another between the check and this.
+      flushSync(() => setSettingsState({ open: true, workspaceId: details.workspaceId, details }));
     } catch (err) {
       setError(errText(err, 'Failed to open workspace settings.'));
     }

@@ -114,8 +114,6 @@ const SettingsWindow = ({
   const focusNext = useRef<FocusTarget | null>('nav');
   // What had focus when the leave question opened; Stay hands it back.
   const leaveFocus = useRef<HTMLElement | null>(null);
-  // Where the user last asked to go. A save still finishing must not undo it.
-  const lastLeave = useRef<(() => void) | null>(null);
 
   const showPage = useCallback((next: Selection, focus: FocusTarget | null) => {
     focusNext.current = focus;
@@ -168,7 +166,8 @@ const SettingsWindow = ({
     };
   }, []);
 
-  // Saves the visible page and stays on it. Resolves true on success.
+  // Saves the visible page and stays on it. Resolves true on success. The page
+  // stays locked until it is read again: that read would drop newer edits.
   const savePage = useCallback(async () => {
     const handle = pageRef.current;
     if (!handle || saving) return false;
@@ -179,32 +178,30 @@ const SettingsWindow = ({
     }
     setSaveError(null);
     setSaving(true);
-    let createdId: string | undefined;
     try {
       const result = await handle.submit();
       if (!result.ok) {
         setSaveError(result.error || 'Save failed.');
         return false;
       }
-      createdId = result.createdId;
       if (result.warning !== undefined) onLauncherWarning?.(result.warning);
+      // A create continues on the new record's own page before the refetch,
+      // so a second Save updates it instead of creating another. Otherwise the
+      // save bar is about to unmount with focus in it: hand focus to the title.
+      if (result.createdId) {
+        showPage({ kind: 'agent', agentId: result.createdId }, 'heading');
+      } else {
+        headingRef.current?.focus();
+      }
+      notifySettingsChanged(WORKSPACE_SETTINGS_CHANGED_EVENT);
+      await onChanged?.();
+      return true;
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
       setSaving(false);
     }
-    // A create continues on the new record's own page before the refetch,
-    // so a second Save updates it instead of creating another. Otherwise the
-    // save bar is about to unmount with focus in it: hand focus to the title.
-    if (createdId) {
-      showPage({ kind: 'agent', agentId: createdId }, 'heading');
-    } else {
-      headingRef.current?.focus();
-    }
-    notifySettingsChanged(WORKSPACE_SETTINGS_CHANGED_EVENT);
-    await Promise.resolve(onChanged?.());
-    return true;
   }, [saving, onChanged, onLauncherWarning, showPage]);
 
   const discardPage = useCallback(() => {
@@ -216,7 +213,6 @@ const SettingsWindow = ({
 
   const leave = useCallback((go: () => void) => {
     if (saving) return;
-    lastLeave.current = go;
     if (!dirty) {
       go();
       return;
@@ -253,7 +249,7 @@ const SettingsWindow = ({
       stay();
       return;
     }
-    if (lastLeave.current === go) go();
+    go();
   }, [pendingLeave, savePage, stay]);
 
   // Escape, innermost first: answer Stay to an open question, let a search
