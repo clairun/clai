@@ -3,7 +3,6 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use futures::stream::Stream;
 use futures::StreamExt;
-use reqwest::Client;
 use serde_json::json;
 
 type Bytes = axum::body::Bytes;
@@ -17,6 +16,7 @@ use crate::assistant::types::{
 };
 
 use super::catalog;
+use super::client::{client, request_error};
 use super::failure::{anthropic_refusal, classify_stream_error, read_failure};
 use super::sse::{sse_events, SseEvent};
 use super::types::{
@@ -95,7 +95,7 @@ impl ProviderAdapter for AnthropicAdapter {
             "Fetching models from Anthropic-compatible provider"
         );
 
-        let client = Client::new();
+        let client = client();
         let resp = client
             .get(&url)
             .header("x-api-key", &api_key)
@@ -103,8 +103,9 @@ impl ProviderAdapter for AnthropicAdapter {
             .send()
             .await
             .map_err(|e| {
-                tracing::error!(url = %url, error = %e, "HTTP request failed");
-                ProviderError::RequestFailed(e.to_string())
+                let error = request_error(e);
+                tracing::error!(url = %url, %error, "HTTP request failed");
+                error
             })?;
 
         if !resp.status().is_success() {
@@ -174,7 +175,7 @@ pub(super) async fn stream_messages(
     let url = endpoint_url(connection, "messages");
     let body = build_request_body(connection, &request);
 
-    let client = Client::new();
+    let client = client();
     let builder = client
         .post(&url)
         .header("x-api-key", &api_key)
@@ -189,7 +190,7 @@ pub(super) async fn stream_messages(
         .execute(outbound)
         .await
         .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+        .map_err(request_error)?;
 
     let brand = catalog::error_code_brand(connection);
     if !resp.status().is_success() {

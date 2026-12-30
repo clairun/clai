@@ -100,6 +100,9 @@ pub enum ProviderError {
     /// Failed before or without an HTTP status: transport, decoding, CLI.
     #[error("provider request failed: {0}")]
     RequestFailed(String),
+    /// A redirect to another origin, which was not followed.
+    #[error("provider request failed: {0}")]
+    RedirectRefused(String),
     /// The provider answered with a non-success HTTP status.
     #[error("provider request failed: {0}")]
     Failed(ProviderFailure),
@@ -155,6 +158,8 @@ impl ProviderError {
     pub fn is_context_limit(&self) -> bool {
         match self {
             Self::Failed(failure) => failure.kind == FailureKind::ContextTooLong,
+            // Its text names a host that the redirect chose.
+            Self::RedirectRefused(_) => false,
             other => is_context_limit_error(&other.to_string()),
         }
     }
