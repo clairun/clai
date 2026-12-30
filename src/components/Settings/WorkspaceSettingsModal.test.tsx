@@ -14,7 +14,10 @@ vi.mock('../../api/client', () => ({
 vi.mock('../../assistant', () => ({
   assistantClient: { listProviderConnections: vi.fn().mockResolvedValue([]) },
 }));
-vi.mock('../../workspace/client', () => ({ setWorkspaceTitle: vi.fn() }));
+vi.mock('../../workspace/client', () => ({
+  setWorkspaceTitle: vi.fn(),
+  listWorkspaces: vi.fn().mockResolvedValue([]),
+}));
 // The sections have their own tests; here they are stubs that keep the page
 // contract (a handle, dirty on input) so what is under test is the shell.
 vi.mock('./WorkspaceTeamSettings', async () => {

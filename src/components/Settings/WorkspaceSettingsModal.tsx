@@ -299,7 +299,7 @@ const SettingsWindow = ({
 
   const pageSubtitle = (sel: Selection): string | null => {
     switch (sel.kind) {
-      case 'general': return 'What this workspace is called and where it lives.';
+      case 'general': return 'What this workspace is called, where it lives and who can send it work.';
       case 'schedule': return 'Run the main agent on its own, on a timer or a cron schedule.';
       case 'team': return 'What every agent in this workspace shares.';
       case 'new-main': return 'This workspace has no main agent yet. It answers your messages and runs on the schedule.';

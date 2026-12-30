@@ -1,16 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createRef } from 'react';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
-vi.mock('../../workspace/client', () => ({ setWorkspaceTitle: vi.fn() }));
+vi.mock('../../workspace/client', () => ({
+  listWorkspaces: vi.fn(),
+  setRefusesWorkspaceWork: vi.fn(),
+  setWorkspaceServiceDescription: vi.fn(),
+  setWorkspaceTitle: vi.fn(),
+  setWorkspacesConnected: vi.fn(),
+}));
 
 import { invoke } from '@tauri-apps/api/core';
 import { GeneralPage, SchedulePage } from './WorkspacePages';
-import { setWorkspaceTitle } from '../../workspace/client';
+import {
+  listWorkspaces,
+  setRefusesWorkspaceWork,
+  setWorkspaceServiceDescription,
+  setWorkspaceTitle,
+  setWorkspacesConnected,
+} from '../../workspace/client';
 import type { SectionHandle } from './sectionHandle';
-import type { WorkspaceDetails } from '../../generated/bindings';
+import type { WorkspaceDetails, WorkspaceListEntry } from '../../generated/bindings';
 import { useFleetActivityStore } from '../../stores/fleetActivityStore';
 
 const mockInvoke = vi.mocked(invoke);
@@ -32,6 +44,12 @@ const submit = async (ref: React.RefObject<SectionHandle | null>) => {
 
 beforeEach(() => {
   vi.mocked(setWorkspaceTitle).mockReset();
+  vi.mocked(setWorkspaceServiceDescription).mockReset();
+  vi.mocked(setRefusesWorkspaceWork).mockReset();
+  vi.mocked(setWorkspacesConnected).mockReset();
+  vi.mocked(listWorkspaces).mockReset().mockResolvedValue([
+    { id: 'ws-1', title: 'Backend', serviceDescription: 'Reviews PRs.', connectedWorkspaceIds: [], refusesWorkspaceWork: false },
+  ] as unknown as WorkspaceListEntry[]);
   useFleetActivityStore.setState({ runNowSkipped: [] });
   mockInvoke.mockReset();
   mockInvoke.mockImplementation((cmd: string) => {
@@ -66,6 +84,70 @@ describe('GeneralPage', () => {
 
     expect(verdict).toEqual({ ok: false, error: 'Workspace title cannot be empty.' });
     expect(screen.getByLabelText(/Title/)).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  const description = () => screen.getByLabelText('Service description');
+  const renderGeneral = async () => {
+    const ref = createRef<SectionHandle>();
+    const onDirtyChange = vi.fn();
+    render(<GeneralPage ref={ref} workspaceId="ws-1" details={DETAILS} saving={false} onDirtyChange={onDirtyChange} />);
+    await waitFor(() => expect(description()).toHaveValue('Reviews PRs.'));
+    return { ref, onDirtyChange, user: userEvent.setup() };
+  };
+
+  it('saves only the title and the description, and the description on one line', async () => {
+    const { ref, onDirtyChange, user } = await renderGeneral();
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+
+    await user.type(description(), '{Enter}Send a PR number. ');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(await submit(ref)).toEqual({ ok: true });
+
+    expect(vi.mocked(setWorkspaceServiceDescription).mock.calls).toEqual([['ws-1', 'Reviews PRs. Send a PR number.']]);
+    expect(description()).toHaveValue('Reviews PRs. Send a PR number.');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    // The title did not change, and the panel is no part of Save.
+    expect(setWorkspaceTitle).not.toHaveBeenCalled();
+    expect(setRefusesWorkspaceWork).not.toHaveBeenCalled();
+    expect(setWorkspacesConnected).not.toHaveBeenCalled();
+  });
+
+  it('shows why a description was refused, keeps the draft and saves nothing', async () => {
+    const refusal = 'The service description can have at most 300 characters.';
+    vi.mocked(setWorkspaceServiceDescription).mockRejectedValue(refusal);
+    const { ref, onDirtyChange, user } = await renderGeneral();
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.type(description(), ' More.');
+
+    expect(await submit(ref)).toEqual({ ok: false, error: refusal });
+    expect(screen.getByRole('alert')).toHaveTextContent(refusal);
+    expect(description()).toHaveValue('Reviews PRs. More.');
+    expect(description()).toHaveAttribute('aria-invalid', 'true');
+    expect(setWorkspaceTitle).not.toHaveBeenCalled();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  });
+
+  it('keeps an unsaved title and description while the panel is used', async () => {
+    const { onDirtyChange, user } = await renderGeneral();
+    await user.type(screen.getByLabelText(/Title/), ' API');
+    await user.type(description(), ' More.');
+    const reads = vi.mocked(listWorkspaces).mock.calls.length;
+
+    await user.click(screen.getByRole('switch', { name: 'Accept work from other workspaces' }));
+    await waitFor(() => expect(listWorkspaces).toHaveBeenCalledTimes(reads + 1));
+
+    expect(setRefusesWorkspaceWork).toHaveBeenCalledWith('ws-1', true);
+    expect(screen.getByLabelText(/Title/)).toHaveValue('Backend API');
+    expect(description()).toHaveValue('Reviews PRs. More.');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(setWorkspaceServiceDescription).not.toHaveBeenCalled();
+  });
+
+  it('cannot overwrite a description it could not read', async () => {
+    vi.mocked(listWorkspaces).mockRejectedValue('no database');
+    render(<GeneralPage ref={createRef()} workspaceId="ws-1" details={DETAILS} saving={false} />);
+    expect(await screen.findAllByRole('alert')).not.toHaveLength(0);
+    expect(description()).toBeDisabled();
   });
 });
 

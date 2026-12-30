@@ -21,7 +21,10 @@ vi.mock('../../assistant', () => ({
     listProviderConnections: vi.fn().mockResolvedValue([{ id: 'conn-a', name: 'Anthropic', enabled: true, modelId: 'sonnet' }]),
   },
 }));
-vi.mock('../../workspace/client', () => ({ setWorkspaceTitle: vi.fn() }));
+vi.mock('../../workspace/client', () => ({
+  setWorkspaceTitle: vi.fn(),
+  listWorkspaces: vi.fn().mockResolvedValue([]),
+}));
 
 import WorkspaceSettingsModal from './WorkspaceSettingsModal';
 import { StaleAgentError } from '../../api/errors';
