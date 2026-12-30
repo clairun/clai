@@ -393,6 +393,7 @@ beforeEach(() => {
   });
   loadSessionMessagesPage.mockResolvedValue(messagePage([]));
   listRuns.mockResolvedValue([]);
+  vi.mocked(assistantClient.listPendingAsks).mockResolvedValue([]);
   readWorkspaceFile.mockRejectedValue(new Error('File not found'));
   // Chat file links ask the backend first; the files linked here all preview.
   openWorkspaceArtifact.mockReset();
@@ -666,6 +667,72 @@ describe('Workspace — who asks', () => {
     expect(await screen.findByRole('article', { name: 'Permission requested by Scout' })).toHaveTextContent(
       'Scout wants to run:'
     );
+  });
+
+  it('shows pending requests before the first message and keeps their cards when it arrives', async () => {
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const releaseDetails = holdDetails(
+      'a',
+      detailsFor({ includeFiles: true }, {
+        assignedAgents: [crew({ id: 'wa-rust', agentDefinitionId: 'def-rust', displayName: 'Rust Architect' })],
+      })
+    );
+    const networkRequest = {
+      requestId: 'net-1',
+      workspaceId: 'a',
+      agentId: 'wa-rust',
+      agentName: null,
+      host: 'mirror.example.org',
+      port: 443,
+      reason: 'fixture',
+      runHosts: [],
+      suggestedWildcard: null,
+      persistsToSharedAgent: false,
+      alsoAffectsWorkspaces: [],
+    };
+    vi.stubGlobal('__TAURI_INTERNALS__', {
+      invoke: async (command: string) => (command === 'list_pending_network_access_requests' ? [networkRequest] : []),
+    });
+
+    renderWorkspace();
+    expect(await screen.findByText('Loading conversation…')).toBeInTheDocument();
+    // Without the roster a card could not name who asks, so none is drawn yet.
+    emit('network-access://request', networkRequest);
+    expect(screen.queryByRole('article')).toBeNull();
+
+    await releaseDetails();
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    const network = await screen.findByRole('article', { name: 'Network access requested by Rust Architect' });
+
+    emit('permissions://request', {
+      requestId: 'perm-1',
+      workspaceId: 'a',
+      agentId: 'wa-rust',
+      agentName: null,
+      command: 'cargo test',
+      rows: [{ text: 'cargo test', rule: 'cargo test' }],
+      persistsToSharedAgent: false,
+      alsoAffectsWorkspaces: [],
+    });
+    emit('path-grants://request', {
+      requestId: 'grant-1',
+      workspaceId: 'a',
+      agentId: 'wa-rust',
+      agentName: null,
+      requestedPath: '/home/u/.config/gh',
+      requestedAccess: 'read_only',
+      reason: 'token',
+    });
+    const approval = screen.getByRole('article', { name: 'Permission requested by Rust Architect' });
+    const grant = screen.getByRole('article', { name: 'Path grant requested by Rust Architect' });
+    expect(screen.getByText('Start a conversation')).toBeInTheDocument();
+
+    act(() => useAssistantStore.getState().addMessage('sess-a', userMessage('sess-a', 'm-1', 'first question')));
+    expect(await screen.findByText('first question')).toBeInTheDocument();
+    // The same elements, so a reason being typed into one is not lost.
+    expect(screen.getByRole('article', { name: 'Network access requested by Rust Architect' })).toBe(network);
+    expect(screen.getByRole('article', { name: 'Permission requested by Rust Architect' })).toBe(approval);
+    expect(screen.getByRole('article', { name: 'Path grant requested by Rust Architect' })).toBe(grant);
   });
 });
 
