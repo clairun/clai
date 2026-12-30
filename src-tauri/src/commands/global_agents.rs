@@ -353,7 +353,7 @@ fn apply_assignment_edit(
     // The form replaces the whole overlay, so a save built on a stale copy
     // would silently drop anything written since — most likely a path grant the
     // agent asked for while the pane sat open.
-    if current.updated_at > edit.updated_at {
+    if current.updated_at != edit.updated_at {
         return Err(
             "This agent's workspace settings changed while you were editing. Reload before saving."
                 .to_string(),
@@ -736,6 +736,17 @@ mod tests {
             .expect_err("a save built on a stale copy is refused, not merged blindly");
         assert!(error.contains("Reload"), "{error}");
         assert_eq!(workspace.assignments[0].context, "API crate only");
+
+        // The clock was set back before the stored row was written.
+        let ahead_of_stored = WorkspaceAssignment {
+            filesystem_grants: Vec::new(),
+            updated_at: 60,
+            ..workspace.assignments[0].clone()
+        };
+        let error = apply_assignment_edit(&mut workspace, &ahead_of_stored, 70)
+            .expect_err("a stored row that is not the one edited is kept, even if older");
+        assert!(error.contains("Reload"), "{error}");
+        assert_eq!(workspace.assignments[0].filesystem_grants.len(), 1);
 
         let repointed = WorkspaceAssignment {
             agent_definition_id: "def-2".to_string(),
