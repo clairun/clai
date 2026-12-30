@@ -128,9 +128,12 @@ impl EffectiveFilesystemPolicy {
         let home = home.map(resolve).transpose()?;
         // An app directory, or an entry of it, that cannot be looked up is an
         // error, not an absent one: the policy would not know what to protect.
-        let app = clai_home
-            .map(resolve)
-            .transpose()?
+        // `components` drops a trailing slash, which would hide a dangling link.
+        let resolved = clai_home
+            .map(|path| resolve(&path.components().collect::<PathBuf>()))
+            .transpose()?;
+        let app = resolved
+            .clone()
             .filter(|_| clai_home.is_some_and(Path::is_absolute));
         let agents = app
             .as_deref()
@@ -173,10 +176,12 @@ impl EffectiveFilesystemPolicy {
         }
         let own_state = target(workspace_root.join(STATE_DIR));
         let mut state = Vec::new();
-        if let Some(app) = app {
-            let links = link_targets(&app)?;
-            state.push(app);
-            state.extend(links);
+        if let Some(resolved) = resolved {
+            let links = link_targets(&resolved)?;
+            if app.is_some() {
+                state.push(resolved);
+                state.extend(links);
+            }
         }
         state.extend(state_entries(&workspace_root));
         let member = craft.is_some();
@@ -1348,33 +1353,50 @@ mod tests {
         let app = parent.join(".clai");
         fs::create_dir(&workspace).unwrap();
         fs::create_dir(&parent).unwrap();
-        let compile = || EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(&app));
+        let compile =
+            |app: &Path| EffectiveFilesystemPolicy::compile_in(&workspace, &[], None, Some(app));
 
-        compile().expect("missing");
+        compile(&app).expect("missing");
+        compile(&app.join("")).expect("missing, with a trailing slash");
         fs::create_dir(&app).unwrap();
-        compile().expect("existing");
+        compile(&app).expect("existing");
+        std::os::unix::fs::symlink(base.join("missing"), base.join("link")).unwrap();
+        for dangling in ["link", "link/"] {
+            compile(&base.join(dangling)).expect_err(dangling);
+        }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::symlink_metadata(&app).is_ok() {
             eprintln!("skipped: permissions do not restrict this user");
             return;
         }
-        assert_unresolved(compile(), &app);
+        assert_unresolved(compile(&app), &app);
     }
 
-    /// A relative app directory that resolves is not used, as if none were
-    /// given; one that cannot be resolved is an error all the same.
+    /// A relative app directory is not used, as if none were given; one that
+    /// cannot be resolved, or holds a dangling link, is an error all the same.
     #[cfg(unix)]
     #[test]
     fn a_relative_app_directory_is_unused_but_must_resolve() {
         let workspace = tempfile::tempdir().unwrap();
         let compile = |app| EffectiveFilesystemPolicy::compile_in(workspace.path(), &[], None, app);
 
-        // Tests run in the package directory: `src` is a directory there, and
-        // nothing can be looked up below the file `Cargo.toml`.
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().canonicalize().unwrap();
+        // From the current directory up to `/`, then down to `app`.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative: PathBuf = cwd.ancestors().skip(1).map(|_| "..").collect();
+        relative.push(app.strip_prefix("/").unwrap());
+        let link = app.join("skills");
+        std::os::unix::fs::symlink(app.join("missing"), &link).unwrap();
+        assert_unresolved(compile(Some(&relative)), &link);
+        fs::remove_file(&link).unwrap();
         assert_eq!(
-            format!("{:?}", compile(Some(Path::new("src"))).unwrap()),
+            format!("{:?}", compile(Some(&relative)).unwrap()),
             format!("{:?}", compile(None).unwrap())
         );
+
+        // Tests run in the package directory: nothing can be looked up below
+        // the file `Cargo.toml` there.
         let unresolvable = Path::new("Cargo.toml/.clai");
         assert_unresolved(compile(Some(unresolvable)), unresolvable);
     }
