@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::host::EngineHost;
-use crate::assistant::host_tests::{calling, eventually, provider, reply, until_quiet, TestHost};
+use crate::assistant::host_tests::{
+    calling, eventually, provider, reply, run_statuses, until_quiet, TestHost,
+};
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_context::{resolve_run_context, RunContext};
@@ -725,7 +727,9 @@ async fn a_task_without_its_connection_fails_once_and_the_sender_is_told() {
         let results = world.results().await;
         assert_eq!(results.len(), 2);
         assert!(results[1].ends_with(CONNECTION_UNAVAILABLE), "{results:?}");
-        assert_eq!(world.wakes().await, if deleted { 1 } else { 2 });
+        let asking = run_statuses(&world.product.pool, &world.asking).await;
+        let expected = vec![RunStatus::Completed; if deleted { 2 } else { 3 }];
+        assert_eq!(asking, expected);
         assert_eq!(world.model.asked.lock().unwrap().len(), 1);
 
         world.restart_reviewers().await;
