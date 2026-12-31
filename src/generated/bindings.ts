@@ -1014,7 +1014,12 @@ queuedMessageIds: Array<string>, enabled: boolean | null, scheduleEnabled: boole
  * "every Nm" / "Cron: …" label and to populate the workspace
  * settings modal.
  */
-scheduleKind: ScheduleKind | null, nextRunInSeconds: bigint | null, };
+scheduleKind: ScheduleKind | null, 
+/**
+ * Why the schedule cannot plan a next run. Empty when it is valid or
+ * off; set even while it is paused.
+ */
+scheduleError: string | null, nextRunInSeconds: bigint | null, };
 
 /**
  * The one expensive extra the details payload can carry: `includeFiles`
@@ -1071,7 +1076,12 @@ export type WorkspaceListEntry = { id: string, kind: string, title: string, agen
  * not scheduled. The Fleet card reads this to render the cadence
  * label (`every 5m` for Interval, `0 9 * * 1-5` for Cron).
  */
-scheduleKind: ScheduleKind | null, nextRunInSeconds: bigint | null, 
+scheduleKind: ScheduleKind | null, 
+/**
+ * Why the schedule cannot plan a next run. Empty when it is valid or
+ * off; set even while it is paused.
+ */
+scheduleError: string | null, nextRunInSeconds: bigint | null, 
 /**
  * A run completed in this workspace after the user last opened it —
  * the rail renders an "unread" dot until `workspace_mark_opened`

@@ -810,6 +810,10 @@ mod tests {
     mod schedule_edits {
         use super::*;
         use crate::agents::scheduler::Scheduler;
+        use crate::assistant::host_tests::TestHost;
+        use crate::core::methods::tests::call;
+        use futures::FutureExt;
+        use serde_json::json;
 
         /// Weekly, on a day that is never within a day of now.
         fn weekly() -> ScheduleKind {
@@ -818,7 +822,7 @@ mod tests {
             cron(&format!("0 9 * * {}", (today + 3) % 7))
         }
 
-        /// Writes the config and then applies it, as the schedule commands do.
+        /// Writes the config, then locks the scheduler to apply it; the commands lock it first.
         async fn edit(state: &AppState, change: impl FnOnce(&mut WorkspaceSchedule)) {
             let ((), config) = state
                 .update_workspace_config("ws", |config| {
@@ -851,6 +855,13 @@ mod tests {
 
         async fn set_paused(state: &AppState, paused: bool) {
             edit(state, |schedule| schedule.paused = paused).await;
+        }
+
+        fn core(state: &AppState) -> Core {
+            Core {
+                state: state.clone(),
+                host: TestHost::without_user(),
+            }
         }
 
         async fn next_due_ms(state: &AppState) -> Option<i64> {
@@ -910,6 +921,60 @@ mod tests {
                 stored_config(&state).schedule.next_run_at_unix_ms,
                 Some(next)
             );
+        }
+
+        /// A resume arrives as the run ends: both wait for the
+        /// scheduler, which serves them in the order they asked.
+        #[tokio::test]
+        async fn a_resume_landing_as_a_run_ends_keeps_the_next_time_from_its_end() {
+            let (_temp, state) = scheduled_workspace(ScheduleKind::Interval {
+                interval_minutes: 30,
+            })
+            .await;
+            let before = chrono::Utc::now().timestamp_millis();
+            let fired_at = before - 60_000;
+            edit(&state, |schedule| {
+                schedule.next_run_at_unix_ms = Some(fired_at);
+            })
+            .await;
+            let id = claim_next_instance(&state.scheduler).await.expect("due");
+            let agent = agent_config(&state);
+            set_paused(&state, true).await;
+            let core = core(&state);
+
+            let held = state.scheduler.lock().await;
+            let mut completion = Box::pin(complete_tick(&state, &id, true, true, &agent));
+            assert!(completion.as_mut().now_or_never().is_none());
+            let params = json!({ "workspaceId": "ws", "paused": false });
+            let mut resume = Box::pin(call(&core, "workspace_set_schedule_paused", params));
+            assert!(resume.as_mut().now_or_never().is_none());
+            drop(held);
+            completion.await;
+            resume.await.unwrap();
+
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert!(stored > Some(before));
+            assert_eq!(next_due_ms(&state).await, stored, "live and stored");
+        }
+
+        #[tokio::test]
+        async fn an_edit_is_saved_only_once_it_holds_the_scheduler() {
+            let (_temp, state) = scheduled_workspace(weekly()).await;
+            let core = core(&state);
+
+            let held = state.scheduler.lock().await;
+            let kind = json!({ "type": "interval", "intervalMinutes": 5 });
+            let params = json!({ "workspaceId": "ws", "kind": kind });
+            let mut edit = Box::pin(call(&core, "workspace_set_schedule", params));
+            assert!(edit.as_mut().now_or_never().is_none());
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert_eq!(stored, None, "saved before it holds the scheduler");
+            drop(held);
+            edit.await.unwrap();
+
+            let stored = stored_config(&state).schedule.next_run_at_unix_ms;
+            assert!(stored.is_some());
+            assert_eq!(next_due_ms(&state).await, stored, "live and stored");
         }
 
         #[tokio::test]

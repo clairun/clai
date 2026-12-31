@@ -542,6 +542,10 @@ button.bar:enabled:hover {
   padding: 4px;
 }
 
+.rail [role='radiogroup'] label:has(:disabled) {
+  color: var(--color-text-tertiary);
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
