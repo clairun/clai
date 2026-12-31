@@ -430,13 +430,13 @@ fn memory_dir(
     state: Option<PathBuf>,
 ) -> Option<PathBuf> {
     match craft {
-        // Created by the app before each command; a symlink in its place
-        // would expose wherever it leads.
-        Some(dir) => fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir())
-            .then(|| resolve(dir).ok())
-            .flatten()
-            .filter(|dir| agents.is_some_and(|a| dir.starts_with(a) && dir != a)),
+        // Created by the app before each command; a symlink in its place, or
+        // in the member's folder's, would expose wherever it leads.
+        Some(dir) => {
+            let id = dir.parent()?.file_name()?;
+            let own = agents?.join(id).join(dir.file_name()?);
+            (resolve(dir).ok()? == own && own.is_dir()).then_some(own)
+        }
         None => state
             .map(|state| state.join(MEMORY_DIR))
             .filter(|memory| fs::symlink_metadata(memory).is_ok_and(|m| m.is_dir())),
@@ -1494,8 +1494,8 @@ mod tests {
         }
     }
 
-    /// A craft directory that is a symlink, or that lies outside the agents
-    /// directory, is never exposed.
+    /// A craft directory that is a symlink, that another member's folder
+    /// holds, or that lies outside the agents directory, is never exposed.
     #[cfg(unix)]
     #[test]
     fn craft_must_be_a_real_directory_under_agents() {
@@ -1505,7 +1505,15 @@ mod tests {
         fs::create_dir_all(agents.join("me")).unwrap();
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, agents.join("me/craft")).unwrap();
-        for dir in [agents.join("me/craft"), outside.clone(), agents.clone()] {
+        let other = agents.join("other/craft");
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink("other", agents.join("linked")).unwrap();
+        for dir in [
+            agents.join("me/craft"),
+            agents.join("linked/craft"),
+            outside.clone(),
+            agents.clone(),
+        ] {
             let policy = EffectiveFilesystemPolicy::compile_with(
                 &layout.workspace,
                 &[],
@@ -1515,7 +1523,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(policy.memory, None, "{dir:?}");
-            assert!(!policy.covers(&outside, FilesystemPathAccess::ReadOnly));
+            assert_eq!(policy.hidden, std::slice::from_ref(&agents), "{dir:?}");
+            for path in [&outside, &other] {
+                assert!(!policy.covers(path, FilesystemPathAccess::ReadOnly));
+            }
         }
     }
 
