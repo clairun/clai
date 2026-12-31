@@ -9,13 +9,12 @@
 .bannerStack {
   position: absolute;
   top: 0;
-  left: 0;
+  left: var(--fleet-rail-width, 0px);
   right: 0;
   z-index: 50;
   display: flex;
   flex-direction: column;
-  /* Container ignores pointer events so the gap doesn't block the rail;
-     the banners themselves re-enable them. */
+  /* Only the banners take clicks, not the gaps around them. */
   pointer-events: none;
 }
 
