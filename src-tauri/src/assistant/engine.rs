@@ -11,7 +11,7 @@ use crate::assistant::run_context::resolve_run_context;
 use crate::assistant::run_lifecycle;
 use crate::assistant::turn_common::discard_unanswered_run_input_with_sink;
 use crate::assistant::types::{AssistantSession, ProviderConnection, RunId, RunTrigger, SessionId};
-use crate::assistant::{api_turn, local_agent};
+use crate::assistant::{api_turn, local_agent, workspace_tasks_repo};
 use crate::db::DbPool;
 use crate::AppState;
 
@@ -96,6 +96,7 @@ pub(super) async fn run_session_turn(
         let error = AssistantEngineError::ProviderNotConfigured(input.connection_id.clone());
         return fail_before_start(deps, &session, &input, error).await;
     };
+    let task = workspace_tasks_repo::load_task_for_session(&deps.pool, &session.id).await?;
     let run_context = resolve_run_context(
         &deps.state,
         &deps.workspace_id,
@@ -106,6 +107,7 @@ pub(super) async fn run_session_turn(
             if !deps.host.serves_connected_workspaces() {
                 run_context.connected_workspaces.clear();
             }
+            run_context.asked_by_workspace = task.is_some_and(|task| task.asked_by.is_some());
             Arc::new(run_context)
         }
         Err(error) => {

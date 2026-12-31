@@ -158,6 +158,9 @@ pub struct ScheduleSurface {
     /// `None` unless `enabled` — a cadence label for a schedule that cannot
     /// fire is a promise the app does not keep.
     pub kind: Option<ScheduleKind>,
+    /// Why no next run can be computed, in words for the user. `None` when
+    /// the schedule is valid or not `enabled`; set even while `paused`.
+    pub error: Option<String>,
 }
 
 impl ScheduleSurface {
@@ -167,9 +170,9 @@ impl ScheduleSurface {
     /// A paused workspace keeps its `next_run_at` in memory so resuming picks
     /// up where it left off, but that instant does not advance while paused,
     /// so rendering a countdown off it would tick down to a run that never
-    /// happens.
+    /// happens. An invalid schedule has no next run to count down to.
     pub fn wants_countdown(&self) -> bool {
-        self.enabled && !self.paused
+        self.enabled && !self.paused && self.error.is_none()
     }
 }
 
@@ -179,10 +182,12 @@ impl WorkspaceSchedule {
         if !self.enabled {
             return ScheduleSurface::default();
         }
+        let now = chrono::Utc::now().timestamp_millis();
         ScheduleSurface {
             enabled: true,
             paused: self.paused,
             kind: Some(self.kind.clone()),
+            error: crate::agents::schedule::compute_next_run_at(&self.kind, now).err(),
         }
     }
 }
@@ -932,6 +937,7 @@ mod schedule_surface_tests {
                 enabled: true,
                 paused: false,
                 kind: Some(cron()),
+                error: None,
             }
         );
         assert!(surface.wants_countdown());
@@ -978,6 +984,40 @@ mod schedule_surface_tests {
             schedule(true, false, kind.clone()).surface().kind,
             Some(kind)
         );
+    }
+
+    #[test]
+    fn only_an_enabled_invalid_schedule_reports_an_error() {
+        let cron = |expression: &str| ScheduleKind::Cron {
+            expression: expression.to_string(),
+            timezone: "UTC".to_string(),
+        };
+        let interval = |interval_minutes| ScheduleKind::Interval { interval_minutes };
+
+        for (kind, reason) in [
+            (
+                cron("0 9 * * * 2026"),
+                "`2026` is not a valid day of the week",
+            ),
+            (cron("0 0 30 2 *"), "no upcoming fire times"),
+            (interval(0), "at least 1 minute"),
+        ] {
+            for paused in [false, true] {
+                let surface = schedule(true, paused, kind.clone()).surface();
+                let error = surface.error.as_deref().unwrap_or_default();
+                assert!(error.contains(reason), "{kind:?}: {error:?}");
+                assert_eq!(surface.paused, paused);
+                assert!(!surface.wants_countdown(), "{kind:?}");
+            }
+            assert_eq!(
+                schedule(false, false, kind).surface(),
+                ScheduleSurface::default()
+            );
+        }
+
+        for kind in [cron("0 9 * * *"), interval(30)] {
+            assert_eq!(schedule(true, false, kind).surface().error, None);
+        }
     }
 }
 

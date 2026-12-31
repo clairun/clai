@@ -263,6 +263,10 @@ pub struct WorkspaceDetails {
     /// settings modal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_kind: Option<crate::config::workspace_config::ScheduleKind>,
+    /// Why the schedule cannot plan a next run. Empty when it is valid or
+    /// off; set even while it is paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_in_seconds: Option<u64>,
 }
@@ -1465,6 +1469,7 @@ pub async fn details(core: Core, params: GetDetails) -> Result<WorkspaceDetails,
         schedule_enabled: schedule.enabled,
         schedule_paused: schedule.paused,
         schedule_kind: schedule.kind,
+        schedule_error: schedule.error,
         next_run_in_seconds,
     })
 }
@@ -2873,6 +2878,10 @@ pub struct WorkspaceListEntry {
     /// label (`every 5m` for Interval, `0 9 * * 1-5` for Cron).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule_kind: Option<crate::config::workspace_config::ScheduleKind>,
+    /// Why the schedule cannot plan a next run. Empty when it is valid or
+    /// off; set even while it is paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_error: Option<String>,
     // Seconds until the next scheduled run for this workspace's manager
     // agent, read live from the in-memory scheduler. None when the
     // scheduler has no entry for the manager (e.g. workspace was created
@@ -3174,6 +3183,7 @@ pub(crate) async fn list_workspaces(state: &AppState) -> Result<Vec<WorkspaceLis
             schedule_enabled: schedule.enabled,
             schedule_paused: schedule.paused,
             schedule_kind: schedule.kind,
+            schedule_error: schedule.error,
             next_run_in_seconds,
             unread,
             starred: locator.starred_at > 0,
@@ -3246,6 +3256,8 @@ pub struct SetSchedule {
 pub async fn set_schedule(core: Core, params: SetSchedule) -> Result<(), String> {
     let state = &core.state;
     let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
+    // Held through the save, so a run cannot end between it and the apply.
+    let mut scheduler = state.scheduler.lock().await;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
         match params.kind {
             None => {
@@ -3268,8 +3280,6 @@ pub async fn set_schedule(core: Core, params: SetSchedule) -> Result<(), String>
         config.updated_at = now_millis();
         Ok(())
     })?;
-
-    let mut scheduler = state.scheduler.lock().await;
     crate::agents::init::apply_workspace_schedule(&mut scheduler, &config);
 
     Ok(())
@@ -3330,6 +3340,8 @@ pub struct SetSchedulePaused {
 pub async fn set_schedule_paused(core: Core, params: SetSchedulePaused) -> Result<(), String> {
     let state = &core.state;
     let workspace_id = resolve_workspace_id(state, Some(params.workspace_id))?;
+    // Held through the save, so a run cannot end between it and the apply.
+    let mut scheduler = state.scheduler.lock().await;
     let ((), config) = state.update_workspace_config(&workspace_id, |config| {
         if !config.schedule.enabled {
             return Err("Workspace is not periodic.".to_string());
@@ -3338,8 +3350,6 @@ pub async fn set_schedule_paused(core: Core, params: SetSchedulePaused) -> Resul
         config.updated_at = now_millis();
         Ok(())
     })?;
-
-    let mut scheduler = state.scheduler.lock().await;
     crate::agents::init::apply_workspace_schedule(&mut scheduler, &config);
 
     Ok(())
@@ -6655,6 +6665,47 @@ mod tests {
                 options: options_from_ipc(json),
             };
             details(core, params).await.expect("details")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_schedule_reports_its_error_instead_of_a_countdown() {
+        let workspace = DetailsWorkspace::new().await;
+        let state = &workspace.state;
+        let core = Core {
+            state: state.clone(),
+            host: TestHost::without_user(),
+        };
+
+        for (expression, valid) in [("0 9 * * * 2026", false), ("0 9 * * *", true)] {
+            let (_, config) = state
+                .update_workspace_config(DETAILS_WORKSPACE_ID, |config| {
+                    config.schedule.enabled = true;
+                    config.schedule.kind = workspace_config::ScheduleKind::Cron {
+                        expression: expression.to_string(),
+                        timezone: "UTC".to_string(),
+                    };
+                    Ok(())
+                })
+                .unwrap();
+            crate::agents::init::apply_workspace_schedule(
+                &mut *state.scheduler.lock().await,
+                &config,
+            );
+            assert_eq!(state.scheduler.lock().await.instance_count(), 1);
+
+            let details = workspace.details(WITHOUT_FILES).await;
+            let details = serde_json::to_value(details).unwrap();
+            let list = call(&core, "workspace_list", json!({})).await.unwrap();
+            for payload in [&details, &list[0]] {
+                assert_eq!(payload["scheduleEnabled"], true);
+                assert_eq!(payload.get("scheduleError").is_none(), valid, "{payload}");
+                assert_eq!(
+                    payload.get("nextRunInSeconds").is_some(),
+                    valid,
+                    "{payload}"
+                );
+            }
         }
     }
 
