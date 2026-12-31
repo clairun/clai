@@ -638,14 +638,12 @@ fn append_session_bus_bind(
         return Some(append_bus_proxy_bind(args, proxy));
     }
     let bus = super::session_bus_socket(&profile.filesystem, profile.scratch_tmp.as_deref());
-    let address_refused = match bus {
+    let refused = match bus {
         Ok(bus) => {
             append_allowed_socket_binds(args, std::slice::from_ref(&bus), var_run_link);
             return Some(bus.host);
         }
-        // A refused fallback says nothing about the address, which may name
-        // an abstract bus the command can reach.
-        Err(skip) => matches!(skip, SocketSkip::Refused(_)) && address_bus_socket().is_some(),
+        Err(skip) => matches!(skip, SocketSkip::Refused(_)),
     };
     if !matches!(profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -663,7 +661,7 @@ fn append_session_bus_bind(
          at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
          a no-op here."
     );
-    if address_refused || !profile.env.names_session_bus() {
+    if refused || !profile.env.names_session_bus() {
         args.extend([
             os("--setenv"),
             os("DBUS_SESSION_BUS_ADDRESS"),
@@ -692,36 +690,37 @@ fn append_bus_proxy_bind(args: &mut Vec<OsString>, proxy: &SessionBusProxy) -> P
 
 /// Locate the host's D-Bus session bus socket on the filesystem. Returns
 /// None if the bus is abstract-socket-only (no file to bind) or simply
-/// absent on this host. Not checked: only `session_bus_socket` calls it.
-pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
-    address_bus_socket().or_else(|| {
-        // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but
-        // the systemd-managed bus is at the conventional path.
-        let candidate = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("bus");
-        candidate.exists().then_some(candidate)
-    })
-}
-
-/// The first existing file `DBUS_SESSION_BUS_ADDRESS` names.
-fn address_bus_socket() -> Option<PathBuf> {
-    let addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
-    let addr = addr.to_string_lossy();
-    // Address format: `transport:key=value,key=value;transport:...`.
-    // Each address can be tried in order; we take the first
-    // `unix:path=...` entry. `unix:abstract=...` exists too but
-    // can't be bind-mounted; abstract sockets reach the sandbox via
-    // the shared network namespace already, so no action needed.
-    for component in addr.split(';') {
-        let component = component.trim();
-        if let Some(rest) = component.strip_prefix("unix:") {
-            for kv in rest.split(',') {
-                let path = kv.trim().strip_prefix("path=");
-                if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
-                    if path.exists() {
-                        return Some(path);
+/// absent on this host. The flag says whether `DBUS_SESSION_BUS_ADDRESS`
+/// names it, or it is only the fallback. The path is not checked: only
+/// `session_bus_socket` calls this.
+pub(super) fn resolve_session_bus_socket() -> Option<(PathBuf, bool)> {
+    if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        let addr = addr.to_string_lossy();
+        // Address format: `transport:key=value,key=value;transport:...`.
+        // Each address can be tried in order; we take the first
+        // `unix:path=...` entry. `unix:abstract=...` exists too but
+        // can't be bind-mounted; abstract sockets reach the sandbox via
+        // the shared network namespace already, so no action needed.
+        for component in addr.split(';') {
+            let component = component.trim();
+            if let Some(rest) = component.strip_prefix("unix:") {
+                for kv in rest.split(',') {
+                    let path = kv.trim().strip_prefix("path=");
+                    if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
+                        if path.exists() {
+                            return Some((path, true));
+                        }
                     }
                 }
             }
+        }
+    }
+    // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but the
+    // systemd-managed bus is at the conventional path.
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(runtime_dir).join("bus");
+        if candidate.exists() {
+            return Some((candidate, false));
         }
     }
     None
@@ -1214,7 +1213,7 @@ mod tests {
             Some(other_runtime.path()),
             resolve_session_bus_socket,
         );
-        assert_eq!(resolved.as_deref(), Some(custom_socket.as_path()));
+        assert_eq!(resolved, Some((custom_socket, true)));
     }
 
     #[test]
@@ -1224,7 +1223,7 @@ mod tests {
         std::fs::write(&bus_path, "").unwrap();
 
         let resolved = with_dbus_env(None, Some(runtime.path()), resolve_session_bus_socket);
-        assert_eq!(resolved.as_deref(), Some(bus_path.as_path()));
+        assert_eq!(resolved, Some((bus_path, false)));
     }
 
     #[test]
@@ -1266,7 +1265,7 @@ mod tests {
             None,
             resolve_session_bus_socket,
         );
-        assert_eq!(resolved.as_deref(), Some(real_socket.as_path()));
+        assert_eq!(resolved, Some((real_socket, true)));
     }
 
     #[test]

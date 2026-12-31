@@ -197,15 +197,22 @@ fn host_socket(
 }
 
 /// The host's session bus: its socket file, when a command may be handed it.
+/// `Refused` means the host's address names the refused socket. A refused
+/// fallback is `Absent`: the address may name an abstract bus instead.
 #[cfg(target_os = "linux")]
 fn session_bus_socket(
     filesystem: &filesystem::EffectiveFilesystemPolicy,
     scratch: Option<&std::path::Path>,
 ) -> Result<AllowedSocket, SocketSkip> {
-    let path = linux_bwrap::resolve_session_bus_socket().ok_or(SocketSkip::Absent)?;
-    let host = host_socket(&path, filesystem, scratch).inspect_err(|skip| {
-        if let SocketSkip::Refused(reason) = skip {
+    let (path, in_address) = linux_bwrap::resolve_session_bus_socket().ok_or(SocketSkip::Absent)?;
+    let host = host_socket(&path, filesystem, scratch).map_err(|skip| {
+        if let SocketSkip::Refused(reason) = &skip {
             tracing::warn!("Session bus refused: {}: {reason}", path.display());
+        }
+        if in_address {
+            skip
+        } else {
+            SocketSkip::Absent
         }
     })?;
     Ok(AllowedSocket { path, host })
