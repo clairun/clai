@@ -261,18 +261,21 @@ const SYSTEM_BINDS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/sys",
 ];
 
-/// Shows the host's `name`, when it has one. A link into one of `binds` (as
-/// `/lib` to `/usr/lib`) stays a link: bound, it would show the same files
-/// under a second name, which no mask covers. No mount may go through the
-/// link: while bwrap sets the sandbox up, its target names bwrap's own root.
+/// Shows the host's `name`, when it has one. A link (as `/lib` to
+/// `/usr/lib`) stays a link, its target bound unless one of `binds` shows it:
+/// bound under `name`, it would have a second name, which no mask covers. No
+/// mount may go through the link: while bwrap sets the sandbox up, its target
+/// names bwrap's own root.
 fn append_system_dir(args: &mut Vec<OsString>, name: &Path, binds: &[&str]) {
-    let target = std::fs::canonicalize(name)
-        .ok()
-        .filter(|target| name.is_symlink() && binds.iter().any(|bind| target.starts_with(bind)));
-    match target {
-        Some(target) => args.extend([os("--symlink"), os(target), os(name)]),
-        None => args.extend([os("--ro-bind-try"), os(name), os(name)]),
+    let mut dir = name.to_path_buf();
+    if let (true, Ok(target)) = (name.is_symlink(), name.canonicalize()) {
+        args.extend([os("--symlink"), os(&target), os(name)]);
+        if binds.iter().any(|bind| target.starts_with(bind)) {
+            return;
+        }
+        dir = target;
     }
+    args.extend([os("--ro-bind-try"), os(&dir), os(&dir)]);
 }
 
 /// The helper's mode and the sockets it lets the command reach: the
@@ -3523,8 +3526,9 @@ else:
     }
 
     /// A profile in a directory every sandbox shows stays hidden with no
-    /// grant, also by the name of a system link into that directory. No test
-    /// can write in the real ones, so two more stand in.
+    /// grant, also by the name of a system link to that directory, whether or
+    /// not another bind shows it. No test can write in the real ones, so two
+    /// more stand in.
     #[tokio::test]
     async fn a_profile_in_a_system_directory_is_hidden_under_every_name() {
         let temp = tempfile::tempdir().unwrap();
@@ -3555,23 +3559,28 @@ else:
                 Some(&app),
             )
             .unwrap();
-        let mut system = vec![os("--ro-bind"), os(&usr), os(&usr)];
-        append_system_dir(&mut system, &lib, &[usr.to_str().unwrap()]);
-        let mut args = bwrap_args(&command).unwrap();
-        // After the sandbox's own `/tmp`, which holds the test's directories.
-        let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
-        args.splice(after_tmp..after_tmp, system);
-        let output = Command::new(BWRAP_BIN).args(args).output().await.unwrap();
         let listed = |dir: &str| {
             format!(
                 "agents\ncredentials\n../{dir}/profile/agents:\n\n../{dir}/profile/credentials:\n"
             )
         };
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            listed("usr") + &listed("lib"),
-            "{output:?}"
-        );
+        for binds in [&[usr.to_str().unwrap()][..], &[]] {
+            let mut system = Vec::new();
+            for bind in binds {
+                system.extend([os("--ro-bind"), os(bind), os(bind)]);
+            }
+            append_system_dir(&mut system, &lib, binds);
+            let mut args = bwrap_args(&command).unwrap();
+            // After the sandbox's own `/tmp`, which holds the test's directories.
+            let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
+            args.splice(after_tmp..after_tmp, system);
+            let output = Command::new(BWRAP_BIN).args(args).output().await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                listed("usr") + &listed("lib"),
+                "binds: {binds:?}, {output:?}"
+            );
+        }
     }
 
     /// E1: a command cannot plant project configuration for the provider
