@@ -270,7 +270,8 @@ mod tests {
 
     #[test]
     fn a_workspaces_folder_too_long_for_the_socket_is_refused_with_its_length_in_bytes() {
-        let home = tempfile::tempdir().unwrap();
+        // Not in `TMPDIR`, which may itself be too long for a socket.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let endpoint_in_folder_of = |bytes: usize| {
             let accents = "é".repeat(5);
             let padding = bytes - home.path().join(&accents).as_os_str().len();
