@@ -1158,9 +1158,8 @@ mod tests {
     use crate::assistant::token_estimate::message_tokens;
     use crate::assistant::token_estimate::tool_tokens;
     use crate::assistant::types::ToolDefinition;
-    use crate::assistant::types::{
-        AgentRefSnapshot, ContentPart, MessageOrigin, MessageRole, TaskStatus,
-    };
+    use crate::assistant::types::{AgentRefSnapshot, ContentPart, MessageOrigin, MessageRole};
+    use crate::assistant::workspace_tasks_repo::TaskStatus;
     use crate::db::DbPool;
 
     #[tokio::test]
