@@ -415,21 +415,26 @@ describe('SchedulePage', () => {
       await expectSaved(ref, kind);
     });
 
-    it('saves UTC when it is typed on a host in another timezone', async () => {
+    it('keeps and saves UTC typed before a host in another timezone answers', async () => {
+      const reply = holdHostTimezone();
       const { ref, user } = renderSchedule(MADRID_CRON);
       await user.clear(timezone());
       await user.type(timezone(), 'UTC');
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('UTC');
       expect(screen.getByRole('button', { name: 'Use system timezone (Europe/Madrid)' })).toBeEnabled();
       await expectSaved(ref, { type: 'cron', expression: '0 9 * * *', timezone: 'UTC' });
     });
 
     it.each([
-      ['the webview timezone', 'America/New_York', 'America/New_York'],
-      ['UTC when the webview has none', '', 'UTC'],
+      ['the webview timezone', () => 'America/New_York', 'America/New_York'],
+      ['UTC when the webview has none', () => '', 'UTC'],
+      ['UTC when the webview cannot be asked', () => { throw new Error('no Intl'); }, 'UTC'],
     ])('falls back to %s when the lookup fails', async (_name, webviewZone, expected) => {
       const options = new Intl.DateTimeFormat().resolvedOptions();
       const spy = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions')
-        .mockReturnValue({ ...options, timeZone: webviewZone });
+        .mockImplementation(() => ({ ...options, timeZone: webviewZone() }));
       onTestFinished(() => spy.mockRestore());
       answerHostTimezone(() => Promise.reject(new Error('unavailable')));
       const { user } = renderSchedule(INTERVAL);

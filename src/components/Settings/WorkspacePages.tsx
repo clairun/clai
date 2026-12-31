@@ -264,6 +264,7 @@ export const SchedulePage = ({
     let cancelled = false;
     invoke('workspace_host_timezone')
       .catch(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+      .catch(() => 'UTC')
       .then((tz) => {
         if (!cancelled) setHostTimezone(typeof tz === 'string' && tz ? tz : 'UTC');
       });
