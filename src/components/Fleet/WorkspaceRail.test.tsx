@@ -4,6 +4,7 @@ import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import WorkspaceRail from './WorkspaceRail';
+import styles from './WorkspaceRail.module.css';
 import { useFleetActivityStore } from '../../stores/fleetActivityStore';
 import type { WorkspaceListEntry } from '../../generated/bindings';
 
@@ -24,6 +25,7 @@ const entry = (
   scheduleEnabled: false,
   schedulePaused: false,
   scheduleKind: null,
+  scheduleError: null,
   nextRunInSeconds: null,
   unread: false,
   starred: false,
@@ -615,6 +617,26 @@ describe('WorkspaceRail rows', () => {
     expect(within(beta).getByText('cron')).toHaveAttribute('aria-hidden', 'true');
     expect(within(beta).getByText(betaLabel)).toBeInTheDocument();
     expect(row('Gamma').querySelector('[class*="rowMeta"]')).toBeNull();
+  });
+
+  it.each([false, true])('marks an invalid schedule and keeps its row buttons (paused: %s)', (schedulePaused) => {
+    renderRail([
+      entry('a', 'Alpha', {
+        scheduleEnabled: true,
+        schedulePaused,
+        scheduleKind: { type: 'cron', expression: '0 9 * * * 2026', timezone: 'UTC' },
+        scheduleError: 'Invalid cron expression',
+      }),
+    ]);
+    const label = 'Invalid schedule · cron: 0 9 * * * 2026, UTC';
+    const alpha = within(row('Alpha'));
+    const meta = alpha.getByTitle(label);
+    expect(meta).toHaveClass(styles.rowMetaPaused!);
+    expect(within(meta).getByText('Invalid')).toHaveAttribute('aria-hidden', 'true');
+    expect(within(meta).getByText(label)).toBeInTheDocument();
+    expect(alpha.queryByText('cron')).toBeNull();
+    expect(alpha.queryAllByRole('button', { name: 'Run now' })).toHaveLength(schedulePaused ? 0 : 1);
+    expect(alpha.getByRole('button', { name: schedulePaused ? 'Resume schedule' : 'Pause schedule' })).toBeInTheDocument();
   });
 
   it('uses ▶ for Run now while scheduled and for Resume while paused, as the header does', async () => {
