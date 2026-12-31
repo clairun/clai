@@ -744,12 +744,12 @@ fn sandbox_profile(
         || proxy_endpoint(&workspace_root),
     )?;
 
+    let scratch_tmp = crate::assistant::sandbox::session_scratch(&workspace_root);
+
     let (session_bus, session_bus_proxy, session_bus_unavailable) =
         session_bus_for(context.run_context.execution.sandbox.session_bus, || {
-            keyring_proxy(&workspace_root, &filesystem)
+            keyring_proxy(&workspace_root, &filesystem, scratch_tmp.as_deref())
         });
-
-    let scratch_tmp = crate::assistant::sandbox::session_scratch(&workspace_root);
 
     let env_home = filesystem
         .home
@@ -765,7 +765,11 @@ fn sandbox_profile(
                 crate::assistant::sandbox::filesystem::resolve_configured_path(&grant.path).ok()
             })
             .collect();
-        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(&grants, &filesystem);
+        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(
+            &grants,
+            &filesystem,
+            scratch_tmp.as_deref(),
+        );
         SocketPolicy {
             allowed,
             skipped,
@@ -814,8 +818,9 @@ fn session_bus_for(
 fn keyring_proxy(
     workspace_root: &Path,
     filesystem: &EffectiveFilesystemPolicy,
+    scratch: Option<&Path>,
 ) -> Result<Option<SessionBusProxy>, String> {
-    crate::assistant::sandbox::bus_proxy::plan(workspace_root, filesystem)
+    crate::assistant::sandbox::bus_proxy::plan(workspace_root, filesystem, scratch)
 }
 
 /// No session bus to filter: macOS and Windows have none.
@@ -827,6 +832,7 @@ fn keyring_proxy(
 fn keyring_proxy(
     _workspace_root: &Path,
     _filesystem: &EffectiveFilesystemPolicy,
+    _scratch: Option<&Path>,
 ) -> Result<Option<SessionBusProxy>, String> {
     Ok(None)
 }
@@ -4639,8 +4645,8 @@ mod tests {
         assert_eq!(sockets.allowed[0].host, socket);
     }
 
-    /// Connects to each socket it is given and to the bus its address names,
-    /// and prints whether any answers.
+    /// Prints its bus address and whether that bus, or any socket it is
+    /// given, answers.
     #[cfg(target_os = "linux")]
     const REACH_SCRIPT: &str = r#"import os, socket, sys
 def reach(path):
@@ -4649,9 +4655,41 @@ def reach(path):
         return True
     except OSError:
         return False
-bus = os.environ["DBUS_SESSION_BUS_ADDRESS"].removeprefix("unix:path=")
-print("reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
+address = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+bus = address.removeprefix("unix:path=")
+print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
 "#;
+
+    /// What [`REACH_SCRIPT`] prints for `sockets` in a sandbox, and the grants
+    /// the result lists as skipped. `None` where bwrap cannot run.
+    #[cfg(target_os = "linux")]
+    fn reach(profile: SandboxProfile, sockets: &[&Path]) -> Option<(String, String)> {
+        let policy = profile.sockets.clone();
+        let argv = ["python3", "-c", REACH_SCRIPT].map(Into::into).into_iter();
+        let command = SandboxCommand {
+            argv: argv.chain(sockets.iter().map(Into::into)).collect(),
+            cwd: profile.filesystem.workspace_root.clone(),
+            timeout_ms: 20_000,
+            max_output_chars: 2_000,
+            profile,
+        };
+        let network = std::sync::Arc::new(run_network(&[], &[]));
+        let run = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run_with_network(command, None, &network));
+        match run.output {
+            Ok(output) => {
+                let result = bash_exec_result(&output, &run.refused, false, &policy, None);
+                let skipped = result["socketGrantsSkipped"].to_string();
+                Some((output.stdout, skipped))
+            }
+            Err(error) if error.contains("Sandboxed shell is unavailable") => {
+                crate::assistant::sandbox::skip_without_bwrap(&error);
+                None
+            }
+            Err(error) => panic!("{sockets:?}: {error}"),
+        }
+    }
 
     /// A socket in CLAI's protected directories reaches no command, itself or
     /// through a link, as a granted socket or in the session bus's place, nor
@@ -4660,13 +4698,10 @@ print("reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
     #[test]
     fn no_route_hands_over_a_socket_in_a_protected_directory() {
         use crate::assistant::sandbox::{
-            bus_proxy, profile::SandboxPathGrant, skip_without_bwrap, status_for, with_dbus_env,
-            SandboxBackend, SandboxPathAccess,
+            bus_proxy,
+            profile::{SandboxPathGrant, SESSION_BUS_OFF_ADDRESS},
+            status_for, with_dbus_env, SandboxBackend, SandboxPathAccess,
         };
-        if let Some(reason) = bus_proxy::unavailable_reason() {
-            bus_proxy::test_bus::skip_without_bus_proxy(reason);
-            return;
-        }
         let temp = tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let (app, open) = (home.join(".clai"), home.join("open"));
@@ -4681,15 +4716,18 @@ print("reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
             fs::create_dir_all(socket.parent().unwrap()).unwrap();
             std::os::unix::net::UnixListener::bind(socket).unwrap()
         });
-        let links = [&credentials, &craft].map(|socket| {
-            let name = socket.strip_prefix(&app).unwrap().iter().next().unwrap();
+        let [credentials_link, craft_link, link] = [
+            (&credentials, "credentials"),
+            (&craft, "craft"),
+            (&ordinary, "link"),
+        ]
+        .map(|(socket, name)| {
             let link = open.join(name);
             std::os::unix::fs::symlink(socket, &link).unwrap();
             link
         });
-        let runner = tokio::runtime::Runtime::new().unwrap();
 
-        // Whether a command reaches `path`, granted or in the bus's place.
+        // A command with `path` granted or in the bus's place.
         let output = |path: &Path, bus: SandboxSessionBusConfig| {
             let granted = bus == SandboxSessionBusConfig::Deny;
             let saved = granted.then(|| grant_on(path, FilesystemPathAccess::ReadOnly));
@@ -4710,48 +4748,46 @@ print("reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
             with_dbus_env(address.as_deref(), Some(&runtime), || {
                 let profile =
                     sandbox_profile(&context, workspace.clone(), filesystem, &status).unwrap();
-                let command = SandboxCommand {
-                    argv: ["python3", "-c", REACH_SCRIPT]
-                        .map(Into::into)
-                        .into_iter()
-                        .chain([path.into(), (&credentials).into()])
-                        .collect(),
-                    cwd: workspace.clone(),
-                    timeout_ms: 20_000,
-                    max_output_chars: 2_000,
-                    profile,
-                };
-                let network = std::sync::Arc::new(run_network(&[], &[]));
-                runner
-                    .block_on(run_with_network(command, None, &network))
-                    .output
+                reach(profile, &[path, &credentials])
             })
         };
-        let protected = [&credentials, &craft, &links[0], &links[1], &app];
+        let protected = [&credentials, &craft, &credentials_link, &craft_link, &app];
         for bus in [
             SandboxSessionBusConfig::Deny,
             SandboxSessionBusConfig::Full,
             SandboxSessionBusConfig::KeyringOnly,
         ] {
-            for path in protected.into_iter().chain([&ordinary]) {
-                let output = match output(path, bus) {
-                    Ok(output) => output,
-                    Err(error) if error.contains("Sandboxed shell is unavailable") => {
-                        skip_without_bwrap(&error);
-                        return;
-                    }
-                    Err(error) => panic!("{path:?} {bus:?}: {error}"),
+            if let (SandboxSessionBusConfig::KeyringOnly, Some(reason)) =
+                (bus, bus_proxy::unavailable_reason())
+            {
+                bus_proxy::test_bus::skip_without_bus_proxy(reason);
+                return;
+            }
+            for path in protected.into_iter().chain([&ordinary, &link]) {
+                let Some((printed, skipped)) = output(path, bus) else {
+                    return;
                 };
-                let expected = if *path == ordinary {
-                    "reached"
-                } else {
-                    "kept out"
+                let kept_out = protected.contains(&path);
+                // The profile is no socket: no grant on one, and in the bus's
+                // place no bus, so Full keeps the host's address.
+                let refused = kept_out && *path != app;
+                let address = match bus {
+                    SandboxSessionBusConfig::Full if !refused => path,
+                    SandboxSessionBusConfig::KeyringOnly if !kept_out => &ordinary,
+                    _ => Path::new(SESSION_BUS_OFF_ADDRESS.trim_start_matches("unix:path=")),
                 };
                 assert_eq!(
-                    output.stdout.trim(),
-                    expected,
-                    "{path:?} {bus:?}: {output:?}"
+                    printed.trim(),
+                    format!(
+                        "unix:path={} {}",
+                        address.display(),
+                        if kept_out { "kept out" } else { "reached" }
+                    ),
+                    "{path:?} {bus:?}"
                 );
+                let listed = skipped.contains(&format!("{}: it leads to", path.display()));
+                let granted = bus == SandboxSessionBusConfig::Deny;
+                assert_eq!(listed, granted && refused, "{path:?} {bus:?}: {skipped}");
             }
         }
     }

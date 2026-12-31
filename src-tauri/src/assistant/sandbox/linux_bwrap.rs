@@ -8,8 +8,8 @@ use super::helper::{BOX_HELPER, BOX_PROXY_PORT, BOX_SOCKET};
 use super::profile::SESSION_BUS_OFF_ADDRESS;
 use super::runner::{prepare_stdio, run_spawned_child};
 use super::{
-    SandboxCommand, SandboxCommandOutput, SandboxNetworkMode, SandboxPathAccess,
-    SandboxSessionBusMode,
+    AllowedSocket, SandboxCommand, SandboxCommandOutput, SandboxNetworkMode, SandboxPathAccess,
+    SandboxSessionBusMode, SessionBusProxy, SocketSkip,
 };
 use crate::assistant::network::spawn_roots;
 
@@ -216,7 +216,7 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     append_runtime_file_binds(&mut args);
     append_workspace_and_grants(&mut args, command);
     append_socket_masks(&mut args, command);
-    append_allowed_socket_binds(&mut args, command, var_run_link);
+    append_allowed_socket_binds(&mut args, &command.profile.sockets.allowed, var_run_link);
 
     for (key, value) in command.profile.env.iter() {
         args.push(os("--setenv"));
@@ -240,10 +240,11 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     }
     append_proxy_binds_and_env(&mut args, &command.profile.network);
 
-    // Emitted AFTER the profile env loop: the address it sets (the bus's, or
-    // the off address) replaces the passed-through DBUS_SESSION_BUS_ADDRESS.
-    // --setenv is last-writer-wins, so ordering matters.
-    let bus = append_session_bus_bind(&mut args, command);
+    // Emitted AFTER the profile env loop: the address it may set (the keyring
+    // proxy's, or the off address) replaces the passed-through
+    // DBUS_SESSION_BUS_ADDRESS. --setenv is last-writer-wins, so ordering
+    // matters.
+    let bus = append_session_bus_bind(&mut args, command, var_run_link);
 
     args.push(os("--chdir"));
     args.push(command.cwd.as_os_str().to_os_string());
@@ -409,23 +410,24 @@ fn sockets_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The host sockets the agent may connect to, bound at the host path and at
-/// the path its grant names, after the grants and the socket masks, so
-/// neither hides them. A name under a system bind (`/etc`, `/usr`) is
-/// already there and cannot take a mount point. With the `/var/run` link a
-/// name under it is bound at `/run`, the same file, so `/var/run/docker.sock`
-/// and `/run/docker.sock` take one mount and none goes through the link.
-/// `--ro-bind-try`: a socket that went away since it was resolved (a
-/// restarted service) leaves the command without it instead of failing it.
+/// the path its grant or the bus address names, after the grants and the
+/// socket masks, so neither hides them. A name under a system bind (`/etc`,
+/// `/usr`) is already there and cannot take a mount point. With the
+/// `/var/run` link a name under it is bound at `/run`, the same file, so
+/// `/var/run/docker.sock` and `/run/docker.sock` take one mount and none goes
+/// through the link. `--ro-bind-try`: a socket that went away since it was
+/// resolved (a restarted service) leaves the command without it instead of
+/// failing it.
 fn append_allowed_socket_binds(
     args: &mut Vec<OsString>,
-    command: &SandboxCommand,
+    sockets: &[AllowedSocket],
     var_run_link: bool,
 ) {
     let in_sandbox = |name: &Path| match name.strip_prefix(VAR_RUN) {
         Ok(rest) if var_run_link => Path::new("/run").join(rest),
         _ => name.to_path_buf(),
     };
-    for socket in &command.profile.sockets.allowed {
+    for socket in sockets {
         let host = in_sandbox(&socket.host);
         let path = in_sandbox(&socket.path);
         let names = std::iter::once(host.clone())
@@ -604,42 +606,45 @@ fn append_runtime_file_binds(args: &mut Vec<OsString>) {
 /// git-credential-libsecret) to reach the host's Secret Service
 /// implementation (gnome-keyring-daemon, KDE Wallet, etc.).
 ///
-/// With a keyring-only proxy, its socket is bound where the bus is instead.
-/// Either way the command's address names that path, whatever the host's
-/// address says besides.
+/// With a keyring-only proxy, its socket is bound where the bus is instead,
+/// see [`append_bus_proxy_bind`]. The bus itself is bound where it resolves
+/// and where the address names it, and the command keeps the host's address.
 ///
-/// Resolution order — authoritative first, conventional fallback second:
+/// `resolve_session_bus_socket` takes the first `unix:path=<file>` of
+/// `DBUS_SESSION_BUS_ADDRESS` whose file exists and, when there is none,
+/// `$XDG_RUNTIME_DIR/bus`, the modern systemd convention. A
+/// `unix:abstract=<name>` bus has no file to bind (abstract sockets live in
+/// the kernel-managed abstract namespace); it is network-namespace-scoped, so
+/// it stays reachable with `--share-net` (Host network).
 ///
-/// 1. `DBUS_SESSION_BUS_ADDRESS` on the host. If it points at a
-///    `unix:path=<file>` socket, bind that file where it resolves, unless
-///    `session_bus_socket` refuses it.
-/// 2. If the address is `unix:abstract=<name>`, no filesystem bind is
-///    possible (abstract sockets live in the kernel-managed abstract
-///    namespace). They are network-namespace-scoped, so they remain
-///    reachable as long as we use `--share-net` (the default). We log
-///    that case and continue.
-/// 3. As a fallback for cases where the env var is unset, try the
-///    modern systemd convention `$XDG_RUNTIME_DIR/bus`.
-///
-/// If none of those resolve, we log a warning and skip the bind, and a
-/// command whose env names no bus gets [`SESSION_BUS_OFF_ADDRESS`]; the
-/// agent's libsecret-using tools will then fail with the same "no bus"
+/// If that finds none, we log a warning and skip the bind, and a command
+/// whose env names no bus gets [`SESSION_BUS_OFF_ADDRESS`], as does any
+/// command when `session_bus_socket` refuses the bus; the agent's libsecret-using tools will then fail with the same "no bus"
 /// error they would have without the toggle, and can escalate via
 /// `workspace_requestUserInput`. This makes the toggle meaningful only
 /// where a session bus actually exists — desktop Linux — and a graceful
 /// no-op everywhere else (headless servers, containers, WSL).
-fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -> Option<PathBuf> {
-    if !matches!(command.profile.session_bus, SandboxSessionBusMode::Allow) {
+fn append_session_bus_bind(
+    args: &mut Vec<OsString>,
+    command: &SandboxCommand,
+    var_run_link: bool,
+) -> Option<PathBuf> {
+    let profile = &command.profile;
+    if !matches!(profile.session_bus, SandboxSessionBusMode::Allow) {
         return None;
     }
-    let bound = match &command.profile.session_bus_proxy {
-        Some(proxy) => Some((proxy.socket.clone(), proxy.bus.clone())),
-        None => {
-            super::session_bus_socket(&command.profile.filesystem).map(|bus| (bus.clone(), bus))
+    if let Some(proxy) = &profile.session_bus_proxy {
+        return Some(append_bus_proxy_bind(args, proxy));
+    }
+    let bus = super::session_bus_socket(&profile.filesystem, profile.scratch_tmp.as_deref());
+    let refused = match bus {
+        Ok(bus) => {
+            append_allowed_socket_binds(args, std::slice::from_ref(&bus), var_run_link);
+            return Some(bus.host);
         }
+        Err(skip) => matches!(skip, SocketSkip::Refused(_)),
     };
-    if bound.is_none()
-        && !matches!(command.profile.network, SandboxNetworkMode::Host)
+    if !matches!(profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .is_ok_and(|addr| addr.contains("unix:abstract="))
     {
@@ -649,36 +654,37 @@ fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -
              Allowlist, libsecret-using tools will fail."
         );
     }
-    let Some((socket, bus)) = bound else {
-        tracing::warn!(
-            "Sandbox session_bus is Allow but no usable path-based D-Bus session bus socket \
-             was found on the host (neither parsed from DBUS_SESSION_BUS_ADDRESS nor \
-             at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
-             a no-op here."
-        );
-        if !command.profile.env.names_session_bus() {
-            args.extend([
-                os("--setenv"),
-                os("DBUS_SESSION_BUS_ADDRESS"),
-                os(SESSION_BUS_OFF_ADDRESS),
-            ]);
-        }
-        return None;
-    };
-    for dir in private_parent_dirs_for(&bus) {
+    tracing::warn!(
+        "Sandbox session_bus is Allow but no usable path-based D-Bus session bus socket \
+         was found on the host (neither parsed from DBUS_SESSION_BUS_ADDRESS nor \
+         at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
+         a no-op here."
+    );
+    if refused || !profile.env.names_session_bus() {
+        args.extend([
+            os("--setenv"),
+            os("DBUS_SESSION_BUS_ADDRESS"),
+            os(SESSION_BUS_OFF_ADDRESS),
+        ]);
+    }
+    None
+}
+
+/// Keyring only: the proxy's socket where the session bus is, and the
+/// address that names it, whatever the host's address says besides.
+fn append_bus_proxy_bind(args: &mut Vec<OsString>, proxy: &SessionBusProxy) -> PathBuf {
+    for dir in private_parent_dirs_for(&proxy.bus) {
         args.extend([os("--dir"), dir.into_os_string()]);
     }
-    let mut address = OsString::from("unix:path=");
-    address.push(&bus);
     args.extend([
         os("--ro-bind"),
-        os(socket),
-        os(&bus),
+        os(&proxy.socket),
+        os(&proxy.bus),
         os("--setenv"),
         os("DBUS_SESSION_BUS_ADDRESS"),
-        address,
+        os(super::bus_proxy::bus_address(&proxy.bus)),
     ]);
-    Some(bus)
+    proxy.bus.clone()
 }
 
 /// Locate the host's D-Bus session bus socket on the filesystem. Returns
@@ -696,8 +702,8 @@ pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
             let component = component.trim();
             if let Some(rest) = component.strip_prefix("unix:") {
                 for kv in rest.split(',') {
-                    if let Some(path) = kv.trim().strip_prefix("path=") {
-                        let path = PathBuf::from(path);
+                    let path = kv.trim().strip_prefix("path=");
+                    if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
                         if path.exists() {
                             return Some(path);
                         }
@@ -706,8 +712,8 @@ pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
             }
         }
     }
-    // Fallback for environments where DBUS_SESSION_BUS_ADDRESS isn't set
-    // but the systemd-managed bus still exists at the conventional path.
+    // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but the
+    // systemd-managed bus is at the conventional path.
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let candidate = PathBuf::from(runtime_dir).join("bus");
         if candidate.exists() {
@@ -845,8 +851,7 @@ fn os(value: impl AsRef<OsStr>) -> OsString {
 mod tests {
     use super::*;
     use crate::assistant::sandbox::{
-        built_helper, with_dbus_env, AllowedSocket, SandboxEnv, SandboxPathGrant, SandboxProfile,
-        SessionBusProxy, SocketPolicy,
+        built_helper, with_dbus_env, SandboxEnv, SandboxPathGrant, SandboxProfile, SocketPolicy,
     };
 
     fn sample_command() -> SandboxCommand {
@@ -1282,10 +1287,10 @@ mod tests {
         let bus_str = bus_path.to_string_lossy().into_owned();
         let triple_idx = rendered
             .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[1] == bus_str && w[2] == bus_str);
+            .position(|w| w[0] == "--ro-bind-try" && w[1] == bus_str && w[2] == bus_str);
         assert!(
             triple_idx.is_some(),
-            "session_bus Allow should emit --ro-bind <path> <path> at the resolved socket; rendered: {rendered:?}"
+            "session_bus Allow should emit --ro-bind-try <path> <path> at the resolved socket; rendered: {rendered:?}"
         );
     }
 
@@ -1344,10 +1349,9 @@ mod tests {
         let off_path = SESSION_BUS_OFF_ADDRESS.strip_prefix("unix:path=").unwrap();
         assert!(!args.iter().any(|arg| arg == off_path), "{args:?}");
 
-        // An empty or `autolaunch:` host address names no bus either, nor does
-        // the path of one that is not bound; the off address comes after it
-        // and replaces it.
-        for host in ["", "autolaunch:", "unix:path=/nonexistent/bus"] {
+        // An empty or `autolaunch:` host address names no bus either; the
+        // off address comes after it and replaces it.
+        for host in ["", "autolaunch:"] {
             command.profile.env = SandboxEnv::filtered_from_iter(
                 [("DBUS_SESSION_BUS_ADDRESS", host)],
                 &command.cwd,
@@ -1384,10 +1388,60 @@ mod tests {
         }
     }
 
+    /// Full gives the command the host's address as it is, whatever else the
+    /// host has, and binds the bus where the address names it; but no address
+    /// survives a refused bus, here one a command could swap through `/tmp`.
+    #[test]
+    fn full_keeps_the_hosts_address_unless_its_bus_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bus = root.join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
+        let named = root.join("a,b");
+        std::os::unix::fs::symlink(&bus, &named).unwrap();
+        let mut command = sample_command();
+        command.profile.session_bus = SandboxSessionBusMode::Allow;
+        let mut args = |host: &str, scratch: Option<&Path>| {
+            command.profile.scratch_tmp = scratch.map(Path::to_path_buf);
+            command.profile.env = SandboxEnv::filtered_from_iter(
+                [("DBUS_SESSION_BUS_ADDRESS", host)],
+                &command.cwd,
+                SandboxSessionBusMode::Allow,
+            );
+            rendered(&with_dbus_env(Some(host), Some(&root), || {
+                bwrap_args(&command).unwrap()
+            }))
+        };
+        let address = |args: &[String]| {
+            let set = args
+                .windows(3)
+                .rfind(|w| w[1] == "DBUS_SESSION_BUS_ADDRESS");
+            set.unwrap()[2].clone()
+        };
+
+        let path = bus.display();
+        for host in [
+            format!("unix:guid=0123,path={path}"),
+            format!("unix:path=/nonexistent;unix:path={path},guid=0123"),
+            "unix:abstract=/tmp/dbus-x".to_string(),
+        ] {
+            assert_eq!(address(&args(&host, None)), host);
+            assert_eq!(address(&args(&host, Some(&root))), SESSION_BUS_OFF_ADDRESS);
+        }
+
+        let args = args(&format!("unix:path={}/a%2Cb", root.display()), None);
+        let bind = [
+            "--ro-bind-try",
+            bus.to_str().unwrap(),
+            named.to_str().unwrap(),
+        ];
+        assert!(args.windows(3).any(|w| w == bind), "{args:?}");
+    }
+
     #[test]
     fn keyring_only_binds_the_proxy_at_the_bus_path_and_not_the_bus() {
         let temp = tempfile::tempdir().unwrap();
-        let bus = temp.path().join("bus");
+        let bus = temp.path().join("bus,1");
         let host_bus = temp.path().join("host-bus");
         std::fs::write(&host_bus, "").unwrap();
         let mut command = sample_command();
@@ -1408,7 +1462,7 @@ mod tests {
                 .any(|w| w == ["--ro-bind", "/c/.clai-net/bus-1.sock", bus.as_str()]),
             "{args:?}"
         );
-        let address = format!("unix:path={bus}");
+        let address = format!("unix:path={}", bus.replace(',', "%2c"));
         assert!(
             args.windows(3)
                 .any(|w| w == ["--setenv", "DBUS_SESSION_BUS_ADDRESS", address.as_str()]),
@@ -1874,7 +1928,7 @@ print(reach(sys.argv[1]), reach(chr(0) + sys.argv[2]), reach("/tmp/own.sock"))
         .unwrap();
         let filesystem = &command.profile.filesystem;
         let (mut allowed, skipped) =
-            super::super::granted_sockets(&[home.clone(), socket.clone()], filesystem);
+            super::super::granted_sockets(&[home.clone(), socket.clone()], filesystem, None);
         assert_eq!(
             allowed,
             [AllowedSocket {
@@ -2084,7 +2138,7 @@ print(*out)
             None,
         );
         let names: Vec<PathBuf> = grants.iter().map(|(path, _)| path.clone()).collect();
-        let (allowed, skipped) = super::super::granted_sockets(&names, &profile.filesystem);
+        let (allowed, skipped) = super::super::granted_sockets(&names, &profile.filesystem, None);
         assert_eq!(allowed.len(), 2, "{allowed:?} {skipped:?}");
         profile.sockets = SocketPolicy {
             helper: Some(helper),

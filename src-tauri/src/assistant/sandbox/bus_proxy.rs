@@ -2,9 +2,11 @@
 //! outside the sandbox, forwarding only the Secret Service, and binds its
 //! socket where the session bus is, so clients find it as usual.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -45,8 +47,9 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 pub(crate) fn plan(
     workspace_root: &Path,
     filesystem: &super::filesystem::EffectiveFilesystemPolicy,
+    scratch: Option<&Path>,
 ) -> Result<Option<SessionBusProxy>, String> {
-    let Some(bus) = super::session_bus_socket(filesystem) else {
+    let Ok(bus) = super::session_bus_socket(filesystem, scratch) else {
         return Ok(None);
     };
     if let Some(reason) = unavailable_reason() {
@@ -54,7 +57,10 @@ pub(crate) fn plan(
     }
     let socket = super::helper::bus_socket(workspace_root)
         .ok_or("CLAI cannot make a private directory for the keyring proxy socket")?;
-    Ok(Some(SessionBusProxy { bus, socket }))
+    Ok(Some(SessionBusProxy {
+        bus: bus.host,
+        socket,
+    }))
 }
 
 /// A running proxy. Dropping it stops the proxy and removes its socket.
@@ -140,16 +146,44 @@ impl Drop for BusProxy {
 
 /// The proxy's arguments: it reports on `write_fd`, and with `--filter`
 /// forwards only calls to the keyring; everything else on the bus is hidden.
-fn proxy_args(write_fd: i32, plan: &SessionBusProxy) -> Vec<std::ffi::OsString> {
-    let mut address = std::ffi::OsString::from("unix:path=");
-    address.push(&plan.bus);
+fn proxy_args(write_fd: i32, plan: &SessionBusProxy) -> Vec<OsString> {
     vec![
         format!("--fd={write_fd}").into(),
-        address,
+        bus_address(&plan.bus).into(),
         plan.socket.clone().into(),
         "--filter".into(),
         format!("--talk={KEYRING}").into(),
     ]
+}
+
+/// The D-Bus address of the socket at `path`. A comma, for one, would end the
+/// path, so all but the plainest bytes are written as `%` and two hex digits.
+pub(super) fn bus_address(path: &Path) -> String {
+    let mut address = "unix:path=".to_string();
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.".contains(&byte) {
+            address.push(char::from(byte));
+        } else {
+            address.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    address
+}
+
+/// The path written as `value` in a D-Bus address, see [`bus_address`].
+/// `None` when a `%` starts no byte, which no D-Bus client accepts.
+pub(super) fn unescape_path(value: &str) -> Option<PathBuf> {
+    let mut bytes = value.bytes();
+    let mut path = Vec::new();
+    while let Some(byte) = bytes.next() {
+        path.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            byte
+        });
+    }
+    Some(OsString::from_vec(path).into())
 }
 
 fn pipe() -> Result<(File, OwnedFd), String> {
@@ -299,9 +333,12 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
+        // A name that an address must escape.
+        let named = dir.path().join("a,b%41 bus");
+        std::os::unix::fs::symlink(&bus.socket, &named).unwrap();
         let plan = SessionBusProxy {
             socket: dir.path().join("proxy.sock"),
-            bus: bus.socket.clone(),
+            bus: named,
         };
         let proxy = BusProxy::start(&plan).unwrap();
         assert_eq!(ping(&plan.socket, KEYRING), Ok("('pong',)".to_string()));
@@ -316,6 +353,40 @@ mod tests {
         drop(proxy);
         assert!(!plan.socket.exists());
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    /// Commands write in the directory behind their `/tmp`: a bus there is
+    /// none to filter.
+    #[test]
+    fn a_bus_in_the_scratch_directory_is_not_filtered() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bus = root.join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
+        let workspace = root.join("ws");
+        let filesystem =
+            super::super::filesystem::EffectiveFilesystemPolicy::compile(&workspace, &[], None)
+                .unwrap();
+        let plan = super::super::with_dbus_env(Some(&bus_address(&bus)), None, || {
+            plan(&workspace, &filesystem, Some(&root))
+        });
+        assert_eq!(plan, Ok(None));
+    }
+
+    #[test]
+    fn an_address_names_the_same_path_when_read_back() {
+        for (path, address) in [
+            ("/run/user/1000/bus", "unix:path=/run/user/1000/bus"),
+            ("/a,b;c%41 d", "unix:path=/a%2cb%3bc%2541%20d"),
+            ("/\u{e9}", "unix:path=/%c3%a9"),
+        ] {
+            assert_eq!(bus_address(Path::new(path)), address);
+            let value = address.strip_prefix("unix:path=").unwrap();
+            assert_eq!(unescape_path(value).as_deref(), Some(Path::new(path)));
+        }
+        for broken in ["/a%", "/a%4", "/a%zz"] {
+            assert_eq!(unescape_path(broken), None, "{broken}");
+        }
     }
 
     #[test]

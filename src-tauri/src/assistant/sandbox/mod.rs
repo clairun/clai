@@ -139,10 +139,11 @@ fn socket_hint_places(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf>
 pub(crate) fn granted_sockets(
     grants: &[std::path::PathBuf],
     filesystem: &filesystem::EffectiveFilesystemPolicy,
+    scratch: Option<&std::path::Path>,
 ) -> (Vec<AllowedSocket>, Vec<String>) {
     let (mut sockets, mut refused) = (Vec::new(), Vec::new());
     for path in grants {
-        match host_socket(path, filesystem) {
+        match host_socket(path, filesystem, scratch) {
             Ok(host) => {
                 let socket = AllowedSocket {
                     path: path.clone(),
@@ -168,18 +169,24 @@ pub(crate) fn granted_sockets(
 
 /// The Unix socket `path` names on the host, resolved, when a command may be
 /// handed it. Every host socket bound into the sandbox passes here: those
-/// binds come after the masks and would show through them.
+/// binds come after the masks and would show through them. Commands write in
+/// `scratch` too, the host directory behind their `/tmp`.
 #[cfg(target_os = "linux")]
 fn host_socket(
     path: &std::path::Path,
     filesystem: &filesystem::EffectiveFilesystemPolicy,
+    scratch: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, SocketSkip> {
     use std::os::unix::fs::FileTypeExt;
     if !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
         return Err(SocketSkip::Absent);
     }
+    let scratch = scratch.and_then(|dir| dir.canonicalize().ok());
     let host = resolve_unwritable(path, &|dir| {
         filesystem.covers(dir, crate::config::FilesystemPathAccess::ReadWrite)
+            || scratch
+                .as_ref()
+                .is_some_and(|scratch| dir.starts_with(scratch))
     })?;
     if filesystem.is_credentials(&host) || filesystem.is_agents_craft(&host) {
         return Err(SocketSkip::Refused(
@@ -189,21 +196,19 @@ fn host_socket(
     Ok(host)
 }
 
-/// The host's session bus, when it has one with a socket file that a command
-/// may be handed.
+/// The host's session bus: its socket file, when a command may be handed it.
 #[cfg(target_os = "linux")]
 fn session_bus_socket(
     filesystem: &filesystem::EffectiveFilesystemPolicy,
-) -> Option<std::path::PathBuf> {
-    let bus = linux_bwrap::resolve_session_bus_socket()?;
-    match host_socket(&bus, filesystem) {
-        Ok(host) => Some(host),
-        Err(SocketSkip::Absent) => None,
-        Err(SocketSkip::Refused(reason)) => {
-            tracing::warn!("Session bus refused: {}: {reason}", bus.display());
-            None
+    scratch: Option<&std::path::Path>,
+) -> Result<AllowedSocket, SocketSkip> {
+    let path = linux_bwrap::resolve_session_bus_socket().ok_or(SocketSkip::Absent)?;
+    let host = host_socket(&path, filesystem, scratch).inspect_err(|skip| {
+        if let SocketSkip::Refused(reason) = skip {
+            tracing::warn!("Session bus refused: {}: {reason}", path.display());
         }
-    }
+    })?;
+    Ok(AllowedSocket { path, host })
 }
 
 /// Why a host socket is left out of a command.
@@ -536,7 +541,7 @@ mod tests {
             run.clone(),
         ];
         assert_eq!(
-            granted_sockets(&grants, &writing_in(&home.join("ws"))),
+            granted_sockets(&grants, &writing_in(&home.join("ws")), None),
             (
                 vec![
                     AllowedSocket {
@@ -578,7 +583,7 @@ mod tests {
             outside.join("via.sock"),
             root.join("run/bus"),
         ];
-        let (allowed, refused) = granted_sockets(&grants, &writing_in(&workspace));
+        let (allowed, refused) = granted_sockets(&grants, &writing_in(&workspace), None);
         assert_eq!(
             allowed,
             [AllowedSocket {
@@ -593,7 +598,8 @@ mod tests {
         }
 
         // Without the writable check both links would hand over the bus.
-        let (allowed, _) = granted_sockets(&grants[..2], &writing_in(&root.join("elsewhere")));
+        let (allowed, _) =
+            granted_sockets(&grants[..2], &writing_in(&root.join("elsewhere")), None);
         assert!(allowed.iter().all(|socket| socket.host == bus));
         assert_eq!(allowed.len(), 2);
     }
@@ -615,10 +621,11 @@ mod tests {
         std::os::unix::fs::symlink(&dir, links.join("link")).unwrap();
 
         let (allowed, refused) =
-            granted_sockets(std::slice::from_ref(&socket), &writing_in(&socket));
+            granted_sockets(std::slice::from_ref(&socket), &writing_in(&socket), None);
         assert_eq!(allowed.len(), 1, "{refused:?}");
 
-        let (allowed, refused) = granted_sockets(std::slice::from_ref(&socket), &writing_in(&dir));
+        let (allowed, refused) =
+            granted_sockets(std::slice::from_ref(&socket), &writing_in(&dir), None);
         assert!(allowed.is_empty());
         assert!(
             refused[0].contains(&format!("can write at {}", dir.display())),
@@ -626,9 +633,17 @@ mod tests {
         );
         // The directory that holds a symlink on the way counts too.
         let (allowed, refused) =
-            granted_sockets(&[links.join("link/docker.sock")], &writing_in(&links));
+            granted_sockets(&[links.join("link/docker.sock")], &writing_in(&links), None);
         assert!(allowed.is_empty());
         assert_eq!(refused.len(), 1);
+        // So does the directory behind the sandbox's `/tmp`, by any name.
+        let (allowed, refused) = granted_sockets(
+            &[socket],
+            &writing_in(&root.join("ws")),
+            Some(&links.join("link")),
+        );
+        assert!(allowed.is_empty());
+        assert!(refused[0].contains("can write at"), "{refused:?}");
     }
 
     #[cfg(target_os = "linux")]
