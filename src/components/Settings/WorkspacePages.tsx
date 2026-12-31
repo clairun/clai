@@ -14,6 +14,7 @@ import { Switch } from './ListEditors';
 import { useReportDirty, type SectionHandle } from './sectionHandle';
 import type { ScheduleKind, WorkspaceDetails } from '../../generated/bindings';
 import type { WorkspaceList } from '../../layouts/FleetLayout';
+import { formatTimeUntil } from '../../utils/scheduleFormat';
 import form from './SettingsForm.module.css';
 import styles from './WorkspacePages.module.css';
 import { useFleetActivityStore } from '../../stores/fleetActivityStore';
@@ -234,17 +235,10 @@ const formatAbsolute = (ms: number): string => {
   });
 };
 
-// "in 3h" / "in 2d"; past 30 days the absolute date says enough.
-const formatRelative = (ms: number): string => {
-  const delta = ms - Date.now();
-  if (!Number.isFinite(delta) || delta <= 0) return 'now';
-  const min = Math.round(delta / 60_000);
-  if (min < 60) return `in ${min}m`;
-  const hr = Math.round(min / 60);
-  if (hr < 48) return `in ${hr}h`;
-  const day = Math.round(hr / 24);
-  return day < 30 ? `in ${day}d` : '';
-};
+const secondsUntil = (ms: number): number => Math.floor((ms - Date.now()) / 1000);
+
+// Longest delay a browser timer takes; a larger one would fire at once.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export const SchedulePage = ({
   ref,
@@ -286,6 +280,7 @@ export const SchedulePage = ({
   }, [details?.scheduleEnabled, savedKind]);
 
   // Next fire times for the cron being typed, so it can be checked before Save.
+  // Fetched again when the first one passes, so no passed time stays listed.
   useEffect(() => {
     const expression = draft.type === 'cron' ? draft.expression.trim() : '';
     const timezone = draft.type === 'cron' ? draft.timezone.trim() : '';
@@ -296,22 +291,39 @@ export const SchedulePage = ({
       return undefined;
     }
     let cancelled = false;
-    invoke('workspace_preview_schedule', { kind: { type: 'cron', expression, timezone }, count: 3 })
-      .then((times) => {
-        if (cancelled) return;
-        setPreview(Array.isArray(times) ? times : []);
-        setPreviewError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setPreview([]);
-        setPreviewError(errText(err, 'Invalid schedule.'));
-      });
-    return () => { cancelled = true; };
+    let timer: number | undefined;
+    const load = () => {
+      invoke('workspace_preview_schedule', { kind: { type: 'cron', expression, timezone }, count: 3 })
+        .then((times) => {
+          if (cancelled) return;
+          const next: number[] = Array.isArray(times) ? times : [];
+          setPreview(next);
+          setPreviewError(null);
+          const [first] = next;
+          if (first === undefined) return;
+          // At least a second, so a time that is already past cannot refetch in a tight loop.
+          const delay = Math.min(Math.max(first - Date.now(), 1000), MAX_TIMER_MS);
+          timer = window.setTimeout(load, delay);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setPreview([]);
+          setPreviewError(errText(err, 'Invalid schedule.'));
+        });
+    };
+    load();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [enabled, draft]);
 
   const paused = !!details?.schedulePaused;
   const savedOn = !!details?.scheduleEnabled;
+  const scheduleError = details?.scheduleError;
+  const [statusText, statusDot] = scheduleError
+    ? ['Invalid schedule', styles.dotInvalid]
+    : paused ? ['Paused', styles.dotPaused] : ['Running', styles.dotRunning];
 
   useReportDirty(
     enabled !== savedOn || JSON.stringify(draft) !== JSON.stringify(draftFrom(details?.scheduleKind)),
@@ -502,11 +514,8 @@ export const SchedulePage = ({
                 <>
                   <div className={styles.status}>
                     <span className={styles.statusLabel}>
-                      <span
-                        className={`${styles.dot} ${paused ? styles.dotPaused : styles.dotRunning}`}
-                        aria-hidden="true"
-                      />
-                      {paused ? 'Paused' : 'Running'}
+                      <span className={`${styles.dot} ${statusDot}`} aria-hidden="true" />
+                      {statusText}
                     </span>
                     <span className={styles.statusActions}>
                       {!paused && (
@@ -535,6 +544,14 @@ export const SchedulePage = ({
                       </button>
                     </span>
                   </div>
+                  {scheduleError && (
+                    <>
+                      <p className={form.lede}>
+                        No next run can be planned. Correct the schedule and save. If a run was already scheduled, it may still start once.
+                      </p>
+                      <p className={form.lede}>{scheduleError}</p>
+                    </>
+                  )}
                   {runNowSkipped && <p role="status">Run now skipped: session busy</p>}
                 </>
               ) : (
@@ -560,7 +577,7 @@ export const SchedulePage = ({
                     {preview.map((ms) => (
                       <li key={ms}>
                         <span>{formatAbsolute(ms)}</span>
-                        <span className={styles.previewRelative}>{formatRelative(ms)}</span>
+                        <span className={styles.previewRelative}>{formatTimeUntil(secondsUntil(ms))}</span>
                       </li>
                     ))}
                   </ol>

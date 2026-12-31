@@ -110,6 +110,7 @@ const entry = (
   scheduleEnabled: false,
   schedulePaused: false,
   scheduleKind: null,
+  scheduleError: null,
   nextRunInSeconds: null,
   unread: false,
   starred: false,

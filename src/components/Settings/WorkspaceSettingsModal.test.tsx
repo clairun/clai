@@ -264,6 +264,16 @@ describe('WorkspaceSettingsModal schedule summary', () => {
     renderModal(undefined, { scheduleEnabled: true, schedulePaused, scheduleKind });
     expect(navItem(/^Schedule/)).toHaveTextContent(`Schedule${summary}`);
   });
+
+  it.each([false, true])('summarises an invalid schedule as Invalid (paused: %s)', (schedulePaused) => {
+    renderModal(undefined, {
+      scheduleEnabled: true,
+      schedulePaused,
+      scheduleKind: { type: 'cron', expression: '0 9 * * * 2026', timezone: localZone },
+      scheduleError: 'Invalid cron expression',
+    });
+    expect(navItem(/^Schedule/)).toHaveTextContent(/^ScheduleInvalid$/);
+  });
 });
 
 describe('WorkspaceSettingsModal navigation and per-page save', () => {

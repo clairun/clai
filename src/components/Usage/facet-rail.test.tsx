@@ -109,6 +109,29 @@ describe('FacetRail', () => {
     expect(screen.getByRole('radio', { name: 'Including subtasks' })).toBeChecked();
   });
 
+  it('keeps the subtasks choice above the task list, enabled only while a task is ticked', async () => {
+    const user = userEvent.setup();
+    const facets = withTasks(10);
+    facets.task.values.push(...manyTasks(1).map((task) => ({ ...task, key: ['A'], label: 'Workspace chat (no task)' })));
+    render(<Harness facets={facets} />);
+    const scope = screen.getByRole('radiogroup', { name: 'Task scope' });
+    const radios = within(scope).getAllByRole('radio');
+    const expectEnabled = (enabled: boolean) => radios.forEach((radio) => expect(radio).toHaveProperty('disabled', !enabled));
+    for (const below of [screen.getByRole('searchbox', { name: 'Find task' }), screen.getByRole('list', { name: 'Task' })]) {
+      expect(scope.compareDocumentPosition(below)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    expect(radios[0]).toBeChecked();
+    expectEnabled(false);
+    await user.click(screen.getByRole('checkbox', { name: /^Workspace chat/ }));
+    expectEnabled(false);
+    await user.click(screen.getByRole('checkbox', { name: /^Task 1,/ }));
+    expectEnabled(true);
+    await user.click(screen.getByRole('checkbox', { name: /^Task 1,/ }));
+    expectEnabled(false);
+    await user.click(button(/^Task/));
+    expect(screen.queryByRole('radiogroup')).toBeNull();
+  });
+
   it('shows six values and the ticked ones until asked for all', async () => {
     const user = userEvent.setup();
     render(<Harness facets={withTasks(10)} initial={{ task: [{ key: ['A', 't8'], label: 'Task 8' }] }} />);

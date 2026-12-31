@@ -46,6 +46,7 @@ const agentLabel = (agent: WorkspaceAgentResponse): string => (
 
 const scheduleSummary = (details: WorkspaceDetails | null): string => {
   if (!details?.scheduleEnabled) return 'Off';
+  if (details.scheduleError) return 'Invalid';
   const cadence = formatScheduleCadence(details.scheduleKind);
   const when = cadence ? cadence.charAt(0).toUpperCase() + cadence.slice(1) : 'On';
   return details.schedulePaused ? `${when} · paused` : when;
