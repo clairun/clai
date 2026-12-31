@@ -67,6 +67,8 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
         {selected.length > 0 && <small>{selected.length} selected</small>}
       </button>
       <div id={id} hidden={!open}>
+        {facet === 'task' && <TaskScope descendants={descendants} disabled={!selected.some(({ key }) => key.length > 1)}
+          onChange={onDescendantsChange} />}
         {(long || searched) && <input type="search" className={form.input} placeholder="Find…"
           aria-label={`Find ${name.toLowerCase()}`} value={search} onFocus={() => setSearched(true)}
           onChange={(event) => setSearch(event.target.value)} />}
@@ -100,8 +102,6 @@ function Facet({ facet, values, selected, descendants, measure, updating, onTogg
           Showing {values.values.length.toLocaleString()} of {(values.values.length + values.more).toLocaleString()}, largest
           first. Narrow the range to find others.
         </p>}
-        {facet === 'task' && selected.some(({ key }) => key.length > 1)
-          && <TaskScope descendants={descendants} onChange={onDescendantsChange} />}
       </div>
     </section>
   );
