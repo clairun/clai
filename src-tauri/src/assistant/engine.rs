@@ -92,8 +92,18 @@ pub(super) async fn run_session_turn(
     let session = repository::get_session(&deps.pool, &input.session_id)
         .await?
         .ok_or_else(|| AssistantEngineError::SessionNotFound(input.session_id.clone()))?;
-    let Some(connection) = deps.provider_connection(&input.connection_id) else {
-        let error = AssistantEngineError::ProviderNotConfigured(input.connection_id.clone());
+    let task_turn = input.trigger == RunTrigger::WorkspaceTask;
+    let connection = deps
+        .provider_connection(&input.connection_id)
+        .filter(|connection| connection.enabled || !task_turn);
+    let Some(connection) = connection else {
+        let error = if task_turn {
+            AssistantEngineError::RunConfig(
+                "The model connection of this task was deleted or turned off.".to_string(),
+            )
+        } else {
+            AssistantEngineError::ProviderNotConfigured(input.connection_id.clone())
+        };
         return fail_before_start(deps, &session, &input, error).await;
     };
     let task = workspace_tasks_repo::load_task_for_session(&deps.pool, &session.id).await?;

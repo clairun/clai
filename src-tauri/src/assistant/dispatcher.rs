@@ -40,7 +40,8 @@ pub enum Kick {
         /// The task whose new cycle this run is, in a task session.
         task: Option<Box<WorkspaceTaskRow>>,
     },
-    /// Signals are pending but their provider connection no longer exists.
+    /// Signals are pending in a session that is not a task's, but their
+    /// provider connection no longer exists.
     Deferred,
 }
 
@@ -218,6 +219,11 @@ pub(crate) async fn claim(
     if open.is_empty() {
         return Ok(Kick::Idle);
     }
+    // A task session is linked when it is created, so this read cannot go
+    // stale.
+    let task_session = workspace_tasks_repo::load_task_for_session(pool, session_id)
+        .await?
+        .is_some();
     // Signals without a connection (task events) run on the session's
     // latest connection.
     let connection_id = match open
@@ -227,7 +233,12 @@ pub(crate) async fn claim(
         Some(connection_id) => Some(connection_id),
         None => repository::latest_run_connection_id(pool, session_id).await?,
     };
-    let Some(connection) = connection_id.as_deref().and_then(&connection) else {
+    let route = connection_id.and_then(|id| match connection(&id) {
+        Some(connection) => Some((id, connection.protocol_id, connection.model_id)),
+        // The engine fails the turn, so whoever waits for the task is told.
+        None => task_session.then(|| (id, String::new(), String::new())),
+    });
+    let Some((connection_id, protocol_id, model_id)) = route else {
         tracing::warn!(
             session_id,
             "Pending messages have no usable provider connection; leaving them pending"
@@ -235,11 +246,7 @@ pub(crate) async fn claim(
         return Ok(Kick::Deferred);
     };
 
-    // A task session is linked when it is created, so this read cannot go
-    // stale. Its runs keep the task trigger: it selects the task prompt.
-    let task_session = workspace_tasks_repo::load_task_for_session(pool, session_id)
-        .await?
-        .is_some();
+    // A task's runs keep the task trigger: it selects the task prompt.
     let trigger = if task_session {
         RunTrigger::WorkspaceTask
     } else {
@@ -256,9 +263,9 @@ pub(crate) async fn claim(
             session_id: session_id.to_string(),
             status: RunStatus::Queued,
             trigger,
-            connection_id: connection.id.clone(),
-            protocol_id: connection.protocol_id.clone(),
-            model_id: connection.model_id.clone(),
+            connection_id: connection_id.clone(),
+            protocol_id,
+            model_id,
             error: None,
         },
     )
@@ -271,7 +278,7 @@ pub(crate) async fn claim(
             None => Kick::Idle,
         });
     };
-    let message_ids = signals::claim_batch(&mut tx, session_id, &run.id, &connection.id).await?;
+    let message_ids = signals::claim_batch(&mut tx, session_id, &run.id, &connection_id).await?;
     if message_ids.is_empty() {
         // Claimed by a run that started and ended since the read above.
         return Ok(Kick::Idle);
