@@ -617,9 +617,10 @@ fn append_runtime_file_binds(args: &mut Vec<OsString>) {
 /// the kernel-managed abstract namespace); it is network-namespace-scoped, so
 /// it stays reachable with `--share-net` (Host network).
 ///
-/// If that finds none, we log a warning and skip the bind, and a command
-/// whose env names no bus gets [`SESSION_BUS_OFF_ADDRESS`], as does any
-/// command when `session_bus_socket` refuses the bus; the agent's libsecret-using tools will then fail with the same "no bus"
+/// If that finds none, or `session_bus_socket` refuses it, we log a warning
+/// and skip the bind. The command gets [`SESSION_BUS_OFF_ADDRESS`] if its env
+/// names no bus or its address names the refused socket; the agent's
+/// libsecret-using tools will then fail with the same "no bus"
 /// error they would have without the toggle, and can escalate via
 /// `workspace_requestUserInput`. This makes the toggle meaningful only
 /// where a session bus actually exists — desktop Linux — and a graceful
@@ -637,12 +638,14 @@ fn append_session_bus_bind(
         return Some(append_bus_proxy_bind(args, proxy));
     }
     let bus = super::session_bus_socket(&profile.filesystem, profile.scratch_tmp.as_deref());
-    let refused = match bus {
+    let address_refused = match bus {
         Ok(bus) => {
             append_allowed_socket_binds(args, std::slice::from_ref(&bus), var_run_link);
             return Some(bus.host);
         }
-        Err(skip) => matches!(skip, SocketSkip::Refused(_)),
+        // A refused fallback says nothing about the address, which may name
+        // an abstract bus the command can reach.
+        Err(skip) => matches!(skip, SocketSkip::Refused(_)) && address_bus_socket().is_some(),
     };
     if !matches!(profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -660,7 +663,7 @@ fn append_session_bus_bind(
          at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
          a no-op here."
     );
-    if refused || !profile.env.names_session_bus() {
+    if address_refused || !profile.env.names_session_bus() {
         args.extend([
             os("--setenv"),
             os("DBUS_SESSION_BUS_ADDRESS"),
@@ -691,33 +694,34 @@ fn append_bus_proxy_bind(args: &mut Vec<OsString>, proxy: &SessionBusProxy) -> P
 /// None if the bus is abstract-socket-only (no file to bind) or simply
 /// absent on this host. Not checked: only `session_bus_socket` calls it.
 pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
-    if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
-        let addr = addr.to_string_lossy();
-        // Address format: `transport:key=value,key=value;transport:...`.
-        // Each address can be tried in order; we take the first
-        // `unix:path=...` entry. `unix:abstract=...` exists too but
-        // can't be bind-mounted; abstract sockets reach the sandbox via
-        // the shared network namespace already, so no action needed.
-        for component in addr.split(';') {
-            let component = component.trim();
-            if let Some(rest) = component.strip_prefix("unix:") {
-                for kv in rest.split(',') {
-                    let path = kv.trim().strip_prefix("path=");
-                    if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
-                        if path.exists() {
-                            return Some(path);
-                        }
+    address_bus_socket().or_else(|| {
+        // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but
+        // the systemd-managed bus is at the conventional path.
+        let candidate = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("bus");
+        candidate.exists().then_some(candidate)
+    })
+}
+
+/// The first existing file `DBUS_SESSION_BUS_ADDRESS` names.
+fn address_bus_socket() -> Option<PathBuf> {
+    let addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+    let addr = addr.to_string_lossy();
+    // Address format: `transport:key=value,key=value;transport:...`.
+    // Each address can be tried in order; we take the first
+    // `unix:path=...` entry. `unix:abstract=...` exists too but
+    // can't be bind-mounted; abstract sockets reach the sandbox via
+    // the shared network namespace already, so no action needed.
+    for component in addr.split(';') {
+        let component = component.trim();
+        if let Some(rest) = component.strip_prefix("unix:") {
+            for kv in rest.split(',') {
+                let path = kv.trim().strip_prefix("path=");
+                if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
+                    if path.exists() {
+                        return Some(path);
                     }
                 }
             }
-        }
-    }
-    // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but the
-    // systemd-managed bus is at the conventional path.
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let candidate = PathBuf::from(runtime_dir).join("bus");
-        if candidate.exists() {
-            return Some(candidate);
         }
     }
     None
@@ -1389,8 +1393,9 @@ mod tests {
     }
 
     /// Full gives the command the host's address as it is, whatever else the
-    /// host has, and binds the bus where the address names it; but no address
-    /// survives a refused bus, here one a command could swap through `/tmp`.
+    /// host has, and binds the bus where the address names it. An address that
+    /// names a refused bus, here one a command could swap through `/tmp`, is
+    /// replaced; an abstract one stays when only the fallback is refused.
     #[test]
     fn full_keeps_the_hosts_address_unless_its_bus_is_refused() {
         let temp = tempfile::tempdir().unwrap();
@@ -1401,6 +1406,7 @@ mod tests {
         std::os::unix::fs::symlink(&bus, &named).unwrap();
         let mut command = sample_command();
         command.profile.session_bus = SandboxSessionBusMode::Allow;
+        command.profile.network = SandboxNetworkMode::Host;
         let mut args = |host: &str, scratch: Option<&Path>| {
             command.profile.scratch_tmp = scratch.map(Path::to_path_buf);
             command.profile.env = SandboxEnv::filtered_from_iter(
@@ -1420,13 +1426,23 @@ mod tests {
         };
 
         let path = bus.display();
-        for host in [
-            format!("unix:guid=0123,path={path}"),
-            format!("unix:path=/nonexistent;unix:path={path},guid=0123"),
-            "unix:abstract=/tmp/dbus-x".to_string(),
+        for (host, names_the_bus) in [
+            (format!("unix:guid=0123,path={path}"), true),
+            (
+                format!("unix:path=/nonexistent;unix:path={path},guid=0123"),
+                true,
+            ),
+            ("unix:abstract=/tmp/dbus-x".to_string(), false),
         ] {
             assert_eq!(address(&args(&host, None)), host);
-            assert_eq!(address(&args(&host, Some(&root))), SESSION_BUS_OFF_ADDRESS);
+            let refused = args(&host, Some(&root));
+            let expected = if names_the_bus {
+                SESSION_BUS_OFF_ADDRESS
+            } else {
+                host.as_str()
+            };
+            assert_eq!(address(&refused), expected);
+            assert!(!refused.contains(&path.to_string()), "{refused:?}");
         }
 
         let args = args(&format!("unix:path={}/a%2Cb", root.display()), None);
