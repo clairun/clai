@@ -175,6 +175,70 @@ describe('FleetLayout starred launcher warnings', () => {
   });
 });
 
+describe('FleetLayout fullscreen terminal top', () => {
+  const WARNING = 'The app launcher could not be updated.';
+  const ERROR = 'The global pause state could not be saved.';
+  const CONTENT_TOP = 32;
+  // jsdom has no layout: a banner is taller the less width the rail leaves it.
+  const BANNER_HEIGHT: Record<string, number> = { '0px': 43, '52px': 58, '248px': 73 };
+  const cssVar = (name: string) => document.documentElement.style.getPropertyValue(name);
+  const terminalTop = () => cssVar('--fleet-content-top');
+
+  beforeEach(() => {
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const banners = [ERROR, WARNING].filter((message) => this.textContent?.includes(message));
+      const isBanners = banners.length > 0 && this.textContent === banners.join('');
+      const height = isBanners ? banners.length * BANNER_HEIGHT[cssVar('--fleet-rail-width')] : 700;
+      return new DOMRect(0, CONTENT_TOP, 900, height);
+    });
+    listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
+    getSchedulerPaused.mockResolvedValue(false);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const star = async () => {
+    const row = await screen.findByRole('button', { name: /^Alpha/ });
+    await userEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    await userEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: 'Star workspace' }));
+  };
+  const failToPause = async () => {
+    setSchedulerPaused.mockRejectedValueOnce(new Error(ERROR));
+    const pause = await screen.findByRole('button', { name: 'Pause all scheduled runs' });
+    await waitFor(() => expect(pause).toBeEnabled());
+    await userEvent.click(pause);
+    await screen.findByText(ERROR);
+  };
+
+  it('is below every banner showing, and back at the content top once they clear', async () => {
+    vi.mocked(workspaceClient.setWorkspaceStarred).mockResolvedValueOnce(WARNING).mockResolvedValueOnce(null);
+    vi.mocked(workspaceClient.createWorkspace).mockResolvedValue('a');
+    renderFleet();
+    expect(terminalTop()).toBe('32px');
+
+    await star();
+    await waitFor(() => expect(terminalTop()).toBe('105px'));
+    await failToPause();
+    await waitFor(() => expect(terminalTop()).toBe('178px'));
+
+    // Creating a workspace reads the list again, which clears the error only.
+    await userEvent.click(screen.getByRole('button', { name: 'New workspace' }));
+    await waitFor(() => expect(terminalTop()).toBe('105px'));
+    await star();
+    await waitFor(() => expect(terminalTop()).toBe('32px'));
+  });
+
+  it('follows a banner that wraps differently when the rail collapses or hides', async () => {
+    renderFleet();
+    await failToPause();
+    await waitFor(() => expect(terminalTop()).toBe('105px'));
+
+    await userEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }));
+    await waitFor(() => expect(terminalTop()).toBe('90px'));
+    await userEvent.keyboard('{Control>}{Shift>}F{/Shift}{/Control}');
+    await waitFor(() => expect(terminalTop()).toBe('75px'));
+  });
+});
+
 describe('FleetLayout new window action', () => {
   it('opens a second window for the chosen rail workspace', async () => {
     listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
