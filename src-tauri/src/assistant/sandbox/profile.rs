@@ -232,17 +232,20 @@ impl SandboxEnv {
         );
     }
 
-    /// Whether the command is given a session bus address to dial. An
-    /// empty address, or one whose entries are all `autolaunch:`, names
-    /// none: godbus autolaunches a private bus from `""` and `autolaunch:`.
+    /// Whether the command is given a session bus address it can dial when
+    /// no bus is bound. An entry that names a socket file (`unix:path=`) is
+    /// none, nor is an empty address or an `autolaunch:` entry: godbus
+    /// autolaunches a private bus from `""` and `autolaunch:`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn names_session_bus(&self) -> bool {
         self.vars
             .get("DBUS_SESSION_BUS_ADDRESS")
             .is_some_and(|address| {
-                address
-                    .split(';')
-                    .any(|entry| !entry.is_empty() && !entry.starts_with("autolaunch:"))
+                address.split(';').any(|entry| {
+                    !entry.is_empty()
+                        && !entry.starts_with("autolaunch:")
+                        && !entry.starts_with("unix:path=")
+                })
             })
     }
 

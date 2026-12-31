@@ -871,6 +871,7 @@ mod tests {
             access,
         };
         for grants in [
+            vec![],
             vec![grant(&home, SandboxPathAccess::ReadOnly)],
             vec![grant(&home, SandboxPathAccess::ReadWrite)],
             vec![grant(&app, SandboxPathAccess::ReadWrite)],

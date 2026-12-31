@@ -746,7 +746,7 @@ fn sandbox_profile(
 
     let (session_bus, session_bus_proxy, session_bus_unavailable) =
         session_bus_for(context.run_context.execution.sandbox.session_bus, || {
-            keyring_proxy(&workspace_root)
+            keyring_proxy(&workspace_root, &filesystem)
         });
 
     let scratch_tmp = crate::assistant::sandbox::session_scratch(&workspace_root);
@@ -765,9 +765,7 @@ fn sandbox_profile(
                 crate::assistant::sandbox::filesystem::resolve_configured_path(&grant.path).ok()
             })
             .collect();
-        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(&grants, &|path| {
-            filesystem.covers(path, FilesystemPathAccess::ReadWrite)
-        });
+        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(&grants, &filesystem);
         SocketPolicy {
             allowed,
             skipped,
@@ -813,8 +811,11 @@ fn session_bus_for(
 
 /// The keyring-only bus proxy for a command (see `bus_proxy::plan`).
 #[cfg(target_os = "linux")]
-fn keyring_proxy(workspace_root: &Path) -> Result<Option<SessionBusProxy>, String> {
-    crate::assistant::sandbox::bus_proxy::plan(workspace_root)
+fn keyring_proxy(
+    workspace_root: &Path,
+    filesystem: &EffectiveFilesystemPolicy,
+) -> Result<Option<SessionBusProxy>, String> {
+    crate::assistant::sandbox::bus_proxy::plan(workspace_root, filesystem)
 }
 
 /// No session bus to filter: macOS and Windows have none.
@@ -823,7 +824,10 @@ fn keyring_proxy(workspace_root: &Path) -> Result<Option<SessionBusProxy>, Strin
     clippy::unnecessary_wraps,
     reason = "shares the Linux signature so the call site has no cfg"
 )]
-fn keyring_proxy(_workspace_root: &Path) -> Result<Option<SessionBusProxy>, String> {
+fn keyring_proxy(
+    _workspace_root: &Path,
+    _filesystem: &EffectiveFilesystemPolicy,
+) -> Result<Option<SessionBusProxy>, String> {
     Ok(None)
 }
 
@@ -4409,6 +4413,22 @@ mod tests {
         assert_eq!(keyring(Ok(None)), (SandboxSessionBusMode::Deny, None, None));
     }
 
+    fn offline_context(
+        workspace: &Path,
+        saved: Vec<FilesystemPathGrant>,
+        session_bus: SandboxSessionBusConfig,
+    ) -> ToolExecutionContext {
+        let mut context = context_with_grants(workspace, saved);
+        let mut execution = context.run_context.execution.clone();
+        execution.sandbox.network_access = network(NetworkMode::Off);
+        execution.sandbox.session_bus = session_bus;
+        context.run_context = std::sync::Arc::new(RunContext {
+            execution,
+            ..(*context.run_context).clone()
+        });
+        context
+    }
+
     /// The review's B1 case: a keyring-only agent whose workspace is outside
     /// the home directory. Whatever this host offers, the profile never binds
     /// the real bus: it has the proxy, or no bus.
@@ -4416,14 +4436,11 @@ mod tests {
     fn a_keyring_only_profile_never_binds_the_real_bus() {
         use crate::assistant::sandbox::{status_for, SandboxBackend};
         let workspace = tempdir().unwrap();
-        let mut context = context_with_grants(workspace.path(), Vec::new());
-        let mut execution = context.run_context.execution.clone();
-        execution.sandbox.network_access = network(NetworkMode::Off);
-        execution.sandbox.session_bus = SandboxSessionBusConfig::KeyringOnly;
-        context.run_context = std::sync::Arc::new(RunContext {
-            execution,
-            ..(*context.run_context).clone()
-        });
+        let context = offline_context(
+            workspace.path(),
+            Vec::new(),
+            SandboxSessionBusConfig::KeyringOnly,
+        );
         let filesystem = filesystem_policy(&context).unwrap();
         let profile = sandbox_profile(
             &context,
@@ -4552,13 +4569,7 @@ mod tests {
         run_only: Vec<FilesystemPathGrant>,
     ) -> SocketPolicy {
         use crate::assistant::sandbox::{status_for, SandboxBackend};
-        let mut context = context_with_grants(workspace, saved);
-        let mut execution = context.run_context.execution.clone();
-        execution.sandbox.network_access = network(NetworkMode::Off);
-        context.run_context = std::sync::Arc::new(RunContext {
-            execution,
-            ..(*context.run_context).clone()
-        });
+        let context = offline_context(workspace, saved, SandboxSessionBusConfig::Deny);
         for grant in run_only {
             context.add_session_grant(grant);
         }
@@ -4626,6 +4637,123 @@ mod tests {
         let sockets = sockets_for(workspace.path(), Vec::new(), run_only);
         assert_eq!(sockets.allowed.len(), 1, "{sockets:?}");
         assert_eq!(sockets.allowed[0].host, socket);
+    }
+
+    /// Connects to each socket it is given and to the bus its address names,
+    /// and prints whether any answers.
+    #[cfg(target_os = "linux")]
+    const REACH_SCRIPT: &str = r#"import os, socket, sys
+def reach(path):
+    try:
+        socket.socket(socket.AF_UNIX).connect(path)
+        return True
+    except OSError:
+        return False
+bus = os.environ["DBUS_SESSION_BUS_ADDRESS"].removeprefix("unix:path=")
+print("reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out")
+"#;
+
+    /// A socket in CLAI's protected directories reaches no command, itself or
+    /// through a link, as a granted socket or in the session bus's place, nor
+    /// by the profile put there whole. Another socket does, by each route.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_route_hands_over_a_socket_in_a_protected_directory() {
+        use crate::assistant::sandbox::{
+            bus_proxy, profile::SandboxPathGrant, skip_without_bwrap, status_for, with_dbus_env,
+            SandboxBackend, SandboxPathAccess,
+        };
+        if let Some(reason) = bus_proxy::unavailable_reason() {
+            bus_proxy::test_bus::skip_without_bus_proxy(reason);
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let (app, open) = (home.join(".clai"), home.join("open"));
+        let (workspace, runtime) = (app.join("workspaces/ws"), home.join("runtime"));
+        let credentials = app.join("credentials/s.sock");
+        let craft = app.join("agents/other/craft/s.sock");
+        let ordinary = open.join("s.sock");
+        for dir in [&workspace, &runtime, &open] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let _listeners = [&credentials, &craft, &ordinary].map(|socket| {
+            fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            std::os::unix::net::UnixListener::bind(socket).unwrap()
+        });
+        let links = [&credentials, &craft].map(|socket| {
+            let name = socket.strip_prefix(&app).unwrap().iter().next().unwrap();
+            let link = open.join(name);
+            std::os::unix::fs::symlink(socket, &link).unwrap();
+            link
+        });
+        let runner = tokio::runtime::Runtime::new().unwrap();
+
+        // Whether a command reaches `path`, granted or in the bus's place.
+        let output = |path: &Path, bus: SandboxSessionBusConfig| {
+            let granted = bus == SandboxSessionBusConfig::Deny;
+            let saved = granted.then(|| grant_on(path, FilesystemPathAccess::ReadOnly));
+            let context = offline_context(&workspace, saved.into_iter().collect(), bus);
+            let grant = granted.then(|| SandboxPathGrant {
+                host_path: path.to_path_buf(),
+                access: SandboxPathAccess::ReadOnly,
+            });
+            let filesystem = EffectiveFilesystemPolicy::compile_in(
+                &workspace,
+                grant.as_slice(),
+                Some(&home),
+                Some(&app),
+            )
+            .unwrap();
+            let status = status_for(Some(SandboxBackend::Bubblewrap));
+            let address = (!granted).then(|| format!("unix:path={}", path.display()));
+            with_dbus_env(address.as_deref(), Some(&runtime), || {
+                let profile =
+                    sandbox_profile(&context, workspace.clone(), filesystem, &status).unwrap();
+                let command = SandboxCommand {
+                    argv: ["python3", "-c", REACH_SCRIPT]
+                        .map(Into::into)
+                        .into_iter()
+                        .chain([path.into(), (&credentials).into()])
+                        .collect(),
+                    cwd: workspace.clone(),
+                    timeout_ms: 20_000,
+                    max_output_chars: 2_000,
+                    profile,
+                };
+                let network = std::sync::Arc::new(run_network(&[], &[]));
+                runner
+                    .block_on(run_with_network(command, None, &network))
+                    .output
+            })
+        };
+        let protected = [&credentials, &craft, &links[0], &links[1], &app];
+        for bus in [
+            SandboxSessionBusConfig::Deny,
+            SandboxSessionBusConfig::Full,
+            SandboxSessionBusConfig::KeyringOnly,
+        ] {
+            for path in protected.into_iter().chain([&ordinary]) {
+                let output = match output(path, bus) {
+                    Ok(output) => output,
+                    Err(error) if error.contains("Sandboxed shell is unavailable") => {
+                        skip_without_bwrap(&error);
+                        return;
+                    }
+                    Err(error) => panic!("{path:?} {bus:?}: {error}"),
+                };
+                let expected = if *path == ordinary {
+                    "reached"
+                } else {
+                    "kept out"
+                };
+                assert_eq!(
+                    output.stdout.trim(),
+                    expected,
+                    "{path:?} {bus:?}: {output:?}"
+                );
+            }
+        }
     }
 
     /// Grants the policy would drop or keep read-only are refused before the

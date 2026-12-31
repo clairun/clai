@@ -42,8 +42,11 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 /// Where a keyring-only command's proxy listens and the bus it stands in
 /// for. `Ok(None)` when there is no session bus to filter; an error, worded
 /// for the user, when there is one but it cannot be filtered here.
-pub(crate) fn plan(workspace_root: &Path) -> Result<Option<SessionBusProxy>, String> {
-    let Some(bus) = super::linux_bwrap::resolve_session_bus_socket() else {
+pub(crate) fn plan(
+    workspace_root: &Path,
+    filesystem: &super::filesystem::EffectiveFilesystemPolicy,
+) -> Result<Option<SessionBusProxy>, String> {
+    let Some(bus) = super::session_bus_socket(filesystem) else {
         return Ok(None);
     };
     if let Some(reason) = unavailable_reason() {
