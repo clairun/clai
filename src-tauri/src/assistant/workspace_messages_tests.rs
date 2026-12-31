@@ -632,13 +632,15 @@ async fn only_an_enabled_agent_of_the_workspace_can_send() {
 /// subtask that ends at a permit.
 async fn world_with_a_waiting_task() -> (World, String, Arc<Semaphore>) {
     let release = Arc::new(Semaphore::new(0));
+    let asked = Arc::new(Mutex::new(Vec::new()));
     let assign = json!({
         "workspaceAgentId": "main-of-Reviewers", "title": "Part", "instructions": "Do a part",
     });
     let url = provider({
-        let release = release.clone();
+        let (release, asked) = (release.clone(), asked.clone());
         move |body: String| {
             let (release, assign) = (release.clone(), assign.clone());
+            asked.lock().unwrap().push(body.clone());
             async move {
                 let say = |text| reply(json!({ "role": "assistant", "content": text }), "stop");
                 if body.contains("You have been assigned") {
@@ -658,7 +660,7 @@ async fn world_with_a_waiting_task() -> (World, String, Arc<Semaphore>) {
     })
     .await;
     let model = Model {
-        asked: Arc::default(),
+        asked,
         verdict: Arc::default(),
         held: Arc::default(),
         release: Arc::new(Semaphore::new(0)),
@@ -688,6 +690,43 @@ async fn the_result_waits_for_the_subtasks() {
     let results = world.results().await;
     assert_eq!(results.len(), 1);
     assert!(results[0].ends_with("\nAll parts done."), "{results:?}");
+}
+
+/// Every run of the task another workspace asked for is told so; the subtask
+/// its Main gave itself is a worker's.
+#[tokio::test]
+async fn each_run_of_a_request_follows_the_teams_usual_rules() {
+    let (world, id, release) = world_with_a_waiting_task().await;
+    // The run mode in the system prompt of each request since the last call.
+    let run_modes = || {
+        let bodies = std::mem::take(&mut *world.model.asked.lock().unwrap());
+        let of_reviewers = bodies.iter().filter_map(|body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let prompt = request["messages"][0]["content"].as_str().unwrap();
+            let subtask = body.contains("You have been assigned");
+            let request = body.contains("sent this workspace a message");
+            (subtask || request).then(|| {
+                let connected = prompt.contains("This request comes from a connected team");
+                let worker = prompt.contains("## Task Worker Context");
+                assert_ne!(connected, worker, "{prompt}");
+                (subtask, connected)
+            })
+        });
+        let mut modes: Vec<_> = of_reviewers.collect();
+        modes.sort_unstable();
+        modes
+    };
+    let (request, subtask) = ((false, true), (true, false));
+
+    // The subtask's model may not have been asked yet.
+    eventually(async || (world.model.asked.lock().unwrap().len() == 3).then_some(())).await;
+    assert_eq!(run_modes(), [request, request, subtask]);
+    release.add_permits(1);
+    world.quiet().await;
+    assert_eq!(run_modes(), [request], "woken by the subtask's result");
+    world.follow_up(&id, "And now?").await.unwrap();
+    world.quiet().await;
+    assert_eq!(run_modes(), [request], "woken by a follow-up");
 }
 
 /// A delivery attempted before the subtasks stop would have given up by the
@@ -820,6 +859,7 @@ async fn a_follow_up_starts_a_stopped_task_that_has_older_input() {
         );
         let asked = world.model.asked.lock().unwrap().last().unwrap().clone();
         assert!(asked.contains("Older") && asked.contains("Newer"));
+        assert!(asked.contains("This request comes from a connected team"));
     }
 }
 
@@ -1772,6 +1812,9 @@ async fn the_chat_is_told_which_workspace_a_request_went_to() {
         "connectionId": "conn", "images": [],
     });
     call("assistant_send_message", message).await;
+    // The tool call returns once Reviewers' run is live, so `quiet` waits for it.
+    let sent = |envelope: &Value| envelope["event"]["type"] == "tool_call_completed";
+    eventually(async || host.conversation().iter().any(sent).then_some(())).await;
     world.quiet().await;
 
     let events = host.conversation().into_iter();

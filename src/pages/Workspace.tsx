@@ -1095,6 +1095,8 @@ const WorkspaceHeader = ({
   const scheduleDetail = formatScheduleDetail(details?.scheduleKind);
   const scheduleEnabled = !!details?.scheduleEnabled;
   const schedulePaused = !!details?.schedulePaused;
+  const scheduleError = details?.scheduleError;
+  const scheduleState = scheduleError ? 'Invalid schedule' : schedulePaused ? 'Paused' : 'Periodic';
   // Running or queued tasks disable Run-now; tasks waiting for subtasks do not.
   const hasRunningTask = (details?.tasks || []).some(isTaskRunning);
   // Count includes the main (default) agent — the manager is now a
@@ -1262,10 +1264,10 @@ const WorkspaceHeader = ({
           )}
           {scheduleEnabled && (
             <span
-              className={`${styles.schedulePill} ${schedulePaused ? styles.schedulePillPaused : styles.schedulePillActive}`}
-              title={`${schedulePaused ? 'Paused' : 'Periodic'}${scheduleDetail ? ` · ${scheduleDetail}` : ''}`}
+              className={`${styles.schedulePill} ${scheduleError || schedulePaused ? styles.schedulePillPaused : styles.schedulePillActive}`}
+              title={[scheduleState, scheduleDetail, scheduleError].filter(Boolean).join(' · ')}
             >
-              <span className={styles.scheduleState}>{schedulePaused ? 'Paused' : 'Periodic'}</span>
+              <span className={styles.scheduleState}>{scheduleState}</span>
               {scheduleCadence && (
                 <span className={styles.scheduleCadence}> · {scheduleCadence}</span>
               )}
@@ -1556,9 +1558,6 @@ const ChatFirstLayout = ({
             />
           )}
           <AskUserPanel sessionId={sessionId} asker={asker} />
-          <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-          <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
-          <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
         </>
       ) : isHydrating ? (
         <div className={styles.chatFirstLoading} aria-live="polite" aria-busy="true">
@@ -1591,6 +1590,16 @@ const ChatFirstLayout = ({
             documents, and use any attached MCP servers.
           </p>
         </div>
+      )}
+      {/* Outside the branches above: a task can ask before the chat has a
+          message, and its card must survive the first one arriving. Not while
+          loading: the roster that names who asks is not here yet. */}
+      {!isHydrating && (
+        <>
+          <InlineApprovalCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlinePathGrantCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+          <InlineNetworkAccessCard workspaceId={workspaceId} roster={taskRoster} loadedTasks={loadedTasks} />
+        </>
       )}
     </div>
   );

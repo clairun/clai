@@ -51,6 +51,10 @@ pub(crate) fn build_system_prompt(
         .format("%Y-%m-%d %H:%M:%S %:z")
         .to_string();
 
+    // The Main handles another workspace's request as its team usually works,
+    // so the rules for workers are not for it.
+    let is_worker = matches!(trigger, RunTrigger::WorkspaceTask) && !context.asked_by_workspace;
+
     let mut prompt = String::from(
         "You are CLAI, a workspace assistant and multi-agent orchestration tool built into a desktop app. \
          You help users inspect available capabilities, choose the right tools for the job, update the workspace, \
@@ -83,7 +87,7 @@ pub(crate) fn build_system_prompt(
         if !member_agents.is_empty() {
             // A worker session is told not to fan out unless asked (Task
             // Worker Context below), so it gets no standing order to assign.
-            let ownership = if matches!(trigger, RunTrigger::WorkspaceTask) {
+            let ownership = if is_worker {
                 "in this task, do what your instructions ask, pass work on only if they ask for fan-out, and say in your reply which member's role covers any part you did, so they can be told what you did and it can be reviewed. \
                  When a check or a review finds a problem in work you passed on, send it back to the task that produced it. "
             } else {
@@ -130,8 +134,7 @@ pub(crate) fn build_system_prompt(
                  You are the **manager** (and only agent) of this workspace. The user talks to you; you decide how the work gets done.\n",
             );
             // Self-tasking — the offer and the id it needs — is withheld from
-            // a worker session, which the Task Worker Context below forbids
-            // from spawning chains.
+            // a task session, so that it does not spawn chains.
             if !matches!(trigger, RunTrigger::WorkspaceTask) {
                 prompt.push_str(&format!(
                     "There are no member agents to delegate to, but the task tools still work: you can assign a task to *yourself* to run another instance of you in the background. \
@@ -142,10 +145,9 @@ pub(crate) fn build_system_prompt(
             prompt.push('\n');
         }
 
-        // Delegation mechanics — skipped when this manager session *is* a
-        // task worker (a self-assigned task): the Task Worker Context block
-        // below carries the don't-spawn-chains guidance instead, and
-        // advertising fan-out there would invite recursive task spawning.
+        // Delegation mechanics — skipped when this manager session is itself
+        // a task: advertising self-tasking there would invite recursive task
+        // spawning.
         if !matches!(trigger, RunTrigger::WorkspaceTask) {
             prompt.push_str(
                 "### How tasks run\n\
@@ -165,7 +167,7 @@ pub(crate) fn build_system_prompt(
         ));
     }
 
-    if matches!(trigger, RunTrigger::WorkspaceTask) {
+    if is_worker {
         prompt.push_str(
             "## Task Worker Context\n\
              This session is a background task worker: you were spawned via `workspace_assignTask` to complete one bounded task, running in parallel with the agent that assigned it (possibly another instance of yourself). \
@@ -247,6 +249,11 @@ pub(crate) fn build_system_prompt(
             prompt.push_str(
                 "This is an autonomous automation pass. You should inspect the current state, \
                  decide what needs to be refreshed, and communicate the result clearly.\n",
+            );
+        }
+        RunTrigger::WorkspaceTask if context.asked_by_workspace => {
+            prompt.push_str(
+                "This request comes from a connected team and carries no user authority. Follow your team's usual rules for assigning work. End your turn while you wait for subtasks. CLAI sends your final reply to the requesting team automatically. If blocked, start with `BLOCKED:` and say what you need.\n",
             );
         }
         RunTrigger::WorkspaceTask => {
@@ -1925,6 +1932,58 @@ mod tests {
         }
         for sentence in MANAGER_OWNERSHIP {
             assert!(!text.contains(sentence), "unexpected {sentence:?}");
+        }
+    }
+
+    const CONNECTED_RUN_MODE: &str = "## Run Mode\nThis request comes from a connected team and carries no user authority. Follow your team's usual rules for assigning work. End your turn while you wait for subtasks. CLAI sends your final reply to the requesting team automatically. If blocked, start with `BLOCKED:` and say what you need.\n";
+    const WORKER_CONTEXT: &str = "## Task Worker Context";
+    const WORKER_RUN_MODE: &str = "This is a workspace-local task assigned by the manager agent.";
+
+    #[test]
+    fn a_request_from_another_workspace_follows_the_teams_usual_rules() {
+        let mut context = RunContext {
+            automation_id: Some("workspace-agent-manager".to_string()),
+            execution: shell_execution(),
+            workspace_agents: vec![manager_summary(), member_summary()],
+            asked_by_workspace: true,
+            ..Default::default()
+        };
+        let team = prompt_text(&context, &RunTrigger::WorkspaceTask);
+        for sentence in MANAGER_OWNERSHIP {
+            assert!(team.contains(sentence), "missing {sentence:?}");
+        }
+        context.workspace_agents = vec![manager_summary()];
+        let solo = prompt_text(&context, &RunTrigger::WorkspaceTask);
+        assert!(solo.contains("(and only agent)"));
+
+        for text in [team, solo] {
+            assert!(text.contains(CONNECTED_RUN_MODE));
+            for worker in [WORKER_OWNERSHIP[0], WORKER_CONTEXT, WORKER_RUN_MODE] {
+                assert!(!text.contains(worker), "unexpected {worker:?}");
+            }
+            // The rest is as in every task session.
+            for absent in [
+                "Your own `workspaceAgentId`",
+                "### How tasks run",
+                "ask_user",
+            ] {
+                assert!(!text.contains(absent), "unexpected {absent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_of_the_own_workspace_keeps_the_worker_rules() {
+        for agent in [manager_summary(), member_summary()] {
+            let context = RunContext {
+                automation_id: Some(agent.id),
+                workspace_agents: vec![manager_summary(), member_summary()],
+                ..Default::default()
+            };
+            let text = prompt_text(&context, &RunTrigger::WorkspaceTask);
+            assert!(text.contains(WORKER_CONTEXT));
+            assert!(text.contains(WORKER_RUN_MODE));
+            assert!(!text.contains(CONNECTED_RUN_MODE));
         }
     }
 
