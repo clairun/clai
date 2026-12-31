@@ -822,7 +822,7 @@ mod tests {
             cron(&format!("0 9 * * {}", (today + 3) % 7))
         }
 
-        /// Writes the config and then applies it, as the schedule commands do.
+        /// Writes the config, then locks the scheduler to apply it; the commands lock it first.
         async fn edit(state: &AppState, change: impl FnOnce(&mut WorkspaceSchedule)) {
             let ((), config) = state
                 .update_workspace_config("ws", |config| {
@@ -923,7 +923,7 @@ mod tests {
             );
         }
 
-        /// The run ends while the resume is being saved: both wait for the
+        /// A resume arrives as the run ends: both wait for the
         /// scheduler, which serves them in the order they asked.
         #[tokio::test]
         async fn a_resume_landing_as_a_run_ends_keeps_the_next_time_from_its_end() {
