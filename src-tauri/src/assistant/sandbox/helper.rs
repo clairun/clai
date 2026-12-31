@@ -222,6 +222,11 @@ pub(super) fn is_runnable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// A home that leaves room for the proxy socket, whatever `TMPDIR` is.
+    fn short_home() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+
     #[test]
     fn only_an_executable_file_is_runnable() {
         use std::os::unix::fs::PermissionsExt;
@@ -239,7 +244,7 @@ mod tests {
     #[test]
     fn an_endpoint_lives_in_the_masked_container() {
         use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().unwrap();
+        let home = short_home();
         let workspace = home.path().join(".clai/workspaces/ws");
         std::fs::create_dir_all(&workspace).unwrap();
         let helper = PathBuf::from("/opt/clai/clai-sandbox-helper");
@@ -270,8 +275,7 @@ mod tests {
 
     #[test]
     fn a_workspaces_folder_too_long_for_the_socket_is_refused_with_its_length_in_bytes() {
-        // Not in `TMPDIR`, which may itself be too long for a socket.
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = short_home();
         let endpoint_in_folder_of = |bytes: usize| {
             let accents = "é".repeat(5);
             let padding = bytes - home.path().join(&accents).as_os_str().len();
@@ -291,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_symlink_at_the_ssh_config_is_replaced_not_written_through() {
-        let home = tempfile::tempdir().unwrap();
+        let home = short_home();
         let workspace = home.path().join(".clai/workspaces/ws");
         let dir = home.path().join(".clai/workspaces/.clai-net");
         std::fs::create_dir_all(&workspace).unwrap();
