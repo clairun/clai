@@ -27,9 +27,15 @@
   padding: 8px 12px;
   border: 1px solid var(--color-critical-border);
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--color-critical) 9%, var(--color-bg-elevated));
+  background: var(--color-critical-bg-solid);
   color: var(--color-critical-dark);
   font-size: 12px;
+}
+
+@supports (background: color-mix(in srgb, red 9%, white)) {
+  .errorBanner {
+    background: color-mix(in srgb, var(--color-critical) 9%, var(--color-bg-elevated));
+  }
 }
 
 :global([data-theme='dark']) .errorBanner {
