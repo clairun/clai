@@ -90,7 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A task whose model connection was deleted or turned off fails and says so.**
   With the connection deleted, a message to the task waited for ever, and so did
   a task waiting for its subtasks. With the connection turned off, the task
-  still ran on it. A turn that is already running is not interrupted.
+  still ran on it. A turn that is already running is not interrupted. What you
+  typed to a task stays in its conversation when its turn cannot start.
 - **A delegated task no longer inherits the caller's MCP servers.** Task setup
   preferred the caller's session selection when it had one, handing a worker
   servers its own settings never granted. It resolves its own tools now.

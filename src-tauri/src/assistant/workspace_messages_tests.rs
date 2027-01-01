@@ -742,11 +742,12 @@ async fn a_task_without_its_connection_fails_once_and_the_sender_is_told() {
 }
 
 /// The subtask's turn, already running, ends as usual; the task that waited
-/// for it fails, and so does the subtask's next turn.
+/// for it fails, and so does the subtask's next turn, which keeps what the
+/// user typed.
 #[tokio::test]
 async fn a_waiting_task_fails_when_its_connection_is_lost() {
     for deleted in [false, true] {
-        let (world, id, release) = world_with_a_waiting_task().await;
+        let (mut world, id, release) = world_with_a_waiting_task().await;
         // The third request is the subtask's.
         eventually(async || (world.model.asked.lock().unwrap().len() == 3).then_some(())).await;
         world.lose_connection(deleted);
@@ -772,6 +773,15 @@ async fn a_waiting_task_fails_when_its_connection_is_lost() {
         let told = results(pool, &failed.session_id.unwrap()).await;
         assert_eq!(told.len(), 2);
         assert!(told[1].ends_with(CONNECTION_UNAVAILABLE), "{told:?}");
+
+        world.restart_reviewers().await;
+        world.resume_reviewers().await;
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+        let failed = world.task(subtask).await;
+        assert_eq!((failed.status, failed.cycle_no), (TaskStatus::Failed, 2));
+        let (pool, session) = (&world.reviewers.pool, failed.session_id.unwrap());
+        assert_eq!(runs(pool, &session).await, 2);
+        assert_eq!(seen(pool, &session).await.last().unwrap(), "Go on");
     }
 }
 
