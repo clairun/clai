@@ -1027,19 +1027,21 @@ mod tests {
         for (lower, stored) in private_dirs {
             let stored_path = app.join(stored);
             fs::create_dir(&stored_path).unwrap();
-            match fs::canonicalize(app.join(lower)) {
-                Ok(path) if path == stored_path => {}
-                Ok(_) => {
-                    eprintln!(
-                        "skipped: realpath on this volume does not return the stored spelling"
-                    );
-                    return;
-                }
+            let unsupported = match fs::canonicalize(app.join(lower)) {
+                Ok(path) if path == stored_path => None,
+                Ok(path) => Some(format!("realpath returned {}, expected stored name {}", path.display(), stored_path.display())),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("skipped: test volume is case-sensitive");
-                    return;
+                    Some(format!("test volume is case-sensitive: lowercase alias {lower} is missing for {stored}"))
                 }
                 Err(error) => panic!("could not resolve private directory: {error}"),
+            };
+            if let Some(reason) = unsupported {
+                assert!(
+                    std::env::var_os("CLAI_REQUIRE_MACOS_STORED_NAMES").is_none(),
+                    "CLAI_REQUIRE_MACOS_STORED_NAMES is set, but this test cannot run: {reason}"
+                );
+                eprintln!("skipped: {reason}");
+                return;
             }
             fs::write(stored_path.join("marker"), "private").unwrap();
         }
