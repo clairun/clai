@@ -206,12 +206,11 @@ pub(crate) fn ensure_session_scratch(
         return None;
     }
 
-    // The root covers trash and idle siblings. Use its canonical spelling
-    // on case-insensitive volumes. The workspace entry can itself be a link.
-    for path in [&root, &live] {
-        if filesystem.overlaps_private(&resolve(path).ok()?) {
-            return None;
-        }
+    // The canonical root covers all real scratch directories, including
+    // trash and idle siblings. Reset handles a link at the workspace entry
+    // itself without following it.
+    if filesystem.overlaps_private(&resolve(&root).ok()?) {
+        return None;
     }
 
     let first_use = !guard.contains(&id);
@@ -742,31 +741,65 @@ mod tests {
         assert!(live.is_dir());
     }
 
-    /// A symlink left where the scratch dir belongs must be cleared, not
-    /// followed — otherwise bwrap would bind its target at /tmp.
     #[cfg(unix)]
     #[test]
-    fn reset_replaces_a_symlink_with_a_real_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join(SCRATCH_DIR);
-        fs::create_dir_all(&root).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::write(elsewhere.join("victim"), "x").unwrap();
+    fn scratch_replaces_individual_links_without_touching_private_targets() {
+        use crate::assistant::sandbox::filesystem::CREDENTIALS_DIR;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-        let live = root.join("ws-1234567890abcdef");
-        std::os::unix::fs::symlink(&elsewhere, &live).unwrap();
+        for initialized in [false, true] {
+            for exists in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().canonicalize().unwrap();
+                let workspace = workspace_in(&home, "ws");
+                let app = home.join(".clai");
+                let private = app.join(CREDENTIALS_DIR);
+                let root = workspace.parent().unwrap().join(SCRATCH_DIR);
+                let live = root.join(workspace_scratch_id(&workspace));
+                let marker = private.join("marker");
+                let identity = |path: &Path| {
+                    let meta = fs::symlink_metadata(path).unwrap();
+                    (meta.dev(), meta.ino(), meta.mode())
+                };
+                let before = if exists {
+                    fs::create_dir(&private).unwrap();
+                    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+                    fs::write(&marker, "keep").unwrap();
+                    Some([identity(&private), identity(&marker)])
+                } else {
+                    None
+                };
+                let policy =
+                    EffectiveFilesystemPolicy::compile_in(&workspace, &[], Some(&home), Some(&app))
+                        .unwrap();
+                let prepare = || ensure_session_scratch(&workspace, &policy);
+                if initialized {
+                    assert_eq!(prepare().as_ref(), Some(&live));
+                    fs::remove_dir(&live).unwrap();
+                } else {
+                    fs::create_dir_all(root.join(TRASH_DIR)).unwrap();
+                }
+                symlink(&private, &live).unwrap();
 
-        reset_scratch_dir(&root, &live).expect("reset");
-
-        assert!(
-            is_real_dir(&live),
-            "symlink was not replaced by a real directory"
-        );
-        assert!(
-            elsewhere.join("victim").exists(),
-            "clearing the symlink must not delete through it"
-        );
+                assert_eq!(
+                    prepare().as_ref(),
+                    Some(&live),
+                    "initialized={initialized}, exists={exists}"
+                );
+                assert!(is_real_dir(&live));
+                assert!(!live.join("marker").try_exists().unwrap());
+                fs::write(live.join("cache"), "saved").unwrap();
+                assert_eq!(prepare().as_ref(), Some(&live));
+                assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
+                if let Some(before) = before {
+                    assert_eq!([identity(&private), identity(&marker)], before);
+                    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+                    assert_eq!(fs::read_dir(&private).unwrap().count(), 1);
+                } else {
+                    assert!(!private.try_exists().unwrap());
+                }
+            }
+        }
     }
 
     #[test]
