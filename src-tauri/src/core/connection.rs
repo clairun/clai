@@ -500,6 +500,11 @@ mod tests {
             ("{", PARSE_ERROR, json!(null)),
             ("", PARSE_ERROR, json!(null)),
             ("[]", INVALID_REQUEST, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"app_live_run_count","params":null}"#,
+                METHOD_FAILED,
+                json!(1),
+            ),
             (r#"["2.0",1,"m",{}]"#, INVALID_REQUEST, json!(null)),
             (
                 r#"{"jsonrpc":"2.0","id":null,"method":"m"}"#,
@@ -540,7 +545,9 @@ mod tests {
         let mut client = served.connect();
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"app_live_run_count"}"#;
         let reply = raw(&mut client, line).await;
-        assert_eq!(reply["result"], 0, "{reply}");
+        assert_eq!(reply["id"], 1, "{reply}");
+        // Other tests in this process may have live runs.
+        assert!(reply["result"].is_u64(), "{reply}");
     }
 
     #[tokio::test]

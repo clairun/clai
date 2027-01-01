@@ -4820,13 +4820,10 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
                     SandboxSessionBusConfig::KeyringOnly if !kept_out => &ordinary,
                     _ => Path::new(SESSION_BUS_OFF_ADDRESS.trim_start_matches("unix:path=")),
                 };
+                let outcome = if kept_out { "kept out" } else { "reached" };
                 assert_eq!(
                     printed.trim(),
-                    format!(
-                        "unix:path={} {}",
-                        address.display(),
-                        if kept_out { "kept out" } else { "reached" }
-                    ),
+                    format!("unix:path={} {outcome}", address.display()),
                     "{path:?} {bus:?} {profile:?}"
                 );
                 let listed = skipped.contains(&format!("{}: it leads to", path.display()));
