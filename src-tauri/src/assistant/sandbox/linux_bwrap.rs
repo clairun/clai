@@ -439,9 +439,9 @@ fn append_allowed_socket_binds(
 
 /// Covers the bus refused to a keyring-only command wherever the sandbox
 /// shows it: at its host path, and under `/tmp` when it is in the scratch
-/// directory. Last, as the keyring proxy's bind is, so no grant on the socket
-/// itself shows it there. A place under `/tmp` that does not show it is left
-/// alone: the mount point would be created in the host directory behind it.
+/// directory. After the grants, so no folder grant shows it. A place under
+/// `/tmp` that does not show it is left alone: the mount point would be
+/// created in the host directory behind it.
 fn append_refused_bus_mask(args: &mut Vec<OsString>, profile: &SandboxProfile) {
     let Some(socket) = &profile.refused_session_bus else {
         return;
@@ -452,8 +452,7 @@ fn append_refused_bus_mask(args: &mut Vec<OsString>, profile: &SandboxProfile) {
             profile.filesystem.covers(dir, read)
         })
     };
-    let bound = |path: &Path| profile.sockets.allowed.iter().any(|s| s.host == path);
-    if !socket.starts_with("/tmp") || in_granted_dir(socket) || bound(socket) {
+    if !socket.starts_with("/tmp") || in_granted_dir(socket) {
         args.extend([os("--ro-bind"), os("/dev/null"), os(socket)]);
     }
     let scratch = profile.scratch_tmp.as_ref();

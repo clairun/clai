@@ -767,11 +767,28 @@ fn sandbox_profile(
                 crate::assistant::sandbox::filesystem::resolve_configured_path(&grant.path).ok()
             })
             .collect();
-        let (allowed, skipped) = crate::assistant::sandbox::granted_sockets(
+        let (mut allowed, mut skipped) = crate::assistant::sandbox::granted_sockets(
             &grants,
             &filesystem,
             scratch_tmp.as_deref(),
         );
+        // Keyring only wins over a grant on the bus, whatever name it uses:
+        // the command gets the filtered bus or none.
+        let keyring_bus = session_bus_proxy
+            .as_ref()
+            .map(|proxy| &proxy.bus)
+            .or(refused_session_bus.as_ref());
+        allowed.retain(|socket| {
+            let is_bus = Some(&socket.host) == keyring_bus;
+            if is_bus {
+                skipped.push(format!(
+                    "{}: it leads to the session bus, and this agent's Session bus is set to \
+                     Keyring only",
+                    socket.path.display()
+                ));
+            }
+            !is_bus
+        });
         SocketPolicy {
             allowed,
             skipped,
