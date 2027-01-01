@@ -730,6 +730,9 @@ fn append_workspace_and_grants(args: &mut Vec<OsString>, command: &SandboxComman
     use super::filesystem::FilesystemOperation;
     for operation in command.profile.filesystem.operations() {
         match operation {
+            // A socket is mounted only by `append_allowed_socket_binds`, once
+            // `host_socket` has checked it.
+            FilesystemOperation::Expose { path, .. } if super::is_socket(path) => {}
             FilesystemOperation::Expose {
                 path,
                 access,

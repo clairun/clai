@@ -23,6 +23,8 @@ use crate::assistant::network::matcher::{
 #[cfg(target_os = "linux")]
 use crate::assistant::network::run_state::{LocalDecision, LocalRule};
 use crate::assistant::network::run_state::{RefusedTargets, RunNetwork};
+#[cfg(target_os = "linux")]
+use crate::assistant::sandbox::is_socket;
 use crate::assistant::sandbox::{
     keyring_only_unavailable_note, run_command, ProxyEndpoint, SandboxCommand,
     SandboxCommandOutput, SandboxEnv, SandboxNetworkMode, SandboxProfile, SandboxSessionBusMode,
@@ -1370,12 +1372,6 @@ fn already_granted(
 ) -> bool {
     filesystem.covers(path, access)
         && (!is_socket(path) || filesystem.path_grants.iter().any(|g| g.host_path == path))
-}
-
-#[cfg(target_os = "linux")]
-fn is_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -4789,6 +4785,66 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
                 let granted = bus == SandboxSessionBusConfig::Deny;
                 assert_eq!(listed, granted && refused, "{path:?} {bus:?}: {skipped}");
             }
+        }
+    }
+
+    /// A grant on a socket is saved and recognised, but mounts the socket only
+    /// when it passes the socket check. No helper here, so what is mounted
+    /// alone decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_socket_grant_does_not_mount_the_socket() {
+        use crate::assistant::sandbox::{linux_bwrap, status_for, SandboxBackend};
+        let workspace = tempdir().unwrap();
+        let (_refused_dir, refused, _refused) = listening_socket();
+        let (_allowed_dir, allowed, _allowed) = listening_socket();
+        let (writable, read_only) = (tempdir().unwrap(), tempdir().unwrap());
+        let link_in = |dir: &tempfile::TempDir, socket: &Path| {
+            let link = dir.path().canonicalize().unwrap().join("link");
+            std::os::unix::fs::symlink(socket, &link).unwrap();
+            link
+        };
+        let refused_link = link_in(&writable, &refused);
+        let allowed_link = link_in(&read_only, &allowed);
+        let read = FilesystemPathAccess::ReadOnly;
+        let context = offline_context(
+            workspace.path(),
+            vec![
+                grant_on(writable.path(), FilesystemPathAccess::ReadWrite),
+                grant_on(&refused_link, read),
+                grant_on(&allowed_link, read),
+            ],
+            SandboxSessionBusConfig::Deny,
+        );
+        let filesystem = filesystem_policy(&context).unwrap();
+        assert!(already_granted(&filesystem, &refused, read));
+        let status = status_for(Some(SandboxBackend::Bubblewrap));
+        let mut profile =
+            sandbox_profile(&context, workspace.path().into(), filesystem, &status).unwrap();
+        profile.sockets.helper = None;
+        profile.sockets.kernel_confines = false;
+
+        let args = linux_bwrap::bwrap_args(&SandboxCommand {
+            argv: Vec::new(),
+            cwd: workspace.path().into(),
+            timeout_ms: 0,
+            max_output_chars: 0,
+            profile: profile.clone(),
+        })
+        .unwrap();
+        assert!(!args.iter().any(|arg| *arg == refused), "{args:?}");
+        for (path, expected) in [
+            (&refused_link, "kept out"),
+            (&refused, "kept out"),
+            (&allowed_link, "reached"),
+            (&allowed, "reached"),
+        ] {
+            let Some((printed, skipped)) = reach(profile.clone(), &[path]) else {
+                return;
+            };
+            assert!(printed.trim().ends_with(expected), "{path:?}: {printed}");
+            let refusal = format!("{}: sandboxed commands can write", refused_link.display());
+            assert!(skipped.contains(&refusal), "{skipped}");
         }
     }
 

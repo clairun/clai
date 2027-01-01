@@ -14,7 +14,7 @@ pub mod runner;
 pub mod scratch;
 
 #[cfg(target_os = "linux")]
-mod linux_bwrap;
+pub(crate) mod linux_bwrap;
 #[cfg(any(target_os = "macos", all(test, target_family = "unix")))]
 mod macos_seatbelt;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -167,6 +167,12 @@ pub(crate) fn granted_sockets(
     (sockets, refused)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn is_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
 /// The Unix socket `path` names on the host, resolved, when a command may be
 /// handed it. Every host socket bound into the sandbox passes here: those
 /// binds come after the masks and would show through them. Commands write in
@@ -177,8 +183,7 @@ fn host_socket(
     filesystem: &filesystem::EffectiveFilesystemPolicy,
     scratch: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, SocketSkip> {
-    use std::os::unix::fs::FileTypeExt;
-    if !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
+    if !is_socket(path) {
         return Err(SocketSkip::Absent);
     }
     let scratch = scratch.and_then(|dir| dir.canonicalize().ok());
