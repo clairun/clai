@@ -9,7 +9,7 @@ use super::profile::SESSION_BUS_OFF_ADDRESS;
 use super::runner::{prepare_stdio, run_spawned_child};
 use super::{
     AllowedSocket, SandboxCommand, SandboxCommandOutput, SandboxNetworkMode, SandboxPathAccess,
-    SandboxSessionBusMode, SessionBusProxy, SocketSkip,
+    SandboxProfile, SandboxSessionBusMode, SessionBusProxy, SocketSkip,
 };
 use crate::assistant::network::spawn_roots;
 
@@ -209,6 +209,7 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     append_workspace_and_grants(&mut args, command);
     append_socket_masks(&mut args, command);
     append_allowed_socket_binds(&mut args, &command.profile.sockets.allowed, var_run_link);
+    append_refused_bus_mask(&mut args, &command.profile);
 
     for (key, value) in command.profile.env.iter() {
         args.push(os("--setenv"));
@@ -436,6 +437,35 @@ fn append_allowed_socket_binds(
     }
 }
 
+/// Covers the bus refused to a keyring-only command wherever the sandbox
+/// shows it: at its host path, and under `/tmp` when it is in the scratch
+/// directory. Last, as the keyring proxy's bind is, so no grant on the socket
+/// itself shows it there. A place under `/tmp` that does not show it is left
+/// alone: the mount point would be created in the host directory behind it.
+fn append_refused_bus_mask(args: &mut Vec<OsString>, profile: &SandboxProfile) {
+    let Some(socket) = &profile.refused_session_bus else {
+        return;
+    };
+    let in_granted_dir = |path: &Path| {
+        path.parent().is_some_and(|dir| {
+            let read = crate::config::FilesystemPathAccess::ReadOnly;
+            profile.filesystem.covers(dir, read)
+        })
+    };
+    let bound = |path: &Path| profile.sockets.allowed.iter().any(|s| s.host == path);
+    if !socket.starts_with("/tmp") || in_granted_dir(socket) || bound(socket) {
+        args.extend([os("--ro-bind"), os("/dev/null"), os(socket)]);
+    }
+    let scratch = profile.scratch_tmp.as_ref();
+    let scratch = scratch.and_then(|dir| dir.canonicalize().ok());
+    if let Some(Ok(name)) = scratch.map(|dir| socket.strip_prefix(dir)) {
+        let in_tmp = Path::new("/tmp").join(name);
+        if !in_granted_dir(&in_tmp) {
+            args.extend([os("--ro-bind"), os("/dev/null"), os(in_tmp)]);
+        }
+    }
+}
+
 const VAR_RUN: &str = "/var/run";
 
 /// Whether the host has `/var/run` as a link to `/run`, as current Linux
@@ -637,7 +667,7 @@ fn append_session_bus_bind(
             append_allowed_socket_binds(args, std::slice::from_ref(&bus), var_run_link);
             return Some(bus.host);
         }
-        Err(skip) => matches!(skip, SocketSkip::Refused(_)),
+        Err((skip, in_address)) => in_address && matches!(skip, SocketSkip::Refused { .. }),
     };
     if !matches!(profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
@@ -852,7 +882,7 @@ fn os(value: impl AsRef<OsStr>) -> OsString {
 mod tests {
     use super::*;
     use crate::assistant::sandbox::{
-        built_helper, with_dbus_env, SandboxEnv, SandboxPathGrant, SandboxProfile, SocketPolicy,
+        built_helper, with_dbus_env, SandboxEnv, SandboxPathGrant, SocketPolicy,
     };
 
     fn sample_command() -> SandboxCommand {
@@ -4384,6 +4414,7 @@ else:
                 scratch_tmp: None,
                 sockets: Default::default(),
                 session_bus_proxy: None,
+                refused_session_bus: None,
                 session_bus_unavailable: None,
             },
         };

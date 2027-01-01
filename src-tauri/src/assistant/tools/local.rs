@@ -748,7 +748,7 @@ fn sandbox_profile(
 
     let scratch_tmp = crate::assistant::sandbox::session_scratch(&workspace_root);
 
-    let (session_bus, session_bus_proxy, session_bus_unavailable) =
+    let (session_bus, (session_bus_proxy, refused_session_bus), session_bus_unavailable) =
         session_bus_for(context.run_context.execution.sandbox.session_bus, || {
             keyring_proxy(&workspace_root, &filesystem, scratch_tmp.as_deref())
         });
@@ -788,29 +788,30 @@ fn sandbox_profile(
         scratch_tmp,
         sockets,
         session_bus_proxy,
+        refused_session_bus,
         session_bus_unavailable,
     })
 }
 
+/// Keyring only's proxy, or the host's bus socket refused to it; neither
+/// where the host has no bus to give (see `bus_proxy::plan`).
+type KeyringBus = (Option<SessionBusProxy>, Option<PathBuf>);
+
 /// The bus a command gets for the agent's setting. Only Full binds the
 /// real bus. Keyring only gets its proxy, or, where the bus cannot be
-/// filtered, no bus and the reason; `Ok(None)` from `plan` means the host
-/// has no bus to give.
+/// filtered, no bus and the reason.
 fn session_bus_for(
     config: SandboxSessionBusConfig,
-    plan: impl FnOnce() -> Result<Option<SessionBusProxy>, String>,
-) -> (
-    SandboxSessionBusMode,
-    Option<SessionBusProxy>,
-    Option<String>,
-) {
+    plan: impl FnOnce() -> Result<KeyringBus, String>,
+) -> (SandboxSessionBusMode, KeyringBus, Option<String>) {
+    let none = (None, None);
     match config {
-        SandboxSessionBusConfig::Deny => (SandboxSessionBusMode::Deny, None, None),
-        SandboxSessionBusConfig::Full => (SandboxSessionBusMode::Allow, None, None),
+        SandboxSessionBusConfig::Deny => (SandboxSessionBusMode::Deny, none, None),
+        SandboxSessionBusConfig::Full => (SandboxSessionBusMode::Allow, none, None),
         SandboxSessionBusConfig::KeyringOnly => match plan() {
-            Ok(Some(proxy)) => (SandboxSessionBusMode::Allow, Some(proxy), None),
-            Ok(None) => (SandboxSessionBusMode::Deny, None, None),
-            Err(reason) => (SandboxSessionBusMode::Deny, None, Some(reason)),
+            Ok(bus) if bus.0.is_some() => (SandboxSessionBusMode::Allow, bus, None),
+            Ok(bus) => (SandboxSessionBusMode::Deny, bus, None),
+            Err(reason) => (SandboxSessionBusMode::Deny, none, Some(reason)),
         },
     }
 }
@@ -821,7 +822,7 @@ fn keyring_proxy(
     workspace_root: &Path,
     filesystem: &EffectiveFilesystemPolicy,
     scratch: Option<&Path>,
-) -> Result<Option<SessionBusProxy>, String> {
+) -> Result<KeyringBus, String> {
     crate::assistant::sandbox::bus_proxy::plan(workspace_root, filesystem, scratch)
 }
 
@@ -835,8 +836,8 @@ fn keyring_proxy(
     _workspace_root: &Path,
     _filesystem: &EffectiveFilesystemPolicy,
     _scratch: Option<&Path>,
-) -> Result<Option<SessionBusProxy>, String> {
-    Ok(None)
+) -> Result<KeyringBus, String> {
+    Ok((None, None))
 }
 
 /// The shell's network for a mode. A stored Allowlist where the sandbox
@@ -4388,31 +4389,36 @@ mod tests {
             socket: PathBuf::from("/c/.clai-net/bus-1.sock"),
             bus: PathBuf::from("/run/user/1000/bus"),
         };
-        let unused = || -> Result<Option<SessionBusProxy>, String> { panic!("no plan needed") };
+        let unused = || -> Result<KeyringBus, String> { panic!("no plan needed") };
         assert_eq!(
             session_bus_for(SandboxSessionBusConfig::Full, unused),
-            (SandboxSessionBusMode::Allow, None, None)
+            (SandboxSessionBusMode::Allow, (None, None), None)
         );
         assert_eq!(
             session_bus_for(SandboxSessionBusConfig::Deny, unused),
-            (SandboxSessionBusMode::Deny, None, None)
+            (SandboxSessionBusMode::Deny, (None, None), None)
         );
-        let keyring = |plan: Result<Option<SessionBusProxy>, String>| {
+        let keyring = |plan: Result<KeyringBus, String>| {
             session_bus_for(SandboxSessionBusConfig::KeyringOnly, || plan)
         };
         assert_eq!(
-            keyring(Ok(Some(proxy.clone()))),
-            (SandboxSessionBusMode::Allow, Some(proxy), None)
+            keyring(Ok((Some(proxy.clone()), None))),
+            (SandboxSessionBusMode::Allow, (Some(proxy), None), None)
         );
         assert_eq!(
             keyring(Err("xdg-dbus-proxy is not installed".to_string())),
             (
                 SandboxSessionBusMode::Deny,
-                None,
+                (None, None),
                 Some("xdg-dbus-proxy is not installed".to_string())
             )
         );
-        assert_eq!(keyring(Ok(None)), (SandboxSessionBusMode::Deny, None, None));
+        for refused in [None, Some(PathBuf::from("/run/user/1000/bus"))] {
+            assert_eq!(
+                keyring(Ok((None, refused.clone()))),
+                (SandboxSessionBusMode::Deny, (None, refused), None)
+            );
+        }
     }
 
     fn offline_context(
@@ -4936,9 +4942,19 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
 
+        // A bus no grant shows leaves nothing in the folder behind `/tmp`.
+        let (_apart_dir, apart, _apart) = listening_socket();
+        fs::remove_file(link).unwrap();
+        std::os::unix::fs::symlink(&apart, link).unwrap();
+        let keyring = SandboxSessionBusConfig::KeyringOnly;
+        let (printed, _) = run(keyring, Some(link), &[folder], REACH_SCRIPT, &[link]).unwrap();
+        assert!(printed.trim().ends_with("kept out"), "{printed}");
+        if let Ok(in_tmp) = apart.strip_prefix("/tmp") {
+            assert!(!scratch.join(in_tmp).exists());
+        }
+
         // The rest of the folder is as granted.
         let script = "import sys; f = open(sys.argv[1], 'r+'); print(f.read()); f.write('new')";
-        let keyring = SandboxSessionBusConfig::KeyringOnly;
         let (printed, _) = run(keyring, Some(bus), &[folder], script, &[&notes]).unwrap();
         assert_eq!(printed.trim(), "old");
         assert_eq!(fs::read_to_string(&notes).unwrap(), "oldnew");

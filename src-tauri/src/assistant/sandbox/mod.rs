@@ -155,7 +155,7 @@ pub(crate) fn granted_sockets(
             }
             // Another kind of grant, or a service that stopped.
             Err(SocketSkip::Absent) => {}
-            Err(SocketSkip::Refused(reason)) => {
+            Err(SocketSkip::Refused { reason, .. }) => {
                 let refusal = format!("{}: {reason}", path.display());
                 if !refused.contains(&refusal) {
                     tracing::warn!("Socket grant refused: {refusal}");
@@ -194,31 +194,29 @@ fn host_socket(
                 .is_some_and(|scratch| dir.starts_with(scratch))
     })?;
     if filesystem.is_credentials(&host) || filesystem.is_agents_craft(&host) {
-        return Err(SocketSkip::Refused(
-            "it leads to a directory CLAI keeps from every command".to_string(),
-        ));
+        return Err(SocketSkip::Refused {
+            reason: "it leads to a directory CLAI keeps from every command".to_string(),
+            socket: host,
+        });
     }
     Ok(host)
 }
 
 /// The host's session bus: its socket file, when a command may be handed it.
-/// `Refused` means the host's address names the refused socket. A refused
-/// fallback is `Absent`: the address may name an abstract bus instead.
+/// An error also says whether the host's address names that socket: when only
+/// the fallback is refused, the address may name an abstract bus instead.
 #[cfg(target_os = "linux")]
 fn session_bus_socket(
     filesystem: &filesystem::EffectiveFilesystemPolicy,
     scratch: Option<&std::path::Path>,
-) -> Result<AllowedSocket, SocketSkip> {
-    let (path, in_address) = linux_bwrap::resolve_session_bus_socket().ok_or(SocketSkip::Absent)?;
+) -> Result<AllowedSocket, (SocketSkip, bool)> {
+    let (path, in_address) =
+        linux_bwrap::resolve_session_bus_socket().ok_or((SocketSkip::Absent, false))?;
     let host = host_socket(&path, filesystem, scratch).map_err(|skip| {
-        if let SocketSkip::Refused(reason) = &skip {
+        if let SocketSkip::Refused { reason, .. } = &skip {
             tracing::warn!("Session bus refused: {}: {reason}", path.display());
         }
-        if in_address {
-            skip
-        } else {
-            SocketSkip::Absent
-        }
+        (skip, in_address)
     })?;
     Ok(AllowedSocket { path, host })
 }
@@ -228,8 +226,11 @@ fn session_bus_socket(
 enum SocketSkip {
     /// No socket there now.
     Absent,
-    /// Not safe to hand over, whatever is there.
-    Refused(String),
+    /// `socket`, where the path resolves, is not safe to hand over.
+    Refused {
+        reason: String,
+        socket: std::path::PathBuf,
+    },
 }
 
 /// The host path `path` names, resolved as `canonicalize` does, but refused
@@ -256,11 +257,9 @@ fn resolve_unwritable(
         let parts: Vec<OsString> = parts.collect();
         pending.extend(parts.into_iter().rev());
     }
-    if !path.is_absolute() {
-        return Err(SocketSkip::Refused(
-            "it is not an absolute path".to_string(),
-        ));
-    }
+    let absent = |_: std::io::Error| SocketSkip::Absent;
+    let mut refused = (!path.is_absolute()).then(|| "it is not an absolute path".to_string());
+    let path = &std::path::absolute(path).map_err(absent)?;
     let mut resolved = PathBuf::from("/");
     let mut pending = Vec::new();
     push_reversed(&mut pending, path);
@@ -271,15 +270,14 @@ fn resolve_unwritable(
             continue;
         }
         let next = resolved.join(&part);
-        if writable(&resolved) {
-            return Err(SocketSkip::Refused(format!(
+        if refused.is_none() && writable(&resolved) {
+            refused = Some(format!(
                 "sandboxed commands can write at {}, so a command could swap {} for a link \
                  to another socket",
                 resolved.display(),
                 next.display()
-            )));
+            ));
         }
-        let absent = |_: std::io::Error| SocketSkip::Absent;
         let metadata = std::fs::symlink_metadata(&next).map_err(absent)?;
         if !metadata.file_type().is_symlink() {
             resolved = next;
@@ -295,7 +293,13 @@ fn resolve_unwritable(
         }
         push_reversed(&mut pending, &target);
     }
-    Ok(resolved)
+    match refused {
+        Some(reason) => Err(SocketSkip::Refused {
+            reason,
+            socket: resolved,
+        }),
+        None => Ok(resolved),
+    }
 }
 
 #[cfg(target_os = "linux")]

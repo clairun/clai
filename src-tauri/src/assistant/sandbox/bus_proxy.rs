@@ -42,26 +42,29 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 }
 
 /// Where a keyring-only command's proxy listens and the bus it stands in
-/// for. `Ok(None)` when there is no session bus to filter, or the policy
-/// refuses it; an error, worded for the user, when there is one but it cannot
-/// be filtered here.
+/// for, or the bus socket the policy refuses, which the sandbox must hide.
+/// Neither when there is no session bus to filter; an error, worded for the
+/// user, when there is one but it cannot be filtered here.
 pub(crate) fn plan(
     workspace_root: &Path,
     filesystem: &super::filesystem::EffectiveFilesystemPolicy,
     scratch: Option<&Path>,
-) -> Result<Option<SessionBusProxy>, String> {
-    let Ok(bus) = super::session_bus_socket(filesystem, scratch) else {
-        return Ok(None);
+) -> Result<(Option<SessionBusProxy>, Option<PathBuf>), String> {
+    let bus = match super::session_bus_socket(filesystem, scratch) {
+        Ok(bus) => bus,
+        Err((super::SocketSkip::Refused { socket, .. }, _)) => return Ok((None, Some(socket))),
+        Err((super::SocketSkip::Absent, _)) => return Ok((None, None)),
     };
     if let Some(reason) = unavailable_reason() {
         return Err(reason.to_string());
     }
     let socket = super::helper::bus_socket(workspace_root)
         .ok_or("CLAI cannot make a private directory for the keyring proxy socket")?;
-    Ok(Some(SessionBusProxy {
+    let proxy = SessionBusProxy {
         bus: bus.host,
         socket,
-    }))
+    };
+    Ok((Some(proxy), None))
 }
 
 /// A running proxy. Dropping it stops the proxy and removes its socket.
@@ -357,7 +360,7 @@ mod tests {
     }
 
     /// Commands write in the directory behind their `/tmp`: a bus there is
-    /// none to filter.
+    /// refused.
     #[test]
     fn a_bus_in_the_scratch_directory_is_not_filtered() {
         let temp = tempfile::tempdir().unwrap();
@@ -371,7 +374,7 @@ mod tests {
         let plan = super::super::with_dbus_env(Some(&bus_address(&bus)), None, || {
             plan(&workspace, &filesystem, Some(&root))
         });
-        assert_eq!(plan, Ok(None));
+        assert_eq!(plan, Ok((None, Some(bus))));
     }
 
     #[test]
