@@ -202,15 +202,15 @@ mod tests {
     #[tokio::test]
     async fn start_failure_fails_the_queued_run_and_returns_the_original_error() {
         let (_tmp, pool) = workspace_pool().await;
+        let session = repository::create_session(&pool, SessionContext::default())
+            .await
+            .unwrap();
         let start_error = || AssistantEngineError::RunConfig("agent removed".into());
 
         for (trigger, kept) in [
             (RunTrigger::UserMessage, false),
             (RunTrigger::WorkspaceTask, true),
         ] {
-            let session = repository::create_session(&pool, SessionContext::default())
-                .await
-                .unwrap();
             let run = repository::create_run(
                 &pool,
                 CreateRunParams {
