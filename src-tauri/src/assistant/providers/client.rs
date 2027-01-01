@@ -88,19 +88,24 @@ mod tests {
     type Requests = Arc<Mutex<Vec<(String, HeaderMap, String)>>>;
 
     /// A local provider that redirects every path under `/start` to
-    /// `location` and answers 200 elsewhere. Returns its origin.
+    /// `location` and `/to/{url}` to `{url}`, and answers 200 elsewhere.
+    /// Returns its origin.
     async fn provider(location: String) -> (String, Requests) {
         let requests = Requests::default();
         let seen = requests.clone();
         let router = axum::Router::new().fallback(
             move |uri: Uri, headers: HeaderMap, body: String| async move {
                 let path = uri.path().to_string();
-                let redirects = path.starts_with("/start");
+                let target = match path.strip_prefix("/to/") {
+                    Some(url) => Some(url.to_string()),
+                    None => path.starts_with("/start").then_some(location),
+                };
                 seen.lock().unwrap().push((path, headers, body));
-                if redirects {
-                    (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)]).into_response()
-                } else {
-                    StatusCode::OK.into_response()
+                match target {
+                    Some(url) => {
+                        (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, url)]).into_response()
+                    }
+                    None => StatusCode::OK.into_response(),
                 }
             },
         );
@@ -262,6 +267,44 @@ mod tests {
             );
             assert_eq!(requests.lock().unwrap().len(), 1, "{call}");
         }
+    }
+
+    /// Requests `path` from `origin`, which must end in the refusal of a
+    /// redirect from there to `destination`.
+    async fn assert_refused(origin: &str, path: &str, destination: &str) {
+        let sent = client().get(format!("{origin}{path}")).send().await;
+        let error = request_error(sent.expect_err("the redirect was followed"));
+        assert!(
+            matches!(&error, ProviderError::RedirectRefused(message)
+                if *message == refusal(origin, destination)),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_on_the_same_port_is_refused() {
+        let (origin, requests) = provider(String::new()).await;
+        let other = origin.replace("127.0.0.1", "localhost");
+        assert_refused(&origin, &format!("/to/{other}/moved"), &other).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_scheme_on_the_same_host_and_port_is_refused() {
+        let (origin, requests) = provider(String::new()).await;
+        let other = origin.replace("http://", "https://");
+        assert_refused(&origin, &format!("/to/{other}/moved"), &other).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_that_leaves_the_origin_after_one_within_it_is_refused() {
+        let (origin, requests) = provider(String::new()).await;
+        let (address, connections) = other_origin().await;
+        let other = format!("http://{address}");
+        assert_refused(&origin, &format!("/to//to/{other}/moved"), &other).await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
     }
 
     #[test]
