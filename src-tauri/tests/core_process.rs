@@ -496,9 +496,9 @@ mod linux {
         schedule_due(&profile);
         let mut core = Core::start(&profile);
         let mut client = core.client().await;
-
+        // A connection can queue before the scheduler starts. A reply cannot.
+        call(&mut client, "workspace_list", json!({})).await;
         tokio::time::sleep(PAST_A_CHECK).await;
-
         call(&mut client, "workspace_list", json!({})).await;
         assert!(profile.rows::<String>(ALL_RUNS).await.is_empty());
     }

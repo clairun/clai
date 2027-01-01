@@ -419,6 +419,7 @@ fn push_shell_capability_lines(prompt: &mut String, context: &RunContext, sandbo
         &context.workspace_root,
         &context.execution.filesystem.extra_paths,
         home.as_deref(),
+        &crate::paths::clai_home(),
         context.craft_dir.as_deref(),
     );
     match policy {

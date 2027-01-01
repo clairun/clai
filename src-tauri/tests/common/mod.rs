@@ -149,7 +149,11 @@ impl Profile {
         });
         for id in [WORKSPACE, OTHER_WORKSPACE] {
             let mut config = WorkspaceConfig::new(id.into(), id.into(), 1, format!("main-{id}"));
-            config.main_agent.as_mut().unwrap().provider_connection_ids = vec!["conn".into()];
+            let main = config.main_agent.as_mut().unwrap();
+            // The default grant names the test runner's home, before the
+            // child gets its disposable one.
+            main.execution.filesystem.extra_paths.clear();
+            main.provider_connection_ids = vec!["conn".into()];
             workspace_config::save(&profile.root(id), &config).unwrap();
         }
         profile

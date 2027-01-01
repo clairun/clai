@@ -77,6 +77,7 @@ pub struct EffectiveFilesystemPolicy {
     /// What no shell reaches, as the workspace directory by [`Self::mask`]:
     /// the agents' craft folders, where a member's own craft is re-exposed,
     /// and [`PRIVATE_DIRS`]. Hidden whenever they exist.
+    #[cfg(any(unix, test))]
     pub hidden: Vec<PathBuf>,
     /// The agents' craft folders, resolved, whether or not a root exposes
     /// them.
@@ -226,6 +227,7 @@ impl EffectiveFilesystemPolicy {
             read_only_state,
             pinned,
             memory,
+            #[cfg(any(unix, test))]
             hidden,
             agents,
             private,
@@ -238,6 +240,7 @@ impl EffectiveFilesystemPolicy {
         workspace: &Path,
         grants: &[FilesystemPathGrant],
         home: Option<&Path>,
+        clai_home: &Path,
         craft: Option<&Path>,
     ) -> Result<Self, String> {
         let grants = grants
@@ -252,13 +255,7 @@ impl EffectiveFilesystemPolicy {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Self::compile_with(
-            workspace,
-            &grants,
-            home,
-            Some(crate::paths::clai_home().as_path()),
-            craft,
-        )
+        Self::compile_with(workspace, &grants, home, Some(clai_home), craft)
     }
 
     /// Whether writing `path` would change CLAI's own state: the app directory
@@ -292,7 +289,7 @@ impl EffectiveFilesystemPolicy {
         if self.memory.as_deref().is_some_and(|m| path.starts_with(m)) {
             return true;
         }
-        if self.hidden.iter().any(|h| path.starts_with(h)) {
+        if self.is_agents_craft(path) {
             return false;
         }
         authorizes(&self.workspace_root, path, self.mask.as_deref())
@@ -1277,7 +1274,9 @@ mod tests {
             for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
                 let child = memory.join("private");
                 fs::create_dir_all(&child).unwrap();
-                for private in [memory.as_path(), memory.parent().unwrap(), &child] {
+                let parent = memory.parent().unwrap();
+                // The grandparent is the workspace or the agents directory.
+                for private in [memory.as_path(), parent, parent.parent().unwrap(), &child] {
                     std::os::unix::fs::symlink(private, &link).unwrap();
                     let policy = EffectiveFilesystemPolicy::compile_with(
                         &layout.workspace,
@@ -1673,6 +1672,7 @@ mod tests {
                 },
             ],
             None,
+            &root.join("profile"),
             None,
         )
         .unwrap();
