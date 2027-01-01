@@ -616,6 +616,71 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linked_scratch_root_prevents_reset_and_reuse() {
+        check_linked_scratch_parent(".scratch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_scratch_trash_prevents_reset_and_reuse() {
+        check_linked_scratch_parent(".scratch/.trash");
+    }
+
+    #[cfg(unix)]
+    fn check_linked_scratch_parent(relative: &str) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let ws = workspace_in(home.path(), "ws");
+        let link = ws.parent().unwrap().join(relative);
+        let root = scratch_root(&ws, Some(home.path())).unwrap();
+        let trash = root.join(TRASH_DIR);
+        let live = root.join(workspace_scratch_id(&ws));
+        let target = home.path().join("elsewhere");
+        let missing = home.path().join("missing");
+        let prepare = || ensure_session_scratch(&ws, Some(home.path()));
+
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        let check_links = || {
+            for dir in [&root, &trash] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::write(live.join("cache"), "saved").unwrap();
+            fs::write(trash.join("marker"), "keep").unwrap();
+            fs::create_dir(trash.join("nested")).unwrap();
+            fs::write(trash.join("nested/file"), "keep").unwrap();
+
+            // Keep the real workspace directory visible through the root link.
+            fs::rename(&link, &target).unwrap();
+            for destination in [&target, &missing] {
+                symlink(destination, &link).unwrap();
+                assert_eq!(prepare(), None, "{destination:?}");
+                assert_eq!(fs::read_link(&link).unwrap(), *destination);
+                fs::remove_file(&link).unwrap();
+            }
+            assert!(!missing.try_exists().unwrap());
+            fs::rename(&target, &link).unwrap();
+            for dir in [&root, &trash] {
+                assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o755);
+            }
+            assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
+            assert_eq!(fs::read(trash.join("marker")).unwrap(), b"keep");
+            assert_eq!(fs::read(trash.join("nested/file")).unwrap(), b"keep");
+        };
+
+        check_links();
+        assert_eq!(prepare().unwrap(), live);
+        assert!(!live.join("cache").exists());
+        assert!(!trash.join("nested").exists());
+
+        check_links();
+        assert_eq!(prepare().unwrap(), live);
+        assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
+    }
+
     /// Two workspaces must never share scratch space.
     #[test]
     fn separate_workspaces_get_separate_scratch_dirs() {
