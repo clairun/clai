@@ -481,6 +481,35 @@ fn a_workspace_outside_the_profile_is_refused_unopened() {
     assert!(!workspace_config::data_path(&root).exists());
 }
 
+/// The command is one that asks first, so [`REFUSAL`] would show that the
+/// approval came before the check.
+#[test]
+fn a_workspaces_folder_too_long_for_the_proxy_socket_is_refused_before_approval() {
+    let server = provider(|body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        match messages.iter().find(|message| message["role"] == "tool") {
+            Some(result) => says(&result["content"].to_string()),
+            None => calls("bash_exec", &[json!({ "command": ASKS_FIRST })]),
+        }
+    });
+    let profile = Profile::new(&server.url);
+    let folder = profile.home().join("w".repeat(80));
+    std::fs::rename(profile.home().join("w"), &folder).unwrap();
+    profile.edit_config(|config| config["workspaceDirs"] = json!([folder]));
+
+    let ended = run(profile.exec(), "go");
+
+    assert_eq!(ended.line["status"], "completed_with_warnings");
+    let result = ended.line["final_text"].as_str().unwrap();
+    let refusal = format!(
+        "Sandboxed shell is unavailable: Allowlist mode needs a shorter path to the folder \
+         containing your workspaces. This path is {} bytes. The limit is 79 bytes.",
+        folder.as_os_str().len()
+    );
+    assert!(result.contains(&refusal), "{result}");
+}
+
 /// The profile was never saved by the app, so a load that accepted it would
 /// rewrite `config.json`.
 #[test]

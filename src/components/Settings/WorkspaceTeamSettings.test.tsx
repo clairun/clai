@@ -425,6 +425,8 @@ describe('TeamPolicySection', () => {
       workspaceId: WORKSPACE,
       context: 'House rules',
       filesystemGrants: [{ path: '/srv/shared', access: 'read_only' }],
+      expectedContext: policy.context,
+      expectedFilesystemGrants: policy.filesystemGrants,
     });
   });
 
@@ -445,8 +447,31 @@ describe('TeamPolicySection', () => {
       workspaceId: WORKSPACE,
       context: 'Ship on Fridays',
       filesystemGrants: [{ path: '/opt/tools', access: 'read_only' }],
+      expectedContext: policy.context,
+      expectedFilesystemGrants: policy.filesystemGrants,
     });
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('saves again from what the last save sent', async () => {
+    const user = userEvent.setup();
+    const ref = createRef<SectionHandle>();
+    render(<TeamPolicySection ref={ref} workspaceId={WORKSPACE} />);
+    const context = await screen.findByLabelText('Project context');
+
+    await user.type(context, ', first');
+    await user.click(screen.getByRole('button', { name: 'Remove grant for /opt/tools' }));
+    expect(await submitPage(ref)).toEqual({ ok: true });
+    await user.type(context, ', second');
+    expect(await submitPage(ref)).toEqual({ ok: true });
+
+    expect(mockInvoke).toHaveBeenLastCalledWith('workspace_save_team_policy', {
+      workspaceId: WORKSPACE,
+      context: 'House rules, first, second',
+      filesystemGrants: [],
+      expectedContext: 'House rules, first',
+      expectedFilesystemGrants: [],
+    });
   });
 
   it('reports a failed save and keeps the draft dirty', async () => {
@@ -455,11 +480,23 @@ describe('TeamPolicySection', () => {
     const ref = createRef<SectionHandle>();
     const onDirtyChange = vi.fn();
     render(<TeamPolicySection ref={ref} workspaceId={WORKSPACE} onDirtyChange={onDirtyChange} />);
-    await user.type(await screen.findByLabelText('Project context'), ' too');
+    const context = await screen.findByLabelText('Project context');
+    await user.type(context, ' too');
 
     expect(await submitPage(ref)).toEqual({ ok: false, error: expect.stringContaining('disk full') });
     expect(screen.getByRole('alert')).toHaveTextContent('disk full');
+    expect(context).toHaveValue('House rules too');
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    // Saving again still starts from what the page loaded.
+    await submitPage(ref);
+    expect(mockInvoke).toHaveBeenLastCalledWith('workspace_save_team_policy', {
+      workspaceId: WORKSPACE,
+      context: 'House rules too',
+      filesystemGrants: policy.filesystemGrants,
+      expectedContext: policy.context,
+      expectedFilesystemGrants: policy.filesystemGrants,
+    });
   });
   it('shows only the error when the policy fails to load, and refuses to save', async () => {
     failCommand('workspace_team_policy');

@@ -17,6 +17,7 @@ use crate::assistant::types::{
 };
 
 use super::catalog;
+use super::client::{client, request_error};
 use super::failure::{classify_stream_finish, read_failure};
 use super::sse::{sse_events, SseEvent};
 use super::types::{
@@ -88,7 +89,7 @@ impl ProviderAdapter for OpenAiAdapter {
             "Fetching models from provider"
         );
 
-        let client = Client::new();
+        let client = client();
         let mut builder = client.get(&models_url);
         if let Some(key) = &api_key {
             builder = builder.header("Authorization", format!("Bearer {}", key));
@@ -97,8 +98,9 @@ impl ProviderAdapter for OpenAiAdapter {
             builder = builder.header(name, value);
         }
         let resp = builder.send().await.map_err(|e| {
-            tracing::error!(url = %models_url, error = %e, "HTTP request failed");
-            ProviderError::RequestFailed(e.to_string())
+            let error = request_error(e);
+            tracing::error!(url = %models_url, %error, "HTTP request failed");
+            error
         })?;
 
         let brand = catalog::error_code_brand(connection);
@@ -175,14 +177,14 @@ pub(super) async fn stream_chat_completion(
     malformed: MalformedFrames,
 ) -> Result<ProviderStream, ProviderError> {
     let brand = catalog::error_code_brand(connection);
-    let client = Client::new();
+    let client = client();
     let outbound = chat_request(&client, connection, &brand, api_key.as_deref(), &request)?;
     let mut attempt = super::api_attempt(&outbound, &request.model_id);
     let resp = client
         .execute(outbound)
         .await
         .inspect_err(|_| crate::assistant::usage::finish(&mut attempt, "error"))
-        .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+        .map_err(request_error)?;
     read_chat_response(resp, brand, malformed, attempt).await
 }
 

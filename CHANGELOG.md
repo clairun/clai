@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Automated messages are no longer presented as yours when a conversation is
+  shortened.** When CLAI shortens a conversation, messages from other agents,
+  tasks or connected workspaces are now marked as automated in what the summary
+  is written from, not as user messages. Existing summaries are not changed.
 - **Shell commands are refused while CLAI cannot reach its own folder**
   (`~/.clai`), or where a link directly inside it leads. Viewing images and
   requests for folder access are refused too. The error names the path and the
@@ -87,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   images already in the conversation are left out of what they receive.
 - **Copying from a file's source view leaves out the line numbers.** On Linux,
   text selected in the preview's source view was copied with them.
+- **A task whose model connection was deleted or turned off fails and says so.**
+  With the connection deleted, a message to the task waited for ever, and so did
+  a task waiting for its subtasks. With the connection turned off, the task
+  still ran on it. A turn that is already running is not interrupted. What you
+  typed to a task stays in its conversation when its turn cannot start.
 - **A delegated task no longer inherits the caller's MCP servers.** Task setup
   preferred the caller's session selection when it had one, handing a worker
   servers its own settings never granted. It resolves its own tools now.

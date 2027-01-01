@@ -47,6 +47,14 @@ impl RunReporter for RecordingReporter {
     }
 }
 
+/// A stdin whose writes fail with `BrokenPipe`, because its peer is dropped.
+/// Tests that use it cover the handling of a failed write, not the operating
+/// system reporting a closed child pipe.
+#[cfg(unix)]
+fn broken_stdin() -> tokio::io::DuplexStream {
+    tokio::io::duplex(1024).0
+}
+
 /// A reporter on a fresh workspace database, and a session in it.
 async fn setup() -> (tempfile::TempDir, RecordingReporter, AssistantSession) {
     let (tmp, pool) = workspace_pool().await;
@@ -413,18 +421,17 @@ mod claude {
     }
 
     #[cfg(unix)]
-    fn closed_stdin_child(steering: bool) -> tokio::process::Child {
+    fn reporting_child(steering: bool) -> tokio::process::Child {
         let script = if steering {
-            r#"exec 0<&-; echo '{"type":"stream_event","event":{"type":"message_start"}}'
+            r#"echo '{"type":"stream_event","event":{"type":"message_start"}}'
                 echo '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}'
                 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"tail"}}}'
                 echo '{"type":"result","is_error":false}'; exec sleep 60"#
         } else {
-            r#"exec 0<&-; echo '{"type":"result","is_error":false,"result":"answer"}'; exec sleep 60"#
+            r#"echo '{"type":"result","is_error":false,"result":"answer"}'; exec sleep 60"#
         };
         tokio::process::Command::new("sh")
             .args(["-c", script])
-            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -453,8 +460,8 @@ mod claude {
         )
         .await;
         for steering in [false, true] {
-            let mut child = closed_stdin_child(steering);
-            let mut stdin = child.stdin.take();
+            let mut child = reporting_child(steering);
+            let mut stdin = Some(broken_stdin());
             let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
             let mut live = ClaudeLiveInput::new(&scope);
             live.ensure_observation();
@@ -804,15 +811,17 @@ async fn codex_exec_records_a_repeated_completion_once() {
 }
 
 #[cfg(unix)]
-async fn codex_with_closed_stdin() -> codex_app_server::AppServerTransport {
+async fn codex_with_broken_stdin() -> codex_app_server::AppServerTransport<tokio::io::DuplexStream>
+{
     let mut command = tokio::process::Command::new("sh");
     use tokio::io::AsyncReadExt;
-    let script = r#"exec 0<&-
-        echo '{"method":"turn/started"}'
+    let script = r#"echo '{"method":"turn/started"}'
         echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"final"}}}'
         echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}'"#;
     command.kill_on_drop(true).args(["-c", script]);
-    let mut transport = codex_app_server::AppServerTransport::spawn(command).unwrap();
+    let mut transport = codex_app_server::AppServerTransport::spawn(command)
+        .unwrap()
+        .with_stdin(broken_stdin());
     // EOF on stderr proves the child has written the entire reply and exited.
     let mut stderr = transport.take_stderr().unwrap();
     assert_eq!(stderr.read(&mut [0]).await.unwrap(), 0);
@@ -834,7 +843,7 @@ async fn usage_codex_broken_steer_preserves_queue_and_buffered_completion() {
             .unwrap();
     let scope = usage::dispatched(pool, &session.id, Some(&run.id), "chat", &conn).await;
     let mut observation = scope.cli();
-    let mut transport = codex_with_closed_stdin().await;
+    let mut transport = codex_with_broken_stdin().await;
     let mut interval =
         tokio::time::interval(std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS));
     let mut inflight = HashSet::new();
@@ -894,7 +903,7 @@ async fn usage_codex_broken_steer_preserves_queue_and_buffered_completion() {
 #[cfg(unix)]
 #[tokio::test]
 async fn slow_codex_steer_lookups_leave_time_for_ready_replies() {
-    let mut transport = codex_with_closed_stdin().await;
+    let mut transport = codex_with_broken_stdin().await;
     tokio::time::pause();
     let period = std::time::Duration::from_millis(STEER_POLL_INTERVAL_MS);
     let mut interval = tokio::time::interval(period);

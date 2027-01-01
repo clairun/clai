@@ -76,7 +76,7 @@ pub struct EffectiveFilesystemPolicy {
     pub memory: Option<PathBuf>,
     /// What no shell reaches, as the workspace directory by [`Self::mask`]:
     /// the agents' craft folders, where a member's own craft is re-exposed,
-    /// and the existing [`PRIVATE_DIRS`].
+    /// and [`PRIVATE_DIRS`]. Hidden whenever they exist.
     pub hidden: Vec<PathBuf>,
     /// The agents' craft folders, resolved, whether or not a root exposes
     /// them.
@@ -135,7 +135,13 @@ impl EffectiveFilesystemPolicy {
             .map(|app| try_target(app.join(AGENTS_DIR)))
             .transpose()?
             .flatten();
-        let private = private_dirs(app.as_deref())?;
+        // Also known while missing, so a grant on one is dropped before the
+        // app creates it.
+        let private = app
+            .iter()
+            .flat_map(|app| PRIVATE_DIRS.map(|name| app.join(name)))
+            .map(|dir| try_target(dir.clone()).map(|found| found.unwrap_or(dir)))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut path_grants = Vec::new();
         for grant in grants {
             // Optional grants may go stale (including dangling symlinks). Never
@@ -198,8 +204,8 @@ impl EffectiveFilesystemPolicy {
         let memory =
             memory.filter(|memory| member || read_only_state.iter().any(|s| memory.starts_with(s)));
         // Whatever the roots: the backends show some places without one. Only
-        // an existing directory can be masked; the app creates the private
-        // ones before each command.
+        // an existing directory can be masked; the app creates the
+        // private ones before each command.
         let hidden: Vec<PathBuf> = agents
             .iter()
             .chain(private.iter().filter(|dir| dir.is_dir()))
@@ -428,13 +434,13 @@ fn memory_dir(
     state: Option<PathBuf>,
 ) -> Option<PathBuf> {
     match craft {
-        // Created by the app before each command; a symlink in its place
-        // would expose wherever it leads.
-        Some(dir) => fs::symlink_metadata(dir)
-            .is_ok_and(|m| m.is_dir())
-            .then(|| resolve(dir).ok())
-            .flatten()
-            .filter(|dir| agents.is_some_and(|a| dir.starts_with(a) && dir != a)),
+        // Created by the app before each command; a symlink in its place, or
+        // in the member's folder's, would expose wherever it leads.
+        Some(dir) => {
+            let id = dir.parent()?.file_name()?;
+            let own = agents?.join(id).join(dir.file_name()?);
+            (resolve(dir).ok()? == own && own.is_dir()).then_some(own)
+        }
         None => state
             .map(|state| state.join(MEMORY_DIR))
             .filter(|memory| fs::symlink_metadata(memory).is_ok_and(|m| m.is_dir())),
@@ -551,15 +557,6 @@ fn state_entries(workspace: &Path) -> Vec<PathBuf> {
     std::iter::once(STATE_DIR)
         .chain(CLI_PROJECT_CONFIG.iter().copied())
         .filter_map(|name| target(workspace.join(name)))
-        .collect()
-}
-
-/// [`PRIVATE_DIRS`] of the app directory, resolved. Also while missing, so a
-/// grant on one is dropped before the app creates it.
-fn private_dirs(app: Option<&Path>) -> Result<Vec<PathBuf>, String> {
-    app.iter()
-        .flat_map(|app| PRIVATE_DIRS.map(|name| app.join(name)))
-        .map(|dir| try_target(dir.clone()).map(|found| found.unwrap_or(dir)))
         .collect()
 }
 
@@ -1261,7 +1258,7 @@ mod tests {
     /// grant on it is still dropped.
     #[test]
     fn private_directories_are_reached_by_no_grant() {
-        for name in ["credentials", "run"] {
+        for name in PRIVATE_DIRS {
             is_reached_by_no_grant(name);
         }
     }
@@ -1515,8 +1512,8 @@ mod tests {
         }
     }
 
-    /// A craft directory that is a symlink, or that lies outside the agents
-    /// directory, is never exposed.
+    /// A craft directory that is a symlink, that another member's folder
+    /// holds, or that lies outside the agents directory, is never exposed.
     #[cfg(unix)]
     #[test]
     fn craft_must_be_a_real_directory_under_agents() {
@@ -1526,7 +1523,15 @@ mod tests {
         fs::create_dir_all(agents.join("me")).unwrap();
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, agents.join("me/craft")).unwrap();
-        for dir in [agents.join("me/craft"), outside.clone(), agents.clone()] {
+        let other = agents.join("other/craft");
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink("other", agents.join("linked")).unwrap();
+        for dir in [
+            agents.join("me/craft"),
+            agents.join("linked/craft"),
+            outside.clone(),
+            agents.clone(),
+        ] {
             let policy = EffectiveFilesystemPolicy::compile_with(
                 &layout.workspace,
                 &[],
@@ -1536,7 +1541,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(policy.memory, None, "{dir:?}");
-            assert!(!policy.covers(&outside, FilesystemPathAccess::ReadOnly));
+            assert_eq!(policy.hidden, std::slice::from_ref(&agents), "{dir:?}");
+            for path in [&outside, &other] {
+                assert!(!policy.covers(path, FilesystemPathAccess::ReadOnly));
+            }
         }
     }
 

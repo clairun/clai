@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod cli;
+mod client;
 pub mod failure;
 pub mod openai;
 pub mod openrouter;
@@ -120,13 +121,14 @@ pub(crate) async fn fetch_models_openai_compatible(
     caps: Option<&catalog::ProviderCaps>,
 ) -> Result<Vec<ModelInfo>, types::ProviderError> {
     tracing::info!(url = %url, "Fetching models from dedicated models endpoint");
-    let mut builder = reqwest::Client::new().get(url);
+    let mut builder = client::client().get(url);
     if let Some(key) = api_key {
         builder = builder.header("Authorization", format!("Bearer {}", key));
     }
     let resp = builder.send().await.map_err(|e| {
-        tracing::error!(url = %url, error = %e, "HTTP request failed");
-        types::ProviderError::RequestFailed(e.to_string())
+        let error = client::request_error(e);
+        tracing::error!(url = %url, %error, "HTTP request failed");
+        error
     })?;
     if !resp.status().is_success() {
         return Err(types::ProviderError::Failed(
@@ -191,7 +193,7 @@ pub(crate) fn parse_tool_arguments(tool_name: &str, raw: &str) -> serde_json::Va
     }
 }
 
-// Mirror reqwest 0.12's Client::new().execute checks before transport.
+// Mirror reqwest 0.12's Client::execute checks before transport.
 // A redirect can also return a builder error after submission, so checking
 // the final error would discard real attempts. Let execute return its own error.
 fn api_attempt(request: &reqwest::Request, model: &str) -> Option<super::usage::Attempt> {
@@ -209,7 +211,11 @@ mod tests {
     use super::parse_tool_arguments;
     use crate::assistant::types::{AuthMode, ProviderConnection};
 
-    fn connection(protocol_id: &str, provider_id: &str, model_id: &str) -> ProviderConnection {
+    pub(super) fn connection(
+        protocol_id: &str,
+        provider_id: &str,
+        model_id: &str,
+    ) -> ProviderConnection {
         ProviderConnection {
             id: "conn".to_string(),
             name: "conn".to_string(),
