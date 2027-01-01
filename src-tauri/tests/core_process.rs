@@ -7,6 +7,7 @@
 mod common;
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -103,7 +104,15 @@ impl Core {
                     Err(error) if self.child.try_wait().unwrap().is_some() => {
                         panic!("the core ended, {error}: {}", self.log());
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("cannot connect, {error}: {}", self.log()),
                 }
             }
         });
@@ -365,8 +374,8 @@ mod linux {
         assert!(profile.rows::<String>(ALL_RUNS).await.is_empty());
     }
 
-    /// While a core works, a second one on its profile ends before it touches
-    /// anything. Once the first is killed, the next one takes over.
+    /// While a core works, a second one on its profile ends and changes
+    /// nothing. Once the first is killed, the next one takes over.
     #[tokio::test]
     async fn one_core_runs_on_a_profile() {
         let provider = held_provider(|_| says("done"));
@@ -405,9 +414,10 @@ mod linux {
         assert_eq!(runs[0], INTERRUPTED);
     }
 
-    /// Its socket's path is longer than the system allows.
+    /// Its socket's path is longer than the system allows. It may have made
+    /// `run` and the lock in it.
     #[tokio::test]
-    async fn a_core_that_cannot_listen_touches_nothing() {
+    async fn a_core_that_cannot_listen_leaves_the_profile_as_it_was() {
         let dir = tempfile::Builder::new()
             .prefix(&"long".repeat(30))
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -421,6 +431,7 @@ mod linux {
         let log = refusal(&mut Core::start(&profile)).await;
 
         assert!(log.contains("Cannot listen for clients"), "{log}");
+        assert!(log.contains("/run/core.sock"), "{log}");
         assert!(std::fs::read(profile.config_path()).unwrap() == config);
         for workspace in [WORKSPACE, OTHER_WORKSPACE] {
             assert!(!profile.database(workspace).exists());

@@ -17,6 +17,8 @@ pub struct Client<S = Stream> {
     read: BufReader<ReadHalf<S>>,
     write: WriteHalf<S>,
     last_id: u64,
+    /// The part of the next line that arrived.
+    line: Vec<u8>,
     /// The events that arrived while a reply was awaited.
     events: VecDeque<Event>,
 }
@@ -63,12 +65,14 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
             read: BufReader::new(read),
             write,
             last_id: 0,
+            line: Vec::new(),
             events: VecDeque::new(),
         }
     }
 
     /// Calls a method and returns its result as the JSON text the core sent.
-    /// The outer error is a lost connection.
+    /// The outer error is a lost connection. Not to be given up halfway: the
+    /// request may be sent in part.
     pub async fn call(
         &mut self,
         method: &str,
@@ -95,7 +99,8 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
         }
     }
 
-    /// The next event. The core sends them from the first request on.
+    /// The next event. The core sends them from the first request on. A wait
+    /// that is given up loses nothing.
     pub async fn event(&mut self) -> io::Result<Event> {
         loop {
             if let Some(event) = self.events.pop_front() {
@@ -112,11 +117,12 @@ impl<S: AsyncRead + AsyncWrite> Client<S> {
     }
 
     pub(super) async fn receive_line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        if self.read.read_line(&mut line).await? == 0 {
+        self.read.read_until(b'\n', &mut self.line).await?;
+        if !self.line.ends_with(b"\n") {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(line)
+        String::from_utf8(std::mem::take(&mut self.line))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     async fn receive(&mut self) -> io::Result<Message> {

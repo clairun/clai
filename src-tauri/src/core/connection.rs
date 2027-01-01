@@ -4,11 +4,14 @@
 //! engine event as a notification with the name and payload the window gets.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -34,6 +37,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
+const INTERNAL_ERROR: i32 = -32603;
 /// The method answered with an error, which is in `data`.
 const METHOD_FAILED: i32 = -32000;
 
@@ -49,8 +53,10 @@ struct ClientQueue {
 }
 
 impl Clients {
+    /// Also forgets those that are gone, as there may be no event for long.
     fn add(&self, client: ClientQueue) {
         let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.retain(|client| !client.lines.is_closed());
         clients.push(client);
     }
 
@@ -125,8 +131,12 @@ struct Request {
     jsonrpc: String,
     id: Value,
     method: String,
-    #[serde(default)]
+    #[serde(default = "no_params")]
     params: Value,
+}
+
+fn no_params() -> Value {
+    json!({})
 }
 
 /// The request on `line`, or the reply that refuses it.
@@ -172,6 +182,15 @@ async fn answer(core: &Core, request: Request) -> String {
         Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n"),
         Err(error) => error_reply(id, METHOD_FAILED, "the method failed", Some(error)),
     }
+}
+
+/// The reply `answer` gives, or an error when it panics: the client waits for
+/// one.
+async fn or_panicked(id: Value, answer: impl Future<Output = String>) -> String {
+    AssertUnwindSafe(answer)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| error_reply(&id, INTERNAL_ERROR, "the method panicked", None))
 }
 
 /// Serves one client until it leaves, falls behind or sends a request that is
@@ -230,7 +249,8 @@ async fn read_requests(
         }
         let (core, lines) = (core.clone(), client.lines.clone());
         tokio::spawn(async move {
-            let _ = lines.send(answer(&core, request).await.into()).await;
+            let reply = or_panicked(request.id.clone(), answer(&core, request)).await;
+            let _ = lines.send(reply.into()).await;
         });
     }
 }
@@ -240,6 +260,7 @@ pub use unix::{accept, bind, open, Stream};
 
 #[cfg(unix)]
 mod unix {
+    use std::os::unix::fs::FileTypeExt;
     use std::path::PathBuf;
 
     use tokio::net::{UnixListener, UnixStream};
@@ -257,9 +278,12 @@ mod unix {
     /// holds. One that connects waits for [`accept`].
     pub fn bind(home: &Path) -> io::Result<UnixListener> {
         let socket = socket(home);
-        // Left by a core that was killed. `bind` reports one still there.
-        let _ = std::fs::remove_file(&socket);
+        // Left by a core that was killed. `bind` reports what is still there.
+        if std::fs::symlink_metadata(&socket).is_ok_and(|entry| entry.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&socket);
+        }
         UnixListener::bind(&socket)
+            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", socket.display())))
     }
 
     pub async fn accept(listener: UnixListener, core: Core, clients: Arc<Clients>) -> Infallible {
@@ -292,14 +316,20 @@ pub use windows::{accept, bind, open, Stream};
 #[cfg(windows)]
 mod windows {
     use std::fmt::Write;
+    use std::time::Instant;
 
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     use super::*;
 
     pub type Stream = NamedPipeClient;
+
+    /// How long a client tries a busy pipe: longer than a core takes to start.
+    const BUSY_LIMIT: Duration = Duration::from_secs(30);
+    const BUSY_RETRY: Duration = Duration::from_millis(50);
 
     /// The pipe of the profile: its full path, with every character but
     /// letters and digits as its code, since a pipe's name holds no `\`.
@@ -360,16 +390,27 @@ mod windows {
         }
     }
 
-    #[allow(clippy::unused_async, reason = "the same signature as on Unix")]
+    /// Until [`accept`] has made the next instance, a second client finds the
+    /// pipe busy. On Unix it waits in the socket's queue instead.
     pub async fn open(home: &Path) -> io::Result<Stream> {
-        ClientOptions::new().open(pipe(home)?)
+        let name = pipe(home)?;
+        let started = Instant::now();
+        loop {
+            match ClientOptions::new().open(&name) {
+                Err(error)
+                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        && started.elapsed() < BUSY_LIMIT =>
+                {
+                    tokio::time::sleep(BUSY_RETRY).await;
+                }
+                opened => return opened,
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-
     use tokio::io::DuplexStream;
 
     use super::*;
@@ -491,6 +532,90 @@ mod tests {
             assert_eq!(reply["id"], id, "{line}: {reply}");
             assert_eq!(reply["jsonrpc"], "2.0");
         }
+    }
+
+    #[tokio::test]
+    async fn omitted_params_count_as_none_given() {
+        let served = Served::new();
+        let mut client = served.connect();
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"app_live_run_count"}"#;
+        let reply = raw(&mut client, line).await;
+        assert_eq!(reply["result"], 0, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_method_that_panics_answers_with_an_error() {
+        let reply = or_panicked(json!(7), async { panic!("expected by this test") }).await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn a_new_client_takes_the_place_of_those_that_left() {
+        let clients = Clients::default();
+        let connect = || {
+            let (lines, waiting) = mpsc::channel(1);
+            let fell_behind = CancellationToken::new();
+            clients.add(ClientQueue { lines, fell_behind });
+            waiting
+        };
+        let _stays = connect();
+        drop(connect());
+        let _new = connect();
+        assert_eq!(clients.0.lock().unwrap().len(), 2);
+    }
+
+    /// Both connect before the core accepts any, as while it starts.
+    #[tokio::test]
+    async fn two_clients_that_come_while_the_core_starts_are_served() {
+        let served = Served::new();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("run")).unwrap();
+        let listener = bind(home.path()).unwrap();
+        let ask = async || {
+            let mut client = Client::connect(home.path()).await.unwrap();
+            let reply = client.call("app_live_run_count", json!({})).await;
+            reply.unwrap().unwrap();
+        };
+
+        bounded(async {
+            tokio::select! {
+                biased;
+                _ = async { tokio::join!(ask(), ask()) } => {}
+                never = accept(listener, served.core.clone(), served.clients.clone()) => {
+                    match never {}
+                }
+            }
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_socket_is_removed_from_the_sockets_place() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("run/core.sock");
+        std::fs::create_dir(home.path().join("run")).unwrap();
+        std::fs::write(&path, "kept").unwrap();
+        let error = bind(home.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+
+        std::fs::remove_file(&path).unwrap();
+        drop(bind(home.path()).unwrap());
+        assert!(path.exists(), "a closed socket stays");
+        bind(home.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_event_is_not_lost_when_a_wait_ends_halfway_through_it() {
+        let (near, mut far) = tokio::io::duplex(4096);
+        let mut client = Client::new(near);
+        far.write_all(br#"{"method":"name","#).await.unwrap();
+        assert!(client.event().now_or_never().is_none());
+        far.write_all(b"\"params\":{}}\n").await.unwrap();
+        assert_eq!(next(&mut client).await.payload, "{}");
     }
 
     #[tokio::test]
