@@ -42,8 +42,9 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
 }
 
 /// Where a keyring-only command's proxy listens and the bus it stands in
-/// for. `Ok(None)` when there is no session bus to filter; an error, worded
-/// for the user, when there is one but it cannot be filtered here.
+/// for. `Ok(None)` when there is no session bus to filter, or the policy
+/// refuses it; an error, worded for the user, when there is one but it cannot
+/// be filtered here.
 pub(crate) fn plan(
     workspace_root: &Path,
     filesystem: &super::filesystem::EffectiveFilesystemPolicy,
