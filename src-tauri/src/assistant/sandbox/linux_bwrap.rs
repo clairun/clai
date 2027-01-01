@@ -3568,6 +3568,57 @@ else:
         );
     }
 
+    #[tokio::test]
+    async fn private_files_and_sockets_stay_hidden_inside_memory_and_craft() {
+        use super::super::filesystem::EffectiveFilesystemPolicy;
+        use std::{
+            fs,
+            os::unix::{fs::symlink, net::UnixListener},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces/ws");
+        let main = workspace.join(".clai/memory");
+        let own = app.join("agents/me/craft");
+        for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
+            let child = memory.join("private");
+            fs::create_dir_all(&child).unwrap();
+            let marker = child.join("marker");
+            let socket = child.join("core.sock");
+            let _listening = UnixListener::bind(&socket).unwrap();
+            fs::write(&marker, "untouched").unwrap();
+            let notes = memory.join("notes");
+            for (name, private) in [("run", memory), ("credentials", &child)] {
+                symlink(private, app.join(name)).unwrap();
+                let script = format!(
+                    "test ! -e '{marker}' && test ! -S '{socket}' || exit 1; \
+                     echo changed > '{marker}' 2>/dev/null; echo note > '{notes}'; echo done",
+                    marker = marker.display(),
+                    socket = socket.display(),
+                    notes = notes.display(),
+                );
+                let mut command =
+                    network_command(&workspace, SandboxNetworkMode::Disabled, &script);
+                command.profile.filesystem = EffectiveFilesystemPolicy::compile_with(
+                    &workspace,
+                    &[],
+                    Some(&home),
+                    Some(&app),
+                    craft,
+                )
+                .unwrap();
+                let Some(output) = run_or_skip(command).await else {
+                    return;
+                };
+                assert_eq!(output.stdout.trim(), "done", "{output:?}");
+                assert_eq!(fs::read(&marker).unwrap(), b"untouched");
+                assert_eq!(notes.exists(), private == &child);
+                fs::remove_file(app.join(name)).unwrap();
+            }
+        }
+    }
+
     /// A file in a private directory cannot be found, listed or read from a shell,
     /// with a grant over its directory or on the directory itself, and a
     /// write there lands in the private mask, never on the host.

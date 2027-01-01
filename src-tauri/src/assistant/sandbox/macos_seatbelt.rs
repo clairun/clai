@@ -863,6 +863,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_private_child_is_denied_after_the_memory_or_craft_allow() {
+        use super::super::filesystem::EffectiveFilesystemPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces/ws");
+        let main = workspace.join(".clai/memory");
+        let own = app.join("agents/me/craft");
+        for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
+            let private = memory.join("private");
+            fs::create_dir_all(&private).unwrap();
+            let link = app.join("run");
+            std::os::unix::fs::symlink(&private, &link).unwrap();
+            let mut command = sample_command(&workspace);
+            command.profile.filesystem = EffectiveFilesystemPolicy::compile_with(
+                &workspace,
+                &[],
+                Some(&home),
+                Some(&app),
+                craft,
+            )
+            .unwrap();
+            let profile = seatbelt_profile(&command, &home).unwrap();
+            let allow = format!(
+                "(allow file-write*\n  (subpath \"{}\")",
+                path_literal(memory).unwrap()
+            );
+            let (_, after) = profile
+                .rsplit_once(&allow)
+                .unwrap_or_else(|| panic!("{profile}"));
+            let filter = format!("(subpath \"{}\")", path_literal(&private).unwrap());
+            for rule in ["(deny file-read* file-write*", "(deny network-outbound"] {
+                let (_, after) = after
+                    .split_once(rule)
+                    .unwrap_or_else(|| panic!("{profile}"));
+                assert!(
+                    after.split("\n)").next().unwrap().contains(&filter),
+                    "{profile}"
+                );
+            }
+            fs::remove_file(link).unwrap();
+        }
+    }
+
     /// A private directory is denied after every allow that covers it,
     /// whatever the grants, and nothing inside it is allowed again.
     #[test]

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clai_lib::core_process::{self, Client};
 use common::{provider, says, Profile, WORKSPACE};
@@ -251,12 +251,159 @@ async fn a_message_is_answered_and_its_events_reach_the_client() {
     assert_eq!(fields(&config_after), fields(&config));
 }
 
+async fn until(what: &str, mut probe: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !probe().await {
+        assert!(started.elapsed() < DEADLINE, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The log of a core that refuses to start.
+async fn refusal(core: &mut Core) -> String {
+    until("the core ends", async || {
+        core.child.try_wait().unwrap().is_some()
+    })
+    .await;
+    assert!(!core.child.wait().unwrap().success());
+    core.log()
+}
+
+#[test]
+fn a_disposable_profile_has_no_grants_outside_it() {
+    let profile = offline_profile("http://127.0.0.1:9");
+    for id in [WORKSPACE, common::OTHER_WORKSPACE] {
+        let config = clai_lib::workspace_config::load(&profile.root(id)).unwrap();
+        let grants = config.main_agent.unwrap().execution.filesystem.extra_paths;
+        assert!(grants
+            .iter()
+            .all(|grant| Path::new(&grant.path).starts_with(profile.dir.path())));
+    }
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) {
+    let status = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+async fn a_link_to_the_profile_works_but_a_link_at_run_leaves_its_target_alone() {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let profile = offline_profile("http://127.0.0.1:9");
+    let alias = profile.dir.path().join("a");
+    link_directory(&profile.home(), &alias);
+    let start = || {
+        Core::start_with(&profile, |command| {
+            command.env("CLAI_HOME", &alias);
+        })
+    };
+    let mut core = start();
+    call(&mut core.client().await, "workspace_list", json!({})).await;
+    core.kill();
+
+    let run = profile.home().join("run");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&run).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    fs::rename(&run, profile.home().join("previous")).unwrap();
+    let project = profile.dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
+    link_directory(&project, &run);
+    fs::write(project.join("marker"), "original").unwrap();
+    for count in [1, 2] {
+        if count == 2 {
+            fs::write(project.join("core.sock"), "occupied").unwrap();
+        }
+        let log = refusal(&mut start()).await;
+        assert!(
+            log.contains(&alias.join("run").display().to_string()),
+            "{log}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&project).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(&project).unwrap().count(), count);
+        assert_eq!(fs::read(project.join("marker")).unwrap(), b"original");
+        if count == 2 {
+            assert_eq!(fs::read(project.join("core.sock")).unwrap(), b"occupied");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_lock_or_bind_leaves_the_directory_and_profile_unchanged() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let profile = offline_profile("http://127.0.0.1:9");
+    profile.edit_config(|config| config["skillSources"] = json!([]));
+    let config = fs::read(profile.config_path()).unwrap();
+    let run = profile.home().join("run");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+    let lock = run.join("core.lock");
+    let socket = run.join("core.sock");
+    let refused = async |reason: &str| {
+        let log = refusal(&mut Core::start(&profile)).await;
+        assert!(log.contains(reason), "{log}");
+        assert_eq!(
+            fs::metadata(&run).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(profile.config_path()).unwrap(), config);
+    };
+    let target = profile.dir.path().join("target");
+    symlink(&target, &lock).unwrap();
+    refused("core.lock").await;
+    assert!(!target.exists());
+    assert_eq!(fs::read_link(&lock).unwrap(), target);
+    fs::remove_file(&lock).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::mkfifoat(rustix::fs::CWD, &lock, rustix::fs::Mode::RWXU).unwrap();
+        refused("core.lock").await;
+        fs::remove_file(&lock).unwrap();
+    }
+
+    fs::write(&lock, "held").unwrap();
+    let busy = File::options().write(true).open(&lock).unwrap();
+    busy.try_lock().unwrap();
+    refused("Another core runs").await;
+    assert_eq!(fs::read(&lock).unwrap(), b"held");
+    assert!(!socket.exists());
+    drop(busy);
+    fs::write(&socket, "occupied").unwrap();
+    refused("core.sock").await;
+    assert_eq!(fs::read(&lock).unwrap(), b"held");
+    assert_eq!(fs::read(&socket).unwrap(), b"occupied");
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Instant;
 
     use clai_lib::workspace_config::ScheduleKind;
     use common::{calls, Provider, OTHER_WORKSPACE};
@@ -293,24 +440,6 @@ mod linux {
         fn release(&self) {
             self.release.store(true, Ordering::SeqCst);
         }
-    }
-
-    async fn until(what: &str, mut probe: impl AsyncFnMut() -> bool) {
-        let started = Instant::now();
-        while !probe().await {
-            assert!(started.elapsed() < DEADLINE, "not in time: {what}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// The log of a core that refuses to start.
-    async fn refusal(core: &mut Core) -> String {
-        until("the core ends", async || {
-            core.child.try_wait().unwrap().is_some()
-        })
-        .await;
-        assert!(!core.child.wait().unwrap().success());
-        core.log()
     }
 
     /// Makes the workspace's schedule due before the core starts.

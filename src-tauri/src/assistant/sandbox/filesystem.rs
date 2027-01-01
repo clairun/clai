@@ -1252,6 +1252,48 @@ mod tests {
         assert!(member.is_read_only_state(&workspace_memory));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_directories_take_precedence_over_memory_and_craft() {
+        use FilesystemPathAccess::{ReadOnly, ReadWrite};
+        for name in PRIVATE_DIRS {
+            let layout = ClaiLayout::new();
+            let link = layout.app.join(name);
+            let own = layout.app.join("agents/me/craft");
+            let main = layout.state.join("memory");
+            for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
+                let child = memory.join("private");
+                fs::create_dir_all(&child).unwrap();
+                for private in [memory.as_path(), memory.parent().unwrap(), &child] {
+                    std::os::unix::fs::symlink(private, &link).unwrap();
+                    let policy = EffectiveFilesystemPolicy::compile_with(
+                        &layout.workspace,
+                        &[grant(&layout.home, SandboxPathAccess::ReadWrite)],
+                        Some(&layout.home),
+                        Some(&layout.app),
+                        craft,
+                    )
+                    .unwrap();
+                    let marker = child.join("marker");
+                    for access in [ReadOnly, ReadWrite] {
+                        assert!(!policy.covers(&marker, access), "{policy:?}");
+                        assert_eq!(
+                            policy.covers(&memory.join("notes"), access),
+                            private == child
+                        );
+                    }
+                    assert!(policy.authorize_read(marker.to_str().unwrap()).is_err());
+                    assert_eq!(policy.memory.as_ref(), (private == child).then_some(memory));
+                    let ops = policy.operations();
+                    assert!(!ops.iter().any(|op| matches!(op,
+                        FilesystemOperation::Expose { path, .. } | FilesystemOperation::Protect(path)
+                            if path.starts_with(private))), "{ops:?}");
+                    fs::remove_file(&link).unwrap();
+                }
+            }
+        }
+    }
+
     /// No shell reaches a private directory, the Main's or a member's,
     /// whatever the grants: a grant on it or inside it is dropped, and it is
     /// masked even with none. While it is missing nothing is masked, and a

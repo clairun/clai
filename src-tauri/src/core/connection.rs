@@ -600,7 +600,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn only_a_socket_is_removed_from_the_sockets_place() {
+    async fn only_a_stale_socket_is_removed_from_the_sockets_place() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("run/core.sock");
         std::fs::create_dir(home.path().join("run")).unwrap();
@@ -612,7 +612,41 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         drop(bind(home.path()).unwrap());
         assert!(path.exists(), "a closed socket stays");
+        let stale = home.path().join("stale");
+        std::fs::rename(&path, &stale).unwrap();
+        std::os::unix::fs::symlink(&stale, &path).unwrap();
+        bind(home.path()).unwrap_err();
+        assert_eq!(std::fs::read_link(&path).unwrap(), stale);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(stale, &path).unwrap();
         bind(home.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_listener_keeps_its_name_even_with_a_full_queue() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("run")).unwrap();
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(home.path().join("run/core.sock")).unwrap();
+        let original = socket.listen(1).unwrap();
+        bind(home.path()).unwrap_err();
+
+        #[cfg(target_os = "linux")]
+        {
+            // Linux admits backlog + 1 connections before returning EAGAIN.
+            let _first = bounded(open(home.path())).await.unwrap();
+            let _second = bounded(open(home.path())).await.unwrap();
+            let full = bounded(open(home.path())).await.unwrap_err();
+            assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+            bind(home.path()).unwrap_err();
+            original.accept().await.unwrap();
+            original.accept().await.unwrap();
+        }
+        let mut client = bounded(open(home.path())).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let (mut stream, _) = bounded(original.accept()).await.unwrap();
+        assert_eq!(bounded(stream.read_u8()).await.unwrap(), b'x');
     }
 
     #[tokio::test]
@@ -699,6 +733,31 @@ mod tests {
 
         served.publish(1);
         next(&mut other).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replies_alone_disconnect_a_stalled_client() {
+        let served = Served::new();
+        let mut reading = served.listener().await;
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"app_live_run_count"}"#,
+            "{",
+        ] {
+            // Even the first reply cannot fit in the stream. Leave the client
+            // open and unread until the server itself ends this connection.
+            let (mut stalled, far) = tokio::io::duplex(16);
+            let serving = tokio::spawn(serve(far, served.core.clone(), served.clients.clone()));
+            let requests = format!("{line}\n").repeat(MAX_WAITING + 2);
+            if let Err(error) = bounded(stalled.write_all(requests.as_bytes())).await {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            bounded(serving).await.unwrap();
+            let mut received = Vec::new();
+            bounded(stalled.read_to_end(&mut received)).await.unwrap();
+            assert!(received.len() <= 16);
+            let reply = bounded(reading.call("app_live_run_count", json!({}))).await;
+            reply.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
