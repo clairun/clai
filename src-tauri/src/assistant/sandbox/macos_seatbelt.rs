@@ -791,6 +791,7 @@ mod tests {
         // A $HOME grant exposes every agent's craft under ~/.clai/agents. The
         // directory is denied after the grant's allows, then the member's own
         // craft allowed again after the deny (seatbelt is last-match-wins).
+        // The same without any grant.
         let temp = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(temp.path()).unwrap();
         let app = home.join(".clai");
@@ -802,53 +803,60 @@ mod tests {
         fs::create_dir_all(agents.join("other").join("craft")).unwrap();
         let private_tmp = tempfile::tempdir_in(workspace.join(".clai").join("tmp")).unwrap();
 
-        let mut command = sample_command(&workspace);
-        command.profile.filesystem =
-            super::super::filesystem::EffectiveFilesystemPolicy::compile_with(
-                &workspace,
-                &[SandboxPathGrant {
-                    host_path: home.clone(),
-                    access: SandboxPathAccess::ReadWrite,
-                }],
-                Some(&home),
-                Some(&app),
-                Some(&own),
-            )
-            .unwrap();
-        let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
-        let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
+        let home_grant = [SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadWrite,
+        }];
+        for grants in [&home_grant[..], &[]] {
+            let mut command = sample_command(&workspace);
+            command.profile.filesystem =
+                super::super::filesystem::EffectiveFilesystemPolicy::compile_with(
+                    &workspace,
+                    grants,
+                    Some(&home),
+                    Some(&app),
+                    Some(&own),
+                )
+                .unwrap();
+            let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
+            let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
 
-        let deny = format!(
-            "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
-            literal(&agents)
-        );
-        let denied = profile
-            .find(&deny)
-            .unwrap_or_else(|| panic!("agents should be denied; profile:\n{profile}"));
-        for operation in ["file-read*", "file-write*"] {
-            let grant_allow = profile
-                .find(&format!("(allow {operation}\n"))
-                .unwrap_or_else(|| panic!("{operation} should be allowed; profile:\n{profile}"));
-            assert!(grant_allow < denied, "{operation}; profile:\n{profile}");
-            let reexposed = profile
-                .rfind(&format!(
-                    "(allow {operation}\n  (subpath \"{}\")\n)",
-                    literal(&own)
-                ))
-                .unwrap_or_else(|| panic!("own craft should be {operation}; profile:\n{profile}"));
-            assert!(reexposed > denied, "{operation}; profile:\n{profile}");
-        }
-        // After the deny, nothing among the agents' craft folders but the
-        // member's own is allowed again.
-        for (at, _) in profile[denied..].match_indices("(allow ") {
-            let rule = &profile[denied + at..];
-            let rule = &rule[..rule.find("\n)").unwrap()];
-            for quoted in rule.split('"').skip(1).step_by(2) {
-                let path = Path::new(quoted);
-                assert!(
-                    !path.starts_with(&agents) || path == own,
-                    "{quoted}; profile:\n{profile}"
-                );
+            let deny = format!(
+                "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
+                literal(&agents)
+            );
+            let denied = profile
+                .find(&deny)
+                .unwrap_or_else(|| panic!("agents should be denied; profile:\n{profile}"));
+            for operation in ["file-read*", "file-write*"] {
+                let grant_allow = profile
+                    .find(&format!("(allow {operation}\n"))
+                    .unwrap_or_else(|| {
+                        panic!("{operation} should be allowed; profile:\n{profile}")
+                    });
+                assert!(grant_allow < denied, "{operation}; profile:\n{profile}");
+                let reexposed = profile
+                    .rfind(&format!(
+                        "(allow {operation}\n  (subpath \"{}\")\n)",
+                        literal(&own)
+                    ))
+                    .unwrap_or_else(|| {
+                        panic!("own craft should be {operation}; profile:\n{profile}")
+                    });
+                assert!(reexposed > denied, "{operation}; profile:\n{profile}");
+            }
+            // After the deny, nothing among the agents' craft folders but the
+            // member's own is allowed again.
+            for (at, _) in profile[denied..].match_indices("(allow ") {
+                let rule = &profile[denied + at..];
+                let rule = &rule[..rule.find("\n)").unwrap()];
+                for quoted in rule.split('"').skip(1).step_by(2) {
+                    let path = Path::new(quoted);
+                    assert!(
+                        !path.starts_with(&agents) || path == own,
+                        "{quoted}; profile:\n{profile}"
+                    );
+                }
             }
         }
     }
@@ -871,6 +879,7 @@ mod tests {
             access,
         };
         for grants in [
+            vec![],
             vec![grant(&home, SandboxPathAccess::ReadOnly)],
             vec![grant(&home, SandboxPathAccess::ReadWrite)],
             vec![grant(&app, SandboxPathAccess::ReadWrite)],

@@ -42,6 +42,9 @@ pub struct SandboxProfile {
     /// With [`SandboxSessionBusMode::Allow`]: the keyring-only proxy to bind
     /// in place of the session bus. `None` binds the bus itself.
     pub session_bus_proxy: Option<SessionBusProxy>,
+    /// Keyring only: the host's bus socket when the policy refuses it. Hidden,
+    /// as a grant or the scratch folder may show it.
+    pub refused_session_bus: Option<PathBuf>,
     /// Why an agent set to keyring only gets no bus for this command, worded
     /// for the user. Keyring only never falls back to the whole bus.
     pub session_bus_unavailable: Option<String>,
@@ -102,8 +105,8 @@ pub struct SocketPolicy {
 }
 
 /// A host socket the agent may connect to, bound at `host`, where it
-/// resolves, and at `path`, as its grant names it, unless the sandbox link
-/// `/var/run` to `/run` already makes them one file.
+/// resolves, and at `path`, as its grant or the bus address names it, unless
+/// the sandbox link `/var/run` to `/run` already makes them one file.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedSocket {
@@ -318,6 +321,7 @@ impl SandboxProfile {
             scratch_tmp,
             sockets: SocketPolicy::default(),
             session_bus_proxy: None,
+            refused_session_bus: None,
             session_bus_unavailable: None,
         }
     }

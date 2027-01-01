@@ -8,8 +8,8 @@ use super::helper::{BOX_HELPER, BOX_PROXY_PORT, BOX_SOCKET};
 use super::profile::SESSION_BUS_OFF_ADDRESS;
 use super::runner::{prepare_stdio, run_spawned_child};
 use super::{
-    SandboxCommand, SandboxCommandOutput, SandboxNetworkMode, SandboxPathAccess,
-    SandboxSessionBusMode, SessionBusProxy,
+    AllowedSocket, SandboxCommand, SandboxCommandOutput, SandboxNetworkMode, SandboxPathAccess,
+    SandboxProfile, SandboxSessionBusMode, SessionBusProxy, SocketSkip,
 };
 use crate::assistant::network::spawn_roots;
 
@@ -168,30 +168,12 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
         os("/proc"),
         os("--dev"),
         os("/dev"),
-        os("--ro-bind"),
-        os("/usr"),
-        os("/usr"),
-        os("--ro-bind-try"),
-        os("/bin"),
-        os("/bin"),
-        os("--ro-bind-try"),
-        os("/sbin"),
-        os("/sbin"),
-        os("--ro-bind-try"),
-        os("/lib"),
-        os("/lib"),
-        os("--ro-bind-try"),
-        os("/lib32"),
-        os("/lib32"),
-        os("--ro-bind-try"),
-        os("/lib64"),
-        os("/lib64"),
-        os("--ro-bind-try"),
-        os("/libx32"),
-        os("/libx32"),
-        os("--ro-bind"),
-        os("/etc"),
-        os("/etc"),
+    ]);
+    for name in SYSTEM_BINDS {
+        let required = matches!(name, "/usr" | "/etc");
+        append_system_dir(&mut args, Path::new(name), &SYSTEM_BINDS, required);
+    }
+    args.extend([
         // Overlay an empty tmpfs at /etc/ssh on top of the /etc bind.
         // Rationale: with --unshare-user the sandbox's user namespace can
         // only map the caller's UID; every other host UID, including root,
@@ -205,9 +187,6 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
         // /etc/ssh inside the sandbox.
         os("--tmpfs"),
         os("/etc/ssh"),
-        os("--ro-bind-try"),
-        os("/sys"),
-        os("/sys"),
     ]);
 
     // Before any mount: once a mount has made `/var/run` a directory, bwrap
@@ -229,7 +208,8 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     append_runtime_file_binds(&mut args);
     append_workspace_and_grants(&mut args, command);
     append_socket_masks(&mut args, command);
-    append_allowed_socket_binds(&mut args, command, var_run_link);
+    append_allowed_socket_binds(&mut args, &command.profile.sockets.allowed, var_run_link);
+    append_refused_bus_mask(&mut args, &command.profile);
 
     for (key, value) in command.profile.env.iter() {
         args.push(os("--setenv"));
@@ -257,7 +237,7 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     // proxy's, or the off address) replaces the passed-through
     // DBUS_SESSION_BUS_ADDRESS. --setenv is last-writer-wins, so ordering
     // matters.
-    let bus = append_session_bus_bind(&mut args, command);
+    let bus = append_session_bus_bind(&mut args, command, var_run_link);
 
     args.push(os("--chdir"));
     args.push(command.cwd.as_os_str().to_os_string());
@@ -268,6 +248,30 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
     args.extend(command.argv.iter().cloned());
 
     Ok(args)
+}
+
+/// The host directories every sandbox shows.
+const SYSTEM_BINDS: [&str; 9] = [
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/sys",
+];
+
+/// Shows the host's `name`, a directory at the root, when it has one; a
+/// missing `required` one fails the launch. A link (as `/lib` to `/usr/lib`)
+/// stays a link, its target bound unless one of `binds` shows it: bound under
+/// `name`, it would have a second name, which no mask covers. The link is
+/// relative, so a later mount through it lands in the target: before
+/// bubblewrap 0.12 an absolute one names bwrap's own root during set-up.
+fn append_system_dir(args: &mut Vec<OsString>, name: &Path, binds: &[&str], required: bool) {
+    let mut dir = name.to_path_buf();
+    if let (true, Ok(target)) = (name.is_symlink(), name.canonicalize()) {
+        let from_root = target.strip_prefix("/").unwrap_or(&target);
+        args.extend([os("--symlink"), os(from_root), os(name)]);
+        if binds.iter().any(|bind| target.starts_with(bind)) {
+            return;
+        }
+        dir = target;
+    }
+    append_bind(args, SandboxPathAccess::ReadOnly, &dir, &dir, !required);
 }
 
 /// The helper's mode and the sockets it lets the command reach: the
@@ -401,23 +405,24 @@ fn sockets_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The host sockets the agent may connect to, bound at the host path and at
-/// the path its grant names, after the grants and the socket masks, so
-/// neither hides them. A name under a system bind (`/etc`, `/usr`) is
-/// already there and cannot take a mount point. With the `/var/run` link a
-/// name under it is bound at `/run`, the same file, so `/var/run/docker.sock`
-/// and `/run/docker.sock` take one mount and none goes through the link.
-/// `--ro-bind-try`: a socket that went away since it was resolved (a
-/// restarted service) leaves the command without it instead of failing it.
+/// the path its grant or the bus address names, after the grants and the
+/// socket masks, so neither hides them. A name under a system bind (`/etc`,
+/// `/usr`) is already there and cannot take a mount point. With the
+/// `/var/run` link a name under it is bound at `/run`, the same file, so
+/// `/var/run/docker.sock` and `/run/docker.sock` take one mount and none goes
+/// through the link. `--ro-bind-try`: a socket that went away since it was
+/// resolved (a restarted service) leaves the command without it instead of
+/// failing it.
 fn append_allowed_socket_binds(
     args: &mut Vec<OsString>,
-    command: &SandboxCommand,
+    sockets: &[AllowedSocket],
     var_run_link: bool,
 ) {
     let in_sandbox = |name: &Path| match name.strip_prefix(VAR_RUN) {
         Ok(rest) if var_run_link => Path::new("/run").join(rest),
         _ => name.to_path_buf(),
     };
-    for socket in &command.profile.sockets.allowed {
+    for socket in sockets {
         let host = in_sandbox(&socket.host);
         let path = in_sandbox(&socket.path);
         let names = std::iter::once(host.clone())
@@ -428,6 +433,34 @@ fn append_allowed_socket_binds(
                 args.extend([os("--dir"), dir.into_os_string()]);
             }
             args.extend([os("--ro-bind-try"), os(&socket.host), os(name)]);
+        }
+    }
+}
+
+/// Covers the bus refused to a keyring-only command wherever the sandbox
+/// shows it: at its host path, and under `/tmp` when it is in the scratch
+/// directory. After the grants, so no folder grant shows it. A place under
+/// `/tmp` that does not show it is left alone: the mount point would be
+/// created in the host directory behind it.
+fn append_refused_bus_mask(args: &mut Vec<OsString>, profile: &SandboxProfile) {
+    let Some(socket) = &profile.refused_session_bus else {
+        return;
+    };
+    let in_granted_dir = |path: &Path| {
+        path.parent().is_some_and(|dir| {
+            let read = crate::config::FilesystemPathAccess::ReadOnly;
+            profile.filesystem.covers(dir, read)
+        })
+    };
+    if !socket.starts_with("/tmp") || in_granted_dir(socket) {
+        args.extend([os("--ro-bind"), os("/dev/null"), os(socket)]);
+    }
+    let scratch = profile.scratch_tmp.as_ref();
+    let scratch = scratch.and_then(|dir| dir.canonicalize().ok());
+    if let Some(Ok(name)) = scratch.map(|dir| socket.strip_prefix(dir)) {
+        let in_tmp = Path::new("/tmp").join(name);
+        if !in_granted_dir(&in_tmp) {
+            args.extend([os("--ro-bind"), os("/dev/null"), os(in_tmp)]);
         }
     }
 }
@@ -596,36 +629,46 @@ fn append_runtime_file_binds(args: &mut Vec<OsString>) {
 /// git-credential-libsecret) to reach the host's Secret Service
 /// implementation (gnome-keyring-daemon, KDE Wallet, etc.).
 ///
-/// Resolution order — authoritative first, conventional fallback second:
+/// With a keyring-only proxy, its socket is bound where the bus is instead,
+/// see [`append_bus_proxy_bind`]. The bus itself is bound where it resolves
+/// and where the address names it, and the command keeps the host's address.
 ///
-/// 1. `DBUS_SESSION_BUS_ADDRESS` on the host. If it points at a
-///    `unix:path=<file>` socket, bind that file at the same path inside
-///    the sandbox.
-/// 2. If the address is `unix:abstract=<name>`, no filesystem bind is
-///    possible (abstract sockets live in the kernel-managed abstract
-///    namespace). They are network-namespace-scoped, so they remain
-///    reachable as long as we use `--share-net` (the default). We log
-///    that case and continue.
-/// 3. As a fallback for cases where the env var is unset, try the
-///    modern systemd convention `$XDG_RUNTIME_DIR/bus`.
+/// `resolve_session_bus_socket` takes the first `unix:path=<file>` of
+/// `DBUS_SESSION_BUS_ADDRESS` whose file exists and, when there is none,
+/// `$XDG_RUNTIME_DIR/bus`, the modern systemd convention. A
+/// `unix:abstract=<name>` bus has no file to bind (abstract sockets live in
+/// the kernel-managed abstract namespace); it is network-namespace-scoped, so
+/// it stays reachable with `--share-net` (Host network).
 ///
-/// If none of those resolve, we log a warning and skip the bind, and a
-/// command whose env names no bus gets [`SESSION_BUS_OFF_ADDRESS`]; the
-/// agent's libsecret-using tools will then fail with the same "no bus"
+/// If that finds none, or `session_bus_socket` refuses it, we log a warning
+/// and skip the bind. The command gets [`SESSION_BUS_OFF_ADDRESS`] if its env
+/// names no bus or its address names the refused socket; the agent's
+/// libsecret-using tools will then fail with the same "no bus"
 /// error they would have without the toggle, and can escalate via
 /// `workspace_requestUserInput`. This makes the toggle meaningful only
 /// where a session bus actually exists — desktop Linux — and a graceful
 /// no-op everywhere else (headless servers, containers, WSL).
-fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -> Option<PathBuf> {
-    if !matches!(command.profile.session_bus, SandboxSessionBusMode::Allow) {
+fn append_session_bus_bind(
+    args: &mut Vec<OsString>,
+    command: &SandboxCommand,
+    var_run_link: bool,
+) -> Option<PathBuf> {
+    let profile = &command.profile;
+    if !matches!(profile.session_bus, SandboxSessionBusMode::Allow) {
         return None;
     }
-    if let Some(proxy) = &command.profile.session_bus_proxy {
+    if let Some(proxy) = &profile.session_bus_proxy {
         return Some(append_bus_proxy_bind(args, proxy));
     }
-    let bus_path = resolve_session_bus_socket();
-    if bus_path.is_none()
-        && !matches!(command.profile.network, SandboxNetworkMode::Host)
+    let bus = super::session_bus_socket(&profile.filesystem, profile.scratch_tmp.as_deref());
+    let refused = match bus {
+        Ok(bus) => {
+            append_allowed_socket_binds(args, std::slice::from_ref(&bus), var_run_link);
+            return Some(bus.host);
+        }
+        Err((skip, in_address)) => in_address && matches!(skip, SocketSkip::Refused { .. }),
+    };
+    if !matches!(profile.network, SandboxNetworkMode::Host)
         && std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .is_ok_and(|addr| addr.contains("unix:abstract="))
     {
@@ -635,32 +678,20 @@ fn append_session_bus_bind(args: &mut Vec<OsString>, command: &SandboxCommand) -
              Allowlist, libsecret-using tools will fail."
         );
     }
-    let Some(bus_path) = bus_path else {
-        tracing::warn!(
-            "Sandbox session_bus is Allow but no path-based D-Bus session bus socket \
-             was found on the host (neither parsed from DBUS_SESSION_BUS_ADDRESS nor \
-             at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
-             a no-op here."
-        );
-        if !command.profile.env.names_session_bus() {
-            args.extend([
-                os("--setenv"),
-                os("DBUS_SESSION_BUS_ADDRESS"),
-                os(SESSION_BUS_OFF_ADDRESS),
-            ]);
-        }
-        return None;
-    };
-    for dir in private_parent_dirs_for(&bus_path) {
-        args.push(os("--dir"));
-        args.push(dir.into_os_string());
+    tracing::warn!(
+        "Sandbox session_bus is Allow but no usable path-based D-Bus session bus socket \
+         was found on the host (neither parsed from DBUS_SESSION_BUS_ADDRESS nor \
+         at $XDG_RUNTIME_DIR/bus). libsecret-using tools will fail; the toggle is \
+         a no-op here."
+    );
+    if refused || !profile.env.names_session_bus() {
+        args.extend([
+            os("--setenv"),
+            os("DBUS_SESSION_BUS_ADDRESS"),
+            os(SESSION_BUS_OFF_ADDRESS),
+        ]);
     }
-    // The path was resolved via an existence check, so a hard --ro-bind is
-    // appropriate.
-    args.push(os("--ro-bind"));
-    args.push(bus_path.clone().into_os_string());
-    args.push(bus_path.clone().into_os_string());
-    Some(bus_path)
+    None
 }
 
 /// Keyring only: the proxy's socket where the session bus is, and the
@@ -669,23 +700,23 @@ fn append_bus_proxy_bind(args: &mut Vec<OsString>, proxy: &SessionBusProxy) -> P
     for dir in private_parent_dirs_for(&proxy.bus) {
         args.extend([os("--dir"), dir.into_os_string()]);
     }
-    let mut address = OsString::from("unix:path=");
-    address.push(&proxy.bus);
     args.extend([
         os("--ro-bind"),
         os(&proxy.socket),
         os(&proxy.bus),
         os("--setenv"),
         os("DBUS_SESSION_BUS_ADDRESS"),
-        address,
+        os(super::bus_proxy::bus_address(&proxy.bus)),
     ]);
     proxy.bus.clone()
 }
 
 /// Locate the host's D-Bus session bus socket on the filesystem. Returns
 /// None if the bus is abstract-socket-only (no file to bind) or simply
-/// absent on this host.
-pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
+/// absent on this host. The flag says whether `DBUS_SESSION_BUS_ADDRESS`
+/// names it, or it is only the fallback. The path is not checked: only
+/// `session_bus_socket` calls this.
+pub(super) fn resolve_session_bus_socket() -> Option<(PathBuf, bool)> {
     if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
         let addr = addr.to_string_lossy();
         // Address format: `transport:key=value,key=value;transport:...`.
@@ -697,22 +728,22 @@ pub(super) fn resolve_session_bus_socket() -> Option<PathBuf> {
             let component = component.trim();
             if let Some(rest) = component.strip_prefix("unix:") {
                 for kv in rest.split(',') {
-                    if let Some(path) = kv.trim().strip_prefix("path=") {
-                        let path = PathBuf::from(path);
+                    let path = kv.trim().strip_prefix("path=");
+                    if let Some(path) = path.and_then(super::bus_proxy::unescape_path) {
                         if path.exists() {
-                            return Some(path);
+                            return Some((path, true));
                         }
                     }
                 }
             }
         }
     }
-    // Fallback for environments where DBUS_SESSION_BUS_ADDRESS isn't set
-    // but the systemd-managed bus still exists at the conventional path.
+    // Fallback when DBUS_SESSION_BUS_ADDRESS names no existing file but the
+    // systemd-managed bus is at the conventional path.
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let candidate = PathBuf::from(runtime_dir).join("bus");
         if candidate.exists() {
-            return Some(candidate);
+            return Some((candidate, false));
         }
     }
     None
@@ -722,6 +753,9 @@ fn append_workspace_and_grants(args: &mut Vec<OsString>, command: &SandboxComman
     use super::filesystem::FilesystemOperation;
     for operation in command.profile.filesystem.operations() {
         match operation {
+            // A socket is mounted only by `append_allowed_socket_binds`, once
+            // `host_socket` has checked it.
+            FilesystemOperation::Expose { path, .. } if super::is_socket(path) => {}
             FilesystemOperation::Expose {
                 path,
                 access,
@@ -785,7 +819,8 @@ fn resolve_runtime_symlink_bind(path: &Path) -> Option<RuntimeFileBind> {
     let destination = if target.is_absolute() {
         normalize_path(target)
     } else {
-        normalize_path(path.parent()?.join(target))
+        // From the real directory: the sandbox keeps a linked `/etc` a link.
+        normalize_path(path.parent()?.canonicalize().ok()?.join(target))
     };
     let source = std::fs::canonicalize(&destination).ok()?;
     if !std::fs::metadata(&source).ok()?.is_file() {
@@ -819,12 +854,7 @@ fn private_parent_dirs_for(path: &Path) -> Vec<PathBuf> {
 }
 
 fn path_is_covered_by_system_bind(path: &Path) -> bool {
-    [
-        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/sys",
-    ]
-    .iter()
-    .map(Path::new)
-    .any(|root| path == root || path.starts_with(root))
+    SYSTEM_BINDS.iter().any(|root| path.starts_with(root))
 }
 
 fn classify_bwrap_failure(stderr: &str) -> String {
@@ -851,11 +881,13 @@ fn os(value: impl AsRef<OsStr>) -> OsString {
 mod tests {
     use super::*;
     use crate::assistant::sandbox::{
-        built_helper, AllowedSocket, SandboxEnv, SandboxPathGrant, SandboxProfile, SocketPolicy,
+        built_helper, with_dbus_env, SandboxEnv, SandboxPathGrant, SocketPolicy,
     };
 
     fn sample_command() -> SandboxCommand {
-        let workspace = std::env::temp_dir();
+        // Not the temp directory: a bus a command could swap is refused, and
+        // the tests put theirs there.
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         SandboxCommand {
             argv: vec![os("/bin/sh"), os("-lc"), os("pwd")],
             cwd: workspace.clone(),
@@ -1160,6 +1192,30 @@ mod tests {
         }
     }
 
+    /// A directory is bound under its own name only, and a link stays a link,
+    /// whichever this host has.
+    #[test]
+    fn system_directories_keep_their_own_names() {
+        let args = rendered(&bwrap_args(&sample_command()).unwrap());
+        for (flag, name) in [
+            ("--ro-bind", "/usr"),
+            ("--ro-bind", "/etc"),
+            ("--ro-bind-try", "/sys"),
+        ] {
+            let link = Path::new(name).is_symlink();
+            let target = std::fs::canonicalize(name).unwrap();
+            let target = target.to_str().unwrap();
+            let (shown, mentions) = if link {
+                (["--symlink", &target[1..], name], 1)
+            } else {
+                ([flag, name, name], 2)
+            };
+            assert!(args.windows(3).any(|w| w == shown), "{args:?}");
+            let named = args.iter().filter(|arg| *arg == name).count();
+            assert_eq!(named, mentions, "{name} only there: {args:?}");
+        }
+    }
+
     #[test]
     fn etc_ssh_is_overlaid_with_tmpfs_after_etc_bind() {
         // Defends against the OpenSSH "Bad owner or permissions" failure
@@ -1174,9 +1230,9 @@ mod tests {
             .collect();
 
         let etc_bind_idx = rendered
-            .windows(3)
-            .position(|w| w == ["--ro-bind", "/etc", "/etc"])
-            .expect("/etc should be ro-bound");
+            .iter()
+            .rposition(|arg| arg == "/etc")
+            .expect("/etc should be shown");
         let etc_ssh_tmpfs_idx = rendered
             .windows(2)
             .position(|w| w == ["--tmpfs", "/etc/ssh"])
@@ -1185,51 +1241,6 @@ mod tests {
             etc_ssh_tmpfs_idx > etc_bind_idx,
             "--tmpfs /etc/ssh must come after --ro-bind /etc /etc so it overrides; rendered: {rendered:?}"
         );
-    }
-
-    // Process env is shared across the test runner's thread pool, so any
-    // test that mutates DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR for the
-    // duration of its body would otherwise race with parallel tests that
-    // read the same vars (this includes resolve_session_bus_socket's
-    // env-var reads inside bwrap_args). Serialize them on this mutex so
-    // each env-mutating test sees a stable snapshot for its full body.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    // Helper: set DBUS_SESSION_BUS_ADDRESS + XDG_RUNTIME_DIR around a
-    // closure, restoring previous values regardless of panic.
-    fn with_dbus_env<F: FnOnce() -> R, R>(
-        bus_address: Option<&str>,
-        runtime_dir: Option<&std::path::Path>,
-        body: F,
-    ) -> R {
-        // Poison recovery: if a previous test panicked while holding the
-        // lock, we still want to run — the env may be slightly weird but
-        // we'll re-overwrite it below anyway.
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_addr = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-        let prev_runtime = std::env::var_os("XDG_RUNTIME_DIR");
-        unsafe {
-            match bus_address {
-                Some(v) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v),
-                None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
-            }
-            match runtime_dir {
-                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
-                None => std::env::remove_var("XDG_RUNTIME_DIR"),
-            }
-        }
-        let result = body();
-        unsafe {
-            match prev_addr {
-                Some(v) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", v),
-                None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
-            }
-            match prev_runtime {
-                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
-                None => std::env::remove_var("XDG_RUNTIME_DIR"),
-            }
-        }
-        result
     }
 
     #[test]
@@ -1253,7 +1264,7 @@ mod tests {
             Some(other_runtime.path()),
             resolve_session_bus_socket,
         );
-        assert_eq!(resolved.as_deref(), Some(custom_socket.as_path()));
+        assert_eq!(resolved, Some((custom_socket, true)));
     }
 
     #[test]
@@ -1263,7 +1274,7 @@ mod tests {
         std::fs::write(&bus_path, "").unwrap();
 
         let resolved = with_dbus_env(None, Some(runtime.path()), resolve_session_bus_socket);
-        assert_eq!(resolved.as_deref(), Some(bus_path.as_path()));
+        assert_eq!(resolved, Some((bus_path, false)));
     }
 
     #[test]
@@ -1305,14 +1316,14 @@ mod tests {
             None,
             resolve_session_bus_socket,
         );
-        assert_eq!(resolved.as_deref(), Some(real_socket.as_path()));
+        assert_eq!(resolved, Some((real_socket, true)));
     }
 
     #[test]
     fn session_bus_allow_emits_bus_socket_ro_bind_at_resolved_path() {
         let temp = tempfile::tempdir().unwrap();
-        let bus_path = temp.path().join("bus");
-        std::fs::write(&bus_path, "").unwrap();
+        let bus_path = temp.path().canonicalize().unwrap().join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&bus_path).unwrap();
 
         let mut command = sample_command();
         command.profile.session_bus = SandboxSessionBusMode::Allow;
@@ -1330,10 +1341,10 @@ mod tests {
         let bus_str = bus_path.to_string_lossy().into_owned();
         let triple_idx = rendered
             .windows(3)
-            .position(|w| w[0] == "--ro-bind" && w[1] == bus_str && w[2] == bus_str);
+            .position(|w| w[0] == "--ro-bind-try" && w[1] == bus_str && w[2] == bus_str);
         assert!(
             triple_idx.is_some(),
-            "session_bus Allow should emit --ro-bind <path> <path> at the resolved socket; rendered: {rendered:?}"
+            "session_bus Allow should emit --ro-bind-try <path> <path> at the resolved socket; rendered: {rendered:?}"
         );
     }
 
@@ -1431,10 +1442,72 @@ mod tests {
         }
     }
 
+    /// Full gives the command the host's address as it is, whatever else the
+    /// host has, and binds the bus where the address names it. An address that
+    /// names a refused bus, here one a command could swap through `/tmp`, is
+    /// replaced; an abstract one stays when only the fallback is refused.
+    #[test]
+    fn full_keeps_the_hosts_address_unless_its_bus_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bus = root.join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
+        let named = root.join("a,b");
+        std::os::unix::fs::symlink(&bus, &named).unwrap();
+        let mut command = sample_command();
+        command.profile.session_bus = SandboxSessionBusMode::Allow;
+        command.profile.network = SandboxNetworkMode::Host;
+        let mut args = |host: &str, scratch: Option<&Path>| {
+            command.profile.scratch_tmp = scratch.map(Path::to_path_buf);
+            command.profile.env = SandboxEnv::filtered_from_iter(
+                [("DBUS_SESSION_BUS_ADDRESS", host)],
+                &command.cwd,
+                SandboxSessionBusMode::Allow,
+            );
+            rendered(&with_dbus_env(Some(host), Some(&root), || {
+                bwrap_args(&command).unwrap()
+            }))
+        };
+        let address = |args: &[String]| {
+            let set = args
+                .windows(3)
+                .rfind(|w| w[1] == "DBUS_SESSION_BUS_ADDRESS");
+            set.unwrap()[2].clone()
+        };
+
+        let path = bus.display();
+        for (host, names_the_bus) in [
+            (format!("unix:guid=0123,path={path}"), true),
+            (
+                format!("unix:path=/nonexistent;unix:path={path},guid=0123"),
+                true,
+            ),
+            ("unix:abstract=/tmp/dbus-x".to_string(), false),
+        ] {
+            assert_eq!(address(&args(&host, None)), host);
+            let refused = args(&host, Some(&root));
+            let expected = if names_the_bus {
+                SESSION_BUS_OFF_ADDRESS
+            } else {
+                host.as_str()
+            };
+            assert_eq!(address(&refused), expected);
+            assert!(!refused.contains(&path.to_string()), "{refused:?}");
+        }
+
+        let args = args(&format!("unix:path={}/a%2Cb", root.display()), None);
+        let bind = [
+            "--ro-bind-try",
+            bus.to_str().unwrap(),
+            named.to_str().unwrap(),
+        ];
+        assert!(args.windows(3).any(|w| w == bind), "{args:?}");
+    }
+
     #[test]
     fn keyring_only_binds_the_proxy_at_the_bus_path_and_not_the_bus() {
         let temp = tempfile::tempdir().unwrap();
-        let bus = temp.path().join("bus");
+        let bus = temp.path().join("bus,1");
         let host_bus = temp.path().join("host-bus");
         std::fs::write(&host_bus, "").unwrap();
         let mut command = sample_command();
@@ -1455,7 +1528,7 @@ mod tests {
                 .any(|w| w == ["--ro-bind", "/c/.clai-net/bus-1.sock", bus.as_str()]),
             "{args:?}"
         );
-        let address = format!("unix:path={bus}");
+        let address = format!("unix:path={}", bus.replace(',', "%2c"));
         assert!(
             args.windows(3)
                 .any(|w| w == ["--setenv", "DBUS_SESSION_BUS_ADDRESS", address.as_str()]),
@@ -1592,8 +1665,8 @@ mod tests {
     #[test]
     fn every_mode_starts_the_command_through_the_helper_which_allows_the_bus() {
         let temp = tempfile::tempdir().unwrap();
-        let bus = temp.path().join("bus");
-        std::fs::write(&bus, "").unwrap();
+        let bus = temp.path().canonicalize().unwrap().join("bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
         let bus = bus.to_string_lossy().into_owned();
         for network in [
             SandboxNetworkMode::Disabled,
@@ -1921,9 +1994,7 @@ print(reach(sys.argv[1]), reach(chr(0) + sys.argv[2]), reach("/tmp/own.sock"))
         .unwrap();
         let filesystem = &command.profile.filesystem;
         let (mut allowed, skipped) =
-            super::super::granted_sockets(&[home.clone(), socket.clone()], &|path| {
-                filesystem.covers(path, crate::config::FilesystemPathAccess::ReadWrite)
-            });
+            super::super::granted_sockets(&[home.clone(), socket.clone()], filesystem, None);
         assert_eq!(
             allowed,
             [AllowedSocket {
@@ -2020,7 +2091,10 @@ print(reach(sys.argv[1]), reach(chr(0) + sys.argv[2]), reach("/tmp/own.sock"))
             );
 
             let args = rendered(&bwrap_args_with(&command, false).unwrap());
-            assert!(!args.iter().any(|arg| arg == "--symlink"), "{args:?}");
+            assert!(
+                !args.windows(2).any(|w| w == ["../run", "/var/run"]),
+                "{args:?}"
+            );
             for name in ["/run/docker.sock", "/var/run/docker.sock"] {
                 assert!(
                     args.windows(3)
@@ -2130,11 +2204,7 @@ print(*out)
             None,
         );
         let names: Vec<PathBuf> = grants.iter().map(|(path, _)| path.clone()).collect();
-        let (allowed, skipped) = super::super::granted_sockets(&names, &|path| {
-            profile
-                .filesystem
-                .covers(path, crate::config::FilesystemPathAccess::ReadWrite)
-        });
+        let (allowed, skipped) = super::super::granted_sockets(&names, &profile.filesystem, None);
         assert_eq!(allowed.len(), 2, "{allowed:?} {skipped:?}");
         profile.sockets = SocketPolicy {
             helper: Some(helper),
@@ -3575,6 +3645,186 @@ else:
         }
     }
 
+    /// The arguments for the system directory `link`, its name moved to the
+    /// sandbox's root, where the real ones are: no test can write in those.
+    fn linked_system_dir(link: &Path, name: &str, binds: &[&str]) -> Vec<OsString> {
+        let mut args = Vec::new();
+        append_system_dir(&mut args, link, binds, true);
+        assert_eq!(args[0], "--symlink");
+        args[2] = os(name);
+        args
+    }
+
+    /// Runs `command` with `mounts` added after the sandbox's own `/tmp`,
+    /// which holds the test's directories.
+    async fn run_with_mounts(
+        command: &SandboxCommand,
+        mounts: Vec<OsString>,
+    ) -> std::process::Output {
+        let mut args = bwrap_args(command).unwrap();
+        let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
+        args.splice(after_tmp..after_tmp, mounts);
+        Command::new(BWRAP_BIN).args(args).output().await.unwrap()
+    }
+
+    /// A profile in a directory every sandbox shows stays hidden with no
+    /// grant, also by the name of a system link to that directory, whether or
+    /// not another bind shows it.
+    #[tokio::test]
+    async fn a_profile_in_a_system_directory_is_hidden_under_every_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (usr, lib, workspace) = (root.join("usr"), root.join("lib"), root.join("ws"));
+        let app = usr.join("profile");
+        std::fs::create_dir(&usr).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        for dir in ["credentials", "agents"] {
+            std::fs::create_dir_all(app.join(dir)).unwrap();
+            std::fs::write(app.join(dir).join("secret"), "").unwrap();
+        }
+        std::os::unix::fs::symlink("usr", &lib).unwrap();
+        let mut command = network_command(
+            &workspace,
+            SandboxNetworkMode::Disabled,
+            "for dir in ../usr /linked; do ls $dir/profile; \
+             ls -A $dir/profile/credentials $dir/profile/agents; done",
+        );
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        command.profile.filesystem =
+            super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                &workspace,
+                &[],
+                None,
+                Some(&app),
+            )
+            .unwrap();
+        let listed = |dir: &str| {
+            format!("agents\ncredentials\n{dir}/profile/agents:\n\n{dir}/profile/credentials:\n")
+        };
+        for binds in [&[usr.to_str().unwrap()][..], &[]] {
+            let mut mounts = Vec::new();
+            for bind in binds {
+                mounts.extend([os("--ro-bind"), os(bind), os(bind)]);
+            }
+            mounts.extend(linked_system_dir(&lib, "/linked", binds));
+            let output = run_with_mounts(&command, mounts).await;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                listed("../usr") + &listed("/linked"),
+                "binds: {binds:?}, {output:?}"
+            );
+        }
+    }
+
+    /// What `/etc/ssh` and the proxy's `ssh_config` need where `/etc` is a
+    /// link.
+    #[tokio::test]
+    async fn a_mount_through_a_linked_system_directory_lands_in_its_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ssh, link, config) = (
+            root.join("real/etc/ssh"),
+            root.join("etc"),
+            root.join("cfg"),
+        );
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("host_file"), "").unwrap();
+        std::fs::write(ssh.join("ssh_config"), "host").unwrap();
+        std::fs::write(&config, "sandbox").unwrap();
+        std::os::unix::fs::symlink("real/etc", &link).unwrap();
+        let script = format!(
+            "for dir in /linked/ssh {}; do ls $dir; cat $dir/*; done",
+            ssh.display()
+        );
+        let workspace = root.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let command = network_command(&workspace, SandboxNetworkMode::Disabled, &script);
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        let mut mounts = linked_system_dir(&link, "/linked", &[]);
+        // Since bubblewrap 0.12 the mounts below work with an absolute link too.
+        let from_root = root.strip_prefix("/").unwrap().join("real/etc");
+        assert_eq!(mounts[1], from_root);
+        mounts.extend([os("--tmpfs"), os("/linked/ssh")]);
+        mounts.extend([os("--ro-bind"), os(&config), os("/linked/ssh/ssh_config")]);
+        let output = run_with_mounts(&command, mounts).await;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ssh_config\nsandbox".repeat(2),
+            "{output:?}"
+        );
+    }
+
+    /// `resolv.conf` and `localtime` often are links out of `/etc`. Where
+    /// `/etc` is a link itself they lead from its target.
+    #[tokio::test]
+    async fn runtime_files_linked_from_a_linked_etc_are_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (etc, link, workspace) = (root.join("real/etc"), root.join("etc"), root.join("ws"));
+        for dir in [
+            &etc,
+            &root.join("real/run"),
+            &root.join("real/share"),
+            &workspace,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink("real/etc", &link).unwrap();
+        let mut mounts = linked_system_dir(&link, "/linked", &[]);
+        for (name, target) in [("resolv.conf", "../run/x"), ("localtime", "../share/x")] {
+            std::os::unix::fs::symlink(target, etc.join(name)).unwrap();
+            std::fs::write(etc.join(target), name).unwrap();
+            if let Some(bind) = resolve_runtime_symlink_bind(&link.join(name)) {
+                mounts.extend([os("--ro-bind-try"), os(bind.source), os(bind.destination)]);
+            }
+        }
+        let command = network_command(
+            &workspace,
+            SandboxNetworkMode::Disabled,
+            "cat /linked/resolv.conf /linked/localtime",
+        );
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        let output = run_with_mounts(&command, mounts).await;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "resolv.conflocaltime",
+            "{output:?}"
+        );
+    }
+
+    /// A system directory that is missing, or a link to nothing, fails the
+    /// launch when it is required and is left out otherwise.
+    #[tokio::test]
+    async fn only_a_required_system_directory_must_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (workspace, dangling) = (root.join("ws"), root.join("dangling"));
+        std::fs::create_dir(&workspace).unwrap();
+        std::os::unix::fs::symlink("nothing", &dangling).unwrap();
+        let command = network_command(&workspace, SandboxNetworkMode::Disabled, "echo ran");
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        for name in [root.join("missing"), dangling] {
+            for (required, printed) in [(true, ""), (false, "ran\n")] {
+                let mut mounts = Vec::new();
+                append_system_dir(&mut mounts, &name, &[], required);
+                let output = run_with_mounts(&command, mounts).await;
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    printed,
+                    "{name:?}: {output:?}"
+                );
+            }
+        }
+    }
+
     /// E1: a command cannot plant project configuration for the provider
     /// CLIs, which run on the host in the workspace, nor move it aside.
     #[tokio::test]
@@ -4163,6 +4413,7 @@ else:
                 scratch_tmp: None,
                 sockets: Default::default(),
                 session_bus_proxy: None,
+                refused_session_bus: None,
                 session_bus_unavailable: None,
             },
         };
