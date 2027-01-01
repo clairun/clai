@@ -188,7 +188,9 @@ describe('FleetLayout fullscreen terminal top', () => {
     vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
       const banners = [ERROR, WARNING].filter((message) => this.textContent?.includes(message));
       const isBanners = banners.length > 0 && this.textContent === banners.join('');
-      const height = isBanners ? banners.length * BANNER_HEIGHT[cssVar('--fleet-rail-width')] : 700;
+      // NaN without a published rail width, so that no expected top matches.
+      const bannerHeight = BANNER_HEIGHT[cssVar('--fleet-rail-width')] ?? NaN;
+      const height = isBanners ? banners.length * bannerHeight : 700;
       return new DOMRect(0, CONTENT_TOP, 900, height);
     });
     listWorkspaces.mockResolvedValue([entry('a', 'Alpha')]);
