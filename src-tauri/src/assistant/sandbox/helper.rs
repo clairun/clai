@@ -21,6 +21,10 @@ pub(crate) const BOX_PROXY_PORT: u16 = 3128;
 /// no other command's sandbox can see, or connect to, a socket here.
 const NETWORK_DIR: &str = ".clai-net";
 
+/// The longest path, in bytes, a socket can be bound at on Linux: `sun_path`
+/// holds 108, the last one for the terminating NUL.
+const MAX_SOCKET_PATH: usize = 107;
+
 /// The files one Allowlist command binds: a socket path of its own for its
 /// proxy session, the helper, and the shared ssh configuration.
 pub fn endpoint(workspace_root: &Path) -> Result<ProxyEndpoint, String> {
@@ -128,6 +132,18 @@ fn prepare_endpoint(
                 .to_string()
         })?
         .map_err(|error| format!("Sandboxed shell is unavailable: {error}"))?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let socket = dir.join(format!("{}.sock", &id[..12]));
+    let excess = socket.as_os_str().len().saturating_sub(MAX_SOCKET_PATH);
+    if excess > 0 {
+        // The model reads this: it leaves out the path, which is private.
+        let length = dir.parent().unwrap_or(&dir).as_os_str().len();
+        return Err(format!(
+            "Sandboxed shell is unavailable: Allowlist mode needs a shorter path to the folder \
+             containing your workspaces. This path is {length} bytes. The limit is {} bytes.",
+            length - excess
+        ));
+    }
     let unavailable = |error: std::io::Error| {
         format!(
             "Sandboxed shell is unavailable: cannot prepare {}: {error}",
@@ -135,10 +151,9 @@ fn prepare_endpoint(
         )
     };
     let ssh_config = dir.join("ssh_config");
-    let id = uuid::Uuid::new_v4().simple().to_string();
     write_ssh_config(&ssh_config, &id).map_err(unavailable)?;
     Ok(ProxyEndpoint {
-        socket: dir.join(format!("{}.sock", &id[..12])),
+        socket,
         helper,
         ssh_config,
         forward_ports: Vec::new(),
@@ -207,6 +222,11 @@ pub(super) fn is_runnable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// A home that leaves room for the proxy socket, whatever `TMPDIR` is.
+    fn short_home() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+
     #[test]
     fn only_an_executable_file_is_runnable() {
         use std::os::unix::fs::PermissionsExt;
@@ -224,7 +244,7 @@ mod tests {
     #[test]
     fn an_endpoint_lives_in_the_masked_container() {
         use std::os::unix::fs::PermissionsExt;
-        let home = tempfile::tempdir().unwrap();
+        let home = short_home();
         let workspace = home.path().join(".clai/workspaces/ws");
         std::fs::create_dir_all(&workspace).unwrap();
         let helper = PathBuf::from("/opt/clai/clai-sandbox-helper");
@@ -254,8 +274,28 @@ mod tests {
     }
 
     #[test]
+    fn a_workspaces_folder_too_long_for_the_socket_is_refused_with_its_length_in_bytes() {
+        let home = short_home();
+        let endpoint_in_folder_of = |bytes: usize| {
+            let accents = "é".repeat(5);
+            let padding = bytes - home.path().join(&accents).as_os_str().len();
+            let folder = home.path().join(accents + &"w".repeat(padding));
+            assert_eq!(folder.as_os_str().len(), bytes);
+            prepare_endpoint(&folder.join("workspace"), home.path(), PathBuf::from("/h"))
+        };
+
+        let longest = endpoint_in_folder_of(79).unwrap();
+        std::os::unix::net::UnixListener::bind(&longest.socket).unwrap();
+        assert_eq!(
+            endpoint_in_folder_of(80).unwrap_err(),
+            "Sandboxed shell is unavailable: Allowlist mode needs a shorter path to the folder \
+             containing your workspaces. This path is 80 bytes. The limit is 79 bytes."
+        );
+    }
+
+    #[test]
     fn a_symlink_at_the_ssh_config_is_replaced_not_written_through() {
-        let home = tempfile::tempdir().unwrap();
+        let home = short_home();
         let workspace = home.path().join(".clai/workspaces/ws");
         let dir = home.path().join(".clai/workspaces/.clai-net");
         std::fs::create_dir_all(&workspace).unwrap();

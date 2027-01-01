@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createRef, type ComponentProps } from 'react';
@@ -63,7 +63,7 @@ beforeEach(() => {
   mockInvoke.mockReset();
   mockInvoke.mockImplementation((cmd: string) => {
     if (cmd === 'workspace_host_timezone') return Promise.resolve('Europe/Madrid');
-    if (cmd === 'workspace_preview_schedule') return Promise.resolve([Date.now() + 3_600_000]);
+    if (cmd === 'workspace_preview_schedule') return Promise.resolve([Date.now() + 5_400_000]);
     return Promise.resolve(null);
   });
 });
@@ -240,7 +240,7 @@ describe('SchedulePage', () => {
     expect(screen.getByLabelText('Timezone')).toHaveValue('Europe/Madrid');
     await user.click(screen.getByRole('button', { name: 'Weekdays 9am' }));
     expect(screen.getByLabelText('Cron expression')).toHaveValue('0 9 * * 1-5');
-    expect(await screen.findByText('in 1h')).toBeInTheDocument();
+    expect(await screen.findByText('in 1 h')).toBeInTheDocument();
 
     await user.clear(screen.getByLabelText('Cron expression'));
     let verdict: { ok: boolean; error?: string } | undefined;
@@ -274,7 +274,7 @@ describe('SchedulePage', () => {
     } as WorkspaceDetails;
     render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
 
-    const runs = (await screen.findAllByRole('listitem')).map((run) => run.textContent);
+    const runs = (await screen.findAllByRole('listitem')).map((run) => run.firstElementChild?.textContent);
     expect(runs).toHaveLength(3);
     expect(runs[0]).toBe(new Date(onMinute).toLocaleString(undefined, {
       year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
@@ -337,5 +337,224 @@ describe('SchedulePage', () => {
     await act(async () => { rerender(page(saved({ schedulePaused: true }))); });
     expect(screen.getByLabelText('Cron expression')).toHaveValue('0 10 * * *');
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  });
+
+  describe('host timezone', () => {
+    const cronButton = () => screen.getByRole('button', { name: 'Cron' });
+    const timezone = () => screen.getByLabelText('Timezone');
+    const useSystemTimezone = () => screen.queryByRole('button', { name: /Use system timezone/ });
+    const INTERVAL = { ...DETAILS, scheduleEnabled: true } as WorkspaceDetails;
+    const MADRID_CRON = {
+      ...INTERVAL,
+      scheduleKind: { type: 'cron', expression: '0 9 * * *', timezone: 'Europe/Madrid' },
+    } as WorkspaceDetails;
+
+    const answerHostTimezone = (answer: () => Promise<unknown>) => {
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, args) => (cmd === 'workspace_host_timezone' ? answer() : others(cmd, args)));
+    };
+    const holdHostTimezone = () => {
+      let resolve!: (tz: string) => void;
+      const answer = new Promise<string>((r) => { resolve = r; });
+      answerHostTimezone(() => answer);
+      return (tz: string) => act(async () => { resolve(tz); });
+    };
+    const renderSchedule = (details: WorkspaceDetails) => {
+      const ref = createRef<SectionHandle>();
+      const onDirtyChange = vi.fn();
+      render(<SchedulePage ref={ref} workspaceId="ws-1" details={details} saving={false} onDirtyChange={onDirtyChange} />);
+      return { ref, onDirtyChange, user: userEvent.setup() };
+    };
+    const expectSaved = async (ref: React.RefObject<SectionHandle | null>, kind: unknown) => {
+      expect(await submit(ref)).toEqual({ ok: true });
+      expect(mockInvoke).toHaveBeenLastCalledWith('workspace_set_schedule', { workspaceId: 'ws-1', kind });
+    };
+
+    it('offers Cron only once the host timezone is known, and saves in that timezone', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(INTERVAL);
+      expect(cronButton()).toBeDisabled();
+      await user.click(cronButton());
+
+      await reply('Europe/Madrid');
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue('Europe/Madrid');
+      await user.click(screen.getByRole('button', { name: 'Daily 9am' }));
+
+      const kind = { type: 'cron', expression: '0 9 * * *', timezone: 'Europe/Madrid' };
+      expect(mockInvoke).toHaveBeenLastCalledWith('workspace_preview_schedule', { kind, count: 3 });
+      await expectSaved(ref, kind);
+    });
+
+    it('leaves a saved cron schedule editable and unchanged while the host timezone is looked up', async () => {
+      const reply = holdHostTimezone();
+      const { onDirtyChange } = renderSchedule(MADRID_CRON);
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+      expect(cronButton()).toBeEnabled();
+      expect(timezone()).toBeEnabled();
+      expect(screen.getByLabelText('Cron expression')).toBeEnabled();
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('Europe/Madrid');
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+      expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+    });
+
+    it('keeps and saves edits made to a cron schedule before the host timezone is known', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(MADRID_CRON);
+      await user.clear(timezone());
+      await user.type(timezone(), 'America/New_York');
+      await user.click(screen.getByRole('button', { name: 'Weekdays 9am' }));
+      const kind = { type: 'cron', expression: '0 9 * * 1-5', timezone: 'America/New_York' };
+      await expectSaved(ref, kind);
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('America/New_York');
+      expect(screen.getByRole('button', { name: 'Use system timezone (Europe/Madrid)' })).toBeEnabled();
+      await expectSaved(ref, kind);
+    });
+
+    it('keeps and saves UTC typed before a host in another timezone answers', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(MADRID_CRON);
+      await user.clear(timezone());
+      await user.type(timezone(), 'UTC');
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('UTC');
+      expect(screen.getByRole('button', { name: 'Use system timezone (Europe/Madrid)' })).toBeEnabled();
+      await expectSaved(ref, { type: 'cron', expression: '0 9 * * *', timezone: 'UTC' });
+    });
+
+    it.each([
+      ['the webview timezone', () => 'America/New_York', 'America/New_York'],
+      ['UTC when the webview has none', () => '', 'UTC'],
+      ['UTC when the webview cannot be asked', () => { throw new Error('no Intl'); }, 'UTC'],
+    ])('falls back to %s when the lookup fails', async (_name, webviewZone, expected) => {
+      const options = new Intl.DateTimeFormat().resolvedOptions();
+      const spy = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions')
+        .mockImplementation(() => ({ ...options, timeZone: webviewZone() }));
+      onTestFinished(() => spy.mockRestore());
+      answerHostTimezone(() => Promise.reject(new Error('unavailable')));
+      const { user } = renderSchedule(INTERVAL);
+
+      await waitFor(() => expect(cronButton()).toBeEnabled());
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue(expected);
+    });
+
+    it.each([['UTC'], [''], [null]])('uses UTC when the host answers %j', async (answer) => {
+      answerHostTimezone(() => Promise.resolve(answer));
+      const { user } = renderSchedule(INTERVAL);
+
+      await waitFor(() => expect(cronButton()).toBeEnabled());
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue('UTC');
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+    });
+  });
+
+  const INVALID = 'Invalid cron expression: `2026` is not a valid day of the week (0-7 or Sun-Sat).';
+
+  it.each([false, true])('says why an invalid schedule cannot run and keeps its buttons (paused: %s)', async (schedulePaused) => {
+    const details = {
+      ...DETAILS,
+      scheduleEnabled: true,
+      schedulePaused,
+      scheduleKind: { type: 'cron', expression: '0 9 * * * 2026', timezone: 'UTC' },
+      scheduleError: INVALID,
+    } as WorkspaceDetails;
+    await act(async () => {
+      render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+    });
+
+    expect(screen.getByText('Invalid schedule')).toBeInTheDocument();
+    expect(screen.getByText(
+      'No next run can be planned. Correct the schedule and save. If a run was already scheduled, it may still start once.'
+    )).toBeInTheDocument();
+    expect(screen.getByText(INVALID)).toBeInTheDocument();
+    expect(screen.queryByText('Running')).toBeNull();
+    expect(screen.queryByText('Paused')).toBeNull();
+    expect(screen.queryAllByRole('button', { name: 'Run now' })).toHaveLength(schedulePaused ? 0 : 1);
+    expect(screen.getByRole('button', { name: schedulePaused ? 'Resume' : 'Pause' })).toBeEnabled();
+  });
+
+  describe('next runs as time passes', () => {
+    const NOW = Date.UTC(2026, 5, 1, 9, 0, 0);
+
+    // `answer` stands in for the backend, called at each fetch.
+    const renderPreview = async (answer: () => number[]) => {
+      vi.useFakeTimers({ now: NOW });
+      onTestFinished(() => { vi.useRealTimers(); });
+      mockInvoke.mockImplementation(async (cmd: string) => (cmd === 'workspace_preview_schedule' ? answer() : null));
+      const details = {
+        ...DETAILS,
+        scheduleEnabled: true,
+        scheduleKind: { type: 'cron', expression: '*/15 * * * * *', timezone: 'UTC' },
+      } as WorkspaceDetails;
+      let view!: ReturnType<typeof render>;
+      await act(async () => {
+        view = render(<SchedulePage ref={createRef()} workspaceId="ws-1" details={details} saving={false} />);
+      });
+      // The page previews more than once while it opens; the tests count from here.
+      mockInvoke.mockClear();
+      return view;
+    };
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const fetches = () => mockInvoke.mock.calls.filter(([cmd]) => cmd === 'workspace_preview_schedule').length;
+    const relativeTimes = () => screen.getAllByRole('listitem').map((run) => run.lastElementChild?.textContent);
+
+    it('counts in seconds, then fetches again when the first run passes', async () => {
+      const runs = [20_000, 80_000, 140_000, 200_000].map((offset) => NOW + offset);
+      await renderPreview(() => runs.filter((ms) => ms > Date.now()).slice(0, 3));
+      expect(relativeTimes()).toEqual(['in 20 s', 'in 1 min', 'in 2 min']);
+
+      await advance(19_999);
+      expect(fetches()).toBe(0);
+      await advance(1);
+      expect(fetches()).toBe(1);
+      expect(relativeTimes()).toEqual(['in 1 min', 'in 2 min', 'in 3 min']);
+
+      // The new list has its own timer.
+      await advance(60_000);
+      expect(fetches()).toBe(2);
+      expect(relativeTimes()).toEqual(['in 1 min', 'in 2 min']);
+    });
+
+    it.each([
+      ['an error', () => { throw 'Invalid cron expression'; }],
+      ['no runs', () => []],
+    ])('stops fetching after %s', async (_result, later) => {
+      await renderPreview(() => (Date.now() < NOW + 20_000 ? [NOW + 20_000] : later()));
+      await advance(20_000);
+      expect(fetches()).toBe(1);
+      expect(screen.queryByRole('listitem')).toBeNull();
+      await advance(3_600_000);
+      expect(fetches()).toBe(1);
+    });
+
+    it('does not fetch in a tight loop when the first run is already past', async () => {
+      await renderPreview(() => [NOW - 1]);
+      expect(relativeTimes()).toEqual(['due now']);
+      await advance(3000);
+      expect(fetches()).toBe(3);
+    });
+
+    it('waits for a run further away than a timer can be set', async () => {
+      await renderPreview(() => [NOW + 45 * 86_400_000]);
+      expect(relativeTimes()).toEqual(['in 45 d']);
+      await advance(60_000);
+      expect(fetches()).toBe(0);
+    });
+
+    it('drops the timer when the draft changes or the page closes', async () => {
+      const { unmount } = await renderPreview(() => [NOW + 20_000]);
+      await act(async () => { screen.getByRole('button', { name: 'Hourly' }).click(); });
+      expect(fetches()).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });

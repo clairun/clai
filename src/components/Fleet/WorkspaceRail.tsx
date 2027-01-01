@@ -401,9 +401,9 @@ const WorkspaceRail = ({
     const isSelected = ws.id === selectedId;
     const scheduleLabel = formatScheduleDetail(ws.scheduleKind);
     const isPaused = !!ws.schedulePaused;
-    const scheduleText = isPaused
-      ? `Paused${scheduleLabel ? ` · ${scheduleLabel}` : ''}`
-      : scheduleLabel || 'Scheduled';
+    const isInvalid = !!ws.scheduleError;
+    const stateLabel = isInvalid ? 'Invalid schedule' : isPaused ? 'Paused' : '';
+    const scheduleText = [stateLabel, scheduleLabel].filter(Boolean).join(' · ') || 'Scheduled';
     const isStarred = !!ws.starred;
     const attentionCount = pending;
     // A run completed since the user last opened this workspace.
@@ -514,11 +514,11 @@ const WorkspaceRail = ({
               </span>
             ) : ws.scheduleEnabled ? (
               <span
-                className={`${styles.rowMeta} ${isPaused ? styles.rowMetaPaused : ''}`}
+                className={`${styles.rowMeta} ${isInvalid || isPaused ? styles.rowMetaPaused : ''}`}
                 title={scheduleText}
               >
                 {isPaused ? <PauseIcon /> : <ClockIcon />}
-                <span aria-hidden="true">{shortScheduleLabel(ws.scheduleKind)}</span>
+                <span aria-hidden="true">{isInvalid ? 'Invalid' : shortScheduleLabel(ws.scheduleKind)}</span>
                 <span className="sr-only">{scheduleText}</span>
               </span>
             ) : null}
