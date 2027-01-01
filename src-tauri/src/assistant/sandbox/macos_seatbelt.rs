@@ -263,8 +263,18 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
     append_rule(&mut profile, "file-read*", &read_filters);
     append_rule(&mut profile, "file-write*", &write_filters);
     append_workspace_mask(&mut profile, command)?;
-    append_hidden(&mut profile, command)?;
     append_read_only_state(&mut profile, command, private_tmp)?;
+    append_hidden(&mut profile, command)?;
+    // Renaming checks the directory itself, not the subtree it moves.
+    // This deny must outlast even the write allow restoring a member's craft.
+    let pinned = command
+        .profile
+        .filesystem
+        .pinned
+        .iter()
+        .map(|path| path_literal(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    append_path_rule(&mut profile, "deny file-write-unlink", "literal", &pinned);
     Ok(profile)
 }
 
@@ -272,7 +282,7 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
 /// `~/.clai/workspaces`) so a broad `$HOME` allow can't expose sibling
 /// workspaces, then re-expose the agent's own workspace (and any explicitly-
 /// granted sibling) AFTER the deny. Seatbelt is last-match-wins, so the
-/// re-expose rules must be emitted after the deny — hence this runs last.
+/// re-expose rules must be emitted after the deny.
 /// Metadata is intentionally left allowed so path traversal into the
 /// re-exposed workspace still works. See `profile::workspace_mask`.
 fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
@@ -330,38 +340,42 @@ fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Resu
     Ok(())
 }
 
-/// The agents' craft folders and the credentials directory, denied like the
-/// workspace container, with a member's own craft allowed again after the
-/// deny.
+/// Deny private directories last, even when an earlier rule restored
+/// writes to their parent (the workspace, memory or a member's craft).
 fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
     let filesystem = &command.profile.filesystem;
-    let hidden = filesystem
-        .hidden
-        .iter()
-        .map(|path| path_literal(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(profile, "deny file-read* file-write*", "subpath", &hidden);
+    let mut agents = Vec::new();
+    let mut private = Vec::new();
+    for path in &filesystem.hidden {
+        if filesystem.is_private(path) {
+            private.push(path_literal(path)?);
+        } else {
+            agents.push(path_literal(path)?);
+        }
+    }
+    append_path_rule(profile, "deny file-read* file-write*", "subpath", &agents);
     if let Some(memory) = filesystem
         .memory
         .as_deref()
-        .filter(|m| filesystem.hidden.iter().any(|h| m.starts_with(h)))
+        .filter(|m| filesystem.is_agents_craft(m))
     {
         let memory = [path_literal(memory)?];
         append_path_rule(profile, "allow file-read*", "subpath", &memory);
         append_path_rule(profile, "allow file-write*", "subpath", &memory);
     }
+    append_path_rule(profile, "deny file-read* file-write*", "subpath", &private);
+    // Connecting to a Unix socket takes no file access.
+    private.extend(agents);
+    append_path_rule(profile, "deny network-outbound", "subpath", &private);
     Ok(())
 }
 
 /// CLAI's own state stays read-only inside the allowed roots (see
 /// `EffectiveFilesystemPolicy::read_only_state`). The last matching rule wins,
-/// so these rules follow every other allow and go by depth, as the Linux
+/// so these rules follow the workspace grants and go by depth, as the Linux
 /// mounts do: the state is denied, what is writable inside it (the workspace
 /// in `~/.clai`, its scratch, the agent's memory, an ephemeral temp dir in
 /// `.clai/tmp`) is allowed again, and state inside that is denied again.
-/// Then the pinned directories themselves may not be unlinked, which is what
-/// renaming one checks: a rename is checked against its own paths, not the
-/// subtree it moves. Their mode, times and entries stay writable.
 fn append_read_only_state(
     profile: &mut String,
     command: &SandboxCommand,
@@ -395,12 +409,6 @@ fn append_read_only_state(
         let rule = format!("{rule} file-write*");
         append_path_rule(profile, &rule, "subpath", &[path_literal(path)?]);
     }
-    let pinned = filesystem
-        .pinned
-        .iter()
-        .map(|path| path_literal(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(profile, "deny file-write-unlink", "literal", &pinned);
     Ok(())
 }
 
@@ -861,17 +869,76 @@ mod tests {
         }
     }
 
-    /// The credentials directory is denied after every allow that covers it,
+    #[test]
+    fn a_private_child_is_denied_after_the_memory_or_craft_allow() {
+        use super::super::filesystem::EffectiveFilesystemPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces/ws");
+        let main = workspace.join(".clai/memory");
+        let own = app.join("agents/me/craft");
+        for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
+            let group = memory.join("group");
+            let private = group.join("private");
+            fs::create_dir_all(&private).unwrap();
+            let link = app.join("run");
+            std::os::unix::fs::symlink(&private, &link).unwrap();
+            let mut command = sample_command(&workspace);
+            command.profile.filesystem = EffectiveFilesystemPolicy::compile_with(
+                &workspace,
+                &[],
+                Some(&home),
+                Some(&app),
+                craft,
+            )
+            .unwrap();
+            let profile = seatbelt_profile(&command, &home).unwrap();
+            let allow = format!(
+                "(allow file-write*\n  (subpath \"{}\")",
+                path_literal(memory).unwrap()
+            );
+            let (_, after) = profile
+                .rsplit_once(&allow)
+                .unwrap_or_else(|| panic!("{profile}"));
+            let (_, pinned) = after
+                .split_once("(deny file-write-unlink\n")
+                .unwrap_or_else(|| panic!("{profile}"));
+            assert!(
+                pinned.contains(&format!("(literal \"{}\")", path_literal(&group).unwrap())),
+                "{profile}"
+            );
+            let filter = format!("(subpath \"{}\")", path_literal(&private).unwrap());
+            for rule in ["(deny file-read* file-write*", "(deny network-outbound"] {
+                let (_, after) = after
+                    .split_once(rule)
+                    .unwrap_or_else(|| panic!("{profile}"));
+                assert!(
+                    after.split("\n)").next().unwrap().contains(&filter),
+                    "{profile}"
+                );
+            }
+            fs::remove_file(link).unwrap();
+        }
+    }
+
+    /// A private directory is denied after every allow that covers it,
     /// whatever the grants, and nothing inside it is allowed again.
     #[test]
-    fn profile_hides_the_credentials_directory() {
+    fn profile_hides_the_private_directories() {
+        for name in ["credentials", "run"] {
+            profile_hides(name);
+        }
+    }
+
+    fn profile_hides(name: &str) {
         let temp = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(temp.path()).unwrap();
         let app = home.join(".clai");
         let workspace = app.join("workspaces").join("ws");
-        let credentials = app.join("credentials");
+        let private = app.join(name);
         fs::create_dir_all(workspace.join(".clai").join("tmp")).unwrap();
-        fs::create_dir_all(&credentials).unwrap();
+        fs::create_dir_all(&private).unwrap();
         let private_tmp = tempfile::tempdir_in(workspace.join(".clai").join("tmp")).unwrap();
         let literal = |path: &Path| escape_sbpl_string(&path.display().to_string());
         let grant = |path: &Path, access| SandboxPathGrant {
@@ -885,7 +952,7 @@ mod tests {
             vec![grant(&app, SandboxPathAccess::ReadWrite)],
             vec![
                 grant(&home, SandboxPathAccess::ReadOnly),
-                grant(&credentials, SandboxPathAccess::ReadWrite),
+                grant(&private, SandboxPathAccess::ReadWrite),
             ],
         ] {
             let mut command = sample_command(&workspace);
@@ -900,26 +967,184 @@ mod tests {
             let profile = seatbelt_profile(&command, private_tmp.path()).unwrap();
             let deny = format!(
                 "(deny file-read* file-write*\n  (subpath \"{}\")\n)",
-                literal(&credentials)
+                literal(&private)
             );
             let denied = profile
                 .find(&deny)
-                .unwrap_or_else(|| panic!("credentials should be denied; profile:\n{profile}"));
+                .unwrap_or_else(|| panic!("{name} should be denied; profile:\n{profile}"));
             let grant_allow = profile
                 .find("(allow file-read*\n")
                 .unwrap_or_else(|| panic!("the grant should be allowed; profile:\n{profile}"));
             assert!(grant_allow < denied, "{grants:?}; profile:\n{profile}");
+            let connect = format!(
+                "(deny network-outbound\n  (subpath \"{}\")\n)",
+                literal(&private)
+            );
+            let (_, after) = profile.split_once("(allow network*)").unwrap();
+            assert!(after.contains(&connect), "{grants:?}; profile:\n{profile}");
             for (at, _) in profile[denied..].match_indices("(allow ") {
                 let rule = &profile[denied + at..];
                 let rule = &rule[..rule.find("\n)").unwrap()];
                 for quoted in rule.split('"').skip(1).step_by(2) {
                     let path = Path::new(quoted);
                     assert!(
-                        !path.starts_with(&credentials) && !credentials.starts_with(path),
+                        !path.starts_with(&private) && !private.starts_with(path),
                         "{quoted}; profile:\n{profile}"
                     );
                 }
             }
+        }
+    }
+
+    /// A command of a workspace in `home`'s app directory, which has the
+    /// directory of the core's socket.
+    #[cfg(target_os = "macos")]
+    fn command_in_app(home: &Path, grants: &[SandboxPathGrant]) -> SandboxCommand {
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces").join("ws");
+        fs::create_dir_all(workspace.join(".clai").join("tmp")).unwrap();
+        fs::create_dir_all(app.join("run")).unwrap();
+        let mut command = sample_command(&workspace);
+        command.profile.filesystem =
+            super::super::filesystem::EffectiveFilesystemPolicy::compile_in(
+                &workspace,
+                grants,
+                Some(home),
+                Some(&app),
+            )
+            .unwrap();
+        command
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn private_directories_are_hidden_under_their_stored_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        fs::create_dir(&app).unwrap();
+        let private_dirs = [("run", "Run"), ("credentials", "Credentials")];
+        for (lower, stored) in private_dirs {
+            let stored_path = app.join(stored);
+            fs::create_dir(&stored_path).unwrap();
+            let unsupported = match fs::canonicalize(app.join(lower)) {
+                Ok(path) if path == stored_path => None,
+                Ok(path) => Some(format!("realpath returned {}, expected stored name {}", path.display(), stored_path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Some(format!("test volume is case-sensitive: lowercase alias {lower} is missing for {stored}"))
+                }
+                Err(error) => panic!("could not resolve private directory: {error}"),
+            };
+            if let Some(reason) = unsupported {
+                assert!(
+                    std::env::var_os("CLAI_REQUIRE_MACOS_STORED_NAMES").is_none(),
+                    "CLAI_REQUIRE_MACOS_STORED_NAMES is set, but this test cannot run: {reason}"
+                );
+                eprintln!("skipped: {reason}");
+                return;
+            }
+            fs::write(stored_path.join("marker"), "private").unwrap();
+        }
+        let grant = |host_path| SandboxPathGrant {
+            host_path,
+            access: SandboxPathAccess::ReadOnly,
+        };
+        let control = app.join("note");
+        fs::write(&control, "neighbor").unwrap();
+        for (grants, expected_grants, readable) in [
+            (vec![], 0, Path::new("note")),
+            (
+                vec![grant(app.join("Run")), grant(app.join("credentials"))],
+                0,
+                Path::new("note"),
+            ),
+            (vec![grant(app.clone())], 1, control.as_path()),
+        ] {
+            let mut command = command_in_app(&home, &grants);
+            let policy = &command.profile.filesystem;
+            for (lower, stored) in private_dirs {
+                assert!(policy.hidden.contains(&app.join(stored)), "{policy:?}");
+                for spelling in [lower, stored] {
+                    let path = app.join(spelling).join("marker");
+                    assert!(policy.authorize_read(path.to_str().unwrap()).is_err());
+                }
+            }
+            assert_eq!(policy.path_grants.len(), expected_grants, "{policy:?}");
+            fs::write(command.cwd.join("note"), "neighbor").unwrap();
+            command.argv = vec![
+                os("/bin/sh"),
+                os("-c"),
+                os("/bin/cat \"$1\" || exit 1; shift
+                    for marker do
+                        if /bin/cat \"$marker\"; then exit 2; fi
+                    done"),
+                os("sh"),
+                os(readable),
+            ];
+            for (lower, stored) in private_dirs {
+                for spelling in [lower, stored] {
+                    command.argv.push(os(app.join(spelling).join("marker")));
+                }
+            }
+            command.profile.network = SandboxNetworkMode::Disabled;
+            command.timeout_ms = 10_000;
+            let output = run(command).await.unwrap();
+            assert!(output.success, "{grants:?}: {output:?}");
+            assert_eq!(output.stdout, "neighbor", "{grants:?}: {output:?}");
+        }
+    }
+
+    /// With the real `sandbox-exec`. The control socket differs only in its
+    /// directory, so a refusal there would be for another reason. With the
+    /// network off no socket is reached.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_command_cannot_connect_to_a_socket_in_a_private_directory() {
+        use std::io::Write;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use SandboxNetworkMode::{Disabled, Host};
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(temp.path()).unwrap();
+        command_in_app(&home, &[]);
+        let listen = |socket: PathBuf| {
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let _ = stream.unwrap().write_all(b"reached");
+                }
+            });
+            socket
+        };
+        let private = listen(home.join(".clai/run/core.sock"));
+        let control = listen(home.join(".clai/control.sock"));
+        let private_link = home.join("private.sock");
+        symlink(&private, &private_link).unwrap();
+        let control_link = home.join("link.sock");
+        symlink(&control, &control_link).unwrap();
+        let none: &[SandboxPathGrant] = &[];
+        let granted: &[SandboxPathGrant] = &[SandboxPathGrant {
+            host_path: home.clone(),
+            access: SandboxPathAccess::ReadOnly,
+        }];
+
+        for (network, grants, socket, reached) in [
+            (Host, none, &control, true),
+            (Host, none, &private, false),
+            (Host, granted, &control, true),
+            (Host, granted, &private, false),
+            (Host, granted, &control_link, true),
+            (Host, granted, &private_link, false),
+            (Disabled, granted, &control, false),
+            (Disabled, granted, &private, false),
+        ] {
+            let mut command = command_in_app(&home, grants);
+            command.argv = vec![os("/usr/bin/nc"), os("-U"), os(socket)];
+            command.timeout_ms = 30_000;
+            command.profile.network = network.clone();
+            let output = run(command).await.unwrap();
+            let case = format!("{network:?} {grants:?} {socket:?}: {output:?}");
+            assert_eq!(output.stdout.contains("reached"), reached, "{case}");
         }
     }
 

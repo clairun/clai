@@ -193,7 +193,7 @@ fn host_socket(
                 .as_ref()
                 .is_some_and(|scratch| dir.starts_with(scratch))
     })?;
-    if filesystem.is_credentials(&host) || filesystem.is_agents_craft(&host) {
+    if filesystem.is_private(&host) || filesystem.is_agents_craft(&host) {
         return Err(SocketSkip::Refused {
             reason: "it leads to a directory CLAI keeps from every command".to_string(),
             socket: host,
@@ -345,31 +345,6 @@ pub(crate) fn status_for(backend: Option<SandboxBackend>) -> SandboxStatus {
         socket_isolation_unavailable_reason: allowlist_unavailable_reason.map(str::to_string),
         session_bus_filter_available: allowlist_available,
         session_bus_filter_unavailable_reason: allowlist_unavailable_reason.map(str::to_string),
-    }
-}
-
-/// Persistent per-workspace temp space for the sandboxed backends, reset on
-/// the workspace's first sandboxed command of the app session.
-///
-/// Keyed off the process `$HOME` (falling back to the workspace when it is
-/// unset) because scratch lives in the app's own cache directory, not in the
-/// policy's view of the user's home. `None` — the workspace container cannot
-/// be masked, or the directory could not be created — degrades to the old
-/// ephemeral behaviour rather than failing the command; scratch is an
-/// optimisation. Platforms that run commands unsandboxed have nothing to bind
-/// it into, so they never create a directory that could not be used.
-pub(crate) fn session_scratch(workspace_root: &std::path::Path) -> Option<std::path::PathBuf> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| workspace_root.to_path_buf());
-        scratch::ensure_session_scratch(workspace_root, Some(&home))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = workspace_root;
-        None
     }
 }
 

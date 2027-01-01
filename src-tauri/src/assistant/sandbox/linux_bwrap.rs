@@ -3568,19 +3568,76 @@ else:
         );
     }
 
-    /// The credentials file cannot be found, listed or read from a shell,
+    #[tokio::test]
+    async fn private_files_and_sockets_stay_hidden_inside_memory_and_craft() {
+        use super::super::filesystem::EffectiveFilesystemPolicy;
+        use std::{
+            fs,
+            os::unix::{fs::symlink, net::UnixListener},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        let workspace = app.join("workspaces/ws");
+        let main = workspace.join(".clai/memory");
+        let own = app.join("agents/me/craft");
+        for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
+            let child = memory.join("private");
+            fs::create_dir_all(&child).unwrap();
+            let marker = child.join("marker");
+            let socket = child.join("core.sock");
+            let _listening = UnixListener::bind(&socket).unwrap();
+            fs::write(&marker, "untouched").unwrap();
+            let notes = memory.join("notes");
+            for (name, private) in [("run", memory), ("credentials", &child)] {
+                symlink(private, app.join(name)).unwrap();
+                let script = format!(
+                    "test ! -e '{marker}' && test ! -S '{socket}' || exit 1; \
+                     echo changed > '{marker}' 2>/dev/null; echo note > '{notes}'; echo done",
+                    marker = marker.display(),
+                    socket = socket.display(),
+                    notes = notes.display(),
+                );
+                let mut command =
+                    network_command(&workspace, SandboxNetworkMode::Disabled, &script);
+                command.profile.filesystem = EffectiveFilesystemPolicy::compile_with(
+                    &workspace,
+                    &[],
+                    Some(&home),
+                    Some(&app),
+                    craft,
+                )
+                .unwrap();
+                let Some(output) = run_or_skip(command).await else {
+                    return;
+                };
+                assert_eq!(output.stdout.trim(), "done", "{output:?}");
+                assert_eq!(fs::read(&marker).unwrap(), b"untouched");
+                assert_eq!(notes.exists(), private == &child);
+                fs::remove_file(app.join(name)).unwrap();
+            }
+        }
+    }
+
+    /// A file in a private directory cannot be found, listed or read from a shell,
     /// with a grant over its directory or on the directory itself, and a
     /// write there lands in the private mask, never on the host.
     #[tokio::test]
-    async fn credentials_are_unreachable_inside_the_sandbox() {
+    async fn private_directories_are_unreachable_inside_the_sandbox() {
+        for name in ["credentials", "run"] {
+            is_unreachable_inside_the_sandbox(name).await;
+        }
+    }
+
+    async fn is_unreachable_inside_the_sandbox(name: &str) {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let app = home.join(".clai");
         let workspace = app.join("workspaces").join("ws");
-        let credentials = app.join("credentials");
+        let private = app.join(name);
         std::fs::create_dir_all(workspace.join(".clai/memory")).unwrap();
-        super::super::filesystem::ensure_credentials_dir(&app);
-        let file = credentials.join("credentials.json");
+        super::super::filesystem::ensure_private_dirs(&app);
+        let file = private.join("file");
         std::fs::write(&file, "secret").unwrap();
         let script = format!(
             "if stat '{file}' >/dev/null 2>&1; then echo \"stat {file}\"; fi; \\
@@ -3589,7 +3646,7 @@ else:
              (echo pwned > '{file}'; echo planted > '{dir}/planted') 2>/dev/null; \\
              echo done",
             file = file.display(),
-            dir = credentials.display(),
+            dir = private.display(),
         );
         let grant = |path: &Path, access| SandboxPathGrant {
             host_path: path.to_path_buf(),
@@ -3598,10 +3655,10 @@ else:
         for grants in [
             vec![grant(&home, SandboxPathAccess::ReadOnly)],
             vec![grant(&home, SandboxPathAccess::ReadWrite)],
-            vec![grant(&credentials, SandboxPathAccess::ReadWrite)],
+            vec![grant(&private, SandboxPathAccess::ReadWrite)],
             vec![
                 grant(&home, SandboxPathAccess::ReadOnly),
-                grant(&credentials, SandboxPathAccess::ReadOnly),
+                grant(&private, SandboxPathAccess::ReadOnly),
                 grant(&file, SandboxPathAccess::ReadOnly),
             ],
         ] {
@@ -3641,7 +3698,7 @@ else:
             };
             assert_eq!(output.stdout.trim_end(), "done", "grants: {grants:?}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret");
-            assert!(!credentials.join("planted").exists(), "grants: {grants:?}");
+            assert!(!private.join("planted").exists(), "grants: {grants:?}");
         }
     }
 
@@ -3678,7 +3735,7 @@ else:
         let app = usr.join("profile");
         std::fs::create_dir(&usr).unwrap();
         std::fs::create_dir(&workspace).unwrap();
-        for dir in ["credentials", "agents"] {
+        for dir in ["credentials", "agents", "run"] {
             std::fs::create_dir_all(app.join(dir)).unwrap();
             std::fs::write(app.join(dir).join("secret"), "").unwrap();
         }
@@ -3687,7 +3744,7 @@ else:
             &workspace,
             SandboxNetworkMode::Disabled,
             "for dir in ../usr /linked; do ls $dir/profile; \
-             ls -A $dir/profile/credentials $dir/profile/agents; done",
+             ls -A $dir/profile/credentials $dir/profile/agents $dir/profile/run; done",
         );
         if run_or_skip(command.clone()).await.is_none() {
             return;
@@ -3701,7 +3758,10 @@ else:
             )
             .unwrap();
         let listed = |dir: &str| {
-            format!("agents\ncredentials\n{dir}/profile/agents:\n\n{dir}/profile/credentials:\n")
+            format!(
+                "agents\ncredentials\nrun\n{dir}/profile/agents:\n\n\
+                 {dir}/profile/credentials:\n\n{dir}/profile/run:\n"
+            )
         };
         for binds in [&[usr.to_str().unwrap()][..], &[]] {
             let mut mounts = Vec::new();

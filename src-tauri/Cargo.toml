@@ -81,7 +81,8 @@ tauri-plugin-updater = "2.14.1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# raw_value: the core's client returns a result's JSON text as it came.
+serde_json = { version = "1", features = ["raw_value"] }
 semver = "1"
 
 # Shell parsing for command permission checks

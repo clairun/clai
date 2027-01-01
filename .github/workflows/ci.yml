@@ -99,6 +99,18 @@ jobs:
           CLAI_REQUIRE_BUS_PROXY: 1
         run: cargo test
 
+      # Runs the core and its clients under two user ids, which needs root.
+      # Only here: this machine is thrown away after the job.
+      - name: Core connection between two users
+        working-directory: src-tauri
+        # Unlike the default, it fails the step when the test before `tee` fails.
+        shell: bash
+        run: |
+          program=$(cargo test --no-run --test core_process --message-format=json |
+            jq -r 'select(.target.name == "core_process" and .executable != null).executable')
+          sudo "$program" --ignored --exact linux::only_the_cores_user_reaches_it | tee two-users.log
+          grep -q '1 passed' two-users.log
+
       - name: Build Tauri app (debug, no bundle)
         run: npm run tauri -- build --debug --no-bundle
 
@@ -201,6 +213,8 @@ jobs:
         # tempdir path; on macOS that is /var/folders/..., a symlink the
         # profile resolves to /private/var/folders/..., so it fails here only.
         # Drop the skip once the test canonicalizes the path like its siblings.
+        env:
+          CLAI_REQUIRE_MACOS_STORED_NAMES: 1
         run: >-
           cargo test --
           --skip assistant::sandbox::macos_seatbelt::tests::profile_allows_workspace_read_write_and_network_when_enabled

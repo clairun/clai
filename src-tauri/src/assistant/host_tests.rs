@@ -375,6 +375,92 @@ async fn a_refused_question_leaves_an_older_one_waiting() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bad_private_entry_stops_only_the_shell_before_approval() {
+    use crate::assistant::approvals::permissions::{AskFirstDecision, PendingApprovalOutcome};
+    use crate::assistant::tools::view_image::tests::{png, Fixture as ImageFixture};
+    use crate::config::{FilesystemPathGrant, NetworkMode, SandboxSessionBusConfig};
+    use std::fs;
+
+    let mut fixture = ImageFixture::new("anthropic").await;
+    let host = TestHost::without_user();
+    fixture.deps.host = host.clone();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let private = root.join("private");
+    fs::write(&private, "secret").unwrap();
+    fs::write(root.join("README"), "public").unwrap();
+    let entry = fixture.workspace.path().join(".clai/run");
+    std::os::unix::fs::symlink(&private, &entry).unwrap();
+    let launch = fixture.workspace.path().join("launched");
+    let execution = &mut Arc::make_mut(&mut fixture.context.run_context).execution;
+    execution.filesystem.extra_paths = vec![FilesystemPathGrant {
+        path: root.display().to_string(),
+        access: FilesystemPathAccess::ReadOnly,
+        origin: None,
+    }];
+    execution.sandbox.network_access.mode = NetworkMode::Off;
+    execution.sandbox.session_bus = SandboxSessionBusConfig::Deny;
+    execution.shell.ask_first_command_prefixes = vec!["touch".into()];
+    let command = json!({"command": format!(
+        "touch launched && test ! -e '{}/marker' && cat '{}/README'", private.display(), root.display()
+    )});
+    let run = |deps| execute_tool(deps, &fixture.context, "bash_exec", command.clone());
+    let error = bounded(run(&fixture.deps)).await.unwrap_err();
+    assert!(
+        error.contains(&entry.display().to_string()) && error.contains("directory"),
+        "{error}"
+    );
+    assert!(host.routed().is_empty() && host.published().is_empty());
+    assert!(!launch.exists());
+
+    fixture.write("picture.png", &png(1, 1));
+    fixture.view("picture.png").await.unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let params = json!({"path": outside.path(), "access": "read_only", "reason": "test"});
+    let grant = execute_tool(&fixture.deps, &fixture.context, "fs_request_grant", params);
+    assert_eq!(bounded(grant).await.unwrap_err(), NO_USER);
+    assert_eq!(host.routed()[0].kind, Some(ApprovalKind::PathGrant));
+
+    fs::remove_file(&private).unwrap();
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("marker"), "secret").unwrap();
+    let asking = TestHost::new(RequestRoute::AskUser);
+    let deps = AssistantDeps {
+        host: asking.clone(),
+        ..fixture.deps.clone()
+    };
+    let approve = async {
+        let pending = &deps.state.pending_approvals;
+        let request =
+            eventually(async || pending.list_for_workspace(&deps.workspace_id).await.pop()).await;
+        assert!(!launch.exists());
+        let (entry, _) = pending.take(&request.request_id).await.unwrap();
+        entry
+            .sender
+            .send(PendingApprovalOutcome::Decision(
+                AskFirstDecision::AllowOnce,
+            ))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(bounded(run(&deps)), approve);
+    assert!(matches!(
+        asking.published().as_slice(),
+        [Published::Requested(ApprovalKind::Permission, _, 1)]
+    ));
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &result {
+        if error.contains("Sandboxed shell is unavailable") {
+            crate::assistant::sandbox::skip_without_bwrap(error);
+            return;
+        }
+    }
+    let output = result.unwrap();
+    assert_eq!(output["stdout"], "public", "{output}");
+    assert!(launch.exists());
+}
+
 #[tokio::test]
 async fn a_forwarded_grant_waits_for_the_answer() {
     let fixture = Fixture::new(TestHost::new(RequestRoute::AskUser)).await;

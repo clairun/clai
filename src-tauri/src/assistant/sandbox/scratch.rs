@@ -93,6 +93,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use super::filesystem::{resolve, EffectiveFilesystemPolicy};
 use crate::fs_removal::remove_dir_all_forcing_permissions;
 
 /// Scratch container, as a child of the workspace container. Dot-prefixed so it
@@ -115,17 +116,6 @@ const MAX_ID_STEM: usize = 40;
 /// inheriting the 1777 semantics of a shared `/tmp`.
 #[cfg(unix)]
 const SCRATCH_MODE: u32 = 0o700;
-
-/// Root of a container's scratch tree, or `None` when the container cannot be
-/// masked.
-///
-/// Fails closed on purpose: without the container mask the scratch directory
-/// would be reachable by other workspaces through a broad `$HOME` grant, and no
-/// scratch at all is better than unprotected scratch. See the module docs.
-fn scratch_root(workspace_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let container = super::profile::workspace_mask(workspace_root, home)?;
-    Some(container.join(SCRATCH_DIR))
-}
 
 /// FNV-1a. Hand-rolled rather than using `DefaultHasher` because the id is a
 /// *directory name*: `DefaultHasher`'s output is explicitly not guaranteed
@@ -198,9 +188,10 @@ fn lock_initialized() -> MutexGuard<'static, HashSet<String>> {
 /// fall back to per-command temp space so the shell can still run.
 pub(crate) fn ensure_session_scratch(
     workspace_root: &Path,
-    home: Option<&Path>,
+    filesystem: &EffectiveFilesystemPolicy,
 ) -> Option<PathBuf> {
-    let root = scratch_root(workspace_root, home)?;
+    let root = filesystem.mask.as_ref()?.join(SCRATCH_DIR);
+    // Keep the original id even for a workspace reached through a link.
     let id = workspace_scratch_id(workspace_root);
     let live = root.join(&id);
 
@@ -209,23 +200,21 @@ pub(crate) fn ensure_session_scratch(
     // observe a half-initialised state.
     let mut guard = lock_initialized();
 
-    // Check both parents before even a cached return. A link can redirect
-    // the bind or reclamation, and reset changes permissions on both paths.
+    // Check both parents before resolving any scratch path or reusing a
+    // cached directory. A link can redirect both the bind and reclamation.
     if !scratch_parents_allow_persistence(&root) {
         return None;
     }
 
-    if guard.contains(&id) {
-        // Already reset this session. Re-create only if it went missing, and
-        // insist on a real directory: a symlink here would be followed by the
-        // bwrap bind and by seatbelt's canonicalisation, redirecting the
-        // agent's /tmp somewhere we never chose.
-        if !is_real_dir(&live) {
-            if let Err(error) = reset_scratch_dir(&root, &live) {
-                tracing::warn!("Falling back to an ephemeral sandbox temp directory: {error}");
-                return None;
-            }
-        }
+    // The canonical root covers all real scratch directories, including
+    // trash and idle siblings. Reset handles a link at the workspace entry
+    // itself without following it.
+    if filesystem.overlaps_private(&resolve(&root).ok()?) {
+        return None;
+    }
+
+    let first_use = !guard.contains(&id);
+    if !first_use && is_real_dir(&live) {
         return Some(live);
     }
 
@@ -236,9 +225,10 @@ pub(crate) fn ensure_session_scratch(
 
     // Reclaim while we still hold the guard, so a sibling cannot be marked
     // in-use between the decision and the delete.
-    reclaim(&root, &guard, &id);
-
-    guard.insert(id);
+    if first_use {
+        reclaim(&root, &guard, &id);
+        guard.insert(id);
+    }
     Some(live)
 }
 
@@ -315,9 +305,15 @@ fn reset_scratch_dir(root: &Path, live: &Path) -> Result<Option<PathBuf>, String
         }
     }
 
-    create_private_dir_all(live)
-        .map_err(|e| format!("could not create {}: {e}", live.display()))?;
+    create_live_dir(live).map_err(|e| format!("could not create {}: {e}", live.display()))?;
     Ok(moved)
+}
+
+/// Require a new directory. Best-effort removal may have left the old
+/// entry in place, so never reuse it or set permissions through it.
+fn create_live_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(SCRATCH_MODE).create(path)
 }
 
 /// `create_dir_all` with private permissions on Unix.
@@ -542,48 +538,19 @@ mod tests {
         );
     }
 
-    /// Isolation comes from placement: scratch must sit inside the container
-    /// that `workspace_mask` already hides from every access surface.
-    #[test]
-    fn scratch_root_is_inside_the_masked_workspace_container() {
-        let home = Path::new("/home/u");
-        let ws = Path::new("/home/u/.clai/workspaces/abc");
-        assert_eq!(
-            scratch_root(ws, Some(home)),
-            Some(PathBuf::from("/home/u/.clai/workspaces/.scratch"))
-        );
-    }
-
-    /// Fail closed: with no container mask there is nothing hiding the scratch
-    /// dir from a broad `$HOME` grant, so we must provide none at all.
-    #[test]
-    fn scratch_root_fails_closed_when_the_container_cannot_be_masked() {
-        // Workspace outside home.
-        assert_eq!(
-            scratch_root(Path::new("/srv/ws/abc"), Some(Path::new("/home/u"))),
-            None
-        );
-        // Workspace directly at home: masking its parent would hide all of home.
-        assert_eq!(
-            scratch_root(Path::new("/home/u/abc"), Some(Path::new("/home/u"))),
-            None
-        );
-        // Home unknown.
-        assert_eq!(
-            scratch_root(Path::new("/home/u/.clai/workspaces/abc"), None),
-            None
-        );
+    fn scratch_for(workspace: &Path, home: Option<&Path>) -> Option<PathBuf> {
+        let policy = EffectiveFilesystemPolicy::compile(workspace, &[], home).unwrap();
+        ensure_session_scratch(workspace, &policy)
     }
 
     #[test]
-    fn ensure_session_scratch_is_none_when_failing_closed() {
+    fn no_scratch_without_a_masked_container() {
         let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("ws");
-        fs::create_dir_all(&outside).unwrap();
-        assert_eq!(
-            ensure_session_scratch(&outside, Some(Path::new("/nonexistent-home"))),
-            None
-        );
+        let ws = workspace_in(dir.path(), "ws");
+        for home in [None, ws.parent(), Some(ws.as_path())] {
+            assert_eq!(scratch_for(&ws, home), None);
+        }
+        assert!(!ws.parent().unwrap().join(SCRATCH_DIR).exists());
     }
 
     /// First use of a workspace in an app session must hand it a CLEAN
@@ -602,9 +569,9 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("stale.txt"), "old").unwrap();
 
-        let resolved = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let resolved = scratch_for(&ws, Some(home.path())).expect("scratch");
 
-        assert_eq!(resolved, live);
+        assert_eq!(resolved, live.canonicalize().unwrap());
         assert!(resolved.is_dir());
         assert!(
             !resolved.join("stale.txt").exists(),
@@ -619,10 +586,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let ws = workspace_in(home.path(), "ws-same-session");
 
-        let first = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let first = scratch_for(&ws, Some(home.path())).expect("scratch");
         fs::write(first.join("build-cache"), "expensive").unwrap();
 
-        let second = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let second = scratch_for(&ws, Some(home.path())).expect("scratch");
 
         assert_eq!(first, second);
         assert_eq!(
@@ -650,13 +617,14 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let ws = workspace_in(home.path(), "ws");
-        let link = ws.parent().unwrap().join(relative);
-        let root = scratch_root(&ws, Some(home.path())).unwrap();
+        let container = ws.parent().unwrap().canonicalize().unwrap();
+        let link = container.join(relative);
+        let root = container.join(SCRATCH_DIR);
         let trash = root.join(TRASH_DIR);
         let live = root.join(workspace_scratch_id(&ws));
         let target = home.path().join("elsewhere");
         let missing = home.path().join("missing");
-        let prepare = || ensure_session_scratch(&ws, Some(home.path()));
+        let prepare = || scratch_for(&ws, Some(home.path()));
 
         fs::create_dir_all(&live).unwrap();
         fs::create_dir_all(&trash).unwrap();
@@ -704,8 +672,8 @@ mod tests {
     #[test]
     fn separate_workspaces_get_separate_scratch_dirs() {
         let home = tempfile::tempdir().unwrap();
-        let a = ensure_session_scratch(&workspace_in(home.path(), "ws-a"), Some(home.path()));
-        let b = ensure_session_scratch(&workspace_in(home.path(), "ws-b"), Some(home.path()));
+        let a = scratch_for(&workspace_in(home.path(), "ws-a"), Some(home.path()));
+        let b = scratch_for(&workspace_in(home.path(), "ws-b"), Some(home.path()));
         assert!(a.is_some() && b.is_some());
         assert_ne!(a, b);
     }
@@ -717,7 +685,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let ws = workspace_in(home.path(), "ws-perms");
-        let live = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let live = scratch_for(&ws, Some(home.path())).expect("scratch");
         let mode = fs::metadata(&live).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode, SCRATCH_MODE,
@@ -779,31 +747,117 @@ mod tests {
         assert!(live.is_dir());
     }
 
-    /// A symlink left where the scratch dir belongs must be cleared, not
-    /// followed — otherwise bwrap would bind its target at /tmp.
     #[cfg(unix)]
     #[test]
-    fn reset_replaces_a_symlink_with_a_real_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join(SCRATCH_DIR);
-        fs::create_dir_all(&root).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        fs::create_dir_all(&elsewhere).unwrap();
-        fs::write(elsewhere.join("victim"), "x").unwrap();
+    fn scratch_replaces_individual_links_without_touching_private_targets() {
+        use crate::assistant::sandbox::filesystem::CREDENTIALS_DIR;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-        let live = root.join("ws-1234567890abcdef");
-        std::os::unix::fs::symlink(&elsewhere, &live).unwrap();
+        for initialized in [false, true] {
+            for exists in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().canonicalize().unwrap();
+                let workspace = workspace_in(&home, "ws");
+                let app = home.join(".clai");
+                let private = app.join(CREDENTIALS_DIR);
+                let root = workspace.parent().unwrap().join(SCRATCH_DIR);
+                let live = root.join(workspace_scratch_id(&workspace));
+                let marker = private.join("marker");
+                let identity = |path: &Path| {
+                    let meta = fs::symlink_metadata(path).unwrap();
+                    (meta.dev(), meta.ino(), meta.mode())
+                };
+                let before = if exists {
+                    fs::create_dir(&private).unwrap();
+                    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+                    fs::write(&marker, "keep").unwrap();
+                    Some([identity(&private), identity(&marker)])
+                } else {
+                    None
+                };
+                let policy =
+                    EffectiveFilesystemPolicy::compile_in(&workspace, &[], Some(&home), Some(&app))
+                        .unwrap();
+                let prepare = || ensure_session_scratch(&workspace, &policy);
+                if initialized {
+                    assert_eq!(prepare().as_ref(), Some(&live));
+                    fs::remove_dir(&live).unwrap();
+                } else {
+                    fs::create_dir_all(root.join(TRASH_DIR)).unwrap();
+                }
+                symlink(&private, &live).unwrap();
 
-        reset_scratch_dir(&root, &live).expect("reset");
+                assert_eq!(
+                    prepare().as_ref(),
+                    Some(&live),
+                    "initialized={initialized}, exists={exists}"
+                );
+                assert!(is_real_dir(&live));
+                assert!(!live.join("marker").try_exists().unwrap());
+                fs::write(live.join("cache"), "saved").unwrap();
+                assert_eq!(prepare().as_ref(), Some(&live));
+                assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
+                if let Some(before) = before {
+                    assert_eq!([identity(&private), identity(&marker)], before);
+                    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+                    assert_eq!(fs::read_dir(&private).unwrap().count(), 1);
+                } else {
+                    assert!(!private.try_exists().unwrap());
+                }
+            }
+        }
+    }
 
-        assert!(
-            is_real_dir(&live),
-            "symlink was not replaced by a real directory"
+    #[test]
+    fn final_creation_refuses_a_surviving_link_without_touching_its_target() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("private");
+        let live = temp.path().join("live");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = target.join("marker");
+        fs::write(&marker, "keep").unwrap();
+        symlink(&target, &live).unwrap();
+        let identity = || {
+            [&target, &marker].map(|path| {
+                let meta = fs::symlink_metadata(path).unwrap();
+                (meta.dev(), meta.ino(), meta.mode())
+            })
+        };
+        let before = identity();
+
+        assert_eq!(
+            create_live_dir(&live).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
         );
-        assert!(
-            elsewhere.join("victim").exists(),
-            "clearing the symlink must not delete through it"
-        );
+        assert_eq!(fs::read_link(&live).unwrap(), target);
+        assert_eq!(identity(), before);
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn reset_error_falls_back_until_scratch_is_repaired() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let workspace = workspace_in(&home, "ws");
+        let root = workspace.parent().unwrap().join(SCRATCH_DIR);
+        let trash = root.join(TRASH_DIR);
+        let live = root.join(workspace_scratch_id(&workspace));
+        fs::create_dir(&root).unwrap();
+        fs::write(&trash, "blocks reset").unwrap();
+        let prepare = || scratch_for(&workspace, Some(&home));
+
+        assert_eq!(prepare(), None);
+        assert_eq!(prepare(), None);
+        assert!(!live.try_exists().unwrap());
+        assert_eq!(fs::read(&trash).unwrap(), b"blocks reset");
+        fs::remove_file(&trash).unwrap();
+        assert_eq!(prepare().as_ref(), Some(&live));
+        fs::write(live.join("cache"), "saved").unwrap();
+        assert_eq!(prepare().as_ref(), Some(&live));
+        assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
     }
 
     #[test]

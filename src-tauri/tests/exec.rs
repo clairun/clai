@@ -3,124 +3,29 @@
 //! nothing but its one line, its exit code and the profile to judge it by.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+mod common;
+
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clai_lib::{workspace_config, AppConfig, WorkspaceConfig};
+use clai_lib::workspace_config;
+use common::{
+    calls, provider, says, Profile, Provider, INPUT_TOKENS, OTHER_WORKSPACE, OUTPUT_TOKENS,
+    WORKSPACE,
+};
 use serde_json::{json, Value};
-use tempfile::TempDir;
 
 const CLAI: &str = env!("CARGO_BIN_EXE_clai");
-const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111";
-const OTHER_WORKSPACE: &str = "33333333-3333-4333-8333-333333333333";
 const TEAMMATE: &str = "44444444-4444-4444-8444-444444444444";
 const NO_WORKSPACE: &str = "55555555-5555-4555-8555-555555555555";
 const ASKS_FIRST: &str = "git push origin main";
 const REFUSAL: &str =
     "No user is present in this run, so this request was refused without asking. \
     The command was not run. Continue without it, or end your turn and say what is blocked.";
-/// What the provider reports for each request.
-const INPUT_TOKENS: i64 = 7;
-const OUTPUT_TOKENS: i64 = 3;
-
-/// An OpenAI-compatible server on this computer.
-struct Provider {
-    url: String,
-    requests: Arc<AtomicUsize>,
-}
-
-/// A provider that answers each request, given its body, with what `answer`
-/// returns.
-fn provider(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> Provider {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (answer, count) = (Arc::new(answer), requests.clone());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let (mut stream, answer, count) = (stream.unwrap(), answer.clone(), count.clone());
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut length = 0;
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap() > 2 {
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                    line.clear();
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                count.fetch_add(1, Ordering::SeqCst);
-                let reply = answer(std::str::from_utf8(&body).unwrap());
-                // Anything but a stream is the provider refusing the request.
-                let status = if reply.starts_with("data:") {
-                    "200 OK"
-                } else {
-                    "400 Bad Request"
-                };
-                let head = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n",
-                    reply.len()
-                );
-                stream.write_all((head + &reply).as_bytes()).unwrap();
-            });
-        }
-    });
-    Provider { url, requests }
-}
-
-/// One reply: a stream of one chunk, with its token counts.
-fn reply(delta: Value, finish: &str) -> String {
-    let chunk = json!({
-        "id": "reply",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "model",
-        "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
-        "usage": {
-            "prompt_tokens": INPUT_TOKENS,
-            "completion_tokens": OUTPUT_TOKENS,
-            "total_tokens": INPUT_TOKENS + OUTPUT_TOKENS,
-        },
-    });
-    format!("data: {chunk}\n\ndata: [DONE]\n\n")
-}
-
-/// A reply that ends the turn with `text`.
-fn says(text: &str) -> String {
-    reply(json!({ "role": "assistant", "content": text }), "stop")
-}
-
-/// A reply that calls `tool` once per element of `arguments`.
-fn calls(tool: &str, arguments: &[Value]) -> String {
-    let calls: Vec<_> = arguments
-        .iter()
-        .enumerate()
-        .map(|(index, arguments)| {
-            json!({
-                "index": index,
-                "id": format!("call-{index}"),
-                "type": "function",
-                "function": { "name": tool, "arguments": arguments.to_string() },
-            })
-        })
-        .collect();
-    reply(
-        json!({ "role": "assistant", "tool_calls": calls }),
-        "tool_calls",
-    )
-}
 
 /// Whether the request already carries a tool result.
 fn has_tool_result(body: &str) -> bool {
@@ -129,85 +34,7 @@ fn has_tool_result(body: &str) -> bool {
     messages.iter().any(|message| message["role"] == "tool")
 }
 
-/// A disposable profile: `CLAI_HOME` with one workspace whose Main uses the
-/// connection `conn`, and a second workspace `exec` has no business in. It
-/// lies inside the home directory `exec` is given and outside `/tmp`: with
-/// its default network mode the sandbox runs no command for a workspace
-/// elsewhere. Its folders have short names: the sandbox's proxy listens on a
-/// socket beside the workspaces, and a socket's path holds 107 bytes.
-struct Profile {
-    dir: TempDir,
-}
-
 impl Profile {
-    fn new(url: &str) -> Self {
-        let profile = Self {
-            dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
-        };
-        std::fs::create_dir_all(profile.home()).unwrap();
-        profile.edit_config(|config| {
-            config["providerConnections"] = json!([{
-                "id": "conn",
-                "name": "local",
-                "protocolId": "openai",
-                "providerId": "ollama",
-                "authMode": "developer_api_key",
-                "baseUrl": url,
-                "secretRef": "provider-connection::conn",
-                "modelId": "model",
-                "enabled": true,
-                "createdAt": 1,
-                "updatedAt": 1,
-            }]);
-        });
-        for id in [WORKSPACE, OTHER_WORKSPACE] {
-            let mut config = WorkspaceConfig::new(id.into(), id.into(), 1, "main".into());
-            config.main_agent.as_mut().unwrap().provider_connection_ids = vec!["conn".into()];
-            workspace_config::save(&profile.root(id), &config).unwrap();
-        }
-        profile
-    }
-
-    /// `CLAI_HOME`.
-    fn home(&self) -> PathBuf {
-        self.dir.path().join("p")
-    }
-
-    fn root(&self, workspace_id: &str) -> PathBuf {
-        self.home().join("w").join(workspace_id)
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.home().join("config.json")
-    }
-
-    /// Rewrites the profile's `config.json`, in the form the app saves.
-    fn edit_config(&self, edit: impl FnOnce(&mut Value)) {
-        let mut config = match std::fs::read(self.config_path()) {
-            Ok(saved) => serde_json::from_slice(&saved).unwrap(),
-            Err(_) => serde_json::to_value(AppConfig {
-                workspace_dirs: vec![self.home().join("w")],
-                ..AppConfig::default()
-            })
-            .unwrap(),
-        };
-        edit(&mut config);
-        let config: AppConfig = serde_json::from_value(config).unwrap();
-        let saved = serde_json::to_string_pretty(&config).unwrap();
-        std::fs::write(self.config_path(), saved).unwrap();
-    }
-
-    fn edit_workspace(&self, edit: impl FnOnce(&mut WorkspaceConfig)) {
-        let root = self.root(WORKSPACE);
-        let mut config = workspace_config::load(&root).unwrap();
-        edit(&mut config);
-        workspace_config::save(&root, &config).unwrap();
-    }
-
-    fn database(&self, workspace_id: &str) -> PathBuf {
-        workspace_config::data_path(&self.root(workspace_id))
-    }
-
     /// `clai exec` for the profile's workspace, with no display.
     fn exec(&self) -> Command {
         self.exec_in(WORKSPACE)
@@ -222,18 +49,6 @@ impl Profile {
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
         command
-    }
-
-    /// One value per row of `sql` in the workspace's database.
-    async fn rows<T>(&self, sql: &str) -> Vec<T>
-    where
-        T: for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + Unpin,
-    {
-        let url = format!("sqlite://{}", self.database(WORKSPACE).display());
-        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-        let rows = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
-        pool.close().await;
-        rows
     }
 }
 
