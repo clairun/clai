@@ -179,7 +179,10 @@ impl EffectiveFilesystemPolicy {
         }
         state.extend(state_entries(&workspace_root));
         let member = craft.is_some();
-        let memory = memory_dir(craft, agents.as_deref(), own_state);
+        // An automatic grant must not reopen a private directory through
+        // a profile link, even when it points at the member's own craft.
+        let memory = memory_dir(craft, agents.as_deref(), own_state)
+            .filter(|memory| !private.iter().any(|dir| memory.starts_with(dir)));
         let containers = containers(&workspace_root, mask.as_deref());
         // A grant inside the state must not make it writable again.
         for grant in &mut path_grants {
@@ -282,10 +285,14 @@ impl EffectiveFilesystemPolicy {
 
     /// Query an absolute, resolved path (the form returned by grant requests).
     pub fn covers(&self, path: &Path, access: FilesystemPathAccess) -> bool {
+        // A private child can still lie inside otherwise writable memory.
+        if self.is_private(path) {
+            return false;
+        }
         if self.memory.as_deref().is_some_and(|m| path.starts_with(m)) {
             return true;
         }
-        if self.hidden.iter().any(|h| path.starts_with(h)) || self.is_private(path) {
+        if self.hidden.iter().any(|h| path.starts_with(h)) {
             return false;
         }
         authorizes(&self.workspace_root, path, self.mask.as_deref())
@@ -374,6 +381,12 @@ impl EffectiveFilesystemPolicy {
                 required: false,
             });
         }
+        // Neither the workspace nor a bind that pins state may open a
+        // hole in a private mask, even at the same depth.
+        ops.retain(|op| match op {
+            FilesystemOperation::Expose { path, .. } => !self.is_private(path),
+            _ => true,
+        });
         ops.sort_by_key(|op| match op {
             FilesystemOperation::Mask(path) => (path.components().count(), 0),
             FilesystemOperation::Protect(path) => (path.components().count(), 3),

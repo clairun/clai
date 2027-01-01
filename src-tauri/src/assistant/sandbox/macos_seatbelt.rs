@@ -263,8 +263,8 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
     append_rule(&mut profile, "file-read*", &read_filters);
     append_rule(&mut profile, "file-write*", &write_filters);
     append_workspace_mask(&mut profile, command)?;
-    append_hidden(&mut profile, command)?;
     append_read_only_state(&mut profile, command, private_tmp)?;
+    append_hidden(&mut profile, command)?;
     Ok(profile)
 }
 
@@ -272,7 +272,7 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
 /// `~/.clai/workspaces`) so a broad `$HOME` allow can't expose sibling
 /// workspaces, then re-expose the agent's own workspace (and any explicitly-
 /// granted sibling) AFTER the deny. Seatbelt is last-match-wins, so the
-/// re-expose rules must be emitted after the deny — hence this runs last.
+/// re-expose rules must be emitted after the deny.
 /// Metadata is intentionally left allowed so path traversal into the
 /// re-exposed workspace still works. See `profile::workspace_mask`.
 fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
@@ -330,34 +330,39 @@ fn append_workspace_mask(profile: &mut String, command: &SandboxCommand) -> Resu
     Ok(())
 }
 
-/// The agents' craft folders and the private directories, denied like the
-/// workspace container, with a member's own craft allowed again after the
-/// deny.
+/// Deny private directories last, even when an earlier rule restored
+/// writes to their parent (the workspace, memory or a member's craft).
 fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), String> {
     let filesystem = &command.profile.filesystem;
-    let hidden = filesystem
-        .hidden
-        .iter()
-        .map(|path| path_literal(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(profile, "deny file-read* file-write*", "subpath", &hidden);
-    // Connecting to a Unix socket takes no file access.
-    append_path_rule(profile, "deny network-outbound", "subpath", &hidden);
+    let mut agents = Vec::new();
+    let mut private = Vec::new();
+    for path in &filesystem.hidden {
+        if filesystem.is_private(path) {
+            private.push(path_literal(path)?);
+        } else {
+            agents.push(path_literal(path)?);
+        }
+    }
+    append_path_rule(profile, "deny file-read* file-write*", "subpath", &agents);
     if let Some(memory) = filesystem
         .memory
         .as_deref()
-        .filter(|m| filesystem.hidden.iter().any(|h| m.starts_with(h)))
+        .filter(|m| filesystem.is_agents_craft(m))
     {
         let memory = [path_literal(memory)?];
         append_path_rule(profile, "allow file-read*", "subpath", &memory);
         append_path_rule(profile, "allow file-write*", "subpath", &memory);
     }
+    append_path_rule(profile, "deny file-read* file-write*", "subpath", &private);
+    // Connecting to a Unix socket takes no file access.
+    private.extend(agents);
+    append_path_rule(profile, "deny network-outbound", "subpath", &private);
     Ok(())
 }
 
 /// CLAI's own state stays read-only inside the allowed roots (see
 /// `EffectiveFilesystemPolicy::read_only_state`). The last matching rule wins,
-/// so these rules follow every other allow and go by depth, as the Linux
+/// so these rules follow the workspace grants and go by depth, as the Linux
 /// mounts do: the state is denied, what is writable inside it (the workspace
 /// in `~/.clai`, its scratch, the agent's memory, an ephemeral temp dir in
 /// `.clai/tmp`) is allowed again, and state inside that is denied again.
