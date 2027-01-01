@@ -225,9 +225,10 @@ const FleetLayout = () => {
   }, [railCollapsed, railHidden]);
 
   // Publish where the fullscreen terminal starts: below the banners while any
-  // show, else at the content area's top. The banners overlay the page, so only
-  // the terminal moves. Must stay after the --fleet-rail-width effect: that
-  // width decides how the measured banners wrap.
+  // show, else at the content area's top. The rail and page header stay put;
+  // the conversation hidden behind the terminal follows its height. Must stay
+  // after the --fleet-rail-width effect: that width decides how the measured
+  // banners wrap.
   const bodyRef = useRef<HTMLDivElement>(null);
   const bannerStackRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
