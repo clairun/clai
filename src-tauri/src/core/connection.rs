@@ -199,8 +199,8 @@ async fn or_panicked(id: Value, answer: impl Future<Output = String>) -> String 
 
 /// Serves one client until it leaves, falls behind or sends a request that is
 /// too long. Its requests run side by side, as the window's do, and one that
-/// started runs to its end without it.
-async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Clients>) {
+/// started runs to its end without it. Returns whether the client fell behind.
+async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Clients>) -> bool {
     let (read, mut write) = tokio::io::split(stream);
     let (lines, mut waiting) = mpsc::channel::<Arc<str>>(MAX_WAITING);
     let client = ClientQueue {
@@ -215,12 +215,16 @@ async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Cli
         }
     };
     tokio::select! {
-        () = client.fell_behind.cancelled() => {
-            tracing::warn!("Disconnected a client that fell behind");
-        }
+        () = client.fell_behind.cancelled() => {}
         () = write_lines => {}
         () = read_requests(read, &core, &clients, &client) => {}
     }
+    // The reader can fill the queue and return in the same poll.
+    let fell_behind = client.fell_behind.is_cancelled();
+    if fell_behind {
+        tracing::warn!("Disconnecting a client that fell behind");
+    }
+    fell_behind
 }
 
 async fn read_requests(
@@ -406,10 +410,19 @@ mod windows {
                     }
                 }
             };
-            let stream = std::mem::replace(&mut server, next);
+            let mut stream = std::mem::replace(&mut server, next);
             match connected {
                 Ok(()) => {
-                    tokio::spawn(serve(stream, core.clone(), clients.clone()));
+                    let (core, clients) = (core.clone(), clients.clone());
+                    tokio::spawn(async move {
+                        // Mio keeps the pipe alive for an outstanding write
+                        // even after drop. A stalled client may never drain it.
+                        if serve(&mut stream, core, clients).await {
+                            if let Err(error) = stream.disconnect() {
+                                tracing::warn!("Could not disconnect a stalled pipe: {error}");
+                            }
+                        }
+                    });
                 }
                 Err(error) => tracing::warn!("Could not accept a client: {error}"),
             }
