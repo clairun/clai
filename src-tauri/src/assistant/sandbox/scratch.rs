@@ -194,10 +194,8 @@ fn lock_initialized() -> MutexGuard<'static, HashSet<String>> {
 /// first sandboxed command the workspace has run in this app session, and
 /// reclaiming idle siblings at the same time.
 ///
-/// Returns `None` when scratch is unavailable — the container cannot be masked,
-/// or the directory could not be created. Callers must treat that as "fall back
-/// to the ephemeral behaviour", never as a command failure: scratch is an
-/// optimisation, and losing it must not take the agent's shell down with it.
+/// Returns `None` when scratch is unavailable or unsafe to use. Callers must
+/// fall back to per-command temp space so the shell can still run.
 pub(crate) fn ensure_session_scratch(
     workspace_root: &Path,
     home: Option<&Path>,
@@ -210,6 +208,12 @@ pub(crate) fn ensure_session_scratch(
     // cannot both rename the directory aside, and so the reclaim pass cannot
     // observe a half-initialised state.
     let mut guard = lock_initialized();
+
+    // Check both parents before even a cached return. A link can redirect
+    // the bind or reclamation, and reset changes permissions on both paths.
+    if !scratch_parents_allow_persistence(&root) {
+        return None;
+    }
 
     if guard.contains(&id) {
         // Already reset this session. Re-create only if it went missing, and
@@ -236,6 +240,24 @@ pub(crate) fn ensure_session_scratch(
 
     guard.insert(id);
     Some(live)
+}
+
+fn scratch_parents_allow_persistence(root: &Path) -> bool {
+    for parent in [root, &root.join(TRASH_DIR)] {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(error) => {
+                tracing::warn!(
+                    "Could not inspect scratch path {}: {error}",
+                    parent.display()
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// True when `path` is a directory and not a symlink.
@@ -404,8 +426,9 @@ fn is_deletable_scratch_path(root: &Path, path: &Path) -> bool {
     }
 }
 
-/// Remove a scratch entry, refusing anything outside the tree or reached
-/// through a symlink.
+/// Remove a scratch entry, unlinking a symlink at the final component.
+/// Preparation checks the parents. A concurrent swap of a parent before
+/// deferred removal can still redirect this operation.
 fn remove_entry(root: &Path, path: &Path) {
     if !is_deletable_scratch_path(root, path) {
         tracing::error!(
@@ -415,10 +438,6 @@ fn remove_entry(root: &Path, path: &Path) {
         return;
     }
 
-    // Structural containment is not enough on its own: if the entry (or the
-    // root it hangs off) were a symlink, a lexically in-shape path would still
-    // resolve elsewhere. Unlink the link itself instead of recursing through
-    // it.
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => {
             let _ = fs::remove_file(path);
@@ -432,12 +451,9 @@ fn remove_entry(root: &Path, path: &Path) {
         Err(_) => return,
     }
 
-    // `path` is now known to be a real directory directly under the root or
-    // `.trash/`. The forcing pass walks down from it without following
-    // symlinks, which is what clears a read-only Go module cache an agent
-    // left in its scratch. A symlink swapped in mid-walk can redirect one of
-    // its chmods outside the entry, but only ever to `0700`; the deletion
-    // itself is never redirected. See `fs_removal`.
+    // The forcing pass clears read-only caches such as Go modules. A symlink
+    // swapped in mid-walk can redirect a chmod, limited to 0700 on Unix.
+    // See `fs_removal`.
     if let Err(error) = remove_dir_all_forcing_permissions(path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(
@@ -614,6 +630,74 @@ mod tests {
             "expensive",
             "a later command in the same session lost the scratch contents"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_scratch_root_prevents_reset_and_reuse() {
+        check_linked_scratch_parent(".scratch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_scratch_trash_prevents_reset_and_reuse() {
+        check_linked_scratch_parent(".scratch/.trash");
+    }
+
+    #[cfg(unix)]
+    fn check_linked_scratch_parent(relative: &str) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let ws = workspace_in(home.path(), "ws");
+        let link = ws.parent().unwrap().join(relative);
+        let root = scratch_root(&ws, Some(home.path())).unwrap();
+        let trash = root.join(TRASH_DIR);
+        let live = root.join(workspace_scratch_id(&ws));
+        let target = home.path().join("elsewhere");
+        let missing = home.path().join("missing");
+        let prepare = || ensure_session_scratch(&ws, Some(home.path()));
+
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        let check_links = || {
+            for dir in [&root, &trash] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::write(live.join("cache"), "saved").unwrap();
+            fs::write(trash.join("marker"), "keep").unwrap();
+            fs::create_dir(trash.join("nested")).unwrap();
+            fs::write(trash.join("nested/file"), "keep").unwrap();
+
+            // Keep the real workspace directory visible through the root link.
+            fs::rename(&link, &target).unwrap();
+            for destination in [&target, &missing] {
+                symlink(destination, &link).unwrap();
+                assert_eq!(prepare(), None, "{destination:?}");
+                assert_eq!(fs::read_link(&link).unwrap(), *destination);
+                fs::remove_file(&link).unwrap();
+            }
+            assert!(!missing.try_exists().unwrap());
+            fs::rename(&target, &link).unwrap();
+            for dir in [&root, &trash] {
+                assert_eq!(
+                    fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o755
+                );
+            }
+            assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
+            assert_eq!(fs::read(trash.join("marker")).unwrap(), b"keep");
+            assert_eq!(fs::read(trash.join("nested/file")).unwrap(), b"keep");
+        };
+
+        check_links();
+        assert_eq!(prepare().unwrap(), live);
+        assert!(!live.join("cache").exists());
+        assert!(!trash.join("nested").exists());
+
+        check_links();
+        assert_eq!(prepare().unwrap(), live);
+        assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
     }
 
     /// Two workspaces must never share scratch space.
