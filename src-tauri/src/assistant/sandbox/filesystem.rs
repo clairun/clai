@@ -191,15 +191,28 @@ impl EffectiveFilesystemPolicy {
                 .filter(|g| g.access == SandboxPathAccess::ReadWrite)
                 .map(|g| g.host_path.clone()),
         );
+        let candidates = protection_candidates(&state, &writes, &containers, mask.as_deref());
+        // A linked workspace .clai must already be reachable before we restore
+        // its memory. A member's own craft is an independent grant.
+        let memory = memory.filter(|memory| {
+            member
+                || candidates.iter().any(|s| {
+                    memory.starts_with(s)
+                        && writes.iter().any(|w| authorizes(w, s, mask.as_deref()))
+                })
+        });
+        // The walk from the workspace stops at .clai. Resume at the actual
+        // writable directory so a profile inside it cannot move with a parent.
+        if let Some(root) = memory.as_ref().filter(|root| !writes.contains(root)) {
+            writes.push(root.clone());
+        }
         path_grants.retain(|g| {
             g.access == SandboxPathAccess::ReadWrite
                 || !writes
                     .iter()
                     .any(|w| authorizes(w, &g.host_path, mask.as_deref()))
         });
-        let (mut read_only_state, pinned) = protect(&state, &writes, &containers, mask.as_deref());
-        let memory =
-            memory.filter(|memory| member || read_only_state.iter().any(|s| memory.starts_with(s)));
+        let (mut read_only_state, pinned) = protect(candidates, &writes, mask.as_deref());
         // The mask already refuses writes there; a read-only bind over it
         // would expose it again.
         read_only_state.retain(|path| !hidden.iter().any(|h| path.starts_with(h)));
@@ -350,11 +363,12 @@ impl EffectiveFilesystemPolicy {
                 .iter()
                 .map(|path| FilesystemOperation::Protect(path)),
         );
-        // A mount point cannot be renamed: bind each pinned directory that is
-        // not bound yet to itself.
+        // A mount point cannot be renamed. Bind pinned directories and memory
+        // once, even when a grant already mounts the same path.
         ops.extend(
             self.pinned
                 .iter()
+                .chain(self.memory.iter().filter(|dir| !self.pinned.contains(dir)))
                 .filter(|path| {
                     **path != self.workspace_root
                         && !self.path_grants.iter().any(|g| g.host_path == **path)
@@ -365,13 +379,6 @@ impl EffectiveFilesystemPolicy {
                     required: false,
                 }),
         );
-        if let Some(memory) = &self.memory {
-            ops.push(FilesystemOperation::Expose {
-                path: memory,
-                access: SandboxPathAccess::ReadWrite,
-                required: false,
-            });
-        }
         // Neither the workspace nor a bind that pins state may open a
         // hole in a private mask, even at the same depth.
         ops.retain(|op| match op {
@@ -523,23 +530,17 @@ fn is_state(path: &Path, state: &[PathBuf], containers: &[PathBuf], memory: Opti
     depth(state) > depth(containers)
 }
 
-/// The state a writable root covers, sorted, and what must not move: each
-/// such root and the directories below it on the way to the state, up to the
-/// first read-only one. A directory bind is used rather than one per entry,
-/// so entries created later, and files the app replaces by renaming, stay
-/// covered.
-///
 /// Other workspaces' `.clai` are looked up only when a write grant exists,
 /// which spares the common case a directory scan. A write grant on the
 /// masked workspace directory itself makes that directory read-only too, so
 /// no workspace can be planted in it; its workspaces stay writable, as each is
 /// pinned on the way to its `.clai`.
-fn protect(
+fn protection_candidates(
     state: &[PathBuf],
     writes: &[PathBuf],
     containers: &[PathBuf],
     mask: Option<&Path>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> Vec<PathBuf> {
     let mut candidates = state.to_vec();
     if writes.len() > 1 {
         for container in containers {
@@ -553,10 +554,20 @@ fn protect(
             candidates.push(mask.to_path_buf());
         }
     }
-    let mut protected: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter(|path| writes.iter().any(|root| authorizes(root, path, mask)))
-        .collect();
+    candidates
+}
+
+/// The state a writable root covers, sorted, and what must not move: each
+/// such root and the directories below it on the way to the state, up to the
+/// first read-only one. A directory bind is used rather than one per entry,
+/// so entries created later, and files the app replaces by renaming, stay
+/// covered.
+fn protect(
+    mut protected: Vec<PathBuf>,
+    writes: &[PathBuf],
+    mask: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    protected.retain(|path| writes.iter().any(|root| authorizes(root, path, mask)));
     protected.sort();
     protected.dedup();
     let mut pinned = Vec::new();
@@ -1127,6 +1138,112 @@ mod tests {
             {
                 assert!(!policy.is_read_only_state(path), "{path:?} bound writable");
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_profile_pins_each_parent_once_even_with_overlapping_grants() {
+        use SandboxPathAccess::ReadWrite;
+        let layout = ClaiLayout::new();
+        let memory = layout.state.join("memory");
+        let group = memory.join("g");
+        let notes = group.join("h");
+        let app = notes.join("p");
+        fs::create_dir_all(&app).unwrap();
+        let link = layout.home.join("profile");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        for grants in [
+            vec![],
+            vec![grant(&memory, ReadWrite), grant(&group, ReadWrite)],
+        ] {
+            let policy = EffectiveFilesystemPolicy::compile_in(
+                &layout.workspace,
+                &grants,
+                Some(&layout.home),
+                Some(&from_current_dir(&link)),
+            )
+            .unwrap();
+            let ops = policy.operations();
+            assert!(policy.read_only_state.contains(&app));
+            for dir in [&memory, &group, &notes] {
+                assert!(policy.pinned.contains(dir), "{policy:?}");
+                let binds = ops.iter().filter(|op| {
+                    matches!(
+                        op,
+                        FilesystemOperation::Expose { path, access: ReadWrite, .. } if *path == dir
+                    )
+                });
+                assert_eq!(binds.count(), 1, "{dir:?}: {ops:?}");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn only_folders_leading_to_the_profile_stay_in_place_in_memory() {
+        use crate::assistant::sandbox::{
+            run_command, SandboxCommand, SandboxEnv, SandboxNetworkMode, SandboxProfile,
+            SandboxSessionBusMode,
+        };
+        for nested in [false, true] {
+            let layout = ClaiLayout::new();
+            let memory = layout.state.join("memory");
+            let profile = memory.join("g/h/p");
+            fs::create_dir_all(&profile).unwrap();
+            fs::create_dir(memory.join("g/h/other")).unwrap();
+            let app = if nested { &profile } else { &layout.app };
+            let mut sandbox = SandboxProfile::for_test(
+                layout.workspace.clone(),
+                vec![],
+                SandboxNetworkMode::Disabled,
+                SandboxSessionBusMode::Deny,
+                SandboxEnv::filtered_from_iter(
+                    [("PATH", "/usr/bin:/bin")],
+                    &layout.home,
+                    SandboxSessionBusMode::Deny,
+                ),
+                None,
+            );
+            sandbox.filesystem = EffectiveFilesystemPolicy::compile_in(
+                &layout.workspace,
+                &[],
+                Some(&layout.home),
+                Some(app),
+            )
+            .unwrap();
+            let script = "cd .clai/memory || exit 1
+                mv g/h/other g/h/moved || exit 1
+                echo note > g/h/note && echo parent > g/note || exit 1
+                mv g/h g/inner && echo inner
+                mv g outer && echo outer
+                echo done";
+            let command = SandboxCommand {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: layout.workspace.clone(),
+                timeout_ms: 10_000,
+                max_output_chars: 2_000,
+                profile: sandbox,
+            };
+            let output = match run_command(command).await {
+                #[cfg(target_os = "linux")]
+                Err(error) if error.contains("Sandboxed shell is unavailable") => {
+                    crate::assistant::sandbox::skip_without_bwrap(&error);
+                    return;
+                }
+                result => result.unwrap(),
+            };
+            let expected = if nested {
+                "done\n"
+            } else {
+                "inner\nouter\ndone\n"
+            };
+            assert_eq!(output.stdout, expected, "{output:?}");
+            let group = memory.join(if nested { "g" } else { "outer" });
+            assert_eq!(fs::read(group.join("note")).unwrap(), b"parent\n");
+            let notes = group.join(if nested { "h" } else { "inner" });
+            assert!(notes.join("p").is_dir() && notes.join("moved").is_dir());
+            assert_eq!(fs::read(notes.join("note")).unwrap(), b"note\n");
         }
     }
 

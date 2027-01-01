@@ -265,6 +265,16 @@ fn seatbelt_profile(command: &SandboxCommand, private_tmp: &Path) -> Result<Stri
     append_workspace_mask(&mut profile, command)?;
     append_read_only_state(&mut profile, command, private_tmp)?;
     append_hidden(&mut profile, command)?;
+    // Renaming checks the directory itself, not the subtree it moves.
+    // This deny must outlast even the write allow restoring a member's craft.
+    let pinned = command
+        .profile
+        .filesystem
+        .pinned
+        .iter()
+        .map(|path| path_literal(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    append_path_rule(&mut profile, "deny file-write-unlink", "literal", &pinned);
     Ok(profile)
 }
 
@@ -366,9 +376,6 @@ fn append_hidden(profile: &mut String, command: &SandboxCommand) -> Result<(), S
 /// mounts do: the state is denied, what is writable inside it (the workspace
 /// in `~/.clai`, its scratch, the agent's memory, an ephemeral temp dir in
 /// `.clai/tmp`) is allowed again, and state inside that is denied again.
-/// Then the pinned directories themselves may not be unlinked, which is what
-/// renaming one checks: a rename is checked against its own paths, not the
-/// subtree it moves. Their mode, times and entries stay writable.
 fn append_read_only_state(
     profile: &mut String,
     command: &SandboxCommand,
@@ -402,12 +409,6 @@ fn append_read_only_state(
         let rule = format!("{rule} file-write*");
         append_path_rule(profile, &rule, "subpath", &[path_literal(path)?]);
     }
-    let pinned = filesystem
-        .pinned
-        .iter()
-        .map(|path| path_literal(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    append_path_rule(profile, "deny file-write-unlink", "literal", &pinned);
     Ok(())
 }
 
@@ -878,7 +879,8 @@ mod tests {
         let main = workspace.join(".clai/memory");
         let own = app.join("agents/me/craft");
         for (memory, craft) in [(&main, None), (&own, Some(own.as_path()))] {
-            let private = memory.join("private");
+            let group = memory.join("group");
+            let private = group.join("private");
             fs::create_dir_all(&private).unwrap();
             let link = app.join("run");
             std::os::unix::fs::symlink(&private, &link).unwrap();
@@ -899,6 +901,13 @@ mod tests {
             let (_, after) = profile
                 .rsplit_once(&allow)
                 .unwrap_or_else(|| panic!("{profile}"));
+            let (_, pinned) = after
+                .split_once("(deny file-write-unlink\n")
+                .unwrap_or_else(|| panic!("{profile}"));
+            assert!(
+                pinned.contains(&format!("(literal \"{}\")", path_literal(&group).unwrap())),
+                "{profile}"
+            );
             let filter = format!("(subpath \"{}\")", path_literal(&private).unwrap());
             for rule in ["(deny file-read* file-write*", "(deny network-outbound"] {
                 let (_, after) = after
