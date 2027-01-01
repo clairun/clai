@@ -211,19 +211,8 @@ pub(crate) fn ensure_session_scratch(
 
     // Check both parents before even a cached return. A link can redirect
     // the bind or reclamation, and reset changes permissions on both paths.
-    for parent in [&root, &root.join(TRASH_DIR)] {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) if meta.is_symlink() => return None,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => {
-                tracing::warn!(
-                    "Could not inspect scratch path {}: {error}",
-                    parent.display()
-                );
-                return None;
-            }
-        }
+    if !scratch_parents_allow_persistence(&root) {
+        return None;
     }
 
     if guard.contains(&id) {
@@ -251,6 +240,24 @@ pub(crate) fn ensure_session_scratch(
 
     guard.insert(id);
     Some(live)
+}
+
+fn scratch_parents_allow_persistence(root: &Path) -> bool {
+    for parent in [root, &root.join(TRASH_DIR)] {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(error) => {
+                tracing::warn!(
+                    "Could not inspect scratch path {}: {error}",
+                    parent.display()
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// True when `path` is a directory and not a symlink.
@@ -419,8 +426,9 @@ fn is_deletable_scratch_path(root: &Path, path: &Path) -> bool {
     }
 }
 
-/// Remove a scratch entry, refusing anything outside the tree or reached
-/// through a symlink.
+/// Remove a scratch entry, unlinking a symlink at the final component.
+/// Preparation checks the parents. A concurrent swap of a parent before
+/// deferred removal can still redirect this operation.
 fn remove_entry(root: &Path, path: &Path) {
     if !is_deletable_scratch_path(root, path) {
         tracing::error!(
@@ -430,8 +438,6 @@ fn remove_entry(root: &Path, path: &Path) {
         return;
     }
 
-    // Scratch preparation checked the parents. If the entry itself is a
-    // symlink, unlink it without descending into its target.
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => {
             let _ = fs::remove_file(path);
@@ -445,12 +451,9 @@ fn remove_entry(root: &Path, path: &Path) {
         Err(_) => return,
     }
 
-    // `path` is now known to be a real directory directly under the root or
-    // `.trash/`. The forcing pass walks down from it without following
-    // symlinks, which is what clears a read-only Go module cache an agent
-    // left in its scratch. A symlink swapped in mid-walk can redirect one of
-    // its chmods outside the entry, but only ever to `0700`; the deletion
-    // itself is never redirected. See `fs_removal`.
+    // The forcing pass clears read-only caches such as Go modules. A symlink
+    // swapped in mid-walk can redirect a chmod, limited to 0700 on Unix.
+    // See `fs_removal`.
     if let Err(error) = remove_dir_all_forcing_permissions(path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(
