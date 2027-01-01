@@ -258,8 +258,8 @@ const SYSTEM_BINDS: [&str; 9] = [
 /// missing `required` one fails the launch. A link (as `/lib` to `/usr/lib`)
 /// stays a link, its target bound unless one of `binds` shows it: bound under
 /// `name`, it would have a second name, which no mask covers. The link is
-/// relative, so a later mount through it lands in the target: while bwrap
-/// sets the sandbox up, an absolute one names bwrap's own root.
+/// relative, so a later mount through it lands in the target: before
+/// bubblewrap 0.12 an absolute one names bwrap's own root during set-up.
 fn append_system_dir(args: &mut Vec<OsString>, name: &Path, binds: &[&str], required: bool) {
     let mut dir = name.to_path_buf();
     if let (true, Ok(target)) = (name.is_symlink(), name.canonicalize()) {
@@ -3707,6 +3707,9 @@ else:
             return;
         }
         let mut mounts = linked_system_dir(&link, "/linked", &[]);
+        // Since bubblewrap 0.12 the mounts below work with an absolute link too.
+        let from_root = root.strip_prefix("/").unwrap().join("real/etc");
+        assert_eq!(mounts[1], from_root);
         mounts.extend([os("--tmpfs"), os("/linked/ssh")]);
         mounts.extend([os("--ro-bind"), os(&config), os("/linked/ssh/ssh_config")]);
         let output = run_with_mounts(&command, mounts).await;
