@@ -52,6 +52,16 @@ struct ClientQueue {
     fell_behind: CancellationToken,
 }
 
+impl ClientQueue {
+    fn enqueue(&self, line: Arc<str>) -> bool {
+        let queued = self.lines.try_send(line).is_ok();
+        if !queued {
+            self.fell_behind.cancel();
+        }
+        queued
+    }
+}
+
 impl Clients {
     /// Also forgets those that are gone, as there may be no event for long.
     fn add(&self, client: ClientQueue) {
@@ -68,13 +78,7 @@ impl Clients {
         let line: Arc<str> =
             format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{name}\",\"params\":{payload}}}\n").into();
         let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        clients.retain(|client| {
-            let queued = client.lines.try_send(line.clone()).is_ok();
-            if !queued {
-                client.fell_behind.cancel();
-            }
-            queued
-        });
+        clients.retain(|client| client.enqueue(line.clone()));
         Ok(())
     }
 
@@ -239,7 +243,9 @@ async fn read_requests(
         let request = match parse(&line) {
             Ok(request) => request,
             Err(reply) => {
-                let _ = client.lines.send(reply.into()).await;
+                if !client.enqueue(reply.into()) {
+                    return;
+                }
                 continue;
             }
         };
@@ -247,10 +253,10 @@ async fn read_requests(
             clients.add(client.clone());
             receives_events = true;
         }
-        let (core, lines) = (core.clone(), client.lines.clone());
+        let (core, client) = (core.clone(), client.clone());
         tokio::spawn(async move {
             let reply = or_panicked(request.id.clone(), answer(&core, request)).await;
-            let _ = lines.send(reply.into()).await;
+            client.enqueue(reply.into());
         });
     }
 }
@@ -260,10 +266,10 @@ pub use unix::{accept, bind, open, Stream};
 
 #[cfg(unix)]
 mod unix {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::PathBuf;
 
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::net::{UnixDatagram, UnixListener, UnixStream};
 
     use super::*;
     use crate::assistant::sandbox::filesystem::RUN_DIR;
@@ -278,12 +284,32 @@ mod unix {
     /// holds. One that connects waits for [`accept`].
     pub fn bind(home: &Path) -> io::Result<UnixListener> {
         let socket = socket(home);
-        // Left by a core that was killed. `bind` reports what is still there.
-        if std::fs::symlink_metadata(&socket).is_ok_and(|entry| entry.file_type().is_socket()) {
+        if stale(&socket) {
+            // If removal fails, bind reports the occupied path below.
             let _ = std::fs::remove_file(&socket);
         }
         UnixListener::bind(&socket)
             .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", socket.display())))
+    }
+
+    // A nonblocking datagram connect never joins a stream listener's
+    // queue, even when full. A live stream gives EPROTOTYPE, a live
+    // datagram succeeds. Preserve the name on any ambiguous error.
+    fn stale(socket: &Path) -> bool {
+        let Ok(entry) = std::fs::symlink_metadata(socket) else {
+            return false;
+        };
+        if !entry.file_type().is_socket() {
+            return false;
+        }
+        let Ok(probe) = UnixDatagram::unbound() else {
+            return false;
+        };
+        probe
+            .connect(socket)
+            .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+            && std::fs::symlink_metadata(socket)
+                .is_ok_and(|now| now.dev() == entry.dev() && now.ino() == entry.ino())
     }
 
     pub async fn accept(listener: UnixListener, core: Core, clients: Arc<Clients>) -> Infallible {
