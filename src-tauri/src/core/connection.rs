@@ -199,8 +199,8 @@ async fn or_panicked(id: Value, answer: impl Future<Output = String>) -> String 
 
 /// Serves one client until it leaves, falls behind or sends a request that is
 /// too long. Its requests run side by side, as the window's do, and one that
-/// started runs to its end without it. Returns whether the client fell behind.
-async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Clients>) -> bool {
+/// started runs to its end without it.
+async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Clients>) {
     let (read, mut write) = tokio::io::split(stream);
     let (lines, mut waiting) = mpsc::channel::<Arc<str>>(MAX_WAITING);
     let client = ClientQueue {
@@ -220,11 +220,9 @@ async fn serve(stream: impl AsyncRead + AsyncWrite, core: Core, clients: Arc<Cli
         () = read_requests(read, &core, &clients, &client) => {}
     }
     // The reader can fill the queue and return in the same poll.
-    let fell_behind = client.fell_behind.is_cancelled();
-    if fell_behind {
+    if client.fell_behind.is_cancelled() {
         tracing::warn!("Disconnecting a client that fell behind");
     }
-    fell_behind
 }
 
 async fn read_requests(
@@ -351,7 +349,9 @@ mod windows {
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
-    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
+    };
 
     use super::*;
 
@@ -410,21 +410,26 @@ mod windows {
                     }
                 }
             };
-            let mut stream = std::mem::replace(&mut server, next);
+            let stream = std::mem::replace(&mut server, next);
             match connected {
                 Ok(()) => {
-                    let (core, clients) = (core.clone(), clients.clone());
-                    tokio::spawn(async move {
-                        // Mio keeps the pipe alive for an outstanding write
-                        // even after drop. A stalled client may never drain it.
-                        if serve(&mut stream, core, clients).await {
-                            if let Err(error) = stream.disconnect() {
-                                tracing::warn!("Could not disconnect a stalled pipe: {error}");
-                            }
-                        }
-                    });
+                    tokio::spawn(serve_pipe(stream, core.clone(), clients.clone()));
                 }
                 Err(error) => tracing::warn!("Could not accept a client: {error}"),
+            }
+        }
+    }
+
+    async fn serve_pipe(mut stream: NamedPipeServer, core: Core, clients: Arc<Clients>) {
+        serve(&mut stream, core, clients).await;
+        // Mio keeps pending writes alive after drop, even when the reader
+        // ended the connection. The peer may also have left on its own.
+        if let Err(error) = stream.disconnect() {
+            if !matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+            ) {
+                tracing::warn!("Could not disconnect a pipe: {error}");
             }
         }
     }
@@ -640,6 +645,20 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn overflow_disconnects_a_pipe_with_a_pending_write() {
+        // Parse errors enqueue directly in the reader, which returns on overflow.
+        check_pending_write(&b"{\n".repeat(MAX_WAITING + 2), true).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_oversized_request_disconnects_a_pipe_with_a_pending_write() {
+        let mut line = vec![b'x'; MAX_REQUEST + 2];
+        line[MAX_REQUEST + 1] = b'\n';
+        check_pending_write(&line, false).await;
+    }
+
+    #[cfg(windows)]
+    async fn check_pending_write(requests: &[u8], overflow: bool) {
         use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
 
         let served = Served::new();
@@ -666,12 +685,9 @@ mod tests {
             .send("large", "x".repeat(1024 * 1024))
             .unwrap();
         assert_eq!(bounded(stalled.read_u8()).await.unwrap(), b'{');
-        // Parse errors enqueue directly in the reader, which returns on overflow.
-        bounded(stalled.write_all(&b"{\n".repeat(MAX_WAITING + 2)))
-            .await
-            .unwrap();
+        bounded(stalled.write_all(requests)).await.unwrap();
         bounded(queue.lines.closed()).await;
-        assert!(queue.fell_behind.is_cancelled());
+        assert_eq!(queue.fell_behind.is_cancelled(), overflow);
         let error = bounded(stalled.write(b"x")).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_NOT_CONNECTED as i32));
         bounded(reading.call(method, json!({})))
