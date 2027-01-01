@@ -80,7 +80,7 @@ export const TeamPolicySection = ({
       // Saving blanks over a policy that never loaded would erase it.
       if (!baseline) return { ok: false, error: error || 'The team policy has not loaded.' };
       try {
-        await saveWorkspaceTeamPolicy(workspaceId, context, grants);
+        await saveWorkspaceTeamPolicy(workspaceId, context, grants, baseline.context, baseline.grants);
         setBaseline({ context, grants });
         setError(null);
         return { ok: true };
