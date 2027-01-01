@@ -1163,18 +1163,27 @@ mod tests {
         }
     }
 
-    /// On a host where these three are directories.
+    /// A directory is bound under its own name only, and a link stays a link,
+    /// whichever this host has.
     #[test]
-    fn system_directories_are_bound_under_their_own_names() {
+    fn system_directories_keep_their_own_names() {
         let args = rendered(&bwrap_args(&sample_command()).unwrap());
-        for bind in [
-            ["--ro-bind", "/usr", "/usr"],
-            ["--ro-bind", "/etc", "/etc"],
-            ["--ro-bind-try", "/sys", "/sys"],
+        for (flag, name) in [
+            ("--ro-bind", "/usr"),
+            ("--ro-bind", "/etc"),
+            ("--ro-bind-try", "/sys"),
         ] {
-            assert!(args.windows(3).any(|w| w == bind), "{args:?}");
-            let named = args.iter().filter(|arg| *arg == bind[1]).count();
-            assert_eq!(named, 2, "only in that bind: {args:?}");
+            let link = Path::new(name).is_symlink();
+            let target = std::fs::canonicalize(name).unwrap();
+            let target = target.to_str().unwrap();
+            let (shown, mentions) = if link {
+                (["--symlink", &target[1..], name], 1)
+            } else {
+                ([flag, name, name], 2)
+            };
+            assert!(args.windows(3).any(|w| w == shown), "{args:?}");
+            let named = args.iter().filter(|arg| *arg == name).count();
+            assert_eq!(named, mentions, "{name} only there: {args:?}");
         }
     }
 
@@ -1192,9 +1201,9 @@ mod tests {
             .collect();
 
         let etc_bind_idx = rendered
-            .windows(3)
-            .position(|w| w == ["--ro-bind", "/etc", "/etc"])
-            .expect("/etc should be ro-bound");
+            .iter()
+            .rposition(|arg| arg == "/etc")
+            .expect("/etc should be shown");
         let etc_ssh_tmpfs_idx = rendered
             .windows(2)
             .position(|w| w == ["--tmpfs", "/etc/ssh"])
