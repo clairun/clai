@@ -677,7 +677,7 @@ pub(super) async fn until_quiet(deps: &AssistantDeps) -> PendingWork {
 }
 
 /// The status of each run of the session, oldest first.
-async fn run_statuses(pool: &DbPool, session_id: &str) -> Vec<RunStatus> {
+pub(super) async fn run_statuses(pool: &DbPool, session_id: &str) -> Vec<RunStatus> {
     let ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM assistant_runs WHERE session_id = ? ORDER BY rowid")
             .bind(session_id)

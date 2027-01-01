@@ -92,8 +92,18 @@ pub(super) async fn run_session_turn(
     let session = repository::get_session(&deps.pool, &input.session_id)
         .await?
         .ok_or_else(|| AssistantEngineError::SessionNotFound(input.session_id.clone()))?;
-    let Some(connection) = deps.provider_connection(&input.connection_id) else {
-        let error = AssistantEngineError::ProviderNotConfigured(input.connection_id.clone());
+    let task_turn = input.trigger == RunTrigger::WorkspaceTask;
+    let connection = deps
+        .provider_connection(&input.connection_id)
+        .filter(|connection| connection.enabled || !task_turn);
+    let Some(connection) = connection else {
+        let error = if task_turn {
+            AssistantEngineError::RunConfig(
+                "The model connection of this task was deleted or turned off.".to_string(),
+            )
+        } else {
+            AssistantEngineError::ProviderNotConfigured(input.connection_id.clone())
+        };
         return fail_before_start(deps, &session, &input, error).await;
     };
     let task = workspace_tasks_repo::load_task_for_session(&deps.pool, &session.id).await?;
@@ -130,7 +140,8 @@ pub(super) async fn run_session_turn(
 
 /// Close a run that could not start, so its row does not stay `queued`, and
 /// drop the user message that triggered it, as every other failure before the
-/// provider answered does (`discard_unanswered_run_input`).
+/// provider answered does (`discard_unanswered_run_input`). A task keeps it:
+/// its composer, unlike the main chat's, does not offer the text again.
 async fn fail_before_start(
     deps: &AssistantDeps,
     session: &AssistantSession,
@@ -162,10 +173,12 @@ async fn close_unstarted_run(
     {
         tracing::warn!(run_id, error = %close_error, "could not mark unstarted run failed");
     }
-    discard_unanswered_run_input_with_sink(pool, session_id, run_id, None, |message_id| {
-        emit(run_id, AssistantUiEvent::MessageDeleted { message_id });
-    })
-    .await;
+    if input.trigger != RunTrigger::WorkspaceTask {
+        discard_unanswered_run_input_with_sink(pool, session_id, run_id, None, |message_id| {
+            emit(run_id, AssistantUiEvent::MessageDeleted { message_id });
+        })
+        .await;
+    }
     Err(error)
 }
 
@@ -176,11 +189,11 @@ mod tests {
     use crate::assistant::types::{ContentPart, RunStatus, SessionContext};
     use crate::db::test_support::workspace_pool;
 
-    fn input(run_id: &str) -> RunTurnInput {
+    fn input(run_id: &str, trigger: RunTrigger) -> RunTurnInput {
         RunTurnInput {
             session_id: String::new(),
             run_id: Some(run_id.to_string()),
-            trigger: RunTrigger::UserMessage,
+            trigger,
             connection_id: "connection".into(),
             cancel_token: CancellationToken::new(),
         }
@@ -192,70 +205,70 @@ mod tests {
         let session = repository::create_session(&pool, SessionContext::default())
             .await
             .unwrap();
-        let run = repository::create_run(
-            &pool,
-            CreateRunParams {
-                session_id: session.id.clone(),
-                status: RunStatus::Queued,
-                trigger: RunTrigger::UserMessage,
-                connection_id: "connection".into(),
-                protocol_id: "openai".into(),
-                model_id: "model".into(),
-                error: None,
-            },
-        )
-        .await
-        .unwrap();
-        let trigger = repository::create_user_message_with_content(
-            &pool,
-            session.id.clone(),
-            vec![ContentPart::Text {
-                text: "hello".into(),
-            }],
-            Some("connection"),
-        )
-        .await
-        .unwrap();
-        crate::assistant::signals::consume(
-            &pool,
-            &session.id,
-            &run.id,
-            std::slice::from_ref(&trigger.id),
-        )
-        .await
-        .unwrap();
         let start_error = || AssistantEngineError::RunConfig("agent removed".into());
 
-        let mut events = Vec::new();
-        let result = close_unstarted_run(
-            &pool,
-            &session.id,
-            &input(&run.id),
-            start_error(),
-            |_, event| events.push(event),
-        )
-        .await;
-
-        assert_eq!(result.unwrap_err().to_string(), start_error().to_string());
-        let stored = repository::get_run(&pool, &run.id).await.unwrap().unwrap();
-        assert!(matches!(stored.status, RunStatus::Failed));
-        assert_eq!(stored.error.as_deref(), Some("agent removed"));
-        assert!(repository::get_message(&pool, &trigger.id)
+        for (trigger, kept) in [
+            (RunTrigger::UserMessage, false),
+            (RunTrigger::WorkspaceTask, true),
+        ] {
+            let run = repository::create_run(
+                &pool,
+                CreateRunParams {
+                    session_id: session.id.clone(),
+                    status: RunStatus::Queued,
+                    trigger: trigger.clone(),
+                    connection_id: "connection".into(),
+                    protocol_id: "openai".into(),
+                    model_id: "model".into(),
+                    error: None,
+                },
+            )
             .await
-            .unwrap()
-            .is_none());
-        assert!(matches!(
-            events.as_slice(),
-            [
-                AssistantUiEvent::RunFailed { .. },
-                AssistantUiEvent::MessageDeleted { .. }
-            ]
-        ));
+            .unwrap();
+            let message = repository::create_user_message_with_content(
+                &pool,
+                session.id.clone(),
+                vec![ContentPart::Text {
+                    text: "hello".into(),
+                }],
+                Some("connection"),
+            )
+            .await
+            .unwrap();
+            crate::assistant::signals::consume(
+                &pool,
+                &session.id,
+                &run.id,
+                std::slice::from_ref(&message.id),
+            )
+            .await
+            .unwrap();
+
+            let mut events = Vec::new();
+            let result = close_unstarted_run(
+                &pool,
+                &session.id,
+                &input(&run.id, trigger),
+                start_error(),
+                |_, event| events.push(event),
+            )
+            .await;
+
+            assert_eq!(result.unwrap_err().to_string(), start_error().to_string());
+            let stored = repository::get_run(&pool, &run.id).await.unwrap().unwrap();
+            assert!(matches!(stored.status, RunStatus::Failed));
+            assert_eq!(stored.error.as_deref(), Some("agent removed"));
+            let stored = repository::get_message(&pool, &message.id).await.unwrap();
+            assert_eq!(stored.is_some(), kept);
+            assert!(matches!(events[0], AssistantUiEvent::RunFailed { .. }));
+            assert_eq!(events.len(), if kept { 1 } else { 2 });
+            assert!(kept || matches!(events[1], AssistantUiEvent::MessageDeleted { .. }));
+        }
 
         let unknown = close_unstarted_run(
             &pool,
             &session.id,
-            &input("missing-run"),
+            &input("missing-run", RunTrigger::UserMessage),
             start_error(),
             |_, _| {},
         )

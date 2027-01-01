@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use crate::assistant::dispatcher;
 use crate::assistant::engine::AssistantDeps;
 use crate::assistant::host::EngineHost;
-use crate::assistant::host_tests::{calling, eventually, provider, reply, until_quiet, TestHost};
+use crate::assistant::host_tests::{
+    calling, eventually, provider, reply, run_statuses, until_quiet, TestHost,
+};
 use crate::assistant::no_user_host::NoUserHost;
 use crate::assistant::repository::{self, CreateRunParams};
 use crate::assistant::run_context::{resolve_run_context, RunContext};
@@ -23,7 +25,7 @@ use crate::assistant::tools::workspace_tasks::{deliver_message, send_task_messag
 use crate::assistant::tools::{available_tools, execute_tool, ToolExecutionContext};
 use crate::assistant::types::{ContentPart, MessageOrigin, RunStatus, RunTrigger, SessionContext};
 use crate::assistant::workspace_agents::load_workspace_agent_rows;
-use crate::assistant::workspace_tasks_repo::{self, TaskStatus, WorkspaceTaskRow};
+use crate::assistant::workspace_tasks_repo::{self, FailureReason, TaskStatus, WorkspaceTaskRow};
 use crate::config::global_agents::AgentDefinition;
 use crate::config::workspace_config::{WorkspaceAgent, WorkspaceAssignment};
 use crate::config::{workspace_config, NetworkMode, SandboxSessionBusConfig, WorkspaceConfig};
@@ -256,6 +258,17 @@ impl World {
         let params = json!({ "workspaceId": id, "description": description });
         let saved = methods::call(&self.core, "workspace_set_service_description", &params);
         saved.expect("a core method").await
+    }
+
+    /// Deletes the connection both workspaces run on, or turns it off.
+    fn lose_connection(&self, deleted: bool) {
+        let manager = self.core.state.config_manager.lock().unwrap();
+        manager
+            .update(|config| match deleted {
+                true => config.provider_connections.clear(),
+                false => config.provider_connections[0].enabled = false,
+            })
+            .unwrap();
     }
 
     async fn refuse_work(&self, workspace: &AssistantDeps, refuses: bool) {
@@ -690,6 +703,86 @@ async fn the_result_waits_for_the_subtasks() {
     let results = world.results().await;
     assert_eq!(results.len(), 1);
     assert!(results[0].ends_with("\nAll parts done."), "{results:?}");
+}
+
+const CONNECTION_UNAVAILABLE: &str = "The model connection of this task was deleted or turned off.";
+
+/// The conversation that asked is no task: its own turn still runs on a
+/// connection that is off, and waits for one that was deleted.
+#[tokio::test]
+async fn a_task_without_its_connection_fails_once_and_the_sender_is_told() {
+    for deleted in [false, true] {
+        let mut world = connected_world().await;
+        let id = task_id(&world.send("Review it").await.unwrap());
+        world.quiet().await;
+        world.lose_connection(deleted);
+
+        world.follow_up(&id, "Go on").await.unwrap();
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+        assert_eq!(until_quiet(&world.product).await.is_empty(), !deleted);
+        let failed = world.task(&id).await;
+        assert_eq!((failed.status, failed.cycle_no), (TaskStatus::Failed, 2));
+        assert_eq!(failed.failure_reason, Some(FailureReason::Error));
+        assert_eq!(failed.error.as_deref(), Some(CONNECTION_UNAVAILABLE));
+        let results = world.results().await;
+        assert_eq!(results.len(), 2);
+        assert!(results[1].ends_with(CONNECTION_UNAVAILABLE), "{results:?}");
+        let asking = run_statuses(&world.product.pool, &world.asking).await;
+        let expected = vec![RunStatus::Completed; if deleted { 2 } else { 3 }];
+        assert_eq!(asking, expected);
+        assert_eq!(world.model.asked.lock().unwrap().len(), 1);
+
+        world.restart_reviewers().await;
+        world.resume_reviewers().await;
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+        assert_eq!(world.task(&id).await, failed);
+        let session = failed.session_id.unwrap();
+        assert_eq!(runs(&world.reviewers.pool, &session).await, 2);
+    }
+}
+
+/// The subtask's turn, already running, ends as usual; the task that waited
+/// for it fails, and so does the subtask's next turn, which keeps what the
+/// user typed.
+#[tokio::test]
+async fn a_waiting_task_fails_when_its_connection_is_lost() {
+    for deleted in [false, true] {
+        let (mut world, id, release) = world_with_a_waiting_task().await;
+        // The third request is the subtask's.
+        eventually(async || (world.model.asked.lock().unwrap().len() == 3).then_some(())).await;
+        world.lose_connection(deleted);
+        release.add_permits(1);
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+
+        let pool = &world.reviewers.pool;
+        let subtask = &workspace_tasks_repo::descendant_ids(pool, &id)
+            .await
+            .unwrap()[0];
+        let ended = world.task(subtask).await;
+        assert_eq!(ended.result_summary.as_deref(), Some("Part done."));
+        let failed = world.task(&id).await;
+        assert_eq!(failed.status, TaskStatus::Failed);
+        let told = world.results().await;
+        assert_eq!(told.len(), 1);
+        assert!(told[0].ends_with(CONNECTION_UNAVAILABLE), "{told:?}");
+
+        send_task_message(&world.reviewers, subtask, "Go on", MessageOrigin::User)
+            .await
+            .unwrap();
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+        let told = results(pool, &failed.session_id.unwrap()).await;
+        assert_eq!(told.len(), 2);
+        assert!(told[1].ends_with(CONNECTION_UNAVAILABLE), "{told:?}");
+
+        world.restart_reviewers().await;
+        world.resume_reviewers().await;
+        assert!(until_quiet(&world.reviewers).await.is_empty());
+        let failed = world.task(subtask).await;
+        assert_eq!((failed.status, failed.cycle_no), (TaskStatus::Failed, 2));
+        let (pool, session) = (&world.reviewers.pool, failed.session_id.unwrap());
+        assert_eq!(runs(pool, &session).await, 2);
+        assert_eq!(seen(pool, &session).await.last().unwrap(), "Go on");
+    }
 }
 
 /// Every run of the task another workspace asked for is told so; the subtask
