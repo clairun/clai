@@ -624,6 +624,50 @@ mod tests {
         .await;
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn overflow_disconnects_a_pipe_with_a_pending_write() {
+        use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
+
+        let served = Served::new();
+        let home = tempfile::tempdir().unwrap();
+        let listener = bind(home.path()).unwrap();
+        let accepting = tokio::spawn(accept(
+            listener,
+            served.core.clone(),
+            served.clients.clone(),
+        ));
+        let mut stalled = bounded(open(home.path())).await.unwrap();
+        let method = "app_live_run_count";
+        bounded(Client::new(&mut stalled).call(method, json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        let queue = served.clients.0.lock().unwrap()[0].clone();
+        let mut reading = bounded(Client::connect(home.path())).await.unwrap();
+
+        // Larger than both the pipe and Mio's read-ahead. Wait for data to
+        // arrive without draining it, so the server has a pending write.
+        served
+            .clients
+            .send("large", "x".repeat(1024 * 1024))
+            .unwrap();
+        assert_eq!(bounded(stalled.read_u8()).await.unwrap(), b'{');
+        // Parse errors enqueue directly in the reader, which returns on overflow.
+        bounded(stalled.write_all(&b"{\n".repeat(MAX_WAITING + 2)))
+            .await
+            .unwrap();
+        bounded(queue.lines.closed()).await;
+        assert!(queue.fell_behind.is_cancelled());
+        let error = bounded(stalled.write(b"x")).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_NOT_CONNECTED as i32));
+        bounded(reading.call(method, json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        accepting.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn only_a_stale_socket_is_removed_from_the_sockets_place() {

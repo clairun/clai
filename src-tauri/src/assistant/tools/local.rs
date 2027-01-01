@@ -4738,20 +4738,216 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
     }
 
     #[cfg(target_os = "linux")]
-    fn socket_test_profile(
+    fn test_sandbox_profile(
         workspace: &Path,
         home: Option<&Path>,
         app: &Path,
         bus: SandboxSessionBusConfig,
         saved: Vec<FilesystemPathGrant>,
-    ) -> SandboxProfile {
+    ) -> Result<SandboxProfile, String> {
         use crate::assistant::sandbox::{status_for, SandboxBackend};
         let context = offline_context(workspace, saved, bus);
         let grants = path_grants(&context);
         let filesystem =
             EffectiveFilesystemPolicy::from_config(workspace, &grants, home, app, None).unwrap();
         let status = status_for(Some(SandboxBackend::Bubblewrap));
-        sandbox_profile(&context, workspace.into(), filesystem, &status).unwrap()
+        sandbox_profile(&context, workspace.into(), filesystem, &status)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_and_sockets_in_place_of_private_directories_stop_shell_preparation() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        for (name, linked, socket) in [
+            ("run", false, false),
+            ("credentials", false, true),
+            ("credentials", true, false),
+            ("run", true, true),
+        ] {
+            let temp = tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let workspace = home.join("workspaces/ws");
+            let app = home.join("profile");
+            let project = home.join("project");
+            for dir in [&workspace, &app, &project] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let entry = app.join(name);
+            let target = if linked {
+                project.join("private")
+            } else {
+                entry.clone()
+            };
+            if linked {
+                symlink(&target, &entry).unwrap();
+            }
+            let _listening = if socket {
+                Some(UnixListener::bind(&target).unwrap())
+            } else {
+                fs::write(&target, "secret").unwrap();
+                None
+            };
+            let prepare = || {
+                test_sandbox_profile(
+                    &workspace,
+                    Some(&home),
+                    &app,
+                    SandboxSessionBusConfig::Deny,
+                    vec![grant_on(
+                        target.parent().unwrap(),
+                        FilesystemPathAccess::ReadOnly,
+                    )],
+                )
+            };
+            let error = prepare().unwrap_err();
+            assert!(
+                error.contains(&entry.display().to_string()) && error.contains("directory"),
+                "{error}"
+            );
+            assert!(!home.join("workspaces/.scratch").exists());
+            fs::remove_file(&target).unwrap();
+            fs::create_dir(&target).unwrap();
+            let marker = target.join("marker");
+            fs::write(&marker, "secret").unwrap();
+            let mut profile = prepare().unwrap();
+            profile.sockets.helper = None;
+            profile.sockets.kernel_confines = false;
+            let script = "import os, sys; print(os.path.exists(sys.argv[1]))";
+            let Some((printed, _)) = run_python(profile, script, &[&marker]) else {
+                return;
+            };
+            assert_eq!(printed.trim(), "False");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_storage_is_never_used_or_reclaimed_as_scratch() {
+        for layout in [
+            "ordinary",
+            "root",
+            "live",
+            "sibling",
+            "linked root",
+            "linked trash",
+            "later",
+        ] {
+            check_scratch(layout);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_scratch(layout: &str) {
+        use crate::assistant::sandbox::scratch::workspace_scratch_id;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join("profile");
+        let container = home.join("workspaces");
+        let workspace = container.join("ws");
+        let root = container.join(".scratch");
+        let live = root.join(workspace_scratch_id(&workspace));
+        let trash = root.join(".trash");
+        let run = app.join("run");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir(&app).unwrap();
+        let prepare = || {
+            test_sandbox_profile(
+                &workspace,
+                Some(&home),
+                &app,
+                SandboxSessionBusConfig::Deny,
+                vec![grant_on(&home, FilesystemPathAccess::ReadOnly)],
+            )
+            .unwrap()
+        };
+        match layout {
+            "ordinary" => fs::create_dir(&run).unwrap(),
+            "root" => symlink(&root, &run).unwrap(),
+            "later" | "live" => {
+                if layout == "later" {
+                    assert_eq!(prepare().scratch_tmp.as_ref(), Some(&live));
+                }
+                symlink(live.join("private"), &run).unwrap();
+            }
+            "sibling" => symlink(root.join("other/private"), &run).unwrap(),
+            "linked root" => {
+                fs::create_dir_all(run.join("storage")).unwrap();
+                symlink(run.join("storage"), &root).unwrap();
+            }
+            "linked trash" => {
+                fs::create_dir(&run).unwrap();
+                fs::create_dir(&root).unwrap();
+                symlink(&run, &trash).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let marked = [
+            &live,
+            &trash,
+            &live.join("private"),
+            &root.join("other/private"),
+        ];
+        for dir in marked {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("marker"), "original").unwrap();
+        }
+        for dir in [&root, &live, &trash] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let snapshot = || {
+            [&root, &live, &trash].map(|dir| {
+                let mode = fs::metadata(dir).unwrap().permissions().mode();
+                let count = fs::read_dir(dir).unwrap().count();
+                (mode, count)
+            })
+        };
+        let before = snapshot();
+        let persistent = layout == "ordinary";
+        for second in [false, true] {
+            let profile = prepare();
+            assert_eq!(profile.scratch_tmp.is_some(), persistent, "{layout}");
+            let paths: [&Path; 6] = [
+                &run.join("marker"),
+                &live.join("marker"),
+                &trash.join("marker"),
+                &run.join("storage/.trash/marker"),
+                Path::new("/tmp/marker"),
+                Path::new("/tmp/private/marker"),
+            ];
+            let Some(cached) = scratch_command(profile, &paths) else {
+                return;
+            };
+            assert_eq!(cached, second && persistent, "{layout}");
+            if !persistent {
+                assert_eq!(snapshot(), before, "{layout}");
+                for dir in marked {
+                    assert_eq!(
+                        fs::read(dir.join("marker")).unwrap(),
+                        b"original",
+                        "{layout}"
+                    );
+                }
+                assert!(!live.join("cache").exists());
+            }
+        }
+    }
+
+    /// Look for the previous command's cache and for host markers under
+    /// both their original names and the command's temporary directory.
+    #[cfg(target_os = "linux")]
+    fn scratch_command(profile: SandboxProfile, paths: &[&Path]) -> Option<bool> {
+        let script = r#"import os, sys
+if any(os.path.exists(p) for p in sys.argv[1:]): sys.exit(1)
+cached = os.path.exists('/tmp/cache')
+open('/tmp/cache', 'w').close()
+print(cached)"#;
+        let (printed, _) = run_python(profile, script, paths)?;
+        match printed.trim() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => panic!("scratch command failed or saw private storage: {printed}"),
+        }
     }
 
     /// A socket in CLAI's protected directories reaches no command, itself or
@@ -4799,7 +4995,7 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
                         .iter()
                         .map(|p| grant_on(p, FilesystemPathAccess::ReadOnly))
                         .collect();
-                    socket_test_profile(&workspace, Some(&home), app_path, bus, saved)
+                    test_sandbox_profile(&workspace, Some(&home), app_path, bus, saved).unwrap()
                 };
                 if !granted && path == core {
                     // A second name for the private bus and a working socket together.
@@ -5069,7 +5265,8 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
             let ran = with_dbus_env(Some(&address), Some(runtime.path()), || {
                 let app = runtime.path().join("profile");
                 let mut profile =
-                    socket_test_profile(workspace.path(), None, &app, mode, saved.clone());
+                    test_sandbox_profile(workspace.path(), None, &app, mode, saved.clone())
+                        .unwrap();
                 assert!(already_granted(&profile.filesystem, &bus, ReadOnly));
                 profile.sockets.helper = None;
                 profile.sockets.kernel_confines = false;
