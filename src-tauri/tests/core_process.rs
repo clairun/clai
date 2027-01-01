@@ -515,9 +515,9 @@ mod linux {
         std::fs::set_permissions(&run_dir, PermissionsExt::from_mode(0o755)).unwrap();
         let mut first = Core::start(&profile);
         let mut client = first.client().await;
+        send(&mut client, WORKSPACE, "go").await;
         let mode = std::fs::metadata(&run_dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        send(&mut client, WORKSPACE, "go").await;
         until("the run is live", async || {
             profile.rows::<String>(ALL_RUNS).await == ["running:"]
         })
