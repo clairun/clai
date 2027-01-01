@@ -4660,10 +4660,20 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
     /// the result lists as skipped. `None` where bwrap cannot run.
     #[cfg(target_os = "linux")]
     fn reach(profile: SandboxProfile, sockets: &[&Path]) -> Option<(String, String)> {
+        run_python(profile, REACH_SCRIPT, sockets)
+    }
+
+    /// What `script` prints for `paths` in a sandbox, and the skipped grants.
+    #[cfg(target_os = "linux")]
+    fn run_python(
+        profile: SandboxProfile,
+        script: &str,
+        paths: &[&Path],
+    ) -> Option<(String, String)> {
         let policy = profile.sockets.clone();
-        let argv = ["python3", "-c", REACH_SCRIPT].map(Into::into).into_iter();
+        let argv = ["python3", "-c", script].map(Into::into).into_iter();
         let command = SandboxCommand {
-            argv: argv.chain(sockets.iter().map(Into::into)).collect(),
+            argv: argv.chain(paths.iter().map(Into::into)).collect(),
             cwd: profile.filesystem.workspace_root.clone(),
             timeout_ms: 20_000,
             max_output_chars: 2_000,
@@ -4683,7 +4693,7 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
                 crate::assistant::sandbox::skip_without_bwrap(&error);
                 None
             }
-            Err(error) => panic!("{sockets:?}: {error}"),
+            Err(error) => panic!("{paths:?}: {error}"),
         }
     }
 
@@ -4846,6 +4856,93 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
             let refusal = format!("{}: sandboxed commands can write", refused_link.display());
             assert!(skipped.contains(&refusal), "{skipped}");
         }
+    }
+
+    /// Keyring only whose bus is refused gets no bus, also where a folder
+    /// grant or the sandbox's `/tmp` shows its socket. Off and Full show it.
+    /// No helper here, so what is mounted alone decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyring_only_hides_the_bus_it_is_refused() {
+        use crate::assistant::sandbox::{
+            profile::SESSION_BUS_OFF_ADDRESS, session_scratch, status_for, with_dbus_env,
+            SandboxBackend,
+        };
+        use FilesystemPathAccess::{ReadOnly, ReadWrite};
+        type Grants<'a> = &'a [(&'a Path, FilesystemPathAccess)];
+        // Only a workspace under the home directory has a scratch folder.
+        let home = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        let workspace = home.path().join("workspaces/ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let scratch = session_scratch(&workspace).unwrap();
+        let (target_dir, target, _target) = listening_socket();
+        let shown = tempdir().unwrap();
+        let dir = shown.path().canonicalize().unwrap();
+        let (bus, link, notes) = (dir.join("bus"), dir.join("link"), dir.join("notes"));
+        let in_scratch = scratch.join("bus");
+        let _listeners = [&bus, &in_scratch]
+            .map(|socket| std::os::unix::net::UnixListener::bind(socket).unwrap());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        fs::write(&notes, "old").unwrap();
+
+        // `script` for `paths` with `bus` as the host's bus, named by the
+        // address, or by the runtime directory when it is `None`.
+        let run = |mode, bus: Option<&Path>, grants: Grants, script: &str, paths: &[&Path]| {
+            let saved = grants.iter().map(|(path, access)| grant_on(path, *access));
+            let context = offline_context(&workspace, saved.collect(), mode);
+            let address = bus.map(|bus| format!("unix:path={}", bus.display()));
+            with_dbus_env(address.as_deref(), Some(&dir), || {
+                let filesystem = filesystem_policy(&context).unwrap();
+                let status = status_for(Some(SandboxBackend::Bubblewrap));
+                let mut profile =
+                    sandbox_profile(&context, workspace.clone(), filesystem, &status).unwrap();
+                profile.sockets.helper = None;
+                profile.sockets.kernel_confines = false;
+                run_python(profile, script, paths)
+            })
+        };
+        let folder = (dir.as_path(), ReadWrite);
+        let (bus, link, target) = (bus.as_path(), link.as_path(), target.as_path());
+        let cases: [(Option<&Path>, Grants, &[&Path]); 5] = [
+            (Some(bus), &[folder], &[bus]),
+            (None, &[folder], &[bus]),
+            (
+                Some(link),
+                &[folder, (target_dir.path(), ReadOnly)],
+                &[link, target],
+            ),
+            // The socket granted itself, by the name the bus leads to.
+            (Some(link), &[folder, (target, ReadOnly)], &[target]),
+            (Some(&in_scratch), &[], &[Path::new("/tmp/bus")]),
+        ];
+        let mut wrong = Vec::new();
+        for mode in [
+            SandboxSessionBusConfig::KeyringOnly,
+            SandboxSessionBusConfig::Deny,
+            SandboxSessionBusConfig::Full,
+        ] {
+            for (bus, grants, paths) in cases {
+                let Some((printed, _)) = run(mode, bus, grants, REACH_SCRIPT, paths) else {
+                    return;
+                };
+                let expected = match mode {
+                    SandboxSessionBusConfig::KeyringOnly => "kept out",
+                    _ => "reached",
+                };
+                if printed.trim() != format!("{SESSION_BUS_OFF_ADDRESS} {expected}") {
+                    wrong.push((mode, bus, paths, printed));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // The rest of the folder is as granted.
+        let script = "import sys; f = open(sys.argv[1], 'r+'); print(f.read()); f.write('new')";
+        let keyring = SandboxSessionBusConfig::KeyringOnly;
+        let (printed, _) = run(keyring, Some(bus), &[folder], script, &[&notes]).unwrap();
+        assert_eq!(printed.trim(), "old");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "oldnew");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     }
 
     /// Grants the policy would drop or keep read-only are refused before the
