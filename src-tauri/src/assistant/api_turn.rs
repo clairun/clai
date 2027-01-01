@@ -262,8 +262,7 @@ async fn fail_opening_api_stream(
     error: ProviderError,
 ) -> Result<(), AssistantEngineError> {
     let provider_message = error.to_string();
-    let failure =
-        failure_message_with_compaction_context(&provider_message, &state.compaction_attempt);
+    let failure = opening_failure_message(&error, &state.compaction_attempt);
     fail_run(deps, session, run_id, &failure, error.kind()).await?;
     if state.iteration == 0 {
         discard_unanswered_run_input(deps, session, run_id, None).await;
@@ -3150,6 +3149,12 @@ mod tests {
         );
 
         assert_eq!(error.to_string(), provider_message);
+
+        let refused = ProviderError::RedirectRefused("redirected to input_too_large".into());
+        assert_eq!(
+            opening_failure_message(&refused, &attempt),
+            "provider request failed: redirected to input_too_large"
+        );
     }
 }
 
@@ -3646,6 +3651,21 @@ fn failure_message_with_compaction_context(
         compaction::context_limit_failure_message("The request", attempt)
     } else {
         provider_message.to_string()
+    }
+}
+
+/// [`failure_message_with_compaction_context`] for a request that failed to
+/// open. A refused redirect keeps its own text: it names a host the redirect
+/// chose, which may contain a context-limit phrase.
+fn opening_failure_message(
+    error: &ProviderError,
+    attempt: &compaction::CompactionAttempt,
+) -> String {
+    let message = error.to_string();
+    if matches!(error, ProviderError::RedirectRefused(_)) {
+        message
+    } else {
+        failure_message_with_compaction_context(&message, attempt)
     }
 }
 

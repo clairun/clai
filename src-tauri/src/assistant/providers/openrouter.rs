@@ -4,12 +4,12 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
-use reqwest::Client;
 
 use crate::assistant::types::{
     CompletionRequest, ModelInfo, ProtocolFamily, ProviderConnection, ProviderEvent,
 };
 
+use super::client::{client, request_error};
 use super::failure::read_failure;
 use super::openai::{endpoint_url, get_api_key, OpenAiAdapter};
 use super::types::{ProviderAdapter, ProviderError, SessionlessSend};
@@ -88,12 +88,12 @@ fn key_validation_url(connection: &ProviderConnection) -> String {
 }
 
 async fn validate_openrouter_key_at(url: &str, key: &str) -> Result<(), ProviderError> {
-    let response = Client::new()
+    let response = client()
         .get(url)
         .bearer_auth(key)
         .send()
         .await
-        .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+        .map_err(request_error)?;
     if !response.status().is_success() {
         return Err(ProviderError::Failed(
             read_failure(OPENROUTER_PROVIDER_ID, response).await,
