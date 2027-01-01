@@ -305,9 +305,15 @@ fn reset_scratch_dir(root: &Path, live: &Path) -> Result<Option<PathBuf>, String
         }
     }
 
-    create_private_dir_all(live)
-        .map_err(|e| format!("could not create {}: {e}", live.display()))?;
+    create_live_dir(live).map_err(|e| format!("could not create {}: {e}", live.display()))?;
     Ok(moved)
+}
+
+/// Require a new directory. Best-effort removal may have left the old
+/// entry in place, so never reuse it or set permissions through it.
+fn create_live_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(SCRATCH_MODE).create(path)
 }
 
 /// `create_dir_all` with private permissions on Unix.
@@ -800,6 +806,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn final_creation_refuses_a_surviving_link_without_touching_its_target() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("private");
+        let live = temp.path().join("live");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = target.join("marker");
+        fs::write(&marker, "keep").unwrap();
+        symlink(&target, &live).unwrap();
+        let identity = || {
+            [&target, &marker].map(|path| {
+                let meta = fs::symlink_metadata(path).unwrap();
+                (meta.dev(), meta.ino(), meta.mode())
+            })
+        };
+        let before = identity();
+
+        assert_eq!(
+            create_live_dir(&live).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_link(&live).unwrap(), target);
+        assert_eq!(identity(), before);
+        assert_eq!(fs::read(&marker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn reset_error_falls_back_until_scratch_is_repaired() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let workspace = workspace_in(&home, "ws");
+        let root = workspace.parent().unwrap().join(SCRATCH_DIR);
+        let trash = root.join(TRASH_DIR);
+        let live = root.join(workspace_scratch_id(&workspace));
+        fs::create_dir(&root).unwrap();
+        fs::write(&trash, "blocks reset").unwrap();
+        let prepare = || scratch_for(&workspace, Some(&home));
+
+        assert_eq!(prepare(), None);
+        assert_eq!(prepare(), None);
+        assert!(!live.try_exists().unwrap());
+        assert_eq!(fs::read(&trash).unwrap(), b"blocks reset");
+        fs::remove_file(&trash).unwrap();
+        assert_eq!(prepare().as_ref(), Some(&live));
+        fs::write(live.join("cache"), "saved").unwrap();
+        assert_eq!(prepare().as_ref(), Some(&live));
+        assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
     }
 
     #[test]
