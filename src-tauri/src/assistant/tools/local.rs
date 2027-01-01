@@ -753,7 +753,14 @@ fn sandbox_profile(
         || proxy_endpoint(workspace_root),
     )?;
 
-    let scratch_tmp = crate::assistant::sandbox::session_scratch(workspace_root);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // Keep temporary storage ephemeral without HOME, even if the OS
+    // supplies a fallback home for resolving filesystem grants.
+    let scratch_tmp = std::env::var_os("HOME").and_then(|_| {
+        crate::assistant::sandbox::scratch::ensure_session_scratch(workspace_root, &filesystem)
+    });
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let scratch_tmp = None;
 
     let (session_bus, (session_bus_proxy, refused_session_bus), session_bus_unavailable) =
         session_bus_for(context.run_context.execution.sandbox.session_bus, || {
@@ -5123,8 +5130,8 @@ print(cached)"#;
     #[test]
     fn keyring_only_hides_the_bus_it_is_refused() {
         use crate::assistant::sandbox::{
-            profile::SESSION_BUS_OFF_ADDRESS, session_scratch, status_for, with_dbus_env,
-            SandboxBackend,
+            profile::SESSION_BUS_OFF_ADDRESS, scratch::ensure_session_scratch, status_for,
+            with_dbus_env, SandboxBackend,
         };
         use FilesystemPathAccess::{ReadOnly, ReadWrite};
         type Grants<'a> = &'a [(&'a Path, FilesystemPathAccess)];
@@ -5132,7 +5139,9 @@ print(cached)"#;
         let home = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
         let workspace = home.path().join("workspaces/ws");
         fs::create_dir_all(&workspace).unwrap();
-        let scratch = session_scratch(&workspace).unwrap();
+        let policy =
+            EffectiveFilesystemPolicy::compile(&workspace, &[], Some(home.path())).unwrap();
+        let scratch = ensure_session_scratch(&workspace, &policy).unwrap();
         let (target_dir, target, _target) = listening_socket();
         let shown = tempdir().unwrap();
         let dir = shown.path().canonicalize().unwrap();

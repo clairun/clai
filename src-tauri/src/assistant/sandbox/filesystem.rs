@@ -267,6 +267,13 @@ impl EffectiveFilesystemPolicy {
         self.private.iter().any(|dir| path.starts_with(dir))
     }
 
+    /// Reclaiming a tree that contains a private directory would also
+    /// reclaim that directory. A tree inside one would expose its contents.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn overlaps_private(&self, tree: &Path) -> bool {
+        self.is_private(tree) || self.private.iter().any(|dir| dir.starts_with(tree))
+    }
+
     /// Query an absolute, resolved path (the form returned by grant requests).
     pub fn covers(&self, path: &Path, access: FilesystemPathAccess) -> bool {
         // A private child can still lie inside otherwise writable memory.

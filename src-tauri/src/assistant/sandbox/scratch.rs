@@ -93,6 +93,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use super::filesystem::{resolve, EffectiveFilesystemPolicy};
 use crate::fs_removal::remove_dir_all_forcing_permissions;
 
 /// Scratch container, as a child of the workspace container. Dot-prefixed so it
@@ -115,17 +116,6 @@ const MAX_ID_STEM: usize = 40;
 /// inheriting the 1777 semantics of a shared `/tmp`.
 #[cfg(unix)]
 const SCRATCH_MODE: u32 = 0o700;
-
-/// Root of a container's scratch tree, or `None` when the container cannot be
-/// masked.
-///
-/// Fails closed on purpose: without the container mask the scratch directory
-/// would be reachable by other workspaces through a broad `$HOME` grant, and no
-/// scratch at all is better than unprotected scratch. See the module docs.
-fn scratch_root(workspace_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let container = super::profile::workspace_mask(workspace_root, home)?;
-    Some(container.join(SCRATCH_DIR))
-}
 
 /// FNV-1a. Hand-rolled rather than using `DefaultHasher` because the id is a
 /// *directory name*: `DefaultHasher`'s output is explicitly not guaranteed
@@ -195,14 +185,14 @@ fn lock_initialized() -> MutexGuard<'static, HashSet<String>> {
 /// reclaiming idle siblings at the same time.
 ///
 /// Returns `None` when scratch is unavailable — the container cannot be masked,
-/// or the directory could not be created. Callers must treat that as "fall back
-/// to the ephemeral behaviour", never as a command failure: scratch is an
-/// optimisation, and losing it must not take the agent's shell down with it.
+/// the tree overlaps private storage, or creation failed. The backends then
+/// give the command an ephemeral directory.
 pub(crate) fn ensure_session_scratch(
     workspace_root: &Path,
-    home: Option<&Path>,
+    filesystem: &EffectiveFilesystemPolicy,
 ) -> Option<PathBuf> {
-    let root = scratch_root(workspace_root, home)?;
+    let root = filesystem.mask.as_ref()?.join(SCRATCH_DIR);
+    // Keep the original id even for a workspace reached through a link.
     let id = workspace_scratch_id(workspace_root);
     let live = root.join(&id);
 
@@ -211,17 +201,16 @@ pub(crate) fn ensure_session_scratch(
     // observe a half-initialised state.
     let mut guard = lock_initialized();
 
-    if guard.contains(&id) {
-        // Already reset this session. Re-create only if it went missing, and
-        // insist on a real directory: a symlink here would be followed by the
-        // bwrap bind and by seatbelt's canonicalisation, redirecting the
-        // agent's /tmp somewhere we never chose.
-        if !is_real_dir(&live) {
-            if let Err(error) = reset_scratch_dir(&root, &live) {
-                tracing::warn!("Falling back to an ephemeral sandbox temp directory: {error}");
-                return None;
-            }
+    // Before even reusing a directory: profile links can change between
+    // commands. Reset and cleanup touch the entire tree, and links can
+    // place its working directory or trash outside it.
+    for path in [&root, &live, &root.join(TRASH_DIR)] {
+        if filesystem.overlaps_private(&resolve(path).ok()?) {
+            return None;
         }
+    }
+    let first_use = !guard.contains(&id);
+    if !first_use && is_real_dir(&live) {
         return Some(live);
     }
 
@@ -232,9 +221,10 @@ pub(crate) fn ensure_session_scratch(
 
     // Reclaim while we still hold the guard, so a sibling cannot be marked
     // in-use between the decision and the delete.
-    reclaim(&root, &guard, &id);
-
-    guard.insert(id);
+    if first_use {
+        reclaim(&root, &guard, &id);
+        guard.insert(id);
+    }
     Some(live)
 }
 
@@ -526,48 +516,19 @@ mod tests {
         );
     }
 
-    /// Isolation comes from placement: scratch must sit inside the container
-    /// that `workspace_mask` already hides from every access surface.
-    #[test]
-    fn scratch_root_is_inside_the_masked_workspace_container() {
-        let home = Path::new("/home/u");
-        let ws = Path::new("/home/u/.clai/workspaces/abc");
-        assert_eq!(
-            scratch_root(ws, Some(home)),
-            Some(PathBuf::from("/home/u/.clai/workspaces/.scratch"))
-        );
-    }
-
-    /// Fail closed: with no container mask there is nothing hiding the scratch
-    /// dir from a broad `$HOME` grant, so we must provide none at all.
-    #[test]
-    fn scratch_root_fails_closed_when_the_container_cannot_be_masked() {
-        // Workspace outside home.
-        assert_eq!(
-            scratch_root(Path::new("/srv/ws/abc"), Some(Path::new("/home/u"))),
-            None
-        );
-        // Workspace directly at home: masking its parent would hide all of home.
-        assert_eq!(
-            scratch_root(Path::new("/home/u/abc"), Some(Path::new("/home/u"))),
-            None
-        );
-        // Home unknown.
-        assert_eq!(
-            scratch_root(Path::new("/home/u/.clai/workspaces/abc"), None),
-            None
-        );
+    fn scratch_for(workspace: &Path, home: Option<&Path>) -> Option<PathBuf> {
+        let policy = EffectiveFilesystemPolicy::compile(workspace, &[], home).unwrap();
+        ensure_session_scratch(workspace, &policy)
     }
 
     #[test]
-    fn ensure_session_scratch_is_none_when_failing_closed() {
+    fn no_scratch_without_a_masked_container() {
         let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().join("ws");
-        fs::create_dir_all(&outside).unwrap();
-        assert_eq!(
-            ensure_session_scratch(&outside, Some(Path::new("/nonexistent-home"))),
-            None
-        );
+        let ws = workspace_in(dir.path(), "ws");
+        for home in [None, ws.parent(), Some(ws.as_path())] {
+            assert_eq!(scratch_for(&ws, home), None);
+        }
+        assert!(!ws.parent().unwrap().join(SCRATCH_DIR).exists());
     }
 
     /// First use of a workspace in an app session must hand it a CLEAN
@@ -586,9 +547,9 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("stale.txt"), "old").unwrap();
 
-        let resolved = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let resolved = scratch_for(&ws, Some(home.path())).expect("scratch");
 
-        assert_eq!(resolved, live);
+        assert_eq!(resolved, live.canonicalize().unwrap());
         assert!(resolved.is_dir());
         assert!(
             !resolved.join("stale.txt").exists(),
@@ -603,10 +564,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let ws = workspace_in(home.path(), "ws-same-session");
 
-        let first = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let first = scratch_for(&ws, Some(home.path())).expect("scratch");
         fs::write(first.join("build-cache"), "expensive").unwrap();
 
-        let second = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let second = scratch_for(&ws, Some(home.path())).expect("scratch");
 
         assert_eq!(first, second);
         assert_eq!(
@@ -620,8 +581,8 @@ mod tests {
     #[test]
     fn separate_workspaces_get_separate_scratch_dirs() {
         let home = tempfile::tempdir().unwrap();
-        let a = ensure_session_scratch(&workspace_in(home.path(), "ws-a"), Some(home.path()));
-        let b = ensure_session_scratch(&workspace_in(home.path(), "ws-b"), Some(home.path()));
+        let a = scratch_for(&workspace_in(home.path(), "ws-a"), Some(home.path()));
+        let b = scratch_for(&workspace_in(home.path(), "ws-b"), Some(home.path()));
         assert!(a.is_some() && b.is_some());
         assert_ne!(a, b);
     }
@@ -633,7 +594,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let ws = workspace_in(home.path(), "ws-perms");
-        let live = ensure_session_scratch(&ws, Some(home.path())).expect("scratch");
+        let live = scratch_for(&ws, Some(home.path())).expect("scratch");
         let mode = fs::metadata(&live).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode, SCRATCH_MODE,
