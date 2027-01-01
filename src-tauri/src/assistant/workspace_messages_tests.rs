@@ -1895,6 +1895,9 @@ async fn the_chat_is_told_which_workspace_a_request_went_to() {
         "connectionId": "conn", "images": [],
     });
     call("assistant_send_message", message).await;
+    // The tool call returns once Reviewers' run is live, so `quiet` waits for it.
+    let sent = |envelope: &Value| envelope["event"]["type"] == "tool_call_completed";
+    eventually(async || host.conversation().iter().any(sent).then_some(())).await;
     world.quiet().await;
 
     let events = host.conversation().into_iter();

@@ -339,6 +339,122 @@ describe('SchedulePage', () => {
     expect(onDirtyChange).toHaveBeenLastCalledWith(true);
   });
 
+  describe('host timezone', () => {
+    const cronButton = () => screen.getByRole('button', { name: 'Cron' });
+    const timezone = () => screen.getByLabelText('Timezone');
+    const useSystemTimezone = () => screen.queryByRole('button', { name: /Use system timezone/ });
+    const INTERVAL = { ...DETAILS, scheduleEnabled: true } as WorkspaceDetails;
+    const MADRID_CRON = {
+      ...INTERVAL,
+      scheduleKind: { type: 'cron', expression: '0 9 * * *', timezone: 'Europe/Madrid' },
+    } as WorkspaceDetails;
+
+    const answerHostTimezone = (answer: () => Promise<unknown>) => {
+      const others = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation((cmd, args) => (cmd === 'workspace_host_timezone' ? answer() : others(cmd, args)));
+    };
+    const holdHostTimezone = () => {
+      let resolve!: (tz: string) => void;
+      const answer = new Promise<string>((r) => { resolve = r; });
+      answerHostTimezone(() => answer);
+      return (tz: string) => act(async () => { resolve(tz); });
+    };
+    const renderSchedule = (details: WorkspaceDetails) => {
+      const ref = createRef<SectionHandle>();
+      const onDirtyChange = vi.fn();
+      render(<SchedulePage ref={ref} workspaceId="ws-1" details={details} saving={false} onDirtyChange={onDirtyChange} />);
+      return { ref, onDirtyChange, user: userEvent.setup() };
+    };
+    const expectSaved = async (ref: React.RefObject<SectionHandle | null>, kind: unknown) => {
+      expect(await submit(ref)).toEqual({ ok: true });
+      expect(mockInvoke).toHaveBeenLastCalledWith('workspace_set_schedule', { workspaceId: 'ws-1', kind });
+    };
+
+    it('offers Cron only once the host timezone is known, and saves in that timezone', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(INTERVAL);
+      expect(cronButton()).toBeDisabled();
+      await user.click(cronButton());
+
+      await reply('Europe/Madrid');
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue('Europe/Madrid');
+      await user.click(screen.getByRole('button', { name: 'Daily 9am' }));
+
+      const kind = { type: 'cron', expression: '0 9 * * *', timezone: 'Europe/Madrid' };
+      expect(mockInvoke).toHaveBeenLastCalledWith('workspace_preview_schedule', { kind, count: 3 });
+      await expectSaved(ref, kind);
+    });
+
+    it('leaves a saved cron schedule editable and unchanged while the host timezone is looked up', async () => {
+      const reply = holdHostTimezone();
+      const { onDirtyChange } = renderSchedule(MADRID_CRON);
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+      expect(cronButton()).toBeEnabled();
+      expect(timezone()).toBeEnabled();
+      expect(screen.getByLabelText('Cron expression')).toBeEnabled();
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('Europe/Madrid');
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+      expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+    });
+
+    it('keeps and saves edits made to a cron schedule before the host timezone is known', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(MADRID_CRON);
+      await user.clear(timezone());
+      await user.type(timezone(), 'America/New_York');
+      await user.click(screen.getByRole('button', { name: 'Weekdays 9am' }));
+      const kind = { type: 'cron', expression: '0 9 * * 1-5', timezone: 'America/New_York' };
+      await expectSaved(ref, kind);
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('America/New_York');
+      expect(screen.getByRole('button', { name: 'Use system timezone (Europe/Madrid)' })).toBeEnabled();
+      await expectSaved(ref, kind);
+    });
+
+    it('keeps and saves UTC typed before a host in another timezone answers', async () => {
+      const reply = holdHostTimezone();
+      const { ref, user } = renderSchedule(MADRID_CRON);
+      await user.clear(timezone());
+      await user.type(timezone(), 'UTC');
+
+      await reply('Europe/Madrid');
+      expect(timezone()).toHaveValue('UTC');
+      expect(screen.getByRole('button', { name: 'Use system timezone (Europe/Madrid)' })).toBeEnabled();
+      await expectSaved(ref, { type: 'cron', expression: '0 9 * * *', timezone: 'UTC' });
+    });
+
+    it.each([
+      ['the webview timezone', () => 'America/New_York', 'America/New_York'],
+      ['UTC when the webview has none', () => '', 'UTC'],
+      ['UTC when the webview cannot be asked', () => { throw new Error('no Intl'); }, 'UTC'],
+    ])('falls back to %s when the lookup fails', async (_name, webviewZone, expected) => {
+      const options = new Intl.DateTimeFormat().resolvedOptions();
+      const spy = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions')
+        .mockImplementation(() => ({ ...options, timeZone: webviewZone() }));
+      onTestFinished(() => spy.mockRestore());
+      answerHostTimezone(() => Promise.reject(new Error('unavailable')));
+      const { user } = renderSchedule(INTERVAL);
+
+      await waitFor(() => expect(cronButton()).toBeEnabled());
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue(expected);
+    });
+
+    it.each([['UTC'], [''], [null]])('uses UTC when the host answers %j', async (answer) => {
+      answerHostTimezone(() => Promise.resolve(answer));
+      const { user } = renderSchedule(INTERVAL);
+
+      await waitFor(() => expect(cronButton()).toBeEnabled());
+      await user.click(cronButton());
+      expect(timezone()).toHaveValue('UTC');
+      expect(useSystemTimezone()).not.toBeInTheDocument();
+    });
+  });
+
   const INVALID = 'Invalid cron expression: `2026` is not a valid day of the week (0-7 or Sun-Sat).';
 
   it.each([false, true])('says why an invalid schedule cannot run and keeps its buttons (paused: %s)', async (schedulePaused) => {
