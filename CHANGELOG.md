@@ -72,10 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Summaries of long conversations no longer take automated messages for
-  yours.** When CLAI shortens a conversation, messages from other agents, tasks
-  or connected workspaces are now marked as automated in what the summary is
-  written from, not as user messages. Existing summaries are not changed.
+- **Automated messages are no longer presented as yours when a conversation is
+  shortened.** When CLAI shortens a conversation, messages from other agents,
+  tasks or connected workspaces are now marked as automated in what the summary
+  is written from, not as user messages. Existing summaries are not changed.
 - **Shell commands are refused while CLAI cannot reach its own folder**
   (`~/.clai`), or where a link directly inside it leads. Viewing images and
   requests for folder access are refused too. The error names the path and the
