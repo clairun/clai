@@ -4961,6 +4961,113 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
     }
 
+    /// A grant on a link to the session bus gives a keyring-only command no way
+    /// around the filter or the refusal. It stays saved, and it counts in Off
+    /// and Full, as another socket's grant does in every mode. No helper here,
+    /// so what is mounted alone decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyring_only_wins_over_a_grant_that_leads_to_the_bus() {
+        use crate::assistant::sandbox::{
+            bus_proxy, linux_bwrap, status_for, with_dbus_env, SandboxBackend,
+        };
+        use FilesystemPathAccess::{ReadOnly, ReadWrite};
+        use SandboxSessionBusConfig::{Deny, Full, KeyringOnly};
+        const SCRIPT: &str = "import sys, socket as s; \
+            print(*[s.socket(s.AF_UNIX).connect_ex(path) == 0 for path in sys.argv[1:]])";
+        let (workspace, runtime) = (tempdir().unwrap(), tempdir().unwrap());
+        let (writable, links) = (tempdir().unwrap(), tempdir().unwrap());
+        let (_bus_dir, bus, _bus) = listening_socket();
+        let (_other_dir, other, _other) = listening_socket();
+        // The bus is refused when its address names it in a writable folder.
+        let [refused_name, alias, other_alias] = [
+            (&writable, "bus", &bus),
+            (&links, "bus", &bus),
+            (&links, "other", &other),
+        ]
+        .map(|(dir, name, socket)| {
+            let link = dir.path().canonicalize().unwrap().join(name);
+            std::os::unix::fs::symlink(socket, &link).unwrap();
+            link
+        });
+        let saved = vec![
+            grant_on(writable.path(), ReadWrite),
+            grant_on(&alias, ReadOnly),
+            grant_on(&other_alias, ReadOnly),
+        ];
+
+        // Whether the alias, the bus, and the other socket's two names answer.
+        // Filtered, the proxy answers in the bus's place.
+        let cases = [
+            (KeyringOnly, &refused_name, "False False True True"),
+            (Deny, &bus, "True True True True"),
+            (Full, &bus, "True True True True"),
+            (KeyringOnly, &bus, "False True True True"),
+        ];
+        let mut wrong = Vec::new();
+        for (mode, address, reached) in cases {
+            let filtered = mode == KeyringOnly && *address == bus;
+            if let (true, Some(reason)) = (filtered, bus_proxy::unavailable_reason()) {
+                bus_proxy::test_bus::skip_without_bus_proxy(reason);
+                continue;
+            }
+            let context = offline_context(workspace.path(), saved.clone(), mode);
+            let address = format!("unix:path={}", address.display());
+            let ran = with_dbus_env(Some(&address), Some(runtime.path()), || {
+                let grants = path_grants(&context);
+                let filesystem =
+                    EffectiveFilesystemPolicy::from_config(workspace.path(), &grants, None, None)
+                        .unwrap();
+                assert!(already_granted(&filesystem, &bus, ReadOnly));
+                let status = status_for(Some(SandboxBackend::Bubblewrap));
+                let mut profile =
+                    sandbox_profile(&context, workspace.path().into(), filesystem, &status)
+                        .unwrap();
+                profile.sockets.helper = None;
+                profile.sockets.kernel_confines = false;
+                let args = linux_bwrap::bwrap_args(&SandboxCommand {
+                    argv: Vec::new(),
+                    cwd: workspace.path().into(),
+                    timeout_ms: 0,
+                    max_output_chars: 0,
+                    profile: profile.clone(),
+                })
+                .unwrap();
+                let bus_bound = args
+                    .windows(2)
+                    .any(|arg| arg[0] == "--ro-bind-try" && arg[1] == bus);
+                let proxy_bound = profile.session_bus_proxy.as_ref().is_some_and(|proxy| {
+                    args.windows(2)
+                        .any(|arg| arg[0] == proxy.socket && arg[1] == bus)
+                });
+                let (printed, skipped) =
+                    run_python(profile, SCRIPT, &[&alias, &bus, &other_alias, &other])?;
+                Some((printed.trim().to_string(), skipped, bus_bound, proxy_bound))
+            });
+            let Some(ran) = ran else {
+                return;
+            };
+            let keyring_only = mode == KeyringOnly;
+            let skipped = if keyring_only {
+                let reason = "it leads to the session bus, and this agent's Session bus is \
+                              set to Keyring only";
+                serde_json::json!([format!("{}: {reason}", alias.display())])
+            } else {
+                serde_json::Value::Null
+            };
+            let expected = (
+                reached.to_string(),
+                skipped.to_string(),
+                !keyring_only,
+                filtered,
+            );
+            if ran != expected {
+                wrong.push((mode, address, ran));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Grants the policy would drop or keep read-only are refused before the
     /// user is asked, and the refusal names where this agent writes.
     #[test]
