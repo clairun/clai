@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -62,9 +62,9 @@ pub(crate) fn app_server_enabled() -> bool {
 /// on a background task into an unbounded channel so the driver can `select!`
 /// over messages, a steering poll timer, and cancellation without deadlocking
 /// on the pipe.
-pub(crate) struct AppServerTransport {
+pub(crate) struct AppServerTransport<W = ChildStdin> {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Option<W>,
     stderr: Option<ChildStderr>,
     rx: UnboundedReceiver<Value>,
 }
@@ -120,6 +120,19 @@ impl AppServerTransport {
         })
     }
 
+    /// The same process, with `stdin` in place of its own.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_stdin<W>(self, stdin: W) -> AppServerTransport<W> {
+        AppServerTransport {
+            child: self.child,
+            stdin: Some(stdin),
+            stderr: self.stderr,
+            rx: self.rx,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AppServerTransport<W> {
     /// Take the stderr pipe so the caller can attach the shared stderr logger
     /// (used to enrich failure messages). Returns `None` after the first call.
     pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> {

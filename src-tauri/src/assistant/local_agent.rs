@@ -1504,7 +1504,7 @@ async fn try_deliver_queued_to_claude(
     session: &AssistantSession,
     run_id: &str,
     connection_id: &str,
-    stdin: &mut tokio::process::ChildStdin,
+    stdin: &mut (impl tokio::io::AsyncWrite + Unpin),
     conversation: &mut RunConversation,
     live: &mut ClaudeLiveInput,
     cancel: &CancellationToken,
@@ -2771,7 +2771,7 @@ async fn handle_app_server_notification(
 async fn poll_codex_steer(
     interval: &mut tokio::time::Interval,
     cancel: &CancellationToken,
-    transport: &mut codex_app_server::AppServerTransport,
+    transport: &mut codex_app_server::AppServerTransport<impl tokio::io::AsyncWrite + Unpin>,
     lookup: impl std::future::Future<Output = Option<(Value, Vec<AssistantMessage>)>>,
 ) -> Option<Vec<AssistantMessage>> {
     let poll = async {
