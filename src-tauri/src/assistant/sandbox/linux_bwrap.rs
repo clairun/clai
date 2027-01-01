@@ -168,17 +168,12 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
         os("/proc"),
         os("--dev"),
         os("/dev"),
-        os("--ro-bind"),
-        os("/usr"),
-        os("/usr"),
     ]);
-    for name in ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"] {
-        append_system_dir(&mut args, Path::new(name), &SYSTEM_BINDS);
+    for name in SYSTEM_BINDS {
+        let required = matches!(name, "/usr" | "/etc");
+        append_system_dir(&mut args, Path::new(name), &SYSTEM_BINDS, required);
     }
     args.extend([
-        os("--ro-bind"),
-        os("/etc"),
-        os("/etc"),
         // Overlay an empty tmpfs at /etc/ssh on top of the /etc bind.
         // Rationale: with --unshare-user the sandbox's user namespace can
         // only map the caller's UID; every other host UID, including root,
@@ -192,9 +187,6 @@ fn bwrap_args_with(command: &SandboxCommand, var_run_link: bool) -> Result<Vec<O
         // /etc/ssh inside the sandbox.
         os("--tmpfs"),
         os("/etc/ssh"),
-        os("--ro-bind-try"),
-        os("/sys"),
-        os("/sys"),
     ]);
 
     // Before any mount: once a mount has made `/var/run` a directory, bwrap
@@ -262,21 +254,23 @@ const SYSTEM_BINDS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/sys",
 ];
 
-/// Shows the host's `name`, when it has one. A link (as `/lib` to
-/// `/usr/lib`) stays a link, its target bound unless one of `binds` shows it:
-/// bound under `name`, it would have a second name, which no mask covers. No
-/// mount may go through the link: while bwrap sets the sandbox up, its target
-/// names bwrap's own root.
-fn append_system_dir(args: &mut Vec<OsString>, name: &Path, binds: &[&str]) {
+/// Shows the host's `name`, a directory at the root, when it has one; a
+/// missing `required` one fails the launch. A link (as `/lib` to `/usr/lib`)
+/// stays a link, its target bound unless one of `binds` shows it: bound under
+/// `name`, it would have a second name, which no mask covers. The link is
+/// relative, so a later mount through it lands in the target: while bwrap
+/// sets the sandbox up, an absolute one names bwrap's own root.
+fn append_system_dir(args: &mut Vec<OsString>, name: &Path, binds: &[&str], required: bool) {
     let mut dir = name.to_path_buf();
     if let (true, Ok(target)) = (name.is_symlink(), name.canonicalize()) {
-        args.extend([os("--symlink"), os(&target), os(name)]);
+        let from_root = target.strip_prefix("/").unwrap_or(&target);
+        args.extend([os("--symlink"), os(from_root), os(name)]);
         if binds.iter().any(|bind| target.starts_with(bind)) {
             return;
         }
         dir = target;
     }
-    args.extend([os("--ro-bind-try"), os(&dir), os(&dir)]);
+    append_bind(args, SandboxPathAccess::ReadOnly, &dir, &dir, !required);
 }
 
 /// The helper's mode and the sockets it lets the command reach: the
@@ -796,7 +790,8 @@ fn resolve_runtime_symlink_bind(path: &Path) -> Option<RuntimeFileBind> {
     let destination = if target.is_absolute() {
         normalize_path(target)
     } else {
-        normalize_path(path.parent()?.join(target))
+        // From the real directory: the sandbox keeps a linked `/etc` a link.
+        normalize_path(path.parent()?.canonicalize().ok()?.join(target))
     };
     let source = std::fs::canonicalize(&destination).ok()?;
     if !std::fs::metadata(&source).ok()?.is_file() {
@@ -1165,6 +1160,21 @@ mod tests {
         for window in rendered.windows(3) {
             assert_ne!(window, ["--ro-bind", "/run", "/run"]);
             assert_ne!(window, ["--bind", "/run", "/run"]);
+        }
+    }
+
+    /// On a host where these three are directories.
+    #[test]
+    fn system_directories_are_bound_under_their_own_names() {
+        let args = rendered(&bwrap_args(&sample_command()).unwrap());
+        for bind in [
+            ["--ro-bind", "/usr", "/usr"],
+            ["--ro-bind", "/etc", "/etc"],
+            ["--ro-bind-try", "/sys", "/sys"],
+        ] {
+            assert!(args.windows(3).any(|w| w == bind), "{args:?}");
+            let named = args.iter().filter(|arg| *arg == bind[1]).count();
+            assert_eq!(named, 2, "only in that bind: {args:?}");
         }
     }
 
@@ -3597,10 +3607,31 @@ else:
         }
     }
 
+    /// The arguments for the system directory `link`, its name moved to the
+    /// sandbox's root, where the real ones are: no test can write in those.
+    fn linked_system_dir(link: &Path, name: &str, binds: &[&str]) -> Vec<OsString> {
+        let mut args = Vec::new();
+        append_system_dir(&mut args, link, binds, true);
+        assert_eq!(args[0], "--symlink");
+        args[2] = os(name);
+        args
+    }
+
+    /// Runs `command` with `mounts` added after the sandbox's own `/tmp`,
+    /// which holds the test's directories.
+    async fn run_with_mounts(
+        command: &SandboxCommand,
+        mounts: Vec<OsString>,
+    ) -> std::process::Output {
+        let mut args = bwrap_args(command).unwrap();
+        let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
+        args.splice(after_tmp..after_tmp, mounts);
+        Command::new(BWRAP_BIN).args(args).output().await.unwrap()
+    }
+
     /// A profile in a directory every sandbox shows stays hidden with no
     /// grant, also by the name of a system link to that directory, whether or
-    /// not another bind shows it. No test can write in the real ones, so two
-    /// more stand in.
+    /// not another bind shows it.
     #[tokio::test]
     async fn a_profile_in_a_system_directory_is_hidden_under_every_name() {
         let temp = tempfile::tempdir().unwrap();
@@ -3617,8 +3648,8 @@ else:
         let mut command = network_command(
             &workspace,
             SandboxNetworkMode::Disabled,
-            "for dir in usr lib; do ls ../$dir/profile; \
-             ls -A ../$dir/profile/credentials ../$dir/profile/agents; done",
+            "for dir in ../usr /linked; do ls $dir/profile; \
+             ls -A $dir/profile/credentials $dir/profile/agents; done",
         );
         if run_or_skip(command.clone()).await.is_none() {
             return;
@@ -3632,26 +3663,124 @@ else:
             )
             .unwrap();
         let listed = |dir: &str| {
-            format!(
-                "agents\ncredentials\n../{dir}/profile/agents:\n\n../{dir}/profile/credentials:\n"
-            )
+            format!("agents\ncredentials\n{dir}/profile/agents:\n\n{dir}/profile/credentials:\n")
         };
         for binds in [&[usr.to_str().unwrap()][..], &[]] {
-            let mut system = Vec::new();
+            let mut mounts = Vec::new();
             for bind in binds {
-                system.extend([os("--ro-bind"), os(bind), os(bind)]);
+                mounts.extend([os("--ro-bind"), os(bind), os(bind)]);
             }
-            append_system_dir(&mut system, &lib, binds);
-            let mut args = bwrap_args(&command).unwrap();
-            // After the sandbox's own `/tmp`, which holds the test's directories.
-            let after_tmp = args.iter().position(|arg| arg == "/tmp").unwrap() + 1;
-            args.splice(after_tmp..after_tmp, system);
-            let output = Command::new(BWRAP_BIN).args(args).output().await.unwrap();
+            mounts.extend(linked_system_dir(&lib, "/linked", binds));
+            let output = run_with_mounts(&command, mounts).await;
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                listed("usr") + &listed("lib"),
+                listed("../usr") + &listed("/linked"),
                 "binds: {binds:?}, {output:?}"
             );
+        }
+    }
+
+    /// What `/etc/ssh` and the proxy's `ssh_config` need where `/etc` is a
+    /// link.
+    #[tokio::test]
+    async fn a_mount_through_a_linked_system_directory_lands_in_its_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ssh, link, config) = (
+            root.join("real/etc/ssh"),
+            root.join("etc"),
+            root.join("cfg"),
+        );
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("host_file"), "").unwrap();
+        std::fs::write(ssh.join("ssh_config"), "host").unwrap();
+        std::fs::write(&config, "sandbox").unwrap();
+        std::os::unix::fs::symlink("real/etc", &link).unwrap();
+        let script = format!(
+            "for dir in /linked/ssh {}; do ls $dir; cat $dir/*; done",
+            ssh.display()
+        );
+        let workspace = root.join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let command = network_command(&workspace, SandboxNetworkMode::Disabled, &script);
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        let mut mounts = linked_system_dir(&link, "/linked", &[]);
+        mounts.extend([os("--tmpfs"), os("/linked/ssh")]);
+        mounts.extend([os("--ro-bind"), os(&config), os("/linked/ssh/ssh_config")]);
+        let output = run_with_mounts(&command, mounts).await;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "ssh_config\nsandbox".repeat(2),
+            "{output:?}"
+        );
+    }
+
+    /// `resolv.conf` and `localtime` often are links out of `/etc`. Where
+    /// `/etc` is a link itself they lead from its target.
+    #[tokio::test]
+    async fn runtime_files_linked_from_a_linked_etc_are_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (etc, link, workspace) = (root.join("real/etc"), root.join("etc"), root.join("ws"));
+        for dir in [
+            &etc,
+            &root.join("real/run"),
+            &root.join("real/share"),
+            &workspace,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink("real/etc", &link).unwrap();
+        let mut mounts = linked_system_dir(&link, "/linked", &[]);
+        for (name, target) in [("resolv.conf", "../run/x"), ("localtime", "../share/x")] {
+            std::os::unix::fs::symlink(target, etc.join(name)).unwrap();
+            std::fs::write(etc.join(target), name).unwrap();
+            if let Some(bind) = resolve_runtime_symlink_bind(&link.join(name)) {
+                mounts.extend([os("--ro-bind-try"), os(bind.source), os(bind.destination)]);
+            }
+        }
+        let command = network_command(
+            &workspace,
+            SandboxNetworkMode::Disabled,
+            "cat /linked/resolv.conf /linked/localtime",
+        );
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        let output = run_with_mounts(&command, mounts).await;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "resolv.conflocaltime",
+            "{output:?}"
+        );
+    }
+
+    /// A system directory that is missing, or a link to nothing, fails the
+    /// launch when it is required and is left out otherwise.
+    #[tokio::test]
+    async fn only_a_required_system_directory_must_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (workspace, dangling) = (root.join("ws"), root.join("dangling"));
+        std::fs::create_dir(&workspace).unwrap();
+        std::os::unix::fs::symlink("nothing", &dangling).unwrap();
+        let command = network_command(&workspace, SandboxNetworkMode::Disabled, "echo ran");
+        if run_or_skip(command.clone()).await.is_none() {
+            return;
+        }
+        for name in [root.join("missing"), dangling] {
+            for (required, printed) in [(true, ""), (false, "ran\n")] {
+                let mut mounts = Vec::new();
+                append_system_dir(&mut mounts, &name, &[], required);
+                let output = run_with_mounts(&command, mounts).await;
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    printed,
+                    "{name:?}: {output:?}"
+                );
+            }
         }
     }
 
