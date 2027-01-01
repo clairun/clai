@@ -1016,6 +1016,82 @@ mod tests {
         command
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn private_directories_are_hidden_under_their_stored_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let app = home.join(".clai");
+        fs::create_dir(&app).unwrap();
+        let private_dirs = [("run", "Run"), ("credentials", "Credentials")];
+        for (lower, stored) in private_dirs {
+            let stored_path = app.join(stored);
+            fs::create_dir(&stored_path).unwrap();
+            match fs::canonicalize(app.join(lower)) {
+                Ok(path) if path == stored_path => {}
+                Ok(_) => {
+                    eprintln!(
+                        "skipped: realpath on this volume does not return the stored spelling"
+                    );
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: test volume is case-sensitive");
+                    return;
+                }
+                Err(error) => panic!("could not resolve private directory: {error}"),
+            }
+            fs::write(stored_path.join("marker"), "private").unwrap();
+        }
+        let grant = |host_path| SandboxPathGrant {
+            host_path,
+            access: SandboxPathAccess::ReadOnly,
+        };
+        let control = app.join("note");
+        fs::write(&control, "neighbor").unwrap();
+        for (grants, expected_grants, readable) in [
+            (vec![], 0, Path::new("note")),
+            (
+                vec![grant(app.join("Run")), grant(app.join("credentials"))],
+                0,
+                Path::new("note"),
+            ),
+            (vec![grant(app.clone())], 1, control.as_path()),
+        ] {
+            let mut command = command_in_app(&home, &grants);
+            let policy = &command.profile.filesystem;
+            for (lower, stored) in private_dirs {
+                assert!(policy.hidden.contains(&app.join(stored)), "{policy:?}");
+                for spelling in [lower, stored] {
+                    let path = app.join(spelling).join("marker");
+                    assert!(policy.authorize_read(path.to_str().unwrap()).is_err());
+                }
+            }
+            assert_eq!(policy.path_grants.len(), expected_grants, "{policy:?}");
+            fs::write(command.cwd.join("note"), "neighbor").unwrap();
+            command.argv = vec![
+                os("/bin/sh"),
+                os("-c"),
+                os("/bin/cat \"$1\" || exit 1; shift
+                    for marker do
+                        if /bin/cat \"$marker\"; then exit 2; fi
+                    done"),
+                os("sh"),
+                os(readable),
+            ];
+            for (lower, stored) in private_dirs {
+                for spelling in [lower, stored] {
+                    command.argv.push(os(app.join(spelling).join("marker")));
+                }
+            }
+            command.profile.network = SandboxNetworkMode::Disabled;
+            command.timeout_ms = 10_000;
+            let output = run(command).await.unwrap();
+            assert!(output.success, "{grants:?}: {output:?}");
+            assert_eq!(output.stdout, "neighbor", "{grants:?}: {output:?}");
+        }
+    }
+
     /// With the real `sandbox-exec`. The control socket differs only in its
     /// directory, so a refusal there would be for another reason. With the
     /// network off no socket is reached.

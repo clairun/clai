@@ -152,6 +152,9 @@ impl EffectiveFilesystemPolicy {
                     private.push(entry);
                     continue;
                 };
+                // Ordinary entries may also resolve to another spelling on a
+                // case-insensitive volume. Use the same identity as grants.
+                let path = if path == entry { resolve(&path)? } else { path };
                 if path.is_dir() {
                     hidden.push(path.clone());
                 } else {
@@ -1461,6 +1464,31 @@ mod tests {
         for name in PRIVATE_DIRS {
             is_reached_by_no_grant(name);
         }
+    }
+
+    #[test]
+    fn distinct_case_sensitive_sibling_can_be_granted() {
+        let layout = ClaiLayout::new();
+        let private = layout.app.join(RUN_DIR);
+        let sibling = layout.app.join("Run");
+        fs::create_dir(&private).unwrap();
+        match fs::create_dir(&sibling) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!("skipped: test volume does not support distinct run and Run directories");
+                return;
+            }
+            Err(error) => panic!("could not create case-sensitive sibling: {error}"),
+        }
+        let marker = sibling.join("note");
+        fs::write(&marker, "sibling").unwrap();
+        let policy = layout.compile(&[grant(&sibling, SandboxPathAccess::ReadOnly)]);
+        assert_eq!(
+            policy.authorize_read(marker.to_str().unwrap()).unwrap(),
+            marker
+        );
+        assert!(policy.hidden.contains(&private));
+        assert!(!policy.hidden.contains(&sibling));
     }
 
     fn is_reached_by_no_grant(name: &str) {
