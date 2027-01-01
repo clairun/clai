@@ -194,10 +194,8 @@ fn lock_initialized() -> MutexGuard<'static, HashSet<String>> {
 /// first sandboxed command the workspace has run in this app session, and
 /// reclaiming idle siblings at the same time.
 ///
-/// Returns `None` when scratch is unavailable — the container cannot be masked,
-/// or the directory could not be created. Callers must treat that as "fall back
-/// to the ephemeral behaviour", never as a command failure: scratch is an
-/// optimisation, and losing it must not take the agent's shell down with it.
+/// Returns `None` when scratch is unavailable or unsafe to use. Callers must
+/// fall back to per-command temp space so the shell can still run.
 pub(crate) fn ensure_session_scratch(
     workspace_root: &Path,
     home: Option<&Path>,
@@ -210,6 +208,23 @@ pub(crate) fn ensure_session_scratch(
     // cannot both rename the directory aside, and so the reclaim pass cannot
     // observe a half-initialised state.
     let mut guard = lock_initialized();
+
+    // Check both parents before even a cached return. A link can redirect
+    // the bind or reclamation, and reset changes permissions on both paths.
+    for parent in [&root, &root.join(TRASH_DIR)] {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_symlink() => return None,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                tracing::warn!(
+                    "Could not inspect scratch path {}: {error}",
+                    parent.display()
+                );
+                return None;
+            }
+        }
+    }
 
     if guard.contains(&id) {
         // Already reset this session. Re-create only if it went missing, and
@@ -415,10 +430,8 @@ fn remove_entry(root: &Path, path: &Path) {
         return;
     }
 
-    // Structural containment is not enough on its own: if the entry (or the
-    // root it hangs off) were a symlink, a lexically in-shape path would still
-    // resolve elsewhere. Unlink the link itself instead of recursing through
-    // it.
+    // Scratch preparation checked the parents. If the entry itself is a
+    // symlink, unlink it without descending into its target.
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => {
             let _ = fs::remove_file(path);
@@ -664,7 +677,10 @@ mod tests {
             assert!(!missing.try_exists().unwrap());
             fs::rename(&target, &link).unwrap();
             for dir in [&root, &trash] {
-                assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o755);
+                assert_eq!(
+                    fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o755
+                );
             }
             assert_eq!(fs::read(live.join("cache")).unwrap(), b"saved");
             assert_eq!(fs::read(trash.join("marker")).unwrap(), b"keep");
