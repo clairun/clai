@@ -164,20 +164,14 @@ async fn execute_bash_exec(
 
     let filesystem = filesystem_policy(context)?;
     let cwd = filesystem.authorize_read(params.cwd.as_deref().unwrap_or("."))?;
-    let workspace_root = ensure_workspace_root(context)?;
     // Before any ask-first card: a profile the sandbox cannot enforce fails
     // here, so the user is never asked about a command that cannot run.
-    let profile = sandbox_profile(
-        context,
-        workspace_root,
-        filesystem,
-        &crate::assistant::sandbox::status(),
-    )
-    .inspect_err(|error| {
-        if error.starts_with("Sandboxed shell is unavailable") {
-            context.note_warning();
-        }
-    })?;
+    let profile = sandbox_profile(context, filesystem, &crate::assistant::sandbox::status())
+        .inspect_err(|error| {
+            if error.starts_with("Sandboxed shell is unavailable") {
+                context.note_warning();
+            }
+        })?;
 
     let sockets = profile.sockets.clone();
 
@@ -742,21 +736,28 @@ fn ensure_workspace_root(context: &ToolExecutionContext) -> Result<PathBuf, Stri
 
 fn sandbox_profile(
     context: &ToolExecutionContext,
-    workspace_root: PathBuf,
     filesystem: EffectiveFilesystemPolicy,
     sandbox: &crate::assistant::sandbox::SandboxStatus,
 ) -> Result<SandboxProfile, String> {
+    #[cfg(unix)]
+    if let Some(entry) = &filesystem.unmaskable_entry {
+        return Err(format!(
+            "Cannot run a sandboxed command. The profile entry {} must resolve to a directory.",
+            entry.display()
+        ));
+    }
+    let workspace_root = &context.run_context.workspace_root;
     let network = sandbox_network(
         context.run_context.execution.sandbox.network_access.mode,
         sandbox,
-        || proxy_endpoint(&workspace_root),
+        || proxy_endpoint(workspace_root),
     )?;
 
-    let scratch_tmp = crate::assistant::sandbox::session_scratch(&workspace_root);
+    let scratch_tmp = crate::assistant::sandbox::session_scratch(workspace_root);
 
     let (session_bus, (session_bus_proxy, refused_session_bus), session_bus_unavailable) =
         session_bus_for(context.run_context.execution.sandbox.session_bus, || {
-            keyring_proxy(&workspace_root, &filesystem, scratch_tmp.as_deref())
+            keyring_proxy(workspace_root, &filesystem, scratch_tmp.as_deref())
         });
 
     let env_home = filesystem
@@ -4397,7 +4398,7 @@ mod tests {
                 ..(*context.run_context).clone()
             });
             let filesystem = filesystem_policy(&context).unwrap();
-            sandbox_profile(&context, workspace.path().to_path_buf(), filesystem, status)
+            sandbox_profile(&context, filesystem, status)
         };
         let linux = status_for(Some(SandboxBackend::Bubblewrap));
         assert_eq!(
@@ -4482,7 +4483,6 @@ mod tests {
         let filesystem = filesystem_policy(&context).unwrap();
         let profile = sandbox_profile(
             &context,
-            workspace.path().to_path_buf(),
             filesystem,
             &status_for(Some(SandboxBackend::Bubblewrap)),
         )
@@ -4614,7 +4614,6 @@ mod tests {
         let filesystem = filesystem_policy(&context).unwrap();
         sandbox_profile(
             &context,
-            workspace.to_path_buf(),
             filesystem,
             &status_for(Some(SandboxBackend::Bubblewrap)),
         )
@@ -4751,7 +4750,7 @@ print(address, "reached" if any(map(reach, [bus, *sys.argv[1:]])) else "kept out
         let filesystem =
             EffectiveFilesystemPolicy::from_config(workspace, &grants, home, app, None).unwrap();
         let status = status_for(Some(SandboxBackend::Bubblewrap));
-        sandbox_profile(&context, workspace.into(), filesystem, &status)
+        sandbox_profile(&context, filesystem, &status)
     }
 
     #[cfg(target_os = "linux")]
@@ -5089,8 +5088,7 @@ print(cached)"#;
         let filesystem = filesystem_policy(&context).unwrap();
         assert!(already_granted(&filesystem, &refused, read));
         let status = status_for(Some(SandboxBackend::Bubblewrap));
-        let mut profile =
-            sandbox_profile(&context, workspace.path().into(), filesystem, &status).unwrap();
+        let mut profile = sandbox_profile(&context, filesystem, &status).unwrap();
         profile.sockets.helper = None;
         profile.sockets.kernel_confines = false;
 
@@ -5154,8 +5152,7 @@ print(cached)"#;
             with_dbus_env(address.as_deref(), Some(&dir), || {
                 let filesystem = filesystem_policy(&context).unwrap();
                 let status = status_for(Some(SandboxBackend::Bubblewrap));
-                let mut profile =
-                    sandbox_profile(&context, workspace.clone(), filesystem, &status).unwrap();
+                let mut profile = sandbox_profile(&context, filesystem, &status).unwrap();
                 profile.sockets.helper = None;
                 profile.sockets.kernel_confines = false;
                 run_python(profile, script, paths)

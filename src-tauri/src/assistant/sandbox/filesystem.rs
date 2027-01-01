@@ -84,6 +84,10 @@ pub struct EffectiveFilesystemPolicy {
     agents: Option<PathBuf>,
     /// [`PRIVATE_DIRS`], resolved, whether or not they exist.
     private: Vec<PathBuf>,
+    /// A file or socket can be refused by direct lookups, but a directory
+    /// mask cannot hide it. Only shell preparation needs to stop.
+    #[cfg(unix)]
+    pub unmaskable_entry: Option<PathBuf>,
 }
 
 impl EffectiveFilesystemPolicy {
@@ -136,41 +140,30 @@ impl EffectiveFilesystemPolicy {
             .map(|app| try_target(app.join(AGENTS_DIR)))
             .transpose()?
             .flatten();
-        // Also known while missing, so a grant on one is dropped before the
-        // app creates it.
-        let private = app
-            .iter()
-            .flat_map(|app| PRIVATE_DIRS.map(|name| app.join(name)))
-            .map(|dir| try_target(dir.clone()).map(|found| found.unwrap_or(dir)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut path_grants = Vec::new();
-        for grant in grants {
-            // Optional grants may go stale (including dangling symlinks). Never
-            // substitute the unresolved spelling: omit access rather than fail
-            // unrelated workspace commands or prevent recovery grant requests.
-            let host_path = match resolve(&grant.host_path) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::warn!(path = %grant.host_path.display(), %error, "Skipping unresolvable optional filesystem grant");
+        let mut hidden: Vec<_> = agents.iter().cloned().collect();
+        let mut private = Vec::new();
+        #[cfg(unix)]
+        let mut unmaskable_entry = None;
+        if let Some(app) = &app {
+            for name in PRIVATE_DIRS {
+                let entry = app.join(name);
+                // Drop grants even before the app creates the directory.
+                let Some(path) = try_target(entry.clone())? else {
+                    private.push(entry);
                     continue;
+                };
+                if path.is_dir() {
+                    hidden.push(path.clone());
+                } else {
+                    #[cfg(unix)]
+                    {
+                        unmaskable_entry = clai_home.map(|home| home.join(name));
+                    }
                 }
-            };
-            // No grant reaches into the agents' craft folders, not even the
-            // member's own, which is exposed below, nor into a private one.
-            let unreachable = agents.iter().chain(&private);
-            if host_path == workspace_root
-                || unreachable.into_iter().any(|d| host_path.starts_with(d))
-            {
-                continue;
-            }
-            let resolved = SandboxPathGrant {
-                host_path,
-                access: grant.access,
-            };
-            if !path_grants.contains(&resolved) {
-                path_grants.push(resolved);
+                private.push(path);
             }
         }
+        let mut path_grants = resolve_grants(grants, &workspace_root, agents.as_slice(), &private);
         let own_state = target(workspace_root.join(STATE_DIR));
         let mut state = Vec::new();
         if let Some(app) = app {
@@ -207,14 +200,6 @@ impl EffectiveFilesystemPolicy {
         let (mut read_only_state, pinned) = protect(&state, &writes, &containers, mask.as_deref());
         let memory =
             memory.filter(|memory| member || read_only_state.iter().any(|s| memory.starts_with(s)));
-        // Whatever the roots: the backends show some places without one. Only
-        // an existing directory can be masked; the app creates the
-        // private ones before each command.
-        let hidden: Vec<PathBuf> = agents
-            .iter()
-            .chain(private.iter().filter(|dir| dir.is_dir()))
-            .cloned()
-            .collect();
         // The mask already refuses writes there; a read-only bind over it
         // would expose it again.
         read_only_state.retain(|path| !hidden.iter().any(|h| path.starts_with(h)));
@@ -231,6 +216,8 @@ impl EffectiveFilesystemPolicy {
             hidden,
             agents,
             private,
+            #[cfg(unix)]
+            unmaskable_entry,
         })
     }
 
@@ -423,6 +410,41 @@ fn unresolved(path: &Path, error: &std::io::Error) -> String {
         path.display(),
         error
     )
+}
+
+fn resolve_grants(
+    grants: &[SandboxPathGrant],
+    workspace_root: &Path,
+    agents: &[PathBuf],
+    private: &[PathBuf],
+) -> Vec<SandboxPathGrant> {
+    let mut path_grants = Vec::new();
+    for grant in grants {
+        // Optional grants may go stale (including dangling symlinks). Never
+        // substitute the unresolved spelling: omit access rather than fail
+        // unrelated workspace commands or prevent recovery grant requests.
+        let host_path = match resolve(&grant.host_path) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(path = %grant.host_path.display(), %error, "Skipping unresolvable optional filesystem grant");
+                continue;
+            }
+        };
+        // No grant reaches into the agents' craft folders, not even the
+        // member's own, which is exposed below, nor into a private one.
+        let mut unreachable = agents.iter().chain(private);
+        if host_path == workspace_root || unreachable.any(|d| host_path.starts_with(d)) {
+            continue;
+        }
+        let resolved = SandboxPathGrant {
+            host_path,
+            access: grant.access,
+        };
+        if !path_grants.contains(&resolved) {
+            path_grants.push(resolved);
+        }
+    }
+    path_grants
 }
 
 fn authorizes(root: &Path, candidate: &Path, mask: Option<&Path>) -> bool {
