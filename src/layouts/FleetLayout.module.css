@@ -9,13 +9,13 @@
 .bannerStack {
   position: absolute;
   top: 0;
-  left: 0;
+  left: var(--fleet-rail-width, 0px);
   right: 0;
   z-index: 50;
   display: flex;
   flex-direction: column;
-  /* Container ignores pointer events so the gap doesn't block the rail;
-     the banners themselves re-enable them. */
+  overflow-wrap: anywhere;
+  /* Only the banners take clicks, not the gaps around them. */
   pointer-events: none;
 }
 
@@ -27,9 +27,19 @@
   padding: 8px 12px;
   border: 1px solid var(--color-critical-border);
   border-radius: var(--radius-sm);
-  background: var(--color-critical-bg);
+  background: var(--color-critical-bg-solid);
   color: var(--color-critical-dark);
   font-size: 12px;
+}
+
+@supports (background: color-mix(in srgb, red 9%, white)) {
+  .errorBanner {
+    background: color-mix(in srgb, var(--color-critical) 9%, var(--color-bg-elevated));
+  }
+}
+
+:global([data-theme='dark']) .errorBanner {
+  color: var(--color-critical-light);
 }
 
 .flashBanner {

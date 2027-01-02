@@ -224,14 +224,18 @@ const FleetLayout = () => {
     };
   }, [railCollapsed, railHidden]);
 
-  // Publish the content area's top offset (including any error
-  // banner) so the globally-fixed terminal card can fill the detail pane in
-  // fullscreen mode without covering the app chrome. Same publish-as-CSS-var
-  // idiom as --fleet-rail-width above; re-measured when the banner toggles.
+  // Publish where the fullscreen terminal starts: below the banners while any
+  // show, else at the content area's top. The rail and page header stay put;
+  // the conversation hidden behind the terminal follows its height. Must stay
+  // after the --fleet-rail-width effect: that width decides how the measured
+  // banners wrap.
   const bodyRef = useRef<HTMLDivElement>(null);
+  const bannerStackRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const publish = () => {
-      const top = bodyRef.current?.getBoundingClientRect().top ?? 0;
+      const top = bannerStackRef.current?.getBoundingClientRect().bottom
+        ?? bodyRef.current?.getBoundingClientRect().top
+        ?? 0;
       document.documentElement.style.setProperty('--fleet-content-top', `${top}px`);
     };
     publish();
@@ -240,7 +244,7 @@ const FleetLayout = () => {
       window.removeEventListener('resize', publish);
       document.documentElement.style.removeProperty('--fleet-content-top');
     };
-  }, [error]);
+  }, [error, launcherWarning, flash, railCollapsed, railHidden]);
 
   const toggleCollapsed = useCallback(() => {
     if (narrow) {
@@ -569,7 +573,7 @@ const FleetLayout = () => {
 
       <div className={styles.body} ref={bodyRef}>
         {(error || launcherWarning || flash) && (
-          <div className={styles.bannerStack}>
+          <div className={styles.bannerStack} ref={bannerStackRef}>
             {error && <div className={styles.errorBanner}>{error}</div>}
             {launcherWarning && <div className={styles.errorBanner}>{launcherWarning}</div>}
             {flash && <div className={styles.flashBanner}>{flash}</div>}
